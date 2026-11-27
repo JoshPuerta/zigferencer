@@ -406,6 +406,7 @@ test {
     _ = serve_protocol;
     _ = serve_residency;
     _ = serve_scheduler;
+    _ = @import("serve/scheduler_test.zig");
     _ = serve_prefill_chunk;
     _ = serve_server;
     _ = @import("serve/conn_slots.zig");
