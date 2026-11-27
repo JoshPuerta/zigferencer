@@ -12,9 +12,6 @@
 //! Prompt cache. `--prompt-cache` applies to the whole-model qwen35 fused path only. A scripted
 //! flag on another placement warns and runs without it.
 //!
-//! Prefill. A runner without `chunked_prefill` prefills token by token, which keeps the token
-//! hashes of the per-op GPU runners.
-//!
 //! Output. The text goes to stdout and the log lines go to stderr. A turn logs before the prompt
 //! echo or after the line end of the reply, so the text stays one block on a terminal. Without
 //! `--chat` the reply continues the prompt. With `--chat` the reply starts on a new line.
@@ -45,15 +42,12 @@ const generate = @import("../runtime/generate.zig");
 const parallel = @import("../runtime/parallel.zig");
 const Pool = @import("../runtime/pool.zig").Pool;
 const prompt_cache_mod = @import("../runtime/prompt_cache.zig");
-const step_row = @import("../runtime/step_row.zig");
 
 const log = std.log.scoped(.run);
 
 const fused_build = build_options.use_vulkan_fused_ops;
-const per_op_build = build_options.use_vulkan_ops;
 
 // The device paths resolve to `void` on a build without them.
-const vulkan_ops_wrap = if (per_op_build) @import("../ops_vulkan/wrap.zig") else void;
 const vulkan_ctx_mod = if (fused_build) @import("../ops_vulkan/vulkan_ctx.zig") else void;
 
 const device_placement = resolve_mod.device_placement;
@@ -294,8 +288,7 @@ fn textIds(
 
 // -- helpers: placements ----------------------------------------------------
 
-/// The CPU runner, over the mmap weights and the host KV slab. The per-op backend starts its
-/// process-wide runner here, and its weight uploads stay up for the whole decode.
+/// The CPU runner, over the mmap weights and the host KV slab.
 fn runHost(
     comptime Family: type,
     t: *const Turn,
@@ -312,15 +305,6 @@ fn runHost(
         kv_budget.pinned(1, window.base);
 
     std.debug.assert(plan.window == window.base);
-
-    // Start the per-op backend, and plan the RAM.
-    if (comptime per_op_build) {
-        try vulkan_ops_wrap.initBackend(ctx.arena, ctx.vk_options);
-    }
-
-    defer if (comptime per_op_build) {
-        vulkan_ops_wrap.deinitBackend();
-    };
 
     if (comptime !Family.run_logs_every_placement) {
         boot_lines.logSessionWindow(window);
@@ -535,10 +519,7 @@ fn prefillAndStream(runner: anytype, t: *const Turn) !void {
 
     // TTFT spans the prefill and the first token.
     const t_start = Io.Clock.Timestamp.now(t.boot.ctx.io, .awake);
-    const prefilled = if (comptime step_row.chunkedPrefill(@TypeOf(runner)))
-        try generate.prefillChunks(runner, ids)
-    else
-        try generate.prefillTokens(runner, ids);
+    const prefilled = try generate.prefillChunks(runner, ids);
 
     std.debug.assert(prefilled.pos == ids.len);
 
@@ -787,6 +768,7 @@ test "prefillAndStream: a chat prompt and its reply are two lines, a raw reply c
 /// `fail_pos` fails, as a device error in the middle of a turn does.
 const ScriptRunner = struct {
     max_seq: u32 = 64,
+    prefill_batch_max: u32 = 4,
     prompt_len: u32,
     script: []const u32,
     eos_id: u32,
@@ -805,6 +787,19 @@ const ScriptRunner = struct {
             .eos_id = v.eos_id,
             .logits = try arena.alloc(f32, v.is_special.len),
         };
+    }
+
+    pub fn prefillBatchNoLogits(self: *ScriptRunner, ids: []const u32, pos: u32) !void {
+        _ = try self.prefillBatch(ids, pos);
+    }
+
+    pub fn prefillBatch(self: *ScriptRunner, ids: []const u32, pos: u32) ![]f32 {
+        var last: []f32 = undefined;
+        for (ids, pos..) |id, p| {
+            last = try self.step(id, @intCast(p));
+        }
+
+        return last;
     }
 
     pub fn step(self: *ScriptRunner, id: u32, pos: u32) ![]f32 {

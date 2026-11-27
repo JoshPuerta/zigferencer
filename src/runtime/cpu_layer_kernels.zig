@@ -11,17 +11,15 @@
 //! position. So the order of the ops across the rows changes no bit of a result.
 //!
 //! Pool. `project` calls the matmul dispatch once per weight. `gdn`, `attention`, and `swiglu` call
-//! their pool function once per step. Every other op takes no pool. The per-op GPU build calls one
-//! GPU kernel per row for each of these three ops.
+//! their pool function once per step. Every other op takes no pool.
 //!
-//! Comptime. `use_vulkan_ops` selects the op backend and the GPU forms of the recurrence and the
-//! attention.
+//! Comptime. A `comptime` block bounds the stack row arrays, and `attentionRows` takes the KV
+//! element type at comptime.
 //!
 //! Layer index. A method takes the model index of the layer. A CPU runner runs a prefix of the
 //! model, so the model index is also the index of its tables.
 
 const std = @import("std");
-const build_options = @import("build_options");
 const span = @import("../core/span.zig");
 const limits = @import("../core/limits.zig");
 const Tensor = @import("../core/tensor.zig").Tensor;
@@ -224,33 +222,6 @@ pub const CpuLayerKernels = struct {
     pub fn attention(self: *CpuLayerKernels, layer: u32) void {
         const index = self.kvIndex(layer);
 
-        // Attend each row on the GPU kernel of the per-op build.
-        if (comptime build_options.use_vulkan_ops) {
-            const c = self.card;
-            const hd: usize = c.head_dim;
-            for (self.rows, 0..) |r, i| {
-                const sp = span.begin(.ofOps(.initOne(.attention)));
-                defer sp.end();
-
-                // Flag resolution refuses every dtype but f32 on this build,
-                // because `wrap.attentionSingle` uploads the slab as f32.
-                assert(self.kv_dtype == .f32);
-
-                const kv = &self.kv_slots[r.slot];
-                ops.attentionSingle(
-                    self.stripe(.q, i),
-                    c.n_heads,
-                    hd,
-                    kv.kSlice(index, r.pos),
-                    kv.vSlice(index, r.pos),
-                    c.n_kv_heads,
-                    @as(usize, r.pos) + 1,
-                    self.stripe(.attn_out, i),
-                );
-            }
-            return;
-        }
-
         // Attend every row of the step in one fork on the pool, at the KV dtype.
         const sp = span.begin(.ofOps(.initOne(.attention)));
         defer sp.end();
@@ -296,15 +267,6 @@ pub const CpuLayerKernels = struct {
         const sp = span.begin(.ofOps(.initOne(.swiglu)));
         defer sp.end();
 
-        // The GPU op is one dispatch for each row, so that backend keeps the row loop.
-        if (comptime build_options.use_vulkan_ops) {
-            for (0..self.rows.len) |i| {
-                const g = self.stripe(.ffn_gate, i);
-                ops.swiglu(g, self.stripe(.ffn_up, i), g);
-            }
-            return;
-        }
-
         // The stripes are contiguous, so one flat range covers every row.
         const n = self.rows.len * self.width(.ffn_gate);
         const gate_all = self.scratch.get(.ffn_gate)[0..n];
@@ -332,68 +294,30 @@ pub const CpuLayerKernels = struct {
         defer sp.end();
 
         // Step every row of the step in one fork on the pool, each against the slabs of its slot.
-        if (comptime !build_options.use_vulkan_ops) {
-            assert(self.rows.len <= limits.step_rows_max);
+        assert(self.rows.len <= limits.step_rows_max);
 
-            var rows_buf: [limits.step_rows_max]parallel.GdnRow = undefined;
-            const rows = rows_buf[0..self.rows.len];
-            for (self.rows, rows, 0..) |r, *dst, i| {
-                const slab = @as(usize, r.slot) * self.layers.len + layer;
-                dst.* = .{
-                    .qkv = self.stripe(.qkv, i),
-                    .z = self.stripe(.z, i),
-                    .a = self.stripe(.alpha, i),
-                    .b = self.stripe(.beta, i),
-                    .state = self.gdn_state[slab],
-                    .conv_state = self.gdn_conv_state[slab],
-                    .o_out = self.stripe(.mix_o, i),
-                };
-            }
-
-            parallel.gdnRows(ops, self.pool, self.policy, d, rows, .{
-                .conv_w = conv1d,
-                .ssm_a = ssm_a,
-                .dt_bias = dt_bias,
-                .ssm_norm = ssm_norm,
-                .rms_eps = eps,
-            });
-            return;
-        }
-
-        // Step each row against the slabs of its slot on the GPU kernel of the per-op build.
-        for (self.rows, 0..) |r, i| {
+        var rows_buf: [limits.step_rows_max]parallel.GdnRow = undefined;
+        const rows = rows_buf[0..self.rows.len];
+        for (self.rows, rows, 0..) |r, *dst, i| {
             const slab = @as(usize, r.slot) * self.layers.len + layer;
-            const state = self.gdn_state[slab];
-            const conv_state = self.gdn_conv_state[slab];
-            assert(state.len == d.stateLen());
-            assert(conv_state.len == d.convStateLen());
-
-            const qkv_row = self.stripe(.qkv, i);
-            const z_row = self.stripe(.z, i);
-            const a_row = self.stripe(.alpha, i);
-            const b_row = self.stripe(.beta, i);
-            const o_row = self.stripe(.mix_o, i);
-            // The GdnDecode kernel. `gpu-selftest` compares it with `gdn.step` within a tolerance,
-            // not by bits.
-            ops.gdnStep(
-                @intCast(d.n_k_heads),
-                @intCast(d.n_v_heads),
-                @intCast(d.head_dim),
-                @intCast(d.conv_kernel),
-                qkv_row,
-                z_row,
-                a_row,
-                b_row,
-                conv1d,
-                ssm_a,
-                dt_bias,
-                ssm_norm,
-                eps,
-                state,
-                conv_state,
-                o_row,
-            );
+            dst.* = .{
+                .qkv = self.stripe(.qkv, i),
+                .z = self.stripe(.z, i),
+                .a = self.stripe(.alpha, i),
+                .b = self.stripe(.beta, i),
+                .state = self.gdn_state[slab],
+                .conv_state = self.gdn_conv_state[slab],
+                .o_out = self.stripe(.mix_o, i),
+            };
         }
+
+        parallel.gdnRows(ops, self.pool, self.policy, d, rows, .{
+            .conv_w = conv1d,
+            .ssm_a = ssm_a,
+            .dt_bias = dt_bias,
+            .ssm_norm = ssm_norm,
+            .rms_eps = eps,
+        });
     }
 
     // -- helpers ------------------------------------------------------------

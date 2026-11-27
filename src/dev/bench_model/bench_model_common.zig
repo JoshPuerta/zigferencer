@@ -28,7 +28,6 @@ const build_options = @import("build_options");
 const core_log = zigferencer.log;
 
 const use_fused = build_options.use_vulkan_fused_ops;
-const use_per_op = build_options.use_vulkan_ops;
 
 pub const writeStderr = args.writeStderr;
 
@@ -366,7 +365,7 @@ fn refuseGpuFlags(io: std.Io, opt: Options) error{UsageError}!void {
     const gpu_layers = opt.engine.gpu_layers;
 
     // The GPU runners size their own prefill chunk.
-    if ((use_fused or use_per_op) and opt.prefill_chunk != null) {
+    if (use_fused and opt.prefill_chunk != null) {
         return args.fail(io, "--prefill-chunk is for the CPU runners", .{});
     }
 
@@ -418,7 +417,7 @@ fn refuseCpuProfile(io: std.Io, opt: Options) !void {
         );
     }
 
-    if (use_fused or use_per_op) {
+    if (use_fused) {
         writeStderr(
             io,
             "error: --profile-cpu-decode is for CPU backends (rebuild without -Druntime=vulkan)\n",

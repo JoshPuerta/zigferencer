@@ -16,7 +16,6 @@
 //!   whole-model split           falls through     the placement it selects  refuses
 //!                               to the placement
 //!   thinking refusals           `on`              `on` and a budget         none (auto)
-//!   per-op vulkan refusals      f16 KV            every boot                f16 KV
 //!
 //! Refusal order. Every refusal that needs no model file is in `early`, so it lands before the
 //! load.
@@ -150,8 +149,6 @@ pub const Resolved = struct {
 pub const Refusal = union(enum) {
     thinking_unsupported,
     thinking_budget_unsupported,
-    serve_per_op_vulkan,
-    kv_dtype_per_op_vulkan: dtype.KvDtype,
     window_out_of_range: u32,
     cpu_slots: struct { slots: u16, sessions: u16 },
     host_ram: kv_budget.RamRefusal,
@@ -183,15 +180,11 @@ pub fn Result(comptime T: type) type {
 
 /// True when the boot opens a device context. The bench of a fused build always opens one,
 /// because it sizes a zero count to refuse it as a whole model.
-pub fn needsDevice(kind: Kind, flags: EngineFlags, card: loader.ModelCard) bool {
+pub fn needsDevice(kind: Kind, flags: EngineFlags) bool {
     if (comptime build_options.use_vulkan_fused_ops) {
         if (kind == .bench) return true;
         const zero = if (flags.gpu_layers) |g| g.isZeroCount() else false;
         return !zero;
-    }
-
-    if (comptime build_options.use_vulkan_ops) {
-        return kind != .serve and card.arch != .qwen35;
     }
 
     return false;
@@ -209,13 +202,6 @@ pub fn early(kind: Kind, input: Input, entry: Entry) Result(Early) {
     }
 
     const kv_dtype = flags.kv_dtype orelse entry.kv_dtype_default;
-    if (comptime build_options.use_vulkan_ops) {
-        // The serve paths never start the per-op kernel context, and the per-op backend uploads f32
-        // KV.
-        if (kind == .serve) return .{ .refused = .serve_per_op_vulkan };
-        if (kv_dtype != .f32) return .{ .refused = .{ .kv_dtype_per_op_vulkan = kv_dtype } };
-    }
-
     return .{ .ok = .{ .chat_kind = chat_kind, .kv_dtype = kv_dtype } };
 }
 
@@ -256,7 +242,7 @@ pub fn resolve(
 
     // Pick the host placement or the device placement.
     var out: Resolved = .{ .early = e, .window = window, .cpu = null };
-    if (!needsDevice(kind, input.engine, card)) {
+    if (!needsDevice(kind, input.engine)) {
         out.cpu = hostPlacement(kind, input, card, e.kv_dtype, window, resources);
     } else if (resources.device != null) {
         out.device = device_placement.choosePlacement(
@@ -723,7 +709,7 @@ const cpu_cases =
     });
 
 test "resolve: the CPU oracle cases resolve to their logged window, slots, and RAM" {
-    if (comptime build_options.use_vulkan_ops or build_options.use_vulkan_fused_ops) {
+    if (comptime build_options.use_vulkan_fused_ops) {
         return error.SkipZigTest;
     }
 
@@ -765,7 +751,7 @@ test "resolve: the CPU oracle cases resolve to their logged window, slots, and R
 }
 
 test "resolve: a RAM figure below the host KV refuses with the host tag" {
-    if (comptime build_options.use_vulkan_ops or build_options.use_vulkan_fused_ops) {
+    if (comptime build_options.use_vulkan_fused_ops) {
         return error.SkipZigTest;
     }
 
@@ -781,7 +767,7 @@ test "resolve: a RAM figure below the host KV refuses with the host tag" {
 }
 
 test "resolve: a window past the 32-bit index of one KV layer slab refuses, and the default fits" {
-    if (comptime build_options.use_vulkan_ops or build_options.use_vulkan_fused_ops) {
+    if (comptime build_options.use_vulkan_fused_ops) {
         return error.SkipZigTest;
     }
 
@@ -904,7 +890,7 @@ fn checkCase(_: void, c: Case) anyerror!void {
 }
 
 test "resolve: no window past the ceiling, no plan past the RAM it was given" {
-    if (comptime build_options.use_vulkan_ops or build_options.use_vulkan_fused_ops) {
+    if (comptime build_options.use_vulkan_fused_ops) {
         return error.SkipZigTest;
     }
 
@@ -1312,7 +1298,6 @@ test "mostSessions: a host with no device stops at the decode width it holds" {
 }
 
 test "resolve: the device oracle cases resolve to their logged split, window, slots, and RAM" {
-    if (comptime build_options.use_vulkan_ops) return error.SkipZigTest;
     for (device_cases) |case| {
         const card = if (case.qwen) qwenCard() else smollm2Card();
         const entry = if (case.qwen) qwen_entry else smollm2_entry;

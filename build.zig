@@ -222,8 +222,8 @@ const test_bin_help = "The test binary that test-install puts at zig-out/test/<n
 
 // -- types ------------------------------------------------------------------
 
-const OpsBackendOption = enum { auto, naive, simd, simd_pf, vulkan, vulkan_fused };
-const OpsBackendResolved = enum { naive, simd, simd_pf, vulkan, vulkan_fused };
+const OpsBackendOption = enum { auto, naive, simd, simd_pf, vulkan_fused };
+const OpsBackendResolved = enum { naive, simd, simd_pf, vulkan_fused };
 const RuntimeOption = enum { cpu, vulkan };
 const AttnKernelOption = enum { split };
 
@@ -295,7 +295,7 @@ fn readConfig(b: *std.Build) Config {
     const requested_runtime = b.option(RuntimeOption, "runtime", runtime_help);
     // A GPU backend cannot run without the Vulkan runtime, so it selects the runtime by itself.
     const runtime: RuntimeOption = requested_runtime orelse switch (requested_backend) {
-        .vulkan, .vulkan_fused => .vulkan,
+        .vulkan_fused => .vulkan,
         else => .cpu,
     };
 
@@ -369,7 +369,6 @@ fn resolveOpsBackend(
         .naive => .naive,
         .simd => if (avx2_fma_ok) .simd else @panic("ops-backend=simd" ++ needs_avx2_fma),
         .simd_pf => if (avx2_fma_ok) .simd_pf else @panic("ops-backend=simd_pf" ++ needs_avx2_fma),
-        .vulkan => if (vulkan_ok) .vulkan else @panic("ops-backend=vulkan" ++ needs_vulkan),
         .vulkan_fused => if (vulkan_ok)
             .vulkan_fused
         else
@@ -396,7 +395,7 @@ fn cpuOpsBackend(config: Config) OpsBackendResolved {
     const simd_ok = simdBackendSupportedBy(config.target.result.cpu);
     return switch (config.ops_backend) {
         .naive, .simd, .simd_pf => config.ops_backend,
-        .vulkan, .vulkan_fused => if (simd_ok) .simd_pf else .naive,
+        .vulkan_fused => if (simd_ok) .simd_pf else .naive,
     };
 }
 
@@ -449,7 +448,6 @@ fn addBuildOptions(b: *std.Build, config: Config) *Module {
     const options = b.addOptions();
     options.addOption(bool, "cpu_ops_simd", cpu_ops == .simd);
     options.addOption(bool, "cpu_ops_simd_pf", cpu_ops == .simd_pf);
-    options.addOption(bool, "use_vulkan_ops", config.ops_backend == .vulkan);
     options.addOption(bool, "use_vulkan_fused_ops", config.ops_backend == .vulkan_fused);
     options.addOption([]const u8, "ops_backend", @tagName(config.ops_backend));
     options.addOption(bool, "use_vulkan", config.runtime == .vulkan);

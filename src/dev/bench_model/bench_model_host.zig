@@ -1,11 +1,10 @@
-//! The host path of `bench-model`: the CPU backends and the per-op Vulkan backend.
-//! Each run builds a fresh runner, which starts the KV cache at zero.
+//! The host path of `bench-model`: the CPU backends. Each run builds a fresh runner, which
+//! starts the KV cache at zero.
 //!
-//! Comptime. Generic over the model family. Build options pick the per-op Vulkan paths.
+//! Comptime. Generic over the model family.
 
 const std = @import("std");
 const zigferencer = @import("zigferencer");
-const build_options = @import("build_options");
 
 const common = @import("bench_model_common.zig");
 const exec = @import("bench_model_exec.zig");
@@ -20,9 +19,6 @@ const parallel = zigferencer.parallel;
 const Pool = zigferencer.pool.Pool;
 const SlabArena = zigferencer.slab_arena.SlabArena;
 
-const per_op_build = build_options.use_vulkan_ops;
-const vulkan_ops_wrap = if (per_op_build) zigferencer.ops_vulkan_wrap else void;
-
 const Bench = common.Bench;
 const RunResult = common.RunResult;
 
@@ -31,29 +27,10 @@ const RunResult = common.RunResult;
 pub fn bench(comptime Family: type, b: *const Bench) !void {
     const ctx = b.ctx;
 
-    // Refuse a family that the per-op Vulkan backend cannot run.
-    if (comptime per_op_build and !Family.per_op_bench) {
-        common.writeStderr(
-            ctx.io,
-            "error: qwen35 bench does not run on per-op vulkan. " ++
-                "Build -Dops-backend=vulkan_fused (fused GPU) or a CPU backend\n",
-        );
-        return error.UnsupportedArchForBackend;
-    }
-
     // Start the pool. One pool serves every CPU op of the command.
     var pool: Pool = undefined;
     try parallel.initPool(&pool, ctx.io, b.policy);
     defer pool.deinit();
-
-    // Start the per-op backend. It holds one runner and weight cache, so weights upload once.
-    if (comptime per_op_build) {
-        try vulkan_ops_wrap.initBackend(ctx.arena, ctx.vk_options);
-    }
-
-    defer if (comptime per_op_build) {
-        vulkan_ops_wrap.deinitBackend();
-    };
 
     // Log the placement and encode the prompt.
     const max_seq = b.resolved.window.base;

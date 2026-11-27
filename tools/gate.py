@@ -113,8 +113,7 @@ class GateError(Exception):
     """A failed run: exit 1."""
 
 
-# {kv} pins the KV to f32 outside --cpu, because the per-op vulkan backend has no other KV dtype.
-BACKENDS = "{model} --prompt Hello --max-tokens 32 --runs 1{kv}"
+BACKENDS = "{model} --prompt Hello --max-tokens 32 --runs 1"
 THREADS = "{model} --prompt-tokens 128 --max-tokens 32 --ignore-eos --runs 1"
 HYBRID = "{model} --runs 1 --max-tokens 32 --ignore-eos"
 DEEP = "--prompt-tokens 8064 --max-tokens 64 --ignore-eos --runs 1 --max-seq 8192"
@@ -123,11 +122,10 @@ DEEP = "--prompt-tokens 8064 --max-tokens 64 --ignore-eos --runs 1 --max-seq 819
 # needs `--runs 1 --ignore-eos`. A new pair starts with the bound None. tools/README.md says what
 # a DIFF of each gate means and how to measure a bound.
 GATES: Mapping[str, Gate] = MappingProxyType({
-    "backends": Gate("naive, simd, simd_pf, and per-op vulkan emit one token stream", (
+    "backends": Gate("naive, simd, and simd_pf emit one token stream", (
         Case("naive", "naive", BACKENDS),
         Case("simd", "simd", BACKENDS),
         Case("simd_pf", "simd_pf", BACKENDS),
-        Case("vulkan", "vulkan", BACKENDS),
     )),
     # No pairs here: a thread count must not move a bit.
     "threads": Gate("1, 2, 4, and 8 pool threads emit one token stream", (
@@ -180,7 +178,6 @@ exit codes:
 def select_cases(cases: Iterable[Case], scope: Scope, model: str,
                  has_simd: bool) -> tuple[tuple[Case, ...], tuple[str, ...]]:
     """The cases in the scope, with their arguments filled, and a note per skip."""
-    kv = "" if scope is Scope.CPU else " --kv-dtype f32"
     chosen: list[Case] = []
     notes: list[str] = []
     for case in cases:
@@ -191,7 +188,7 @@ def select_cases(cases: Iterable[Case], scope: Scope, model: str,
         if case.build.startswith("simd") and not has_simd:
             notes.append(f"skip {case.build}: the host lacks AVX2 or FMA")
             continue
-        chosen.append(replace(case, args=case.args.format(model=model, kv=kv)))
+        chosen.append(replace(case, args=case.args.format(model=model)))
     return tuple(chosen), tuple(notes)
 
 

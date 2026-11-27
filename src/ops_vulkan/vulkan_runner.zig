@@ -17,9 +17,9 @@
 //!         +-- vec_add     : VecAdd    ----> captures &runner.ctx
 //!
 //! Per-op set. The pipelines of the Runner (`vec_add`, `rope`, `linear_q8_0_subgroup`,
-//! `linear_q8_0`, and their siblings) are the per-op set. They serve the per-op reference path in
-//! `ops_vulkan/wrap.zig`, the benches, and the GPU tests. Each fused runner builds its own kernels
-//! on a `Context` of its own, so none of these pipelines runs during inference.
+//! `linear_q8_0`, and their siblings) are the per-op set. They serve the benches and the GPU
+//! tests. Each fused runner builds its own kernels on a `Context` of its own, so none of these
+//! pipelines runs during inference.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -67,8 +67,7 @@ pub const Runner = struct {
         return initWith(gpa, .{});
     }
 
-    /// The bundle on a context opened with `options`. The per-op backend passes the override that
-    /// the CLI resolved.
+    /// The bundle on a context opened with `options`.
     pub fn initWith(gpa: std.mem.Allocator, options: vulkan_ctx.Options) InitError!*Runner {
         const self = try gpa.create(Runner);
         errdefer gpa.destroy(self);

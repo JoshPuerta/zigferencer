@@ -65,7 +65,6 @@ backend:
 | --- | --- | --- |
 | `naive` | CPU | Scalar code. It is the slowest backend, and the reference that every other backend must match. |
 | `simd`, `simd_pf` | CPU | AVX2 vector code. `simd_pf` adds software prefetch. It is the default on a CPU with AVX2 and FMA. |
-| `vulkan` | GPU | One GPU dispatch per operation. It is a correctness reference and does not target performance: one dispatch per operation is costly. |
 | `vulkan_fused` | GPU | The whole model step in one GPU submission. It is the fast GPU path. `--gpu-layers` can also split the layers between the CPU and the GPU. |
 
 The servers have no TLS and no authentication, and they bind to 127.0.0.1 by default. To reach

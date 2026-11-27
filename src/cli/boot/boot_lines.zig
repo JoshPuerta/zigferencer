@@ -59,17 +59,6 @@ pub fn refuse(io: Io, name: []const u8, r: resolve_mod.Refusal) anyerror {
             "--thinking-budget" ++ no_mode,
             .{name},
         ),
-        .serve_per_op_vulkan => {
-            log.err("serve does not run on the per-op vulkan backend. " ++
-                "Build -Dops-backend=vulkan_fused or a CPU backend", .{});
-            return error.UnsupportedServeBackend;
-        },
-        .kv_dtype_per_op_vulkan => |d| return args.fail(
-            io,
-            "--kv-dtype {t} does not run on -Dops-backend=vulkan (that backend uploads the " ++
-                "KV slab to the device as f32 on every attention call). Build a CPU backend",
-            .{d},
-        ),
         .window_out_of_range => |ceiling| return args.fail(
             io,
             window_out_of_range_fmt,

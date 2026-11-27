@@ -2,20 +2,18 @@
 //! quantized paths across outputs. Both CPU runners call it, so the dtype ladder cannot drift
 //! between the two families.
 //!
-//! Comptime. `build_options.use_vulkan_ops` picks the Vulkan path, so a CPU build never reads it.
+//! Comptime. The test helper `expectRunnerRefuses` takes the runner type at comptime, so one
+//! check serves every family.
 //!
 //! Load gate. A GGUF names each dtype, so a file can name one that no kernel reads.
 //! `requireWeights` refuses such a file at runner init and names the tensor. The step functions
 //! then carry no dtype error, and the dispatch treats any other dtype as unreachable.
 //!
 //! Fan-out. The quantized paths split outputs across CPU threads. The f32 path serves norms, which
-//! are tiny, so it stays serial. The Vulkan backend submits one workgroup grid for the whole
-//! matmul, because N independent submits from an output split lose against one. That backend also
-//! has no q4 or q6_k kernel.
+//! are tiny, so it stays serial.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
 const dtype = @import("../core/dtype.zig");
 const kv_budget = @import("../core/kv_budget.zig");
 const Tensor = @import("../core/tensor.zig").Tensor;
@@ -69,8 +67,7 @@ const refusal_level: std.log.Level = if (builtin.is_test) .debug else .err;
 /// True when `linearBatchDispatch` holds a kernel for `d` in this build.
 pub fn linearHasKernel(d: dtype.GgmlType) bool {
     return switch (d) {
-        .f32, .q8_0 => true,
-        .q4_0, .q4_1, .q6_k => !build_options.use_vulkan_ops,
+        .f32, .q8_0, .q4_0, .q4_1, .q6_k => true,
         else => false,
     };
 }
@@ -130,27 +127,10 @@ pub fn linearBatchDispatch(
 ) void {
     switch (w.dtype) {
         .f32 => ops.linearF32Batch(inputs, w, outs, batch, @intCast(w.shape[1])),
-        .q8_0 => if (comptime build_options.use_vulkan_ops) {
-            // One submit for the whole matmul. The header explains the fan-out.
-            ops.linearF32Q80Batch(inputs, w, outs, batch, @intCast(w.shape[1]));
-        } else {
-            parallel.linearBatch(pool, policy, ops.linearF32Q80Batch, inputs, w, outs, batch);
-        },
-        .q4_0 => if (comptime build_options.use_vulkan_ops) {
-            unreachable; // The Vulkan backend has no q4 kernel.
-        } else {
-            parallel.linearBatch(pool, policy, ops.linearF32Q40Batch, inputs, w, outs, batch);
-        },
-        .q4_1 => if (comptime build_options.use_vulkan_ops) {
-            unreachable; // The Vulkan backend has no q4 kernel.
-        } else {
-            parallel.linearBatch(pool, policy, ops.linearF32Q41Batch, inputs, w, outs, batch);
-        },
-        .q6_k => if (comptime build_options.use_vulkan_ops) {
-            unreachable; // The Vulkan backend has no q6_k kernel.
-        } else {
-            parallel.linearBatch(pool, policy, ops.linearF32Q6KBatch, inputs, w, outs, batch);
-        },
+        .q8_0 => parallel.linearBatch(pool, policy, ops.linearF32Q80Batch, inputs, w, outs, batch),
+        .q4_0 => parallel.linearBatch(pool, policy, ops.linearF32Q40Batch, inputs, w, outs, batch),
+        .q4_1 => parallel.linearBatch(pool, policy, ops.linearF32Q41Batch, inputs, w, outs, batch),
+        .q6_k => parallel.linearBatch(pool, policy, ops.linearF32Q6KBatch, inputs, w, outs, batch),
         else => unreachable,
     }
 }

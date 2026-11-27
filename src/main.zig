@@ -107,11 +107,6 @@ pub const dispatch_list = if (build_options.use_vulkan and log.hot)
 else
     struct {};
 
-pub const ops_vulkan_wrap = if (build_options.use_vulkan)
-    @import("ops_vulkan/wrap.zig")
-else
-    struct {};
-
 pub const vulkan_runner = if (build_options.use_vulkan)
     @import("ops_vulkan/vulkan_runner.zig")
 else

@@ -112,10 +112,6 @@ pub fn HybridRunner(comptime Family: type) type {
         /// recurrent hooks.
         pub const has_recurrent_state: bool = Cpu.has_recurrent_state;
 
-        /// The `run` command batches the prompt through `prefillBatch`, as serve and bench-model
-        /// do.
-        pub const chunked_prefill: bool = true;
-
         // The row buffer of `prefillBatch` holds `Fused.prefill_rows_max` rows, and the serve
         // chunker never offers more than `max_prefill_chunk`.
         comptime {

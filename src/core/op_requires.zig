@@ -17,7 +17,7 @@ const hwinfo = @import("utils/hwinfo.zig");
 
 /// Every selectable `-Dops-backend` value, in display order. The run command legend and the
 /// support matrix of `info` read this list. `build.zig` resolves the same names.
-pub const ops_backend_names = [_][]const u8{ "naive", "simd", "simd_pf", "vulkan", "vulkan_fused" };
+pub const ops_backend_names = [_][]const u8{ "naive", "simd", "simd_pf", "vulkan_fused" };
 
 // -- types ------------------------------------------------------------------
 

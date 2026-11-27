@@ -2,8 +2,7 @@
 //
 // What
 //   The kernel rotates the leading rope_dim dims of x, and dims at or past rope_dim stay
-//   untouched. Only the benchmark calls it. The per-op path runs the CPU rope, and the fused
-//   runners use `rope_multi.comp`.
+//   untouched. Only the benchmark calls it. The fused runners use `rope_multi.comp`.
 //
 // Math
 //   For pair i in 0 .. rope_dim / 2 - 1, with ff[i] the per-pair frequency factor:

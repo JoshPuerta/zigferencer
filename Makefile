@@ -11,7 +11,7 @@
 
 ## ZIG      the zig 0.16.0 binary (default zig)
 ## OPT      the optimize mode of build, run, bench, and simd-report (default ReleaseFast)
-## BACKEND  auto, naive, simd, simd_pf, vulkan, or vulkan_fused (default auto)
+## BACKEND  auto, naive, simd, simd_pf, or vulkan_fused (default auto)
 ## FLAGS    more zig build flags, for example FLAGS="-Dtrace=true -Dtarget=x86_64-windows-gnu"
 ## ARGS     the words after the binary or the script name
 ## TEST     the test binary of debug-test: unit, dev_unit, or a tests/ file stem (default unit)
@@ -27,7 +27,7 @@ FILTER  ?=
 
 DEV      := zig-out/bin/zigferencer-dev
 CROSS    := x86_64-windows-gnu x86_64-macos aarch64-macos
-GPU_BACKENDS := vulkan_fused vulkan simd
+GPU_BACKENDS := vulkan_fused simd
 TEST_RUN := --test-timeout 120s --summary all
 CONFIG    = $(strip -Dops-backend=$(BACKEND) $(FLAGS))
 

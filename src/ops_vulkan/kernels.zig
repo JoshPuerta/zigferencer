@@ -13,8 +13,9 @@
 //! precondition or a tolerance. See `docs/gpu-rdna2.md` section 5 for the wave32 pin of every
 //! pipeline.
 //!
-//! Two paths. The per-op wrappers use host-visible coherent memory, one descriptor set per kernel,
-//! and queue-wait-idle as the only synchronization. The fused runners hold device-local weights,
+//! Two paths. The per-op set of the Runner serves the benches and the GPU tests. It uses
+//! host-visible coherent memory, one descriptor set per kernel, and queue-wait-idle as the only
+//! synchronization. The fused runners hold device-local weights,
 //! pre-bound descriptor sets, and one submit per token, and they call the record-only forms. The
 //! driver holds a descriptor update until the next submit of a command buffer that reads the set.
 

@@ -230,12 +230,6 @@ pub fn run(ctx: context.Context) !void {
     const w = &ctx.stdout.interface;
     try printIntro(w, model.pub_name, policy, prompt_tokens, flags.max_tokens);
 
-    if (comptime build_options.use_vulkan_ops) {
-        log.err("bench-serve does not run on the per-op vulkan backend. " ++
-            "Build -Dops-backend=vulkan_fused or a CPU backend", .{});
-        return error.UnsupportedServeBackend;
-    }
-
     // Run the curve for the family.
     const curve: Curve = .{
         .ctx = ctx,

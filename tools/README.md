@@ -68,7 +68,7 @@ runs any command of that binary.
 
 | Gate | Cases | A case must equal | Needs |
 | --- | --- | --- | --- |
-| `backends` | naive, simd, simd_pf, vulkan | the first case | `--cpu` needs no GPU |
+| `backends` | naive, simd, simd_pf | the first case | no GPU |
 | `threads` | 1, 2, 4, 8 threads | the first case | no GPU |
 | `hybrid` | cpu, fused, k=1, mid, k=L-1 | the first case | a GPU |
 | `deep` | 2B and SmolLM2, CPU and fused | the hash on record | `--cpu` needs no GPU |

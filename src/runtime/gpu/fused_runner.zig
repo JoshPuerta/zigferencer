@@ -363,10 +363,6 @@ pub fn FusedRunner(comptime Family: type) type {
         /// The session surface reads this marker and then needs both slot hooks.
         pub const has_recurrent_state: bool = Family.has_recurrent_state;
 
-        /// The `run` command batches the prompt through `prefillBatch`, as serve and bench-model
-        /// do.
-        pub const chunked_prefill: bool = true;
-
         /// Rows of one step: the size of the scratch and the descriptor bindings.
         pub const prefill_rows_max: u32 = Family.fused_rows_max;
 

@@ -60,9 +60,6 @@ const Llama = struct {
         }
     }
 
-    /// `bench-model` runs on the per-op Vulkan backend.
-    pub const per_op_bench = true;
-
     /// The fused bench warms up before its timed runs.
     pub const fused_warmup = true;
 
@@ -122,7 +119,6 @@ const Qwen = struct {
         }
     }
 
-    pub const per_op_bench = false;
     pub const fused_warmup = false;
 
     pub const fused_min_slots: u32 = 1;

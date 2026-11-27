@@ -1,8 +1,6 @@
 //! The batch row every runner steps, and the row rule they all hold. A runner of either
 //! family can depend on this file without depending on another runner.
 //!
-//! Comptime. `chunkedPrefill` reads a runner declaration at comptime, so no runner needs a flag.
-//!
 //! Row rule. Rows that share a slot are adjacent and ascend by exactly one position. The
 //! `want_logits` rows form a suffix of the batch, so their hidden states are contiguous. The
 //! lm_head then runs as one batched projection, and prompt rows skip it. A batch row sees exactly
@@ -122,29 +120,7 @@ pub fn wantLogitsFirst(rows: []const StepRow) u32 {
     return first;
 }
 
-/// True when the runner behind `RunnerPtr` declares `chunked_prefill = true`. Such a runner
-/// prefills in chunks, `prefillBatchNoLogits` for each chunk but the last and `prefillBatch` for
-/// the last. Every other runner keeps the per-token loop.
-pub fn chunkedPrefill(comptime RunnerPtr: type) bool {
-    const R = @typeInfo(RunnerPtr).pointer.child;
-    return @hasDecl(R, "chunked_prefill") and R.chunked_prefill;
-}
-
 // -- tests ------------------------------------------------------------------
-
-test "chunkedPrefill: reads the runner declaration, absent means false" {
-    const On = struct {
-        pub const chunked_prefill: bool = true;
-    };
-    const Off = struct {
-        pub const chunked_prefill: bool = false;
-    };
-    const Bare = struct {};
-    try std.testing.expect(chunkedPrefill(*On));
-    try std.testing.expect(chunkedPrefill(*const On));
-    try std.testing.expect(!chunkedPrefill(*Off));
-    try std.testing.expect(!chunkedPrefill(*Bare));
-}
 
 test "validateRows: a row count past the cap is a typed error" {
     const rows = [_]StepRow{

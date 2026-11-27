@@ -73,7 +73,7 @@ pub const Q80Weight = struct {
         SubmitError;
 
     /// Build a weight with its own device memory: 2 buffers and 2 memory objects. Use it for
-    /// one-off uses: the bench, the per-op tests, and the `wrap.zig` cache. A bulk upload takes
+    /// one-off uses: the bench and the per-op tests. A bulk upload takes
     /// `initInArenas`, about 10 device allocations in total.
     pub fn init(
         ctx: *const vulkan_ctx.Context,

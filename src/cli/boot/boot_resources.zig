@@ -166,8 +166,7 @@ pub fn fusedOn(io: Io, boot: *const DeviceBoot, ctxp: anytype) !device_placement
     };
 }
 
-/// Log the RAM plan of the all-host placement, or refuse. A per-op vulkan boot resolved a device
-/// placement, so it resolves the host placement here.
+/// Log the RAM plan of the all-host placement, or refuse.
 pub fn hostRamPlan(
     io: Io,
     boot: *const DeviceBoot,

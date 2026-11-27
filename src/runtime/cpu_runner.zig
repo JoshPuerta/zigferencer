@@ -11,11 +11,10 @@
 //! slabs, the rope factor tensor, and the forward of a layer. No line of this file reads the
 //! architecture, except the refusal of a card of another family.
 //!
-//! Backend. `-Dops-backend=naive|simd|simd_pf|vulkan|auto` binds the op backend at build time. The
+//! Backend. `-Dops-backend=naive|simd|simd_pf|auto` binds the op backend at build time. The
 //! default `auto` picks the strongest eligible CPU variant. The runner and `CpuLayerKernels` call
-//! the resolved module directly, so the hot path has no dispatch. The `vulkan` backend wraps the
-//! GPU kernels behind the same op API. On a fused build this runner takes the CPU variant the build
-//! resolved.
+//! the resolved module directly, so the hot path has no dispatch. On a fused build this runner
+//! takes the CPU variant the build resolved.
 //!
 //! Batched step. `stepBatch` advances a batch of rows, each row a (slot, token, pos) triple: decode
 //! rows of independent sessions, or consecutive rows of one session (chunked prefill). Each layer
@@ -39,8 +38,7 @@
 //! `Family.activationWidth`. Row i of a step owns the i-th stripe of each. `max_rows` is decoupled
 //! from `n_slots`, so a prefill chunk can be wider than the session count, and it is never
 //! narrower. Each of the `max_rows` rows owns its attention part records, because the rows of a
-//! step attend in one fork. The init log line gives their bytes. The per-op GPU attention keeps its
-//! own records, so that build holds none.
+//! step attend in one fork. The init log line gives their bytes.
 //!
 //! Compact logits. Only the `want_logits` rows get an lm_head: the decode rows and the last row of
 //! the last chunk of a prompt. They number at most `n_slots`, so `logits` has `n_slots` rows. The
@@ -60,7 +58,6 @@
 //! `Residency.can_evict` for this runner.
 
 const std = @import("std");
-const build_options = @import("build_options");
 const span = @import("../core/span.zig");
 const Tensor = @import("../core/tensor.zig").Tensor;
 const dtype = @import("../core/dtype.zig");
@@ -174,9 +171,6 @@ pub fn CpuRunner(comptime Family: type) type {
         /// A reused slot inherits the previous conversation unless it is scrubbed. The session
         /// surface reads this marker and then needs `resetSlotState` and `cloneSlotState`.
         pub const has_recurrent_state: bool = Family.has_recurrent_state;
-
-        /// The per-op GPU build keeps the per-token prompt loop that its token-hash gates anchor.
-        pub const chunked_prefill: bool = !build_options.use_vulkan_ops;
 
         comptime {
             layer_kernels.assertFamily(Family);
@@ -708,12 +702,9 @@ pub fn CpuRunner(comptime Family: type) type {
         }
 
         /// The elements of the attention part records of `rows` rows. The rows of a step attend at
-        /// the same time, so each row owns its records. The per-op GPU attention keeps its own
-        /// records.
+        /// the same time, so each row owns its records.
         fn attnPartsLen(card: *const loader.ModelCard, rows: u32) usize {
             assert(rows >= 1);
-            if (build_options.use_vulkan_ops) return 0;
-
             return attn_cpu.partialLen(card.n_heads, card.head_dim) * rows;
         }
 
@@ -787,8 +778,8 @@ test {
 }
 
 test "cpu profile: the ops of each family partition one decode step" {
-    // The instrument exists only in a `-Dtrace` build. The GPU per-op backend touches a device.
-    if (comptime !core_log.hot or build_options.use_vulkan_ops) {
+    // The instrument exists only in a `-Dtrace` build.
+    if (comptime !core_log.hot) {
         return error.SkipZigTest;
     } else {
         inline for (test_families) |Family| {
@@ -865,9 +856,8 @@ fn expectProfilePartition(comptime Family: type) !void {
 }
 
 test "pool joins: a layer forks per weight, once for its stateful op, and once for swiglu" {
-    // A Debug build runs the forward too slowly for the unit run. The GPU per-op backend submits
-    // the matmuls, the recurrent steps, and the attention rows without the pool.
-    const skip = builtin.mode == .Debug or builtin.single_threaded or build_options.use_vulkan_ops;
+    // A Debug build runs the forward too slowly for the unit run.
+    const skip = builtin.mode == .Debug or builtin.single_threaded;
     if (comptime skip) {
         return error.SkipZigTest;
     } else {

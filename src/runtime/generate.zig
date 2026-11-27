@@ -7,7 +7,7 @@
 //! Ownership. The loop owns the sequencing (sample, step, stop) and the timing. The caller owns
 //! the per-token effect and passes it in as a `sink` value, because boundaries are values. A sink
 //! streams the detokenized piece, or folds the id into a hash. The caller picks the prefill because
-//! it varies: per-token CPU, batched GPU, or cache restore. The two prefill loops live here too.
+//! it varies: chunked, or a cache restore. `prefillChunks` lives here too.
 //! `decode` picks up from the `last_logits` and `pos` that prefill left.
 //!
 //! Sink. A sink is any value with `onToken(id: u32) !void`. The loop hands every sampled id to the
@@ -202,26 +202,6 @@ pub fn prefillChunks(runner: anytype, prompt_ids: []const u32) !Prefilled {
 
     std.debug.assert(pos == end);
     return .{ .pos = pos, .last_logits = last_logits.? };
-}
-
-/// Prefill `prompt_ids` one `step` per token, for a runner without `chunked_prefill`. The callers
-/// refuse a prompt past `max_seq` first, so the bound at `max_seq` cuts nothing.
-pub fn prefillTokens(runner: anytype, prompt_ids: []const u32) !Prefilled {
-    const window: u32 = runner.max_seq;
-    var pos: u32 = 0;
-    var last_logits: []f32 = undefined;
-
-    for (prompt_ids) |id| {
-        if (pos >= window) break;
-
-        const sp = span.beginArg(.prefill_chunk, 1);
-        last_logits = try runner.step(id, pos);
-        sp.end();
-
-        pos += 1;
-    }
-
-    return .{ .pos = pos, .last_logits = last_logits };
 }
 
 // -- helpers ----------------------------------------------------------------

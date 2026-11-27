@@ -23,7 +23,6 @@ the build before it.
 | --- | --- | --- |
 | `naive` | `make debug BACKEND=naive` | The CPU, in scalar code. It is the reference. |
 | `simd_pf` | `make debug BACKEND=simd_pf` | The CPU, in AVX2 code with prefetch. |
-| `vulkan` | `make debug BACKEND=vulkan` | The GPU, one dispatch per operation. |
 | `vulkan_fused` | `make debug BACKEND=vulkan_fused` | The GPU, the whole step in one submission. |
 
 ## Step through a command
@@ -71,7 +70,7 @@ Build the backend, then stop at the part that you want:
 | --- | --- | --- |
 | `vulkan_fused` | One forward step | `--func-regex 'FusedRunner\(.*llama_layer\)\.step$'` |
 | `vulkan_fused` | The record of one attention layer | `--func-regex 'attn_record\.record'` |
-| `vulkan` | One attention dispatch | `--func-regex 'Attention\.runTyped'` |
+| `vulkan_fused` | One attention dispatch of a kernel test | `--func-regex 'Attention\.runTyped'` |
 
 For example:
 

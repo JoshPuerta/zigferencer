@@ -2,8 +2,7 @@
 //! run, and the series of runs on one runner. The code is generic over the
 //! runner type, so each family and each placement reach the same body.
 //!
-//! Comptime. Build options and runner declarations pick the chunked prefill and the recurrent
-//! state prongs.
+//! Comptime. A runner declaration picks the recurrent state prong.
 //!
 //! Logits. Under `--logits-out` or `--force-tokens`, `runOnce` decodes through a
 //! `LogitsRecorder`. Without the flags, the decode steps the runner directly.
@@ -11,7 +10,6 @@
 const std = @import("std");
 const zigferencer = @import("zigferencer");
 const Io = std.Io;
-const build_options = @import("build_options");
 
 const context = zigferencer.cli.context;
 const common = @import("bench_model_common.zig");
@@ -21,7 +19,6 @@ const bpe = zigferencer.bpe;
 const chat_mod = zigferencer.chat;
 const vocab_mod = zigferencer.vocab;
 const generate = zigferencer.generate;
-const step_row = zigferencer.step_row;
 
 const Bench = common.Bench;
 const RunResult = common.RunResult;
@@ -123,7 +120,7 @@ pub fn runOnce(runner: anytype, turn: Turn, ctx: context.Context) !RunResult {
 
     // TTFT spans the prefill and the first token.
     const t_start = Io.Clock.Timestamp.now(ctx.io, .awake);
-    const prefilled = try prefill(runner, turn.prompt_ids);
+    const prefilled = try generate.prefillChunks(runner, turn.prompt_ids);
 
     var hasher = std.hash.Fnv1a_64.init();
     var depth: common.DepthCurve = .{};
@@ -219,15 +216,4 @@ fn decodeTurn(
         t_start,
         sink,
     );
-}
-
-fn prefill(runner: anytype, prompt_ids: []const u32) !generate.Prefilled {
-    const chunked = comptime build_options.use_vulkan_fused_ops or
-        step_row.chunkedPrefill(@TypeOf(runner));
-
-    if (chunked) {
-        return generate.prefillChunks(runner, prompt_ids);
-    }
-
-    return generate.prefillTokens(runner, prompt_ids);
 }

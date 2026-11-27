@@ -32,7 +32,6 @@ const all_backends = [_]BackendEntry{
     .{ .name = "naive", .req = naive_ops.requires },
     .{ .name = "simd", .req = simd_ops.requires },
     .{ .name = "simd_pf", .req = simd_pf_ops.requires },
-    .{ .name = "vulkan", .note = "GPU per-op    (needs -Druntime=vulkan)" },
     .{ .name = "vulkan_fused", .note = "GPU fused     (needs -Druntime=vulkan)" },
 };
 

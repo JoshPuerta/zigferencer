@@ -10,7 +10,7 @@
 //! `tools/gate.py` drives that loop.
 //!
 //! This file checks the flags. `common.loadAndRun` loads the model, and this file picks one
-//! path. Each path owns its runner: `bench_model_host.zig` (CPU and per-op Vulkan),
+//! path. Each path owns its runner: `bench_model_host.zig` (CPU),
 //! `bench_model_fused.zig` (the whole model on the GPU), and `bench_model_hybrid.zig` (a CPU and
 //! GPU split).
 

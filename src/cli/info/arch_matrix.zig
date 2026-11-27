@@ -21,7 +21,6 @@ const arch_entries = [_]ArchEntry{
             cpu("naive", "scalar f32 reference. q8_0 linears"),
             cpu("simd", "@Vector(8) linears, attention, norm, and activations. q8_0 linears"),
             cpu("simd_pf", "simd with prefetch in linears and attention (the auto pick). q8_0"),
-            vulkan("vulkan", "per-op GPU submits (correctness/bench reference). q8_0 linears"),
             vulkan(
                 "vulkan_fused",
                 "one command buffer per token, weights in VRAM. q8_0, or q4_0 with a q6_k head",
@@ -34,10 +33,6 @@ const arch_entries = [_]ArchEntry{
             cpu("naive", "GDN recurrence + attention on CPU. q8_0"),
             cpu("simd", "the simd kernels of llama, and the GDN key-head unit. q8_0"),
             cpu("simd_pf", "simd with prefetch (the auto pick), and the GDN key-head unit. q8_0"),
-            vulkan(
-                "vulkan",
-                "run only: matmuls per-op on GPU, GDN stays on CPU. bench-model unsupported",
-            ),
             vulkan(
                 "vulkan_fused",
                 "one command buffer per token, GDN + attention on GPU. q8_0 only",
