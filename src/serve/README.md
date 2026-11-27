@@ -5,11 +5,29 @@ clients reach over a socket. Each conversation is a session with a KV slot, and 
 persists across turns. One forward pass per tick advances a batch of sessions. `engine.zig` and
 `scheduler.zig` know no wire format. Each frontend is a thin adapter between bytes and values.
 
+## Read in this order
+
+1. `engine.zig` holds the engine thread, the queues, and the connection lifecycle. Its header draws
+   the flow.
+2. `server.zig` holds the binary adapter, and `openai/http_server.zig` holds the HTTP adapter. Each
+   turns bytes into `Request` values and `OutEvent` values into bytes.
+3. `scheduler.zig` holds the session table and the tick. The `Scheduler` generic and its handlers
+   sit under `types`.
+   `scheduler_test.zig` holds the fake runner and codec, the `Sessions` and `Residency` pools over
+   them, and the tests. Its section banners are:
+   - The `tests` section holds the main tests.
+   - The `lease tests` section replays the anchors of the lease model.
+   - The `wire handler tests` section drives the requests of a decoded frame.
+   - The `the lease trace property` section checks random traces over the wire surface.
+4. `residency.zig` holds the tiered pool that the scheduler can take in place of `Sessions`.
+5. The protocol files: `event.zig`, `protocol.zig`, `zmtp.zig`, and `openai/map.zig`.
+
 ## Files
 
 | File | Holds |
 | --- | --- |
 | `scheduler.zig` | `Scheduler`, the control unit: the session table and the composed tick. |
+| `scheduler_test.zig` | The fakes, the pools over them, and the tests of `Scheduler`. |
 | `engine.zig` | `ServeEngine`, the engine thread, the queues, and the connection lifecycle. |
 | `conn_slots.zig` | `ConnSlots`, the connection slot table and the steps of each thread. |
 | `timed_stream.zig` | The socket reader and writer with a deadline, the wake, the hang-up probe, and the close of a refused socket. |
@@ -188,9 +206,6 @@ session table consumes. The manager makes the calls whose result only the cache 
   cannot match a control token. A model can sample an end token that is not the EOS id of its
   file, for example `<|eom_id|>` in the Llama 3.1 files. The turn then runs on, as before, and the
   client does not see that token.
-- **The per-op GPU backend cannot serve.** `cli/boot/boot_lines.zig` returns
-  `error.UnsupportedServeBackend` for it. The CPU runners, the fused runners, and
-  the hybrids all serve.
 - **The blob tier of the RAM ledger has three values.** `absent` means no session can be evicted.
   `bounded` carries the full need of one blob more than the evictable sessions. `unenforced` means
   `--kv-ram` is unset and the free RAM is unknown. A runner without `evictSlot` compiles `Residency`

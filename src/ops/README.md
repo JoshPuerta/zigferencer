@@ -30,7 +30,7 @@ fallback, never a gap.
 
 | Value | File | Holds | Made by | Read by |
 | --- | --- | --- | --- | --- |
-| The op surface | `naive.zig` | The linears with `Batch` forms, the dequants, `embedLookup`, `rmsnorm`, `swiglu`, `sigmoidGate`, `residualAdd`, `ropeInplace`, `ropeHeads`, the attention part, merge, and row, `swiglu_flops_per_element`, and `gdnStepKeyHead` | the file itself | `simd`, `simd_pf`, `ops_vulkan/wrap`, `linear_dispatch`, the runners |
+| The op surface | `naive.zig` | The linears with `Batch` forms, the dequants, `embedLookup`, `rmsnorm`, `swiglu`, `sigmoidGate`, `residualAdd`, `ropeInplace`, `ropeHeads`, the attention part, merge, and row, `swiglu_flops_per_element`, and `gdnStepKeyHead` | the file itself | `simd`, `simd_pf`, `linear_dispatch`, the runners |
 | `requires` | each backend | An `OpRequires`: the target and the tolerance against `naive` | each backend | `cli/info`, `tools/bench_util` |
 | The Q8_0 linears | `linear_simd.zig` | `plain` and `prefetched` sets of `linearF32Q80` and `linearF32Q80Batch` | the file itself | `simd`, `simd_pf` |
 | The attention kernels | `attention_simd.zig` | `plain` and `prefetched` sets of part, merge, and row | the file itself | `simd`, `simd_pf` |
@@ -58,7 +58,6 @@ sets them from `-Dops-backend`:
 ```
   -Dops-backend --> build.resolveOpsBackend --> build_options
                                                      |
-       use_vulkan_ops  -->  ops_vulkan/wrap.zig  (GPU kernels behind the same names)
        cpu_ops_simd_pf -->  ops/simd_pf.zig  --+
        cpu_ops_simd    -->  ops/simd.zig     --+--> ops/naive.zig  (re-exports the rest)
        otherwise       -->  ops/naive.zig

@@ -49,7 +49,7 @@ The files group by the invariant each one pins.
 | Batched is solo, CPU | `llama_session_equivalence`, `qwen_session_equivalence`, `cpu_prefill_chunk` | `Sessions` over a CPU runner | the model of the runner |
 | Batched is solo, GPU | `llama_vulkan_serve_equivalence`, `qwen_vulkan_serve_equivalence`, `llama_hybrid_serve`, `llama_hybrid_residency` | The fused and hybrid runners | a GPU, the model |
 | Serve | `serve_integration`, `serve_resume`, `client_compaction`, `zmq_interop`, `openai_integration` | `Server`, `Client`, and the HTTP adapter | SmolLM2 or Qwen3.5-2B |
-| Kernel gates | the six `vulkan_*` files | One `ops_vulkan` kernel against its CPU op | a GPU, no GGUF |
+| Kernel gates | the five `vulkan_*` files | One `ops_vulkan` kernel against its CPU op | a GPU, no GGUF |
 | Repo rules | `tidy_test` | The source tree, the scripts, and the `Makefile` | none |
 
 Three build arrays register the files, and the fixture is the shared dependency. The CPU files

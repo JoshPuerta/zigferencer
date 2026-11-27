@@ -1,8 +1,7 @@
 # Vulkan ops
 
 This directory holds the GPU op backend. It has one Zig wrapper per compute shader and the buffer
-helpers that move bytes to the device. It also has the facade that backs the CPU op API.
-The whole directory compiles only under `-Druntime=vulkan`. Values cross its edges: a `Tensor` or a
+helpers that move bytes to the device. The whole directory compiles only under `-Druntime=vulkan`. Values cross its edges: a `Tensor` or a
 plain slice goes in, a caller-owned `[]f32` comes out, and no device handle escapes.
 
 ## Files
@@ -20,38 +19,28 @@ plain slice goes in, a caller-owned `[]f32` comes out, and no device handle esca
 | `kernels/attention.zig` | The attention kernels, `SplitAttnKernels`, and `KvCommitF16`. |
 | `kernels/linear.zig` | The Q8_0 and Q4_0 linear kernels, decode and batch. |
 | `kernels/gdn.zig` | `GdnDecode` and `GdnChunkParallel`. |
+| `kernels/memory_roof.zig` | `MemoryRoof`: the copy and read runs of the device memory roof. |
+| `kernels/pipeline_stats.zig` | The statistics and the internal representations of a compute pipeline, such as the ISA text. |
+| `vulkan_ctx.zig` | `Context`, the owning handle of the Vulkan device. |
+| `vulkan_loader_library.zig` | `open`, which opens the Vulkan loader at run time and returns its `vkGetInstanceProcAddr`. |
+| `vulkan_runner.zig` | `Runner`, the `Context` and the per-op kernel bundle of the benches and the GPU tests. |
+| `gpu_profile.zig` | `GpuProfile`, the timestamps of one command buffer. |
 | `dispatch_list.zig` | `DispatchList`, the command lists and the device loader of a trace build. |
-| `wrap.zig` | The op-API facade that maps the CPU op signatures onto kernels. |
 | [`shaders/`](./shaders/README.md) | The GLSL compute sources. |
 
 ## How the pieces fit
 
-The fused runners of `runtime/` drive the kernel structs directly, and `wrap.zig` drives them for
-the per-op path. Both sit on a `Context`.
+The fused runners of `runtime/` drive the kernel structs directly. The benches and the GPU tests
+drive them through a `Runner`. Both sit on a `Context`.
 
 | Value | File | Holds | Made by | Read by |
 | --- | --- | --- | --- | --- |
-| `Context` | `runtime/vulkan_ctx` | The device, the queue, the command pool, and the staging buffer | `runtime/vulkan_runner`, `cli/boot/boot_resources` | Every kernel |
-| `Runner` | `runtime/vulkan_runner` | A `Context` and the per-op kernel structs | `wrap.initBackend` | `wrap.zig` |
+| `Context` | `vulkan_ctx` | The device, the queue, the command pool, and the staging buffer | `vulkan_runner`, `cli/boot/boot_resources` | Every kernel |
+| `Runner` | `vulkan_runner` | A `Context` and the per-op kernel structs | The benches and the GPU tests | The same callers |
 | `Pipeline` | `kernels/pipeline.zig` | The shader module, the set layout, the pipeline layout, and the handle | Each kernel `init` | The same kernel |
-| Kernel struct | `kernels/` | A `Pipeline` and a `record` or `run` method, such as `LinearQ80` or `Attention` | `Runner`, the fused runners | `wrap.zig`, `runtime/attn_record`, the fused runners |
+| Kernel struct | `kernels/` | A `Pipeline` and a `record` or `run` method, such as `LinearQ80` or `Attention` | `Runner`, the fused runners | `runtime/gpu/attn_record`, the fused runners, the benches |
 | `KvStore` | `kernels/memory.zig` | The device KV regions, one per layer and tensor | `FusedRunner` | The same runner |
 | `VramArena` | `kernels/memory.zig` | Aligned views of a few device allocations for the weights | `FusedRunner` | The same runner |
-
-The per-op path runs from a CPU op signature to a submit.
-
-```
-  a CPU runner calls the CPU op signatures
-      |  values in, values out
-      v
-  wrap.zig      heavy ops --> GPU        small ops --> ops/naive.zig
-      |         linearF32Q80, rmsnorm,   embedLookup, ropeInplace, linearF32
-      |         swiglu, residualAdd, attentionSingle, gdnStep
-      v
-  runtime/vulkan_runner.Runner    Context + the per-op kernel structs
-      v
-  kernels.zig   Pipeline + OneShot --> one dispatch, submitOnce, wait idle
-```
 
 The fused path records a whole token into one command buffer instead.
 
@@ -73,12 +62,12 @@ command buffer of the `Context`.
 ## Rules
 
 - **No path here tracks a submission.** Every path in this directory submits with a null fence and
-  blocks on `queueWaitIdle`. The decode ring in `runtime/decode_ring.zig` waits on a fence of its
+  blocks on `queueWaitIdle`. The decode ring in `runtime/gpu/decode_ring.zig` waits on a fence of its
   own.
 - **A shader header owns its kernel.** The header of each shader holds the math, the schedule, the
   memory table, and the bindings. A wrapper states what the host must supply: a precondition or a
   tolerance.
-- **Build guard.** `kernels.zig`, `dispatch_list.zig`, and `wrap.zig` raise
+- **Build guard.** `kernels.zig` and `dispatch_list.zig` raise
   `@compileError` when `build_options.use_vulkan` is false. The files of `kernels/` load only
   through `kernels.zig`. The backend is unreachable outside `-Druntime=vulkan`.
 - **The split length bounds the resident attention kernels.** `Attention`, `AttentionMultiStream`,
@@ -90,26 +79,19 @@ command buffer of the `Context`.
   `SplitAttnKernels` is the only one. A kernel set has the method set `recordResident`,
   `recordResidentRun`, `recordSplit`, `recordMerge`, `recordBarrier`, and `recordMark`, and it
   declares its summation order class and its tolerance. The fused and hybrid runners record each attention layer
-  through `runtime/attn_record.zig`, which walks an `attn_split.AttnPlan`. A new kernel is one
+  through `runtime/gpu/attn_record.zig`, which walks an `attn_split.AttnPlan`. A new kernel is one
   kernel set struct and one entry in the build enum.
 - **A kernel needs a stable `Context` address.** Every kernel captures `*const Context` at `init`.
-  `runtime/vulkan_runner.Runner.init` heap-allocates the bundle, so `&self.ctx` holds for the life
+  `vulkan_runner.Runner.init` heap-allocates the bundle, so `&self.ctx` holds for the life
   of the kernels. Never hand a kernel a `Context` that lives on a stack or that a function returns
   by value.
 - **Kernels own pipelines, not data.** A kernel struct owns its `Pipeline`, its `OneShot`, and its
   grow-on-demand staging buffers. Activations and weights cross the edge as slices and `Tensor`
   values the caller keeps.
-- **The weight cache never evicts.** `wrap.linearF32Q80` keys the cache on the pointer of the weight
-  slice. A weight that many layers reference stages to VRAM exactly once. Weights live in VRAM for
-  the life of the program.
-- **Declared tolerance, never a guessed one.** `wrap.requires.tolerance` is `.relative = 2e-3`, the
-  loosest per-op value with a cushion. No op in the chain widens the drift past its own declared
-  value. `VecAdd`, `ResidualAdd`, `LinearQ80`, and `KvCommitF16` declare `.bit_exact`. The rest
-  declare a measured `.relative` value that `tools/bench.zig` checks per line. `QwenQkNorm` is the
-  one kernel struct with no `requires`, and the token-hash gates cover it.
+- **Declared tolerance, never a guessed one.** `VecAdd`, `ResidualAdd`, `LinearQ80`, and
+  `KvCommitF16` declare `.bit_exact`. The rest declare a measured `.relative` value that
+  `tools/bench.zig` checks per line. `QwenQkNorm` is the one kernel struct with no `requires`, and
+  the token-hash gates cover it.
 - **`Pipeline.init` asserts its inputs.** The SPIR-V length must be a multiple of four. The binding
   count must be at least one. The push-constant size must be a multiple of four and at least four. A
   misaligned blob returns `error.SpirVMisaligned`.
-- **The per-op path panics on a GPU failure.** The op signatures return no error, so `wrap.zig`
-  calls `std.debug.panic` with the failing kernel named. This path is a correctness reference and a
-  benchmark target. The fused runners in `runtime/` carry the fast path and their own error sets.

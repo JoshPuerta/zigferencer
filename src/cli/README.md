@@ -28,7 +28,7 @@ The building blocks:
 
 | File | What it holds |
 | --- | --- |
-| `boot_resources.zig` | What a boot measures: the model needs, the free RAM and VRAM, the device context, and the thread policy. `run`, the servers, and the benches share it. |
+| `boot_resources.zig` | What a boot measures: the model needs, the free RAM and VRAM, the device context, and the thread policy. `openModel` runs the model load that `run`, `serve`, and `bench-model` share. |
 | `boot_lines.zig` | What a boot prints: the boot log lines and the message of each `resolve` refusal. `run`, the servers, and the benches share it. |
 | `serve_checks.zig` | The checks of the serve flags that need no model file. |
 | `codec_parts.zig` | The token pieces of a frontend codec and the think tags of the scheduler. |

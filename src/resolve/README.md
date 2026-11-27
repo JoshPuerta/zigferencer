@@ -62,7 +62,7 @@ The runner comes from a family entry:
   loader.card.arch --> switch (arch) { inline else => |a| family.Of(a) }
                                    |
                                    +--> Cpu     runtime/cpu_runner
-                                   +--> Fused   runtime/fused_runner
+                                   +--> Fused   runtime/gpu/fused_runner
                                    +--> Hybrid  runtime/hybrid_runner
 ```
 

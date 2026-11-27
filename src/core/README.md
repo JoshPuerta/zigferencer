@@ -44,7 +44,7 @@ the major values:
 | `KvPlan` | `kv_budget.zig` | The slots, the window, and the VRAM and RAM bytes | `kvPlan` | `resolve/`, `runtime/`, `cli/` |
 | `LayerSplit` | `kv_budget.zig` | A layer split and the bytes of each side | `planLayerSplit` | `resolve/`, the hybrid runners |
 | `Layout` | `kv_index.zig` | The shape of the KV regions | The GPU runners | `runtime/`, `ops_vulkan/` |
-| `AttnPlan` | `attn_split.zig` | The split rows of one step | `attn_split` | `runtime/attn_record` |
+| `AttnPlan` | `attn_split.zig` | The split rows of one step | `attn_split` | `runtime/gpu/attn_record` |
 | `OpRequires` | `op_requires.zig` | A target and a `Tolerance` | Each backend | `cli/info` |
 | `HwCard` | `utils/hwinfo.zig` | The CPU, RAM, SIMD, and GPU of the host | `hwinfo` | `op_requires`, `cli/info` |
 
@@ -70,7 +70,7 @@ A byte budget becomes the shape of the KV cache:
 ```
 
 Inside the directory, `Tensor` reads `dtype` and `limits`, `Model` reads `chat` and `dtype`, and
-`OpRequires` reads `hwinfo`. `record_ring` faces one consumer, `runtime/decode_ring`. `span` reads `trace_file` and `gpu_record`, and
+`OpRequires` reads `hwinfo`. `record_ring` faces one consumer, `runtime/gpu/decode_ring`. `span` reads `trace_file` and `gpu_record`, and
 `trace_file` reads `perfetto` and `gpu_record`. `span`, `trace_file`, and `gpu_record` read the op names of `layer_op`.
 
 ## Rules

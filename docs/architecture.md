@@ -165,7 +165,7 @@ Two build options decide which code computes the model:
   time. On Linux it also links `libc`, because the loader uses thread-local storage
   and the libc allocator.
 - `-Dops-backend` decides which kernels compute the ops: `naive`, `simd`, or
-  `simd_pf` on the CPU, `vulkan` or `vulkan_fused` on the GPU. `auto`, the
+  `simd_pf` on the CPU, `vulkan_fused` on the GPU. `auto`, the
   default, selects `simd_pf` on an x86_64 target with AVX2 and FMA, and `naive` on
   any other target.
 
@@ -185,11 +185,10 @@ The build turns the choice into compile-time constants in `build_options`, and e
 runner imports exactly one op module:
 
 ```
--Dops-backend=auto                                         cpu_runner.zig
--Druntime=cpu       --> resolveOpsBackend -->  build_options  -->  const ops = if (use_vulkan_ops) wrap.zig
-                        (build.zig)           cpu_ops_simd_pf         else if (cpu_ops_simd_pf) simd_pf.zig
-                                              = true                  else if (cpu_ops_simd) simd.zig
-                                                                      else naive.zig;
+-Dops-backend=auto                                         cpu_ops.zig
+-Druntime=cpu       --> resolveOpsBackend -->  build_options  -->  const ops = if (cpu_ops_simd_pf) simd_pf.zig
+                        (build.zig)           cpu_ops_simd_pf         else if (cpu_ops_simd) simd.zig
+                                              = true                  else naive.zig;
 ```
 
 The compiler sees one import, so the binary holds no backend branch and no CPU
@@ -273,10 +272,10 @@ The three commands differ in what sits around the runner.
   `run` and the benchmark `bench-model` share this loop (`runtime/generate.zig`).
 - **`serve`** stays up and keeps many sessions. It loads the model once. A
   scheduler advances all active sessions together, so one step carries one decode
-  row for each active session, plus prompt rows of a waiting turn. The weights then
-  are read from memory once for all sessions, not once for each session. A session
-  keeps its KV cache between turns, so a follow-up turn prefills only its new
-  tokens. Clients speak a small binary protocol over ZMQ (the goal for this small
+  row for each active session, plus prompt rows of a waiting turn. One step then
+  reads the weights from memory once for all sessions, not once for each session. A
+  session keeps its KV cache between turns, so a follow-up turn prefills only its new
+  tokens. Clients use a small binary protocol over ZMQ (the goal for this small
   protocol is to make it easily embeddable in other systems).
 - **`serve-openai`** runs the same engine and scheduler behind the OpenAI HTTP API.
 
@@ -340,16 +339,84 @@ the lessons from digital design in VHDL I had many years ago.
 | [`src/`](../src/README.md) | The two root files. | `main.zig` (the entry of `zigferencer`, the re-exports, and the test list), `cli.zig` (the CLI building blocks that `src/dev/` can read) |
 | [`src/cli/`](../src/cli/README.md) | The commands: the command line in, one handler for each command. | `command.zig` (the command tables), `args.zig` (the flag parser), `run_cmd.zig`, `boot/serve_boot.zig` (builds the serve engine) |
 | [`src/dev/`](../src/dev/README.md) | The developer commands of `zigferencer-dev`. | `dev_command.zig` (the developer table), `bench_model/bench_model_cmd.zig`, `gpu_selftest/gpu_selftest_cmd.zig` |
-| [`src/resolve/`](../src/resolve/) | The boot decisions. | `resolve.zig`, `device_placement.zig` (the GPU fit), `family.zig` (the runners of each family) |
+| [`src/resolve/`](../src/resolve/README.md) | The boot decisions. | `resolve.zig`, `device_placement.zig` (the GPU fit), `family.zig` (the runners of each family) |
 | [`src/core/`](../src/core/README.md) | The shared values and helpers. | `tensor.zig`, `dtype.zig`, `limits.zig` (every bound), `kv_budget.zig` (the plans), `registry.zig` (the model table), `tokenizer/` |
 | [`src/io/`](../src/io/README.md) | Files and the network. | `gguf/parser.zig`, `gguf/loader.zig`, `mmap.zig`, `download.zig` |
 | [`src/os/`](../src/os/README.md) | Every OS condition: the calls that differ between Linux and Windows. | `host_memory.zig`, `file_map.zig`, `socket_wait.zig` (the selector of the serve socket calls) |
 | [`src/ops/`](../src/ops/README.md) | The CPU kernels. | `naive.zig` (the reference), `simd_pf.zig` (the default), `gdn.zig` |
-| [`src/ops_vulkan/`](../src/ops_vulkan/README.md) | The GPU kernels. | `shaders/`, `kernels.zig` and `kernels/` (one pipeline for each shader), `wrap.zig` (the per-op GPU backend) |
-| [`src/runtime/`](../src/runtime/README.md) | The runners and their state. | `cpu_runner.zig`, `fused_runner.zig`, `hybrid_runner.zig`, `session.zig`, `sampler.zig`, `parallel.zig` |
+| [`src/ops_vulkan/`](../src/ops_vulkan/README.md) | The GPU kernels. | `shaders/`, `kernels.zig` and `kernels/` (one pipeline for each shader) |
+| [`src/runtime/`](../src/runtime/README.md) | The runners and their state. | `cpu_runner.zig`, `gpu/fused_runner.zig`, `hybrid_runner.zig`, `session.zig`, `sampler.zig`, `parallel.zig` |
 | [`src/serve/`](../src/serve/README.md) | The server. | `scheduler.zig`, `engine.zig`, `protocol.zig`, `server.zig`, `openai/`, `residency.zig`, `prefix_manager.zig` |
 | [`tests/`](../tests/README.md) | The integration tests against real model files. | `snapshot_smollm2_test.zig`, the `*_equivalence_test.zig` files |
 | [`tools/`](../tools/README.md) | The op micro-benchmarks, the gates, the profiler driver, and the shader lint. | `bench.zig`, `gate.py`, `profile.sh`, `shader_lint.zig` |
+
+### The layers
+
+```mermaid
+graph BT
+    os["os/"]
+    core["core/"]
+    io["io/"]
+    ops["ops/"]
+    ops_vulkan["ops_vulkan/"]
+    runtime["runtime/"]
+    resolve["resolve/"]
+    serve["serve/"]
+    cli["cli/"]
+    dev["dev/"]
+    main["main.zig"]
+    os --> core
+    io -.->|"tokenizer reads the GGUF parser"| core
+    os --> io
+    core --> io
+    core --> ops
+    os --> ops_vulkan
+    core --> ops_vulkan
+    ops --> ops_vulkan
+    os --> runtime
+    core --> runtime
+    io --> runtime
+    ops --> runtime
+    ops_vulkan --> runtime
+    core --> resolve
+    io --> resolve
+    runtime --> resolve
+    os --> serve
+    core --> serve
+    runtime --> serve
+    os --> cli
+    core --> cli
+    io --> cli
+    ops --> cli
+    ops_vulkan --> cli
+    runtime --> cli
+    resolve --> cli
+    serve --> cli
+    os --> main
+    core --> main
+    io --> main
+    ops --> main
+    ops_vulkan --> main
+    runtime --> main
+    resolve --> main
+    serve --> main
+    cli --> main
+```
+
+- `os/` holds every OS condition.
+- `core/` holds tensors, dtypes, the limits, the KV plans, the model table, and
+  the tokenizer.
+- `io/` holds the GGUF parser and loader, the memory map, and the download.
+- `ops/` holds the CPU kernels.
+- `ops_vulkan/` holds the GPU kernels, the shaders, and the Vulkan device.
+- `runtime/` holds the runners, the sessions, the CPU thread pool, and the GPU command recording.
+- `resolve/` turns the flags and the host resources into a setup or a refusal. It holds the family table.
+- `serve/` holds the scheduler, the engine, the KV residency pool, and the binary and OpenAI
+  frontends.
+- `cli/` holds the commands and the boot code that measures the host.
+- `main.zig` is the release entry, and `dev/` holds the developer commands.
+
+`make deps ARGS=dirs` prints the live directory graph with its import counts. `make deps ARGS=cycles` lists the directory and file cycles.
 
 ### The surface between the CLI and the engine
 
@@ -357,7 +424,7 @@ The CLI is one client of the engine. It owns what belongs to a process: the comm
 environment, stdout, the terminal, and the exit code. No engine file reads the command line or
 the environment, sets the exit code, or imports `src/cli/`. Three engine files write to stdout
 or stderr. `core/utils/log.zig` writes the log, and `io/download.zig` writes the download progress,
-both on stderr. `runtime/gpu_profile.zig` writes the GPU profile table on stdout.
+both on stderr. `ops_vulkan/gpu_profile.zig` writes the GPU profile table on stdout.
 
 | Step | CLI -> Engine | Engine -> CLI |
 | --- | --- | --- |
@@ -406,11 +473,8 @@ families.
 
 ### Runners and placements
 
-With `-Dops-backend=vulkan`, the CPU runner drives the model, and each heavy op is
-one GPU submit with its own wait and read-back. This per-op backend is a
-correctness reference, and `serve` refuses it. With `-Dops-backend=vulkan_fused`,
-the fused runner records the whole step as one command buffer and submits it once.
-Its weights, KV, and activations stay in VRAM.
+With `-Dops-backend=vulkan_fused`, the fused runner records the whole step as one
+command buffer and submits it once. Its weights, KV, and activations stay in VRAM.
 
 A runner runs the forward pass of one family on one placement. Two families on
 three placements give six runners:
@@ -482,7 +546,7 @@ on every step.
 
 | Ring | File | What it holds | Slots | When it is full |
 | --- | --- | --- | --- | --- |
-| decode ring | `runtime/decode_ring.zig`, the state in `core/record_ring.zig` | The decode command buffers of a fused runner. | 2, one for each value of `record_ring.Buf` | It never blocks. A new record replaces a recording, which counts as wasted. |
+| decode ring | `runtime/gpu/decode_ring.zig`, the state in `core/record_ring.zig` | The decode command buffers of a fused runner. | 2, one for each value of `record_ring.Buf` | It never blocks. A new record replaces a recording, which counts as wasted. |
 | span ring | `core/span.zig` | The trace spans of one thread. One more ring holds the GPU submit records. | `limits.spans_per_thread` by default, `limits.trace_gpu_records` | It drops the new entry and counts it. |
 | convolution ring | `ops/gdn.zig` | The last inputs of the convolution of one GDN layer and slot. | `conv_kernel - 1` for each channel | It never fills. Each token drops the oldest input. |
 
@@ -509,29 +573,27 @@ the same names and signatures:
               |
               |  calls  ops.<name>
               v
-      +----------------+------------------+---------------------+
-      | ops/naive.zig  | ops/simd_pf.zig  | ops_vulkan/wrap.zig |
-      | scalar Zig     | AVX2, prefetch   | one GPU submit      |
-      | the reference  | the CPU default  | for each op         |
-      +----------------+------------------+---------------------+
-             the ops alias names exactly one op module.
-         simd_pf.zig and wrap.zig re-export some naive kernels.
+      +----------------+------------------+
+      | ops/naive.zig  | ops/simd_pf.zig  |
+      | scalar Zig     | AVX2, prefetch   |
+      | the reference  | the CPU default  |
+      +----------------+------------------+
+        the ops alias names exactly one op module.
+        simd_pf.zig re-exports some naive kernels.
 ```
 
-Attention is the one op whose names differ. A CPU module exports a part kernel and a
-merge, and `runtime/parallel.zig` runs them on the pool (section 8). The per-op GPU
-module exports one attention call.
+Attention is the one op with a split form. A CPU module exports a part kernel and a
+merge, and `runtime/parallel.zig` runs them on the pool (section 8).
 
 The fused runners do not call the `ops` module. They record every kernel of a step into one
 command buffer and submit it once. Their layer weights, the lm_head, the KV, and the
 scratch stay in VRAM, and their descriptor sets are bound once at start. The
-embedding lookup reads the memory map on the host. The three paths compare like
+embedding lookup reads the memory map on the host. The two paths compare like
 this:
 
 | Path | Build | How a step runs | Use |
 | --- | --- | --- | --- |
 | CPU | any CPU backend | The runner calls the kernels directly. The large ops fan out on the thread pool. | The default without a GPU. |
-| Per-op GPU | `-Dops-backend=vulkan` | Each op is one GPU submit and one wait. The small ops (embedding lookup, RoPE) stay on the CPU. | A correctness reference and a benchmark. `serve` refuses it. |
 | Fused GPU | `-Dops-backend=vulkan_fused` | The whole step is one command buffer and one submit. | The fast GPU path, also for the GPU layers of a hybrid. |
 
 **Attention on the CPU.** The runner splits a row into parts of whole tiles
@@ -595,7 +657,6 @@ RoPE, the KV commit, and attention.
 | Path | Llama | Qwen3.5 | Weight types | KV types |
 | --- | --- | --- | --- | --- |
 | CPU (`naive`, `simd`, `simd_pf`) | yes | yes | Q8_0, Q4_0, Q4_1, Q6_K | f32, f16 |
-| Per-op GPU (`vulkan`) | yes | yes | Q8_0 | f32 |
 | Fused GPU and hybrid (`vulkan_fused`) | yes | yes | Llama: Q8_0, Q4_0. Qwen3.5: Q8_0 | f32, f16 |
 
 Activations are f32 on every path. The KV type sets the element of every K and V row:
@@ -1233,7 +1294,7 @@ backends the greedy tokens are equal. Section 11 names the tests that check it.
 - **The token hash.** `bench-model` prints an FNV-1a hash of the generated token
   ids. Equal hashes across thread counts check determinism. Equal hashes across
   backends and placements check that the paths agree. `tools/gate.py` holds the gates as
-  tables. `backends` covers the CPU backends and the per-op Vulkan backend. `threads`
+  tables. `backends` covers the CPU backends. `threads`
   covers the thread counts, `hybrid` the CPU runner, the fused runner, and three hybrid
   splits, and `deep` a deep prompt.
 - **The snapshot test** (`tests/snapshot_smollm2_test.zig`) pins the first greedy
@@ -1259,159 +1320,129 @@ backends the greedy tokens are equal. Section 11 names the tests that check it.
 
 ## 12. What calls what
 
-These call trees follow a command from `main` to the kernels. The arguments are
-simplified.
+This section follows one prompt through `run` and many prompts through `serve`.
 
-A release build inlines some functions, for example `generate.decode` and
-`layerForward`. perf then shows their work under their callers. A Debug build keeps
-every frame ([profiling.md](profiling.md)).
+### The parts
 
-### `run` on the CPU
 
-`zigferencer run SmolLM2-135M-Instruct-Q8_0 --prompt "Hi"` on a CPU build:
+| Role | Part here | Directory |
+| --- | --- | --- |
+| Read the model file | `loader.load` maps the GGUF file and returns a `Loaded`: the `ModelCard` and the tensor table | `io/gguf/` |
+| Turn text into tokens and back | the BPE tokenizer and the chat templates | `core/tokenizer/`, `core/chat.zig` |
+| Plan the run | `resolve` picks the window, the KV type, the threads, and where the layers run | `resolve/` |
+| Run the model | a runner: `CpuRunner`, `FusedRunner`, or `HybridRunner` | `runtime/`, `runtime/gpu/` |
+| Compute one op | the kernels | `ops/` (CPU), `ops_vulkan/` (GPU) |
+| Hold the KV cache | the runner. Each session gets one fixed slot (section 9). A Qwen3.5 GDN layer keeps a fixed state matrix in place of KV rows. | `runtime/` |
+| Pick the next token | the sampler | `runtime/sampler.zig` |
+| Batch many sessions | `Sessions` over the runner, and the scheduler over `Sessions` | `runtime/session.zig`, `serve/` |
+| Talk to clients | `ServeEngine`, with a binary frontend or an OpenAI HTTP frontend | `serve/` |
 
-```
-main -> entry(init, dispatchRelease) -> dispatchOver(argv)   main.zig, cli/command.zig
-  run_cmd.run(ctx)                                         cli/run_cmd.zig
-    args.parseInto(Flags), select.model(name)              cli/args.zig, cli/select.zig
-    resolve.early(.run, flags, entry)                      resolve/resolve.zig: refusals before the load
-    loader.load(path)                                      io/gguf/loader.zig: mmap, parse, ModelCard, tensors
-    resolve.resolve(.run, flags, card, resources)          resolve/resolve.zig: window, KvPlan, RAM plan
-    parallel.initPool(policy)                              runtime/parallel.zig: the worker threads
-    vocab.buildFromParsed, bpe.encodeAlloc(prompt)         core/tokenizer/: the prompt ids
-      --chat: chat.promptAlloc, bpe.encodePromptAlloc      the prompt text stays plain
-    runHost
-      CpuRunner(llama_layer).init(loaded, plan, pool)      runtime/cpu_runner.zig: weight views, KV slab
-      prefillAndStream(runner, ids)                        cli/run_cmd.zig
-        runner.prefillBatch(chunk, pos) -> stepBatch(rows) one chunk of prompt rows
-        generate.decode(runner, logits, max_tokens)        runtime/generate.zig: the decode loop
-          sampler.greedy(logits) -> id                     runtime/sampler.zig
-          sink.onToken(id) -> bpe.decodeAlloc -> stdout
-          runner.step(id, pos) -> stepBatch(one row)
-```
+### Backends and runners
 
-One step of the Llama runner:
+The build option `-Dops-backend` and the flag `--gpu-layers` select the runner.
 
-```
-CpuRunner(llama_layer).stepBatch(rows)                     runtime/cpu_runner.zig
-  ops.embedLookup(token), for each row                     ops = the backend module of the build
-  llama_layer.forward(CpuLayerKernels, layer), for each layer
-    CpuLayerKernels.norm                                   -> ops.rmsnorm
-    CpuLayerKernels.project (q, k, v)                      -> linear_dispatch.linearBatchDispatch -> pool.run -> ops.linearF32Q80Batch
-    CpuLayerKernels.rope                                   -> ops.ropeHeads, once per row
-    CpuLayerKernels.kvCommit                               writes K and V into the slot, narrowed to the KV dtype
-    CpuLayerKernels.attention                              -> parallel.attentionRowsTyped -> ops.attentionPartTyped, one fork for the step
-                                                           -> ops.attentionMerge, once per row
-    CpuLayerKernels.project (out), .residual               -> linearBatchDispatch, ops.residualAdd
-    CpuLayerKernels.norm, .project (gate, up)              -> ops.rmsnorm, linearBatchDispatch
-    CpuLayerKernels.swiglu, .project (down), .residual     -> parallel.swiglu -> ops.swiglu, linearBatchDispatch, ops.residualAdd
-  ops.rmsnorm, linearBatch(lm_head), on the rows that want logits
-```
+| Build and flag | Runner | One step |
+| --- | --- | --- |
+| `naive`, `simd`, `simd_pf` | `CpuRunner` | The CPU runs each op of each layer. A thread pool splits each large matmul by output (section 8). The KV cache is in RAM. |
+| `vulkan_fused` | `FusedRunner` | The runner records all the layers of the step into one Vulkan command buffer and submits it once. The weights and the KV cache stay in VRAM. The token ids go in, and the logits come back. |
+| `vulkan_fused` and `--gpu-layers N` | `HybridRunner` | The CPU runs the first layers, and the GPU runs the last `N`. The hidden values of each row cross to the GPU once in each step. |
 
-### `run` on the fused GPU path
+The model family (Llama or Qwen3.5) sets the layer code. One layer file runs on the CPU kernels and
+on the GPU kernels (section 7).
 
-`zigferencer run Qwen3.5-2B-Q8_0` on a `vulkan_fused` build. Only the parts that
-differ from the CPU tree:
+### The boot
+
+Both commands boot the same way. `boot_resources.openModel` does steps 1 to 4.
+
+1. Read the flags, and find the model in the registry.
+2. Refuse a request that needs no file, for example `--thinking on` for a model with no think block.
+3. Map the GGUF file. Check each weight against the model card.
+4. Plan the window, the KV type, and the CPU threads from the free RAM.
+5. On a GPU build, open the Vulkan device and plan again from the free VRAM, the driver, and the
+   buffer limits.
+6. Build the runner for the family and the placement. The runner allocates the KV slots. A GPU
+   runner uploads the weights.
+
+### `run`: one prompt
 
 ```
-run_cmd.run(ctx)
-  resolve.resolve(.run, flags, card, resources)            no device capacity yet, so no placement yet
-  runFused                                                 cli/run_cmd.zig
-    openDevice -> vulkan_ctx.Context.init                  runtime/vulkan_ctx.zig: instance, device, queue, limits
-    fusedOn(ctx) -> resolve.resolve with device capacity   cli/boot/boot_resources.zig, resolve/device_placement.zig: region check, VRAM fit, plan
-    runFusedOn(ctx, fused, ...)                            cli/run_cmd.zig
-      FusedRunner(qwen_layer).init(ctx, loaded, plan)      runtime/fused_runner.zig
-        guardKvLayout, the step buffer guards, the VRAM preflight
-        the pipelines, the scratch buffers, the KvStore, the weight upload
-        the descriptor sets (bound once), DecodeRing.init
-      runner.prefillBatch(chunk, pos)                      record the step, submit, wait, copy the logits
-      generate.decode -> runner.step(id, pos)
-        DecodeRing.step(key, next)                         runtime/decode_ring.zig
-          the recorded buffer of this key, or record it now
-          queueSubmit, record the predicted next step, wait on the fence
-        copy the logits to the host, then sampler.greedy as on the CPU
+prompt text
+  -> the chat template (with --chat) -> token ids
+  -> prefill: one runner step for each chunk of prompt tokens
+       the KV cache holds the prompt, and the step returns the logits of the last token
+  -> decode: pick the token with the highest logit -> print its text
+       -> one runner step with that token -> pick the next token ...
+       until the end token or --max-tokens
 ```
 
-### `run` on the hybrid placement
+`run` picks each token greedily. What changes with the backend:
 
-`zigferencer run Qwen3.5-2B-Q8_0 --gpu-layers 12`. Only the parts that differ from
-the fused tree:
+- CPU: each step runs the layers on the thread pool. A prefill chunk is a batch of rows, so the
+  weights stream once for the whole chunk.
+- Fused GPU: a decode step uses two command buffers in turn. While the GPU runs one step, the CPU
+  records the next one, so the record adds almost no time to a token. A Qwen3.5 prefill chunk of
+  64 rows or more uses a tiled GEMM, and a shorter chunk uses the batch matvec. On the fused Qwen3.5
+  path, `--prompt-cache` restores the saved state of a known prompt prefix and skips its prefill.
+- Hybrid: each step runs the host layers on the CPU, then the GPU layers.
 
-```
-run_cmd.run(ctx)                                           the pool gets workers again, for the CPU layers
-  attemptDevice(pin = 12)                                  cli/run_cmd.zig
-    openDevice, DeviceBoot.resolveOn -> DevicePlacement    cli/boot/boot_resources.zig, resolve/device_placement.zig: kv_budget.planLayerSplit picks the split
-    HybridRunner(Qwen).init(ctx, loaded, plan)             runtime/hybrid_runner.zig
-      FusedRunner(qwen_layer).initSuffix(host_layers)      the GPU holds layers host_layers .. n
-      CpuRunner(qwen_layer).initPrefix(host_layers)        the CPU holds layers 0 .. host_layers
-    hybrid.step(id, pos)
-      hostPrefix(rows): prefix.layerForward for each CPU layer
-      crossing(rows): the residual rows, one copy to the GPU
-      suffix.stepHidden(x, pos) -> DecodeRing.step as on the fused path
-```
-
-### `serve` from boot to the engine loop
-
-`zigferencer serve Qwen3.5-2B-Q8_0 --max-sessions 4` on a `vulkan_fused` build:
+### `serve`: many sessions
 
 ```
-serve_cmd.run(ctx)                                         cli/serve_cmd.zig
-  serve_boot.buildAndServe(flags, launcher)                cli/boot/serve_boot.zig: the engine builder
-    resolve.early, loader.load, resolve.resolve(.serve)    the window, the KV type, the chat kind
-    parallel.initPool, the vocab, scheduler.Config
-    the placement: fused | hybrid | CPU                    the build options and --gpu-layers
-      fused: Context.init, resolveOn -> DevicePlacement      the serve rules of the plan
-             FusedRunner(qwen_layer).init
-    launch(runner, sessions = 4)
-      Sessions.init(runner)                                runtime/session.zig: the slot table, the row buffer
-      Residency.init(sessions, blob budget)                serve/residency.zig: logical sessions over slots
-      BinaryLauncher.serve
-        ServeEngine.init: listen, the request queue        serve/engine.zig
-          Scheduler.init -> PrefixManager.init             serve/scheduler.zig, serve/prefix_manager.zig
-          preloadPrefixes                                  --preload
-        printReadyTcp -> "READY tcp host:port"             cli/boot/serve_boot.zig
-        ServeEngine.run                                    the engine loop, on the main thread
-          acceptorTask                                     a concurrent task
-          loop: take requests -> scheduler.handle(req), then scheduler.tick
+client --request--> frontend task (one for each connection) --> request queue
+                                                                   |
+                                     engine thread: one scheduler tick
+                                       take the new requests
+                                       build one step: one decode row for each active session,
+                                         and one prefill chunk of a waiting turn
+                                       put each session of the step into a KV slot
+                                       one runner step for all rows, then sample per session
+                                                                   |
+client <--tokens--- frontend task <------------ queue of the connection
 ```
 
-### One turn on the binary frontend
+- Each tick runs one runner step for all active sessions together. This is continuous batching.
+  `limits.max_batch` caps the decode rows of a step, and `--prefill-chunk` sets the prefill rows.
+- A session can outlive its KV slot. When the sessions outnumber the slots, `Residency` can move an
+  idle session to a blob in RAM and back.
+- A turn that starts with a known prefix restores the saved state of that prefix and skips its
+  prefill.
+- Each request brings its own sampling settings and seed.
+- `serve` uses a binary protocol, and `serve-openai` uses the OpenAI chat API over HTTP. Both run
+  the same engine. Only the frontend tasks differ.
+- On the fused GPU path, each step records and submits its own command buffer. Two to
+  `limits.max_batch` decode rows use the batch matvec, and a chunk of 64 rows or more uses the GEMM
+  (Qwen3.5).
 
-A client sends a `generate` frame:
+The engine is a stack of generic types: `ServeEngine` over a `Scheduler`, over `Residency`, over
+`Sessions`, over the runner. Each type uses the members of the type below it by name, and the
+build stops when a member is missing. `runtime/runner_surface.zig` lists the members that a runner
+must have.
 
-```
-reader task: readerLoop(conn)                              serve/server.zig
-  read one frame: zmtp frame head, protocol.decodeHeader, protocol.decodeClientPayload
-  toRequest -> Request{ .generate }                        serve/event.zig
-  engine.submit(req) -> the request queue                  serve/engine.zig
-engine thread: scheduler.handle(req) -> handleGenerate     serve/scheduler.zig
-  codec.turnTokens: chat.prompt*Alloc, bpe.encodePromptAlloc  request text stays plain
-  startPrefill(entry, tokens) -> tryRestorePrefix          the prefix cache
-engine thread, each tick: scheduler.tick -> runComposedStep
-  pick the decode rows and one prompt chunk
-  Residency.advance -> Sessions.advance                    a session out of VRAM moves back first
-    runner.stepBatch(prompt rows + decode rows)
-    sampler.sample(logits, params, rng), for each row that wants logits
-  acceptToken(entry, token) -> emitOrPark -> sink.emit     the event queue of the connection
-writer task: take an event -> writeEvent -> protocol.encodeServerMsg -> a zmtp frame -> the socket
-```
+### `bench-model`
 
-### One request on the OpenAI frontend
+`bench-model` boots like `run`, runs the same prefill and decode with a fixed prompt, and prints the
+time to the first token, the time between tokens, and a hash of the tokens. `--runs` repeats the
+turn on one runner.
 
-`POST /v1/chat/completions` with `"stream": true`, on `serve-openai`:
+### What goes where
 
-```
-acceptorTask -> HttpAdapter.onAccept                       serve/openai/http_server.zig: one task for each connection
-  serveConn: receiveHead -> handleRequest -> handleChat
-    map.parseChatRequest(body) -> messages, stream, sampling    serve/openai/map.zig
-    chat.promptMessagesAlloc(messages) -> text, plain ranges  core/chat.zig
-    openSession -> submit(.session_open), wait for session_opened
-    streamChat -> runTurn -> submit(.generate)
-      the engine runs the turn as on the binary frontend
-      each token event -> SseSink.onPiece -> one server-sent event
-      done -> the last chunk, then "data: [DONE]"
-    closeSession -> submit(.session_close)
-```
+- A new model of a known family: one entry in the `models` table of `core/registry.zig`.
+- A new model family: an `Arch` tag in `io/gguf/loader.zig`, a layer file in `runtime/` such as
+  `llama_layer.zig`, and one entry in `family.Of` of `resolve/family.zig`.
+- A new op in a layer: its name in `LayerOp` of `core/layer_op.zig`, and its call in
+  `runtime/cpu_layer_kernels.zig` and `runtime/gpu/fused_layer_kernels.zig`.
+- A new CPU kernel: the scalar reference in `ops/naive.zig`. A SIMD form of the same name goes in
+  `ops/simd.zig` and `ops/simd_pf.zig`.
+- A new GPU kernel: the shader in `ops_vulkan/shaders/`, one entry in `vulkan_shaders` of
+  `build.zig`, and a kernel struct in `ops_vulkan/kernels/`.
+- A new boot decision or refusal: a function in `resolve/`, and its message in
+  `cli/boot/boot_lines.zig`.
+- A new flag: a field in the flag struct of the command. A flag of every boot goes in
+  `EngineFlags` of `resolve/flags.zig`.
+- A new command: one entry in `cli/command.zig`, or in `dev/dev_command.zig` for a developer
+  command.
+- A new serve request: a message in `serve/protocol.zig`, a case in `serve/event.zig`, and its
+  case in `Scheduler.handle`. The OpenAI frontend maps its HTTP fields in `serve/openai/map.zig`.
 
 ## 13. Operating notes
 

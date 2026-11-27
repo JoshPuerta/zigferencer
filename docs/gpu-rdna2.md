@@ -178,7 +178,7 @@ An RDNA SIMD unit runs a wave of 32 lanes natively. A wave64 instruction issues
 twice, once for each half of the wave. A driver can still compile a compute shader
 for wave64, and RADV, the Mesa driver, does so by default. The engine therefore pins every compute pipeline to a subgroup
 size of 32 through `VK_EXT_subgroup_size_control` (`kernels/pipeline.zig`,
-`runtime/vulkan_ctx.zig`). On a SmolLM2 decode the pin cut the inter-token latency by
+`ops_vulkan/vulkan_ctx.zig`). On a SmolLM2 decode the pin cut the inter-token latency by
 31 % and its standard deviation by a factor of 4.
 
 Every workgroup size is a multiple of 32, and each size has a reason:
@@ -296,11 +296,10 @@ The kernels respect these limits of the driver:
 
 A decode step has hundreds of ops. On Llama-3.1-8B it has about 450, and one host
 round trip costs about 0.27 ms, so a submit per op takes about 120 ms a token on
-synchronization alone. The per-op backend submits each op and waits for it. The
-fused runners record the whole step instead:
+synchronization alone. The fused runners record the whole step instead:
 
 ```
-  per-op:  [record op 1][submit][wait] [record op 2][submit][wait] ... hundreds of times
+  per op:  [record op 1][submit][wait] [record op 2][submit][wait] ... hundreds of times
   fused:   [record every dispatch, a barrier between dependent ones][submit][wait]
 ```
 
@@ -308,7 +307,7 @@ fused runners record the whole step instead:
   bound once, when the runner starts.
 - A barrier sits between two dispatches only when the second reads what the first
   wrote.
-- The decode ring (`runtime/decode_ring.zig`) holds two command buffers. While the
+- The decode ring (`runtime/gpu/decode_ring.zig`) holds two command buffers. While the
   GPU runs step N, the host records the predicted step N + 1 into the other buffer.
   When the prediction misses, the next step records its own buffer before it submits.
 

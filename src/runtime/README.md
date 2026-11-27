@@ -7,42 +7,65 @@ comes in, and token ids go out.
 
 ## Files
 
+### The forward pass
+
 | File | Holds |
 | --- | --- |
-| `cpu_runner.zig` | `CpuRunner(Family)`, the CPU forward pass of one family, and the coherence reference. |
-| `fused_runner.zig` | `FusedRunner(Family)`, the GPU runner of one family: one command buffer per step. |
-| `hybrid_runner.zig` | `HybridRunner(Family)`, the CPU runner of a family over the host layers and its fused runner over the GPU layers. |
 | `llama_layer.zig` | The Llama decoder layer: `forward` over a kernel set, and the rules of the family. |
 | `qwen_layer.zig` | The Qwen3.5 decoder layer, with its GDN and full-attention layers, and the rules of the family. |
 | `layer_kernels.zig` | The vocabulary of a layer kernel set, and the build-time check of its methods. |
 | `cpu_layer_kernels.zig` | `CpuLayerKernels`, the kernel set that computes each layer op on the CPU. |
-| `fused_layer_kernels.zig` | `FusedLayerKernels`, the kernel set that records each layer op into a command buffer. |
-| `fused_commands.zig` | `FusedCommands`, the command buffers, stages, and barriers of a fused runner. |
-| `fused_weights.zig` | `WeightMemory`, the weight arenas of a fused runner and their upload through one host stage. |
+| `cpu_runner.zig` | `CpuRunner(Family)`, the CPU forward pass of one family, and the coherence reference. |
+| `hybrid_runner.zig` | `HybridRunner(Family)`, the CPU runner of a family over the host layers and its fused runner over the GPU layers. |
 | `step_row.zig` | `StepRow`, the batch row every runner steps. |
-| `session.zig` | `Sessions(RunnerT)`, the conversation slots over the KV slots of a runner. |
-| `runner_surface.zig` | `requireSurface`, the build-time check of the functions and fields of a runner. |
 | `kv_cache.zig` | `KvCache`, the static KV slab of a CPU runner. |
-| `kv_cost.zig` | `costVector`, the per-layer KV size of a model card. |
-| `prompt_cache.zig` | `PromptCache`, the two-tier store of state snapshots. |
-| `sampler.zig` | The greedy and the seeded sampling of one logits row. |
-| `generate.zig` | The single-sequence decode loop, its `sink` boundary, and the two prefill loops. |
-| `parallel.zig` | The threading `Policy`, the output-parallel matmul, and CPU attention dispatch. |
+
+### CPU threads
+
+| File | Holds |
+| --- | --- |
 | `pool.zig` | `Pool`, the fork-join pool of the CPU ops, and the spans of its work. |
+| `parallel.zig` | The threading `Policy`, the output-parallel matmul, and CPU attention dispatch. |
+| `cpu_ops.zig` | `ops`, the op backend module that `cpu_runner`, `cpu_layer_kernels`, and `linear_dispatch` read. |
 | `linear_dispatch.zig` | `linearBatchDispatch`, the batched linear by weight dtype. |
-| `tensor_lookup.zig` | The lookup of a weight by name over a `TensorRef` list. |
-| `weight_check.zig` | `checkWeights`, the check of every weight against the card. |
 | `cpu_profile.zig` | The per-op CPU decode profile, summed from the op spans. |
-| `attn_record.zig` | The attention recorder of the fused and hybrid runners. |
-| `decode_ring.zig` | `DecodeRing`, the two decode command buffers of a GPU runner. |
-| `gpu_profile.zig` | `GpuProfile`, the timestamps of one command buffer. |
-| `vulkan_ctx.zig` | `Context`, the owning handle of the Vulkan device. |
-| `vulkan_loader_library.zig` | `open`, which opens the Vulkan loader at run time and returns its `vkGetInstanceProcAddr`. |
-| `vulkan_runner.zig` | `Runner`, the `Context` and the per-op kernel bundle. |
-| `qwen_gpu_guard.zig` | The load gate of the Qwen3.5 GPU kernels. |
-| `dispatch_guard.zig` | The gate of the head counts that a fused kernel dispatches. |
-| `test_fakes.zig` | The shared test windows and the canned-logits fakes. |
-| `test_gguf.zig` | A tiny valid GGUF file of each family, written in memory for the tests. |
+
+### GPU recording
+
+| File | Holds |
+| --- | --- |
+| `gpu/fused_runner.zig` | `FusedRunner(Family)`, the GPU runner of one family: one command buffer per step. |
+| `gpu/fused_layer_kernels.zig` | `FusedLayerKernels`, the kernel set that records each layer op into a command buffer. |
+| `gpu/fused_commands.zig` | `FusedCommands`, the command buffers, stages, and barriers of a fused runner. |
+| `gpu/fused_weights.zig` | `WeightMemory`, the weight arenas of a fused runner and their upload through one host stage. |
+| `gpu/decode_ring.zig` | `DecodeRing`, the two decode command buffers of a GPU runner. |
+| `gpu/attn_record.zig` | The attention recorder of the fused and hybrid runners. |
+| `gpu/dispatch_guard.zig` | The gate of the head counts that a fused kernel dispatches. |
+| `gpu/qwen_gpu_guard.zig` | The load gate of the Qwen3.5 GPU kernels. |
+
+### Conversation
+
+| File | Holds |
+| --- | --- |
+| `session.zig` | `Sessions(RunnerT)`, the conversation slots over the KV slots of a runner. |
+| `sampler.zig` | The greedy and the seeded sampling of one logits row. |
+| `prompt_cache.zig` | `PromptCache`, the two-tier store of state snapshots. |
+| `generate.zig` | The single-sequence decode loop, its `sink` boundary, and the prefill loop. |
+
+### Boot checks
+
+| File | Holds |
+| --- | --- |
+| `weight_check.zig` | `checkWeights`, the check of every weight against the card. |
+| `tensor_lookup.zig` | The lookup of a weight by name over a `TensorRef` list. |
+| `kv_cost.zig` | `costVector`, the per-layer KV size of a model card. |
+| `runner_surface.zig` | `requireSurface`, the build-time check of the functions and fields of a runner. |
+
+### Test support
+
+| File | Holds |
+| --- | --- |
+| [`testing/`](./testing) | `test_fakes.zig`, the shared test windows and the canned-logits fakes. `test_gguf.zig`, a tiny valid GGUF file of each family, written in memory for the tests. |
 
 ## How the pieces fit
 
@@ -55,15 +78,15 @@ The runtime owns the middle of that chain.
 | `KvPlan`, `LayerSplit` | `core/kv_budget` | The slots, the window, and the layer split | `resolve/resolve` | Every runner `init` |
 | `StepRow` | `step_row.zig` | One `(slot, token, pos)` row of a batch | `Sessions`, `generate` | Every runner `stepBatch` |
 | Decoder layer | `llama_layer.zig`, `qwen_layer.zig` | `forward`, which calls the ops of one layer on a kernel set, and the weight roles of the family | The files, as the `Family` of a runner | `CpuRunner`, `FusedRunner`, and their kernel sets |
-| Layer kernel set | `cpu_layer_kernels.zig`, `fused_layer_kernels.zig` | One method for each kind of layer op, over the step rows | `CpuRunner`, once per step. `FusedRunner`, once per record call | `forward` of the decoder layer |
+| Layer kernel set | `cpu_layer_kernels.zig`, `gpu/fused_layer_kernels.zig` | One method for each kind of layer op, over the step rows | `CpuRunner`, once per step. `FusedRunner`, once per record call | `forward` of the decoder layer |
 | `CpuRunner(Family)` | `cpu_runner.zig` | The weights, the KV slots, the recurrent slabs, and the scratch of the CPU | The `resolve/family` entry | `Sessions`, `HybridRunner` |
-| `FusedRunner(Family)` | `fused_runner.zig` | The pipelines, the device buffers, the descriptor sets, and a `FusedCommands` | The `resolve/family` entry | `Sessions`, `HybridRunner` |
+| `FusedRunner(Family)` | `gpu/fused_runner.zig` | The pipelines, the device buffers, the descriptor sets, and a `FusedCommands` | The `resolve/family` entry | `Sessions`, `HybridRunner` |
 | `HybridRunner(Family)` | `hybrid_runner.zig` | A CPU prefix runner and a fused suffix runner | The `resolve/family` entry | `Sessions` |
 | `KvCache` | `kv_cache.zig` | One flat K and V slab per slot | `CpuRunner` | `CpuLayerKernels` |
 | `Sessions` | `session.zig` | The slots, the positions, the RNG, and the sampling params | `cli/boot/serve_boot`, `dev/` tools | `serve/residency`, `serve/scheduler` |
 | `PromptCache` | `prompt_cache.zig` | State snapshots keyed by token prefix | `cli/run_cmd`, `serve/prefix_manager` | The same two |
 | `Pool` | `pool.zig` | The workers of the CPU ops | `cli/run_cmd`, `cli/boot/serve_boot` | `parallel`, the CPU runners |
-| `Context` | `vulkan_ctx.zig` | The Vulkan device, queue, and command pool | `vulkan_runner.Runner`, `cli/boot/boot_resources` | Every GPU kernel |
+| `Context` | `ops_vulkan/vulkan_ctx.zig` | The Vulkan device, queue, and command pool | `vulkan_runner.Runner`, `cli/boot/boot_resources` | Every GPU kernel |
 
 The runners form a grid of three placements for two families. `resolve/family` names the six.
 
@@ -114,14 +137,19 @@ A snapshot leaves the runner as bytes and returns the same way.
   runner.restoreSlot / restorePrefix <--blob-- the same two
 ```
 
-On a GPU build, `Context` heads the stack. `Runner` heap-allocates it beside the kernels of
-`ops_vulkan/kernels.zig`. A fused runner records a whole token through `attn_record` into the
+On a GPU build, `Context` heads the stack. `cli/boot/boot_resources.openDevice` allocates the
+`Context` of a fused runner in the arena, and the fused runner builds its kernels on it.
+`ops_vulkan/vulkan_runner.Runner` allocates the `Context` of the per-op kernels. The per-op
+pipelines of the `Runner` serve the benches and the GPU tests, and they do not run in fused
+inference. A fused runner records a whole token through `attn_record` into the
 buffers of its `DecodeRing`, and each buffer holds one `GpuProfile`. A hybrid composes the CPU
 runner of a family with that path through the hidden-row entry points of the fused runner.
 
 `parallel` and `pool` serve the CPU runners and the CPU half of a hybrid. `step_row` gives every
-runner one batch value. The edge to `serve/` is one-way: the scheduler and the residency reach a
-runner only through the `Sessions` surface.
+runner one batch value. The edge to `serve/` is one-way: `runtime/` imports nothing from `serve/`.
+`serve/scheduler.zig` and `serve/residency.zig` import the `session` and `sampler` types, and
+`serve/prefix_manager.zig` imports `prompt_cache`. The scheduler never calls a runner. It calls a
+`Sessions` or `Residency` pool.
 
 ## The runner surface
 
@@ -133,11 +161,10 @@ serve residency, and the CLI decode loop with no further work.
 | Declaration | Shape | The consumer that reads it | Carried by |
 | --- | --- | --- | --- |
 | `stepBatch` | `fn (*Self, []const StepRow) !void` | `session.advance`, the one row-assembly path under `feed` and `decodeBatch` | every runner |
-| `step` | `fn (*Self, u32, u32) ![]f32` | `generate.decode`, and `generate.prefillTokens` for a runner without `chunked_prefill` | every runner |
-| `chunked_prefill` | `bool` | `step_row.chunkedPrefill`, which picks the chunked prefill loop in `run_cmd.prefillAndStream` and `bench_model_exec.prefill` | `FusedRunner`, `HybridRunner`, and `CpuRunner` in a build without GPU ops. False, the prefill loop calls `step` per token. In `run`, the Qwen family entry takes the prompt cache loop |
-| `prefillBatch` | `fn (*Self, []const u32, u32) ![]f32` | `generate.prefillChunks` for `run` and `bench-model`, for the last chunk of the prompt. It passes chunks of slot 0 at consecutive positions | every runner |
+| `step` | `fn (*Self, u32, u32) ![]f32` | `generate.decode` | every runner |
+| `prefillBatch` | `fn (*Self, []const u32, u32) ![]f32` | `generate.prefillChunks` for `run` and `bench-model`, for the last chunk of the prompt. It passes chunks of slot 0 at consecutive positions. In `run`, the Qwen family entry takes the prompt cache loop | every runner |
 | `prefillBatchNoLogits` | `fn (*Self, []const u32, u32) !void` | `generate.prefillChunks`, for every chunk but the last. It returns no logits | `CpuRunner` skips the final norm and the `lm_head`. `FusedRunner` and `HybridRunner` call `prefillBatch` and drop the result |
-| `prefill_batch_max` | `u32` | the same two loops, which cut the prompt into chunks of at most this many rows | every runner |
+| `prefill_batch_max` | `u32` | the same loop, which cuts the prompt into chunks of at most this many rows | every runner |
 | `maxStepRows` | `fn (*const Self) u32` | `Sessions.init` sizes the row scratch with it. `cli/boot/serve_boot` clamps the prefill chunk to it | every runner |
 | `logits` | `[]f32` | `Sessions.init` derives the vocab stride from its length. `advance` and `copyFinalLogits` read the compact rows | every runner |
 | `n_slots` | `u32` | `Sessions.init` sizes the session table. `Residency.init` reads it as the physical slot count | every runner |
@@ -186,8 +213,9 @@ its false value on the Llama family. A drifting runner therefore fails to compil
   the final step. A token-budget stop commits that token and surfaces it as pending, so the next
   turn prepends it. The rule lives once in `generate.decode` and once as the pending-token rule of
   `session.zig`.
-- **A GPU kernel needs a stable `Context` address.** `vulkan_runner.Runner.init` heap-allocates the
-  bundle, which makes the guarantee structural. The fused runners rely on it.
+- A GPU kernel needs a stable `Context` address. `boot_resources.openDevice` places the
+  `Context` of a fused runner in the arena. `ops_vulkan/vulkan_runner.Runner` places the per-op
+  bundle on the heap. The address never moves, and the fused runners rely on it.
 - **The state crosses as bytes, never as a handle.** The snapshot `blob` a runner writes is opaque
   to `prompt_cache` and to the serve residency. A hybrid blob is one walk in whole-model order. The
   host prefix comes first and the device suffix after, so the byte order matches what a single-tier

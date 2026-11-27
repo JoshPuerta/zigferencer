@@ -20,7 +20,7 @@ holds no path back, so the release binary cannot hold a file of this directory.
 | `compare_logits_cmd.zig` | `compare-logits REF CAND`: the entry-by-entry distance of the logits files of a reference run and a candidate run. |
 | `bench_model/bench_model_cmd.zig` | `bench-model`: the flags, the load, and the choice of path. |
 | `bench_model/bench_model_common.zig` | `Options`, `Bench`, `loadAndRun`, and the other shared values. |
-| `bench_model/bench_model_host.zig` | The path of the CPU backends and the per-op Vulkan backend. |
+| `bench_model/bench_model_host.zig` | The path of the CPU backends. |
 | `bench_model/bench_model_fused.zig` | The path of the whole model on the GPU. |
 | `bench_model/bench_model_hybrid.zig` | The path of a CPU and GPU split. |
 | `bench_model/bench_model_exec.zig` | The run body of the three paths. |
@@ -31,6 +31,8 @@ holds no path back, so the release binary cannot hold a file of this directory.
 | `gpu_selftest/gpu_selftest_attn.zig` | The attention checks. |
 | `gpu_selftest/gpu_selftest_matmul.zig` | The matmul check. |
 | `gpu_selftest/gpu_selftest_gdn.zig` | The Gated DeltaNet checks. |
+| `gpu_selftest/gpu_selftest_roof.zig` | The memory roof: the copy, read, and Q8_0 matvec rates of device memory, and its memory types. |
+| `gpu_selftest/gpu_selftest_rate.zig` | The rate harness: the median, best, and hot rates of one kernel over rotated weight copies, and the bit compare of its output. |
 | `gpu_selftest/gpu_selftest_common.zig` | The fill and compare helpers of the checks. |
 
 ## How the pieces fit

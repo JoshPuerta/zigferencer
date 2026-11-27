@@ -36,6 +36,7 @@ another. The build compiles each source to a SPIR-V blob with `glslc` and embeds
 | `gdn_chunk_conv.comp` | The conv and norm frontend of chunked GDN prefill. |
 | `gdn_chunk_scan.comp` | The chunked delta-rule scan. |
 | `gdn_chunk_norm.comp` | The gated RMSNorm of chunked GDN prefill. |
+| `memory_roof_read.comp` | The read roof: a read of a whole buffer, one word per lane per step. |
 
 ## How the pieces fit
 
