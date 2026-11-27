@@ -1,7 +1,9 @@
-//! `zigferencer gpu-selftest [gdn|attn|matmul]` checks one GPU kernel against its
+//! `zigferencer gpu-selftest [gdn|attn|matmul|roof]` checks one GPU kernel against its
 //! verified CPU reference on random inputs. A divergence shows here as a numeric diff
 //! on one kernel, not as wrong tokens many layers deep in an end-to-end run.
 //! Each check stays small, because a long submit is fragile under a translation-layer driver.
+//! `roof` measures the memory rates of the device and the rate of the Q8_0 decode matvec
+//! against them.
 //!
 //! Comptime. The `use_vulkan` build option removes the check path from a build without Vulkan.
 
@@ -16,23 +18,51 @@ const args = zigferencer.cli.args;
 const gpu_selftest_attn = @import("gpu_selftest_attn.zig");
 const gpu_selftest_gdn = @import("gpu_selftest_gdn.zig");
 const gpu_selftest_matmul = @import("gpu_selftest_matmul.zig");
+const gpu_selftest_roof = @import("gpu_selftest_roof.zig");
 
 // -- types ------------------------------------------------------------------
 
 /// The flags of `gpu-selftest`.
 const Flags = struct {
     kernel: ?[]const u8 = null,
+    repeat: u32 = gpu_selftest_roof.repeat_default,
+    roof_mib: u32 = gpu_selftest_roof.roof_mib_default,
+    dump_isa: ?[]const u8 = null,
+    seed: u64 = gpu_selftest_roof.seed_default,
 
     pub const positional = "kernel";
     pub const help: args.Help = .{
-        .usage = "zigferencer-dev gpu-selftest [gdn|attn|matmul]   (vulkan builds only)",
+        .usage = "zigferencer-dev gpu-selftest [gdn|attn|matmul|roof] [flags]   " ++
+            "(vulkan builds only)",
         .about =
         \\Bit-check one GPU kernel against its CPU reference on random inputs.
         \\gdn (default) the Gated-DeltaNet step, attn full attention and the
         \\attention kernel set, matmul the Q8_0 prefill matmuls. Exits non-zero on a
-        \\numeric mismatch. Takes no flags.
+        \\numeric mismatch. roof prints the copy, read, and Q8_0 matvec rates of
+        \\device memory. Only roof reads the flags.
         \\
         ,
+    };
+    pub const docs = .{
+        .repeat = args.Doc{
+            .text = "roof: runs of each line, 1..64",
+            .default = std.fmt.comptimePrint("{d}", .{gpu_selftest_roof.repeat_default}),
+        },
+        .roof_mib = args.Doc{
+            .text = "roof: the MiB of the copy and the read, 1..1024",
+            .value = "MIB",
+            .default = std.fmt.comptimePrint("{d}", .{gpu_selftest_roof.roof_mib_default}),
+        },
+        .dump_isa = args.Doc{
+            .text = "roof: write the statistics and the driver ISA of the read and of\n" ++
+                "the matvec to DIR/roof-<kernel>.txt, and run no dispatch",
+            .value = "DIR",
+        },
+        .seed = args.Doc{
+            .text = "roof: the seed of the random weights and input",
+            .value = "N",
+            .default = std.fmt.comptimePrint("{d}", .{gpu_selftest_roof.seed_default}),
+        },
     };
 };
 
@@ -55,6 +85,18 @@ pub fn run(ctx: context.Context) !void {
     if (std.mem.eql(u8, which, "gdn")) return gpu_selftest_gdn.gdnCheck(ctx);
     if (std.mem.eql(u8, which, "attn")) return gpu_selftest_attn.attnCheck(ctx);
     if (std.mem.eql(u8, which, "matmul")) return gpu_selftest_matmul.matmulCheck(ctx);
+    if (std.mem.eql(u8, which, "roof")) {
+        return gpu_selftest_roof.roofCheck(ctx, .{
+            .mib = flags.roof_mib,
+            .repeat = flags.repeat,
+            .dump_isa = flags.dump_isa,
+            .seed = flags.seed,
+        });
+    }
 
-    return args.fail(ctx.io, "unknown kernel '{s}' (expected gdn|attn|matmul)", .{which});
+    return args.fail(
+        ctx.io,
+        "unknown kernel '{s}' (expected gdn|attn|matmul|roof)",
+        .{which},
+    );
 }

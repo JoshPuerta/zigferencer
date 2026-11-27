@@ -452,6 +452,9 @@ pub const DeviceOptions = struct {
     storage_range_override: ?u64 = null,
     /// Takes a CPU Vulkan device and no other. It comes from `software_device_env`.
     software: bool = false,
+    /// Enables the pipeline executable properties where the device has them. Only
+    /// `gpu-selftest roof` sets it, so the other paths keep the device of a default open.
+    pipeline_stats: bool = false,
 };
 
 /// The storage-buffer limits of one device, read once when its context opens.

@@ -74,6 +74,8 @@ pub const Options = struct {
     /// qwen35 fused only: print the per-stage GPU breakdown of one step, then exit.
     profile_prefill: bool = false,
     profile_decode: bool = false,
+    /// The unprofiled decode steps before the profiled one, so the profile sees a warm GPU.
+    profile_after: u32 = 0,
     /// Write the logits after the prefill and after every decode step to this file.
     logits_out: ?[]const u8 = null,
     /// Feed the ids of this logits file in place of the argmax ids.
@@ -154,6 +156,11 @@ pub const Options = struct {
         .profile_decode = args.Doc{
             .group = "profiling (qwen35 fused-GPU)",
             .text = "prefill, then one timestamped decode step, exit",
+        },
+        .profile_after = args.Doc{
+            .group = "profiling (qwen35 fused-GPU)",
+            .text = "with --profile-decode: decode N steps untimed first, so the\n" ++
+                "timestamped step runs on a warm GPU",
         },
         .gpu_layers = args.Doc{
             .group = "gpu (fused-GPU build only)",
@@ -335,6 +342,7 @@ pub fn refuseBadFlags(io: std.Io, opt: Options) !void {
     }
 
     try refuseGpuFlags(io, opt);
+    if (profileAfterProblem(opt)) |problem| return args.fail(io, "{s}", .{problem});
     try refuseCpuProfile(io, opt);
     try refuseLogitsFlags(io, opt);
 }
@@ -365,6 +373,15 @@ fn refuseGpuFlags(io: std.Io, opt: Options) error{UsageError}!void {
             .{},
         );
     }
+}
+
+/// The reason `opt` cannot run `--profile-after`, or null when it can. The fit in the window waits
+/// for the runner.
+fn profileAfterProblem(opt: Options) ?[]const u8 {
+    if (opt.profile_after == 0) return null;
+    if (!opt.profile_decode) return "--profile-after needs --profile-decode";
+    if (opt.profile_prefill) return "--profile-after does not combine with --profile-prefill";
+    return null;
 }
 
 /// A logits file holds one run of a fixed entry count, so both flags need one run that ignores EOS.
@@ -419,6 +436,21 @@ test "cpuPrefillRows: the serve rule of --prefill-chunk at one slot and no decod
     for (cases) |c| {
         try std.testing.expectEqual(c.want, cpuPrefillRows(.{ .prefill_chunk = c.flag }));
     }
+}
+
+test "profileAfterProblem: the flag needs --profile-decode alone, and 0 always runs" {
+    try std.testing.expectEqual(null, profileAfterProblem(.{}));
+    try std.testing.expectEqual(null, profileAfterProblem(.{ .profile_prefill = true }));
+    try std.testing.expectEqual(null, profileAfterProblem(.{
+        .profile_decode = true,
+        .profile_after = 32,
+    }));
+    try std.testing.expect(profileAfterProblem(.{ .profile_after = 1 }) != null);
+    try std.testing.expect(profileAfterProblem(.{
+        .profile_decode = true,
+        .profile_prefill = true,
+        .profile_after = 1,
+    }) != null);
 }
 
 test "DepthCurve: bucket steps and nanoseconds sum to the stream totals exactly" {

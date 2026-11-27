@@ -134,6 +134,7 @@ const vulkan_shaders = [_]Shader{
     .{ .name = "attention_split", .defines = &attention_split_defines },
     .variant("attention_split_f16", "attention_split", &attention_split_f16_defines),
     .{ .name = "attention_merge", .defines = &attention_defines },
+    .{ .name = "memory_roof_read" },
 };
 
 // -- constants: integration tests -------------------------------------------

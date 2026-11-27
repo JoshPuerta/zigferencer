@@ -192,6 +192,12 @@ pub const qwen_qk_norm_spv: [
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("qwen_qk_norm.spv").*;
 
+pub const memory_roof_read_spv: [
+    @embedFile(
+        "memory_roof_read.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("memory_roof_read.spv").*;
+
 /// The name of each SPIR-V blob, keyed by its address. A trace build reads it to name the shader
 /// of a recorded dispatch, and a build without trace holds an empty table.
 pub const spv_names: []const SpvName = if (core_log.hot) &.{
@@ -226,6 +232,7 @@ pub const spv_names: []const SpvName = if (core_log.hot) &.{
     .{ .code = &gdn_chunk_scan_spv, .name = "gdn_chunk_scan" },
     .{ .code = &gdn_chunk_norm_spv, .name = "gdn_chunk_norm" },
     .{ .code = &qwen_qk_norm_spv, .name = "qwen_qk_norm" },
+    .{ .code = &memory_roof_read_spv, .name = "memory_roof_read" },
 } else &.{};
 
 // -- types ------------------------------------------------------------------

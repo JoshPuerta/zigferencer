@@ -52,6 +52,10 @@
 //! Subgroup size. `init` refuses a GPU device that cannot run the pinned subgroup size at the
 //! compute stage.
 //!
+//! Pipeline statistics. `Options.pipeline_stats` enables the pipeline executable properties where
+//! the device has them. No other path sets the option, so the device of every other path stays
+//! the same.
+//!
 //! One-shot submit. The translation layer makes a native command allocator for each command
 //! buffer, and the paravirtual driver leaks part of it when the buffer is freed. So a one-shot
 //! submit never allocates. It resets `staging_cmd`, and every submit waits before it returns, so
@@ -164,6 +168,9 @@ pub const Context = struct {
     max_workgroup_count: [3]u32,
     /// The limits every buffer check reads. The storage range is the override when set.
     buffer_limits: limits.BufferLimits,
+    /// Whether the device create enabled the pipeline executable properties. False unless
+    /// `Options.pipeline_stats` is set and the device has them.
+    pipeline_stats: bool,
     /// The storage range the driver reports, kept for the boot log and `info`.
     reported_storage_range: u64,
     device: vk.Device,
@@ -265,6 +272,7 @@ pub const Context = struct {
         var has_maintenance4 = apiAtLeast13(picked.props.api_version);
         var has_driver_properties = apiAtLeast12(picked.props.api_version);
         var has_subgroup_size_control = apiAtLeast13(picked.props.api_version);
+        var has_pipeline_executable = false;
         for (avail_exts) |*ext| {
             const name = std.mem.sliceTo(&ext.extension_name, 0);
             if (std.mem.eql(u8, name, vk.extensions.ext_memory_budget.name)) {
@@ -281,6 +289,10 @@ pub const Context = struct {
 
             if (std.mem.eql(u8, name, vk.extensions.khr_maintenance_4.name)) {
                 has_maintenance4 = true;
+            }
+
+            if (std.mem.eql(u8, name, vk.extensions.khr_pipeline_executable_properties.name)) {
+                has_pipeline_executable = true;
             }
         }
 
@@ -341,12 +353,24 @@ pub const Context = struct {
         }
 
         // Create the logical device.
-        var ext_names: [2][*:0]const u8 = undefined;
+        var ext_names: [3][*:0]const u8 = undefined;
         var ext_count: u32 = 0;
         ext_names[ext_count] = vk.extensions.ext_subgroup_size_control.name;
         ext_count += 1;
         if (has_memory_budget) {
             ext_names[ext_count] = vk.extensions.ext_memory_budget.name;
+            ext_count += 1;
+        }
+
+        // Enable the pipeline statistics when the caller asked for them and the device has them.
+        const pipeline_stats = options.pipeline_stats and has_pipeline_executable and
+            readPipelineStatsFeature(vki, picked.device);
+        var stats_features: vk.PhysicalDevicePipelineExecutablePropertiesFeaturesKHR = .{
+            .pipeline_executable_info = .true,
+        };
+        if (pipeline_stats) {
+            sgsc_features.p_next = @ptrCast(&stats_features);
+            ext_names[ext_count] = vk.extensions.khr_pipeline_executable_properties.name;
             ext_count += 1;
         }
 
@@ -435,6 +459,7 @@ pub const Context = struct {
             .driver = driver,
             .max_workgroup_count = groups,
             .buffer_limits = buffer_limits,
+            .pipeline_stats = pipeline_stats,
             .reported_storage_range = reported.storage_range,
             .device = device,
             .queue = queue,
@@ -795,6 +820,18 @@ fn readDriver(vki: vk.InstanceWrapper, dev: vk.PhysicalDevice) limits.Driver {
         driver,
     });
     return driver;
+}
+
+/// Whether the device enables the pipeline executable properties. The caller checks that the
+/// device states the extension, because a query of its struct is otherwise invalid.
+fn readPipelineStatsFeature(vki: vk.InstanceWrapper, dev: vk.PhysicalDevice) bool {
+    var stats: vk.PhysicalDevicePipelineExecutablePropertiesFeaturesKHR = .{};
+    var features2: vk.PhysicalDeviceFeatures2 = .{
+        .features = .{},
+        .p_next = @ptrCast(&stats),
+    };
+    vki.getPhysicalDeviceFeatures2(dev, &features2);
+    return stats.pipeline_executable_info == .true;
 }
 
 /// Refuse a GPU device that cannot run every compute pipeline at the pinned subgroup size. The

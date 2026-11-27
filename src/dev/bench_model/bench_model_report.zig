@@ -193,12 +193,12 @@ fn printDepthJson(w: *Io.Writer, buckets: []const DepthBucket) !void {
 fn printPlan(w: *Io.Writer, plan: PlanInfo) !void {
     if (plan.n_slots == 0) {
         try w.print("kv dtype: {t}\n", .{plan.kv_dtype});
-        return;
+    } else {
+        try w.print(
+            "kv plan:  {d} slots x {d} window{s} = {d} MiB\n",
+            .{ plan.n_slots, plan.window, plan.kv_dtype.planToken(), plan.kv_mib },
+        );
     }
-    try w.print(
-        "kv plan:  {d} slots x {d} window{s} = {d} MiB\n",
-        .{ plan.n_slots, plan.window, plan.kv_dtype.planToken(), plan.kv_mib },
-    );
 }
 
 /// Mean, stddev, min and max of one f64 field across the runs. A non-f64 `field` fails to compile.

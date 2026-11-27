@@ -28,4 +28,6 @@ test {
     _ = @import("bench_serve_cmd.zig");
     _ = @import("bench_swap_cmd.zig");
     _ = @import("compare_logits_cmd.zig");
+    _ = @import("gpu_selftest/gpu_selftest_rate.zig");
+    _ = @import("gpu_selftest/gpu_selftest_roof.zig");
 }

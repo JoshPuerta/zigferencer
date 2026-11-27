@@ -30,6 +30,8 @@ const rope = @import("kernels/rope.zig");
 const attention = @import("kernels/attention.zig");
 const linear = @import("kernels/linear.zig");
 const gdn = @import("kernels/gdn.zig");
+const memory_roof = @import("kernels/memory_roof.zig");
+const pipeline_stats_mod = @import("kernels/pipeline_stats.zig");
 
 comptime {
     if (!build_options.use_vulkan) {
@@ -121,6 +123,11 @@ pub const LinearQ40Batch = linear.LinearQ40Batch;
 pub const GdnDecode = gdn.GdnDecode;
 pub const GdnChunkParallel = gdn.GdnChunkParallel;
 
+// The device timestamps, the memory roof probe, and the pipeline statistics.
+pub const GpuProfile = @import("gpu_profile.zig").GpuProfile;
+pub const MemoryRoof = memory_roof.MemoryRoof;
+pub const pipeline_stats = pipeline_stats_mod;
+
 // -- tests ------------------------------------------------------------------
 
 test {
@@ -134,4 +141,6 @@ test {
     _ = attention;
     _ = linear;
     _ = gdn;
+    _ = memory_roof;
+    _ = pipeline_stats_mod;
 }

@@ -1,0 +1,70 @@
+// memory_roof_read: a read of a whole buffer, one word per lane per step, that gives the read roof.
+//
+// What
+//   The GB/s of this kernel is the rate at which the device streams its memory into the lanes.
+//   A decode matvec of the same bytes cannot read faster. So the ratio of the two rates shows how
+//   far the matvec stands from the memory roof.
+//
+// Math
+//   W words, G groups, T = 32 * G lanes:
+//
+//     acc(t)  = sum_{i = t, t + T, t + 2T, ... < W} src[i]   (mod 2^32)
+//     sink[0] = acc(t) only when acc(t) == magic
+//
+//   The host fills src with zeros and passes magic = 0xFFFFFFFF, so no lane writes sink[0]. The
+//   compare still keeps each load live.
+//
+// Schedule
+//   grid       (G, 1, 1), G from the host: enough groups to fill each SIMD with waves.
+//   workgroup  32 lanes, one wave32 wave.
+//   lane       lane t reads the words t, t + T, t + 2T, ... So one step of a wave reads 128
+//              contiguous bytes, and the waves of one step read T * 4 contiguous bytes.
+//
+// Hardware
+//   Waves: one wave per group, so no group barrier and no LDS. Lane 0 of group 0 also stores the
+//   subgroup size, which shows the wave size that the driver picked for this pipeline.
+//
+// Numerics
+//   Bit-exact: the kernel holds integer math only.
+//
+// Bindings
+//   0     readonly   uint  src[W]
+//   1     writeonly  uint  sink[2]: the magic sum, and the subgroup size
+//   push  uint words (W), uint magic
+
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    uint data[];
+} src;
+
+layout(std430, set = 0, binding = 1) writeonly buffer SinkBuf {
+    uint data[];
+} sink;
+
+layout(push_constant) uniform Params {
+    uint words;
+    uint magic;
+} params;
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    uint lanes = gl_NumWorkGroups.x * 32u;
+    if (t == 0u) {
+        sink.data[1] = gl_SubgroupSize;
+    }
+
+    uint acc = 0u;
+    for (uint i = t; i < params.words; i += lanes) {
+        acc += src.data[i];
+    }
+
+    if (acc == params.magic) {
+        sink.data[0] = acc;
+    }
+}

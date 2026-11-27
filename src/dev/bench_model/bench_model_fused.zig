@@ -50,7 +50,9 @@ pub fn bench(comptime Family: type, b: *const Bench) !void {
         try warmup(runner, ctx.io, opt, prompt_ids);
     } else {
         if (opt.profile_prefill) return profileLastChunk(runner, ctx.io, prompt_ids);
-        if (opt.profile_decode) return profileOneStep(runner, ctx.io, prompt_ids);
+        if (opt.profile_decode) {
+            return profileOneStep(runner, ctx.io, prompt_ids, opt.profile_after);
+        }
     }
 
     const turn = exec.turnOf(b, &v, prompt_ids);
@@ -84,7 +86,9 @@ fn warmup(runner: anytype, io: Io, opt: common.Options, prompt_ids: []const u32)
     }
 
     if (opt.profile_decode) {
-        try runner.profileStep(io, last_id, @intCast(chunk), "warmup");
+        const pos: u32 = @intCast(chunk);
+        const token = try decodeUntimed(runner, io, last_id, pos, opt.profile_after);
+        try runner.profileStep(io, token, pos + opt.profile_after, "warmup");
     } else {
         _ = try runner.step(last_id, @intCast(chunk));
     }
@@ -117,8 +121,8 @@ fn profileLastChunk(runner: anytype, io: Io, prompt_ids: []const u32) !void {
 }
 
 /// Prefill the prompt, which gives a realistic position and a populated KV and
-/// state, then profile one decode step.
-fn profileOneStep(runner: anytype, io: Io, prompt_ids: []const u32) !void {
+/// state. Decode `after` steps untimed, then profile one decode step.
+fn profileOneStep(runner: anytype, io: Io, prompt_ids: []const u32, after: u32) !void {
     const window: u32 = runner.max_seq;
     var pos: u32 = 0;
     var last_logits: []f32 = undefined;
@@ -130,5 +134,27 @@ fn profileOneStep(runner: anytype, io: Io, prompt_ids: []const u32) !void {
         pos += chunk;
     }
 
-    try runner.profileStep(io, sampler.greedy(last_logits), pos, "profile");
+    const token = try decodeUntimed(runner, io, sampler.greedy(last_logits), pos, after);
+    try runner.profileStep(io, token, pos + after, "profile");
+}
+
+/// Decode `after` greedy steps from `token` at `pos`, and return the token of the next step. That
+/// step writes position `pos + after`, so a count past the window fails before any step.
+fn decodeUntimed(runner: anytype, io: Io, token: u32, pos: u32, after: u32) !u32 {
+    const window: u32 = runner.max_seq;
+    if (@as(u64, pos) + after >= window) {
+        return zigferencer.cli.args.fail(
+            io,
+            "--profile-after {d} does not fit: the profiled step lands at position {d}, and " ++
+                "the window holds {d} positions",
+            .{ after, @as(u64, pos) + after, window },
+        );
+    }
+
+    var next = token;
+    for (0..after) |i| {
+        next = sampler.greedy(try runner.step(next, pos + @as(u32, @intCast(i))));
+    }
+
+    return next;
 }
