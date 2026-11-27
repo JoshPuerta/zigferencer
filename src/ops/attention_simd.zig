@@ -882,30 +882,6 @@ test "vector part: 10 heads in blocks of 8 and 2 give the records of single-head
     }
 }
 
-test "vector row: fan-out at 1 to 16 threads gives the serial bits, with and without prefetch" {
-    const T = cpu_tile;
-    // The row of 17 tiles takes narrow heads alone, so the test stays short in
-    // Debug. The widest registered head runs the one-part and two-part rows.
-    const shapes = [_]AttnShape{
-        .{ .n_heads = 4, .n_kv_heads = 2, .head_dim = 8 },
-        .{ .n_heads = 6, .n_kv_heads = 3, .head_dim = 8 },
-        .{ .n_heads = 8, .n_kv_heads = 2, .head_dim = 256 },
-    };
-    // One part, two parts, and 17 tiles in 16 parts. At 3 threads the units
-    // do not split evenly over the participants.
-    const depths = [_]usize{ 5, T + 1, 16 * T + 3 };
-    var prng = std.Random.DefaultPrng.init(0xA770_00A9);
-    const r = prng.random();
-    inline for (.{ f32, f16 }) |E| {
-        for (shapes) |s| {
-            for (depths) |t_len| {
-                if (s.head_dim > 8 and t_len > 2 * T) continue;
-                try attention_ref.expectFanOutMatchesRow(.{ plain, prefetched }, E, r, s, t_len);
-            }
-        }
-    }
-}
-
 test "vector part: a head width off the lane grid or over 256 runs the naive kernel bit for bit" {
     const gpa = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0xA770_00AA);

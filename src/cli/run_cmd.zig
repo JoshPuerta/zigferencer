@@ -54,7 +54,7 @@ const per_op_build = build_options.use_vulkan_ops;
 
 // The device paths resolve to `void` on a build without them.
 const vulkan_ops_wrap = if (per_op_build) @import("../ops_vulkan/wrap.zig") else void;
-const vulkan_ctx_mod = if (fused_build) @import("../runtime/vulkan_ctx.zig") else void;
+const vulkan_ctx_mod = if (fused_build) @import("../ops_vulkan/vulkan_ctx.zig") else void;
 
 const device_placement = resolve_mod.device_placement;
 const PromptCache = prompt_cache_mod.PromptCache;

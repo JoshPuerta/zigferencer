@@ -8,7 +8,7 @@
 //! cross build for Windows works from Linux. A Linux GPU binary links libc, because the loader
 //! needs the TLS init of the C runtime and `std.DynLib` calls `dlopen` only with libc. A Windows
 //! binary loads the library through kernel32 and links no libc.
-//! `runtime/vulkan_loader_library.zig` stops the compiler for a target that opens no library.
+//! `ops_vulkan/vulkan_loader_library.zig` stops the compiler for a target that opens no library.
 //!
 //! Common invocations. The Makefile wraps most of these as short targets, and
 //! `check-fmt` has no target of its own:

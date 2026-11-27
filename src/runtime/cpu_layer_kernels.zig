@@ -43,15 +43,7 @@ const Projection = layer_kernels.Projection;
 const Weight = layer_kernels.Weight;
 const assert = std.debug.assert;
 
-// The op backend that the build resolved, the same module that the CPU runners select.
-const ops = if (build_options.use_vulkan_ops)
-    @import("../ops_vulkan/wrap.zig")
-else if (build_options.cpu_ops_simd_pf)
-    @import("../ops/simd_pf.zig")
-else if (build_options.cpu_ops_simd)
-    @import("../ops/simd.zig")
-else
-    @import("../ops/naive.zig");
+const ops = @import("cpu_ops.zig").ops;
 
 // The stack row arrays of `attention` and `gdn` stay at or below 64 KiB, the budget of the stack
 // score row in `limits.zig`.

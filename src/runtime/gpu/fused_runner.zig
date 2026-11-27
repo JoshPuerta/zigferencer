@@ -59,31 +59,31 @@ const std = @import("std");
 const build_options = @import("build_options");
 const vk = @import("vulkan");
 
-const vulkan_ctx = @import("vulkan_ctx.zig");
-const kernels = @import("../ops_vulkan/kernels.zig");
-const naive = @import("../ops/naive.zig");
-const Tensor = @import("../core/tensor.zig").Tensor;
-const dtype = @import("../core/dtype.zig");
-const limits = @import("../core/limits.zig");
-const kv_budget = @import("../core/kv_budget.zig");
-const kv_index = @import("../core/kv_index.zig");
-const attn_split = @import("../core/attn_split.zig");
-const core_log = @import("../core/utils/log.zig");
-const span = @import("../core/span.zig");
-const step_stats = @import("../core/step_stats.zig");
-const time = @import("../core/utils/time.zig");
-const loader = @import("../io/gguf/loader.zig");
+const vulkan_ctx = @import("../../ops_vulkan/vulkan_ctx.zig");
+const kernels = @import("../../ops_vulkan/kernels.zig");
+const naive = @import("../../ops/naive.zig");
+const Tensor = @import("../../core/tensor.zig").Tensor;
+const dtype = @import("../../core/dtype.zig");
+const limits = @import("../../core/limits.zig");
+const kv_budget = @import("../../core/kv_budget.zig");
+const kv_index = @import("../../core/kv_index.zig");
+const attn_split = @import("../../core/attn_split.zig");
+const core_log = @import("../../core/utils/log.zig");
+const span = @import("../../core/span.zig");
+const step_stats = @import("../../core/step_stats.zig");
+const time = @import("../../core/utils/time.zig");
+const loader = @import("../../io/gguf/loader.zig");
 const attn_record = @import("attn_record.zig");
 const fused_commands = @import("fused_commands.zig");
 const fused_weights = @import("fused_weights.zig");
 const fused_layer_kernels = @import("fused_layer_kernels.zig");
-const gpu_profile = @import("gpu_profile.zig");
-const kv_cost = @import("kv_cost.zig");
-const layer_kernels = @import("layer_kernels.zig");
-const linear_dispatch = @import("linear_dispatch.zig");
-const weight_check = @import("weight_check.zig");
-const step_row = @import("step_row.zig");
-const tensor_lookup = @import("tensor_lookup.zig");
+const gpu_profile = @import("../../ops_vulkan/gpu_profile.zig");
+const kv_cost = @import("../kv_cost.zig");
+const layer_kernels = @import("../layer_kernels.zig");
+const linear_dispatch = @import("../linear_dispatch.zig");
+const weight_check = @import("../weight_check.zig");
+const step_row = @import("../step_row.zig");
+const tensor_lookup = @import("../tensor_lookup.zig");
 
 const Allocator = std.mem.Allocator;
 const Activation = layer_kernels.Activation;
@@ -113,7 +113,7 @@ const log_dispatch = std.log.scoped(.dispatch);
 
 comptime {
     if (!build_options.use_vulkan) {
-        @compileError("runtime/fused_runner.zig was included in a non-vulkan build.");
+        @compileError("runtime/gpu/fused_runner.zig was included in a non-vulkan build.");
     }
 }
 
@@ -2386,13 +2386,13 @@ fn deviceFailureText(err: anyerror) ?[]const u8 {
 // -- tests ------------------------------------------------------------------
 
 const testing = std.testing;
-const llama_layer = @import("llama_layer.zig");
-const qwen_layer = @import("qwen_layer.zig");
+const llama_layer = @import("../llama_layer.zig");
+const qwen_layer = @import("../qwen_layer.zig");
 
 /// The families of the tests below.
 const test_families = .{ llama_layer, qwen_layer };
 
-const testCard = @import("test_fakes.zig").testCard;
+const testCard = @import("../testing/test_fakes.zig").testCard;
 
 test "kv cost: the bytes of a slot are the total of the cost vector of the family" {
     inline for (test_families) |Family| {

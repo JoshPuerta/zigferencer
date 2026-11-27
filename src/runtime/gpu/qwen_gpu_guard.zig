@@ -10,8 +10,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const limits = @import("../core/limits.zig");
-const loader = @import("../io/gguf/loader.zig");
+const limits = @import("../../core/limits.zig");
+const loader = @import("../../io/gguf/loader.zig");
 const dispatch_guard = @import("dispatch_guard.zig");
 
 const log = std.log.scoped(.runner);
@@ -81,7 +81,7 @@ fn refuse(comptime fmt: []const u8, args: anytype) void {
 
 /// The 2B anchor card at another head shape.
 fn shapeCard(head_dim: u32, n_k_heads: u32, n_v_heads: u32) loader.ModelCard {
-    var card = @import("test_fakes.zig").testCard(.qwen35);
+    var card = @import("../testing/test_fakes.zig").testCard(.qwen35);
     card.head_dim = head_dim;
     card.gdn.?.group_count = n_k_heads;
     card.gdn.?.time_step_rank = n_v_heads;

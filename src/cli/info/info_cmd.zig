@@ -21,7 +21,10 @@ const simd_ops = @import("../../ops/simd.zig");
 const simd_pf_ops = @import("../../ops/simd_pf.zig");
 const parallel = @import("../../runtime/parallel.zig");
 const limits = @import("../../core/limits.zig");
-const vulkan_ctx = if (build_options.use_vulkan) @import("../../runtime/vulkan_ctx.zig") else void;
+const vulkan_ctx = if (build_options.use_vulkan)
+    @import("../../ops_vulkan/vulkan_ctx.zig")
+else
+    void;
 
 // -- constants --------------------------------------------------------------
 

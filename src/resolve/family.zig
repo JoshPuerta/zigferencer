@@ -26,7 +26,7 @@ const qwen_layer = @import("../runtime/qwen_layer.zig");
 // A device runner resolves to `void` on a build without it, so a CPU build never
 // analyzes the device code.
 const fused_build = build_options.use_vulkan_fused_ops;
-const fused_runner = if (fused_build) @import("../runtime/fused_runner.zig") else void;
+const fused_runner = if (fused_build) @import("../runtime/gpu/fused_runner.zig") else void;
 const hybrid_runner = if (fused_build) @import("../runtime/hybrid_runner.zig") else void;
 
 // -- types ------------------------------------------------------------------

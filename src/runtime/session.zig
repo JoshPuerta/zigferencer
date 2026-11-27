@@ -541,7 +541,7 @@ pub fn Sessions(comptime RunnerT: type) type {
 
 // Canned logits make the model a pure function of the row token: argmax of row i is
 // (rows[i].token + 1) % vocab. Greedy params then give predictable streams.
-const test_fakes = @import("test_fakes.zig");
+const test_fakes = @import("testing/test_fakes.zig");
 const test_vocab = test_fakes.vocab;
 
 const FakeRunner = struct {

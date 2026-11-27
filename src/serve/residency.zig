@@ -688,7 +688,7 @@ fn indexOf(haystack: []const u32, needle: u32) ?usize {
 
 // -- tests ------------------------------------------------------------------
 
-const test_fakes = @import("../runtime/test_fakes.zig");
+const test_fakes = @import("../runtime/testing/test_fakes.zig");
 const WaitError = @import("../core/record_ring.zig").WaitError;
 const test_vocab = test_fakes.vocab;
 const fake_row_bytes: usize = @sizeOf(u32);

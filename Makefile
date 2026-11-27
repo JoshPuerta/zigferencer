@@ -35,7 +35,7 @@ SHELL         := bash
 .SHELLFLAGS   := -euo pipefail -c
 .DEFAULT_GOAL := help
 .NOTPARALLEL:
-.PHONY: help build test fmt check-targets ci ci-gpu clean run bench simd-report profile gate
+.PHONY: help build test fmt check-targets ci ci-gpu clean run bench simd-report profile gate deps
 .PHONY: debug debug-test debug-build
 
 ##@ Build and check
@@ -85,6 +85,9 @@ profile: ## Profile one command with perf: make profile ARGS="bench-model MODEL"
 
 gate: ## Run a token-hash gate: make gate ARGS="backends|threads|hybrid|deep"
 	tools/gate.py $(ARGS)
+
+deps: ## Print the import graph or its cycles: make deps ARGS="dirs|files DIR|dot|cycles"
+	tools/deps.py $(ARGS)
 
 ##@ Debug
 debug: ## Build both binaries in Debug with LLVM, for lldb or gdb

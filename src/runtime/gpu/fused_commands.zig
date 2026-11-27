@@ -27,24 +27,24 @@ const std = @import("std");
 const build_options = @import("build_options");
 const vk = @import("vulkan");
 
-const vulkan_ctx = @import("vulkan_ctx.zig");
-const kernels = @import("../ops_vulkan/kernels.zig");
-const dtype = @import("../core/dtype.zig");
-const limits = @import("../core/limits.zig");
-const kv_budget = @import("../core/kv_budget.zig");
-const core_log = @import("../core/utils/log.zig");
-const span = @import("../core/span.zig");
-const step_stats = @import("../core/step_stats.zig");
-const gpu_profile = @import("gpu_profile.zig");
+const vulkan_ctx = @import("../../ops_vulkan/vulkan_ctx.zig");
+const kernels = @import("../../ops_vulkan/kernels.zig");
+const dtype = @import("../../core/dtype.zig");
+const limits = @import("../../core/limits.zig");
+const kv_budget = @import("../../core/kv_budget.zig");
+const core_log = @import("../../core/utils/log.zig");
+const span = @import("../../core/span.zig");
+const step_stats = @import("../../core/step_stats.zig");
+const gpu_profile = @import("../../ops_vulkan/gpu_profile.zig");
 const decode_ring = @import("decode_ring.zig");
-const record_ring = @import("../core/record_ring.zig");
+const record_ring = @import("../../core/record_ring.zig");
 
 const log = std.log.scoped(.runner);
 const log_dispatch = std.log.scoped(.dispatch);
 
 comptime {
     if (!build_options.use_vulkan) {
-        @compileError("runtime/fused_commands.zig was included in a non-vulkan build.");
+        @compileError("runtime/gpu/fused_commands.zig was included in a non-vulkan build.");
     }
 }
 

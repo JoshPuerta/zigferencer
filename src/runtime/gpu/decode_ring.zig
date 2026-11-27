@@ -30,14 +30,14 @@
 
 const std = @import("std");
 const vk = @import("vulkan");
-const vulkan_ctx = @import("vulkan_ctx.zig");
-const kernels = @import("../ops_vulkan/kernels.zig");
-const gpu_profile = @import("gpu_profile.zig");
-const record_ring = @import("../core/record_ring.zig");
-const step_stats = @import("../core/step_stats.zig");
-const core_log = @import("../core/utils/log.zig");
-const span = @import("../core/span.zig");
-const time = @import("../core/utils/time.zig");
+const vulkan_ctx = @import("../../ops_vulkan/vulkan_ctx.zig");
+const kernels = @import("../../ops_vulkan/kernels.zig");
+const gpu_profile = @import("../../ops_vulkan/gpu_profile.zig");
+const record_ring = @import("../../core/record_ring.zig");
+const step_stats = @import("../../core/step_stats.zig");
+const core_log = @import("../../core/utils/log.zig");
+const span = @import("../../core/span.zig");
+const time = @import("../../core/utils/time.zig");
 
 const log_dispatch = std.log.scoped(.dispatch);
 

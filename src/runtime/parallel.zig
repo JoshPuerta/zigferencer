@@ -1002,9 +1002,114 @@ test "matmulUnitOutputs: about four units per thread, a multiple of 4" {
     try std.testing.expectEqual(@as(usize, 4748), matmulUnitOutputs(151_936, 8));
 }
 
+/// Fill one row, then demand that every kernel set in `kernel_sets` gives the bits of the
+/// serial row of the first set, serial, on one thread, and fanned out at 2, 3, 4, and 16.
+/// Garbage in the partial buffer before each call proves that the merge reads only fresh records.
+fn expectFanOutMatchesRow(
+    comptime kernel_sets: anytype,
+    comptime E: type,
+    r: std.Random,
+    shape: attention_ref.AttnShape,
+    t_len: usize,
+) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const nh = shape.n_heads;
+    const hd = shape.head_dim;
+    const q = try gpa.alloc(f32, nh * hd);
+    defer gpa.free(q);
+
+    const kv_len = t_len * shape.n_kv_heads * hd;
+    const k = try gpa.alloc(E, kv_len);
+    defer gpa.free(k);
+
+    const v = try gpa.alloc(E, kv_len);
+    defer gpa.free(v);
+
+    const parts = try gpa.alloc(f32, attn_cpu.partialLen(@intCast(nh), @intCast(hd)));
+    defer gpa.free(parts);
+
+    const out_row = try gpa.alloc(f32, nh * hd);
+    defer gpa.free(out_row);
+
+    const out = try gpa.alloc(f32, nh * hd);
+    defer gpa.free(out);
+
+    // Take the serial row of the first set as the expected bits.
+    attention_ref.fillAttention(E, r, shape, t_len, &.{}, 0, q, k, v);
+
+    kernel_sets[0].attentionRowTyped(E, q, nh, hd, k, v, shape.n_kv_heads, t_len, parts, out_row);
+
+    // Check every set, serial first and then fanned out.
+    const thread_counts = [_]u32{ 1, 2, 3, 4, 16 };
+    inline for (kernel_sets) |Kernels| {
+        for (parts) |*x| {
+            x.* = r.float(f32) * 200.0 - 100.0;
+        }
+
+        Kernels.attentionRowTyped(E, q, nh, hd, k, v, shape.n_kv_heads, t_len, parts, out);
+        try std.testing.expectEqualSlices(
+            u8,
+            std.mem.sliceAsBytes(out_row),
+            std.mem.sliceAsBytes(out),
+        );
+        for (thread_counts) |n_threads| {
+            for (parts) |*x| {
+                x.* = r.float(f32) * 200.0 - 100.0;
+            }
+
+            @memset(out, 0);
+            var pool: Pool = undefined;
+            try pool.init(io, n_threads, 50_000);
+            defer pool.deinit();
+
+            const fanout: Policy = .{ .n_threads = n_threads, .min_parallel_flops = 0 };
+            const rows = [1]AttentionRow(E){.{
+                .q = q,
+                .k_cache = k,
+                .v_cache = v,
+                .t_len = @intCast(t_len),
+                .out = out,
+            }};
+            const nkv = shape.n_kv_heads;
+            attentionRowsTyped(E, Kernels, &pool, fanout, &rows, nh, hd, nkv, parts);
+            try std.testing.expectEqualSlices(
+                u8,
+                std.mem.sliceAsBytes(out_row),
+                std.mem.sliceAsBytes(out),
+            );
+        }
+    }
+}
+
+test "vector row: fan-out at 1 to 16 threads gives the serial bits, with and without prefetch" {
+    const plain = attention_simd.plain;
+    const prefetched = attention_simd.prefetched;
+    const T = limits.attn_cpu_tile;
+    // The row of 17 tiles takes narrow heads alone, so the test stays short in
+    // Debug. The widest registered head runs the one-part and two-part rows.
+    const shapes = [_]AttnShape{
+        .{ .n_heads = 4, .n_kv_heads = 2, .head_dim = 8 },
+        .{ .n_heads = 6, .n_kv_heads = 3, .head_dim = 8 },
+        .{ .n_heads = 8, .n_kv_heads = 2, .head_dim = 256 },
+    };
+    // One part, two parts, and 17 tiles in 16 parts. At 3 threads the units
+    // do not split evenly over the participants.
+    const depths = [_]usize{ 5, T + 1, 16 * T + 3 };
+    var prng = std.Random.DefaultPrng.init(0xA770_00A9);
+    const r = prng.random();
+    inline for (.{ f32, f16 }) |E| {
+        for (shapes) |s| {
+            for (depths) |t_len| {
+                if (s.head_dim > 8 and t_len > 2 * T) continue;
+                try expectFanOutMatchesRow(.{ plain, prefetched }, E, r, s, t_len);
+            }
+        }
+    }
+}
+
 test "attention: forced fan-out at 1, 2, 3, 4, and 16 threads gives the bits of the serial row" {
     const naive = @import("../ops/naive.zig");
-    const attention_ref = @import("../ops/attention_ref.zig");
     const T = limits.attn_cpu_tile;
     const shapes = [_]attention_ref.AttnShape{
         .{ .n_heads = 4, .n_kv_heads = 2, .head_dim = 8 },
@@ -1017,7 +1122,7 @@ test "attention: forced fan-out at 1, 2, 3, 4, and 16 threads gives the bits of 
     inline for (.{ f32, f16 }) |E| {
         for (shapes) |s| {
             for (depths) |t_len| {
-                try attention_ref.expectFanOutMatchesRow(.{naive}, E, r, s, t_len);
+                try expectFanOutMatchesRow(.{naive}, E, r, s, t_len);
             }
         }
     }
@@ -1096,7 +1201,9 @@ fn checkSwigluFanout(comptime Kernels: type) !void {
 const step_case_rows = [_]usize{ 1, 2, 5, limits.cpu_prefill_chunk };
 const step_case_threads = [_]u32{ 1, 2, 3, 4, 16 };
 
-const AttnShape = @import("../ops/attention_ref.zig").AttnShape;
+const attention_ref = @import("../ops/attention_ref.zig");
+const attention_simd = @import("../ops/attention_simd.zig");
+const AttnShape = attention_ref.AttnShape;
 
 /// The slot of row `i` in a step of two slots: every third row is slot 1. The runner keeps the
 /// rows of one slot adjacent. These rows mix the slots, a stricter case for the disjoint writes.

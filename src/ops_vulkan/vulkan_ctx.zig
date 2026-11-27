@@ -73,13 +73,13 @@ const attn_split = @import("../core/attn_split.zig");
 const core_log = @import("../core/utils/log.zig");
 const record_ring = @import("../core/record_ring.zig");
 const vulkan_loader_library = @import("vulkan_loader_library.zig");
-const dispatch_list = if (core_log.hot) @import("../ops_vulkan/dispatch_list.zig") else void;
+const dispatch_list = if (core_log.hot) @import("dispatch_list.zig") else void;
 
 const log = std.log.scoped(.gpu);
 
 comptime {
     if (!build_options.use_vulkan) {
-        @compileError("runtime/vulkan_ctx.zig was included in a non-vulkan build. " ++
+        @compileError("ops_vulkan/vulkan_ctx.zig was included in a non-vulkan build. " ++
             "Either build with -Druntime=vulkan, " ++
             "or fix the caller to gate on build_options.use_vulkan.");
     }

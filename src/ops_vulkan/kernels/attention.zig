@@ -18,8 +18,8 @@ const dtype = @import("../../core/dtype.zig");
 const limits = @import("../../core/limits.zig");
 const op_requires = @import("../../core/op_requires.zig");
 const layer_op = @import("../../core/layer_op.zig");
-const gpu_profile = @import("../../runtime/gpu_profile.zig");
-const vulkan_ctx = @import("../../runtime/vulkan_ctx.zig");
+const gpu_profile = @import("../gpu_profile.zig");
+const vulkan_ctx = @import("../vulkan_ctx.zig");
 const log = std.log.scoped(.gpu);
 
 const spirv = @import("spirv.zig");
@@ -702,7 +702,7 @@ pub const AttnShape = struct {
 
 /// The attention kernel set of `-Dattn-kernel=split`: the resident kernels for a row inside one
 /// split, and `AttentionSplit` past it. It points at the pipelines of its runner and owns none,
-/// and `runtime/attn_record.zig` records a plan through it.
+/// and `runtime/gpu/attn_record.zig` records a plan through it.
 pub const SplitAttnKernels = struct {
     single: *Attention,
     multi: *AttentionMultiStream,

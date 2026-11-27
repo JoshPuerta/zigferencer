@@ -92,15 +92,7 @@ const fp32View = tensor_lookup.fp32View;
 const findTensor = tensor_lookup.findRequired;
 const findOptional = tensor_lookup.find;
 
-/// The op backend that the build resolved. The header describes the choices.
-const ops = if (build_options.use_vulkan_ops)
-    @import("../ops_vulkan/wrap.zig")
-else if (build_options.cpu_ops_simd_pf)
-    @import("../ops/simd_pf.zig")
-else if (build_options.cpu_ops_simd)
-    @import("../ops/simd.zig")
-else
-    @import("../ops/naive.zig");
+const ops = @import("cpu_ops.zig").ops;
 
 const log = std.log.scoped(.runner);
 const log_layer = std.log.scoped(.layer);
@@ -773,7 +765,7 @@ fn allocScratch(
 const builtin = @import("builtin");
 const cpu_profile = @import("cpu_profile.zig");
 const kv_cost = @import("kv_cost.zig");
-const test_fakes = @import("test_fakes.zig");
+const test_fakes = @import("testing/test_fakes.zig");
 const test_fixtures = @import("../core/test_fixtures.zig");
 const llama_layer = @import("llama_layer.zig");
 const qwen_layer = @import("qwen_layer.zig");

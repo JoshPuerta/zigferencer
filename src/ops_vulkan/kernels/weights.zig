@@ -13,7 +13,7 @@
 const std = @import("std");
 const vk = @import("vulkan");
 const kv_budget = @import("../../core/kv_budget.zig");
-const vulkan_ctx = @import("../../runtime/vulkan_ctx.zig");
+const vulkan_ctx = @import("../vulkan_ctx.zig");
 
 const HostBuffer = @import("memory.zig").HostBuffer;
 const DeviceBuffer = @import("memory.zig").DeviceBuffer;

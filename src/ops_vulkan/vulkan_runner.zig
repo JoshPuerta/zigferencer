@@ -24,11 +24,11 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const vulkan_ctx = @import("vulkan_ctx.zig");
-const kernels = @import("../ops_vulkan/kernels.zig");
+const kernels = @import("kernels.zig");
 
 comptime {
     if (!build_options.use_vulkan) {
-        @compileError("runtime/vulkan_runner.zig was included in a non-vulkan build.");
+        @compileError("ops_vulkan/vulkan_runner.zig was included in a non-vulkan build.");
     }
 }
 

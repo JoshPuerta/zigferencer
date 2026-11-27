@@ -2671,7 +2671,7 @@ const Sessions = session_mod.Sessions;
 const Residency = @import("residency.zig").Residency;
 const StepRow = @import("../runtime/step_row.zig").StepRow;
 
-const test_fakes = @import("../runtime/test_fakes.zig");
+const test_fakes = @import("../runtime/testing/test_fakes.zig");
 const test_vocab = test_fakes.vocab;
 
 /// Admission times that `worthwhile` admits, from its own unit test. The fake runner has no real

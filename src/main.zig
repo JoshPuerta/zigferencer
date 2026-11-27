@@ -44,7 +44,7 @@ pub const kv_index = @import("core/kv_index.zig");
 pub const attn_split = @import("core/attn_split.zig");
 pub const attn_cpu = @import("core/attn_cpu.zig");
 pub const layer_op = @import("core/layer_op.zig");
-pub const attn_record = @import("runtime/attn_record.zig");
+pub const attn_record = @import("runtime/gpu/attn_record.zig");
 pub const tensor = @import("core/tensor.zig");
 pub const dtype = @import("core/dtype.zig");
 pub const step_stats = @import("core/step_stats.zig");
@@ -93,7 +93,7 @@ pub const ops_simd = @import("ops/simd.zig");
 pub const ops_simd_pf = @import("ops/simd_pf.zig");
 
 pub const vulkan_ctx = if (build_options.use_vulkan)
-    @import("runtime/vulkan_ctx.zig")
+    @import("ops_vulkan/vulkan_ctx.zig")
 else
     struct {};
 
@@ -113,12 +113,12 @@ else
     struct {};
 
 pub const vulkan_runner = if (build_options.use_vulkan)
-    @import("runtime/vulkan_runner.zig")
+    @import("ops_vulkan/vulkan_runner.zig")
 else
     struct {};
 
 pub const fused_runner = if (build_options.use_vulkan_fused_ops)
-    @import("runtime/fused_runner.zig")
+    @import("runtime/gpu/fused_runner.zig")
 else
     struct {};
 
@@ -326,7 +326,7 @@ fn isUserError(err: anyerror) bool {
 
 // -- tests ------------------------------------------------------------------
 
-pub const test_fakes = @import("runtime/test_fakes.zig");
+pub const test_fakes = @import("runtime/testing/test_fakes.zig");
 pub const test_fixtures = @import("core/test_fixtures.zig");
 pub const prop = @import("core/utils/prop.zig");
 
@@ -392,7 +392,7 @@ test {
     _ = tensor_lookup;
     _ = @import("runtime/linear_dispatch.zig");
     _ = @import("runtime/weight_check.zig");
-    _ = @import("runtime/dispatch_guard.zig");
+    _ = @import("runtime/gpu/dispatch_guard.zig");
     _ = parallel;
     _ = pool;
     _ = hwinfo;
@@ -432,7 +432,7 @@ test {
     if (build_options.use_vulkan_fused_ops) {
         // The fused runner tests are device-free and run only through this pull.
         _ = fused_runner;
-        _ = @import("runtime/fused_weights.zig");
+        _ = @import("runtime/gpu/fused_weights.zig");
         // The hybrid tests are device-free and run only through this pull.
         _ = hybrid_runner;
         // These methods reach production only through comptime branches, so take their addresses.

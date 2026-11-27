@@ -13,10 +13,10 @@
 //! keep the forward pass finite: unit norms, a negative GDN decay, and a small conv tap.
 
 const std = @import("std");
-const dtype = @import("../core/dtype.zig");
-const loader = @import("../io/gguf/loader.zig");
-const layer_kernels = @import("layer_kernels.zig");
-const tensor_lookup = @import("tensor_lookup.zig");
+const dtype = @import("../../core/dtype.zig");
+const loader = @import("../../io/gguf/loader.zig");
+const layer_kernels = @import("../layer_kernels.zig");
+const tensor_lookup = @import("../tensor_lookup.zig");
 const Allocator = std.mem.Allocator;
 
 const Weight = layer_kernels.Weight;

@@ -41,8 +41,8 @@ const build_options = @import("build_options");
 const op_requires = @import("../core/op_requires.zig");
 const naive = @import("../ops/naive.zig");
 const kernels = @import("kernels.zig");
-const vulkan_ctx = @import("../runtime/vulkan_ctx.zig");
-const vulkan_runner = @import("../runtime/vulkan_runner.zig");
+const vulkan_ctx = @import("vulkan_ctx.zig");
+const vulkan_runner = @import("vulkan_runner.zig");
 const Tensor = @import("../core/tensor.zig").Tensor;
 
 comptime {

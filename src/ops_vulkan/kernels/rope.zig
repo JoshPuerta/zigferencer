@@ -3,7 +3,7 @@
 const std = @import("std");
 const vk = @import("vulkan");
 const op_requires = @import("../../core/op_requires.zig");
-const vulkan_ctx = @import("../../runtime/vulkan_ctx.zig");
+const vulkan_ctx = @import("../vulkan_ctx.zig");
 const RopeStyle = @import("../../ops/naive.zig").RopeStyle;
 
 const spirv = @import("spirv.zig");

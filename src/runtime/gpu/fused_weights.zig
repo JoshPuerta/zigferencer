@@ -22,13 +22,13 @@ const std = @import("std");
 const build_options = @import("build_options");
 const vk = @import("vulkan");
 
-const vulkan_ctx = @import("vulkan_ctx.zig");
-const kernels = @import("../ops_vulkan/kernels.zig");
-const naive = @import("../ops/naive.zig");
-const Tensor = @import("../core/tensor.zig").Tensor;
-const dtype = @import("../core/dtype.zig");
-const layer_kernels = @import("layer_kernels.zig");
-const linear_dispatch = @import("linear_dispatch.zig");
+const vulkan_ctx = @import("../../ops_vulkan/vulkan_ctx.zig");
+const kernels = @import("../../ops_vulkan/kernels.zig");
+const naive = @import("../../ops/naive.zig");
+const Tensor = @import("../../core/tensor.zig").Tensor;
+const dtype = @import("../../core/dtype.zig");
+const layer_kernels = @import("../layer_kernels.zig");
+const linear_dispatch = @import("../linear_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
 const Weight = layer_kernels.Weight;
@@ -39,7 +39,7 @@ const log = std.log.scoped(.runner);
 
 comptime {
     if (!build_options.use_vulkan) {
-        @compileError("runtime/fused_weights.zig was included in a non-vulkan build.");
+        @compileError("runtime/gpu/fused_weights.zig was included in a non-vulkan build.");
     }
 }
 

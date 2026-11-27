@@ -20,7 +20,7 @@
 //! Planner. It turns the rows of one step into an `AttnPlan`: the resident rows, the split rows,
 //! and the record groups that share the scratch. A group takes its first row, then the next while
 //! (rows in group) * (largest splitCount in group) <= budget. The plan names no backend.
-//! `runtime/attn_record.zig` walks it through the attention kernel set of the build.
+//! `runtime/gpu/attn_record.zig` walks it through the attention kernel set of the build.
 
 const std = @import("std");
 const prop = @import("utils/prop.zig");

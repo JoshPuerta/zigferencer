@@ -49,7 +49,7 @@ const step_stats = @import("../core/step_stats.zig");
 const Tensor = @import("../core/tensor.zig").Tensor;
 const loader = @import("../io/gguf/loader.zig");
 const naive = @import("../ops/naive.zig");
-const vulkan_ctx = @import("vulkan_ctx.zig");
+const vulkan_ctx = @import("../ops_vulkan/vulkan_ctx.zig");
 const kv_cost = @import("kv_cost.zig");
 const parallel = @import("parallel.zig");
 const Pool = @import("pool.zig").Pool;
@@ -565,7 +565,7 @@ const test_arches = [_]loader.Arch{ .llama, .qwen35 };
 
 /// The anchor card of a family. The fused runner tests read the same cards, so the cost models here
 /// read the same geometry.
-const testCard = @import("test_fakes.zig").testCard;
+const testCard = @import("testing/test_fakes.zig").testCard;
 const qwen_layer = @import("qwen_layer.zig");
 
 /// Zero bytes the synthetic tensors below view. A weight census reads lengths alone, so one

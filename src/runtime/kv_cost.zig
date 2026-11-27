@@ -71,7 +71,7 @@ fn validate(vector: kv_budget.KvCostVector, card: loader.ModelCard, kv_dtype: dt
 
 // -- tests ------------------------------------------------------------------
 
-const testCard = @import("test_fakes.zig").testCard;
+const testCard = @import("testing/test_fakes.zig").testCard;
 
 test "costVector: the 8B card counts 4096 f16 bytes a token on every layer" {
     const vector = costVector(testCard(.llama), .f16);

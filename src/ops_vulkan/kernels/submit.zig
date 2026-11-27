@@ -24,8 +24,8 @@ const kv_budget = @import("../../core/kv_budget.zig");
 const core_log = @import("../../core/utils/log.zig");
 const span = @import("../../core/span.zig");
 const time = @import("../../core/utils/time.zig");
-const gpu_profile = @import("../../runtime/gpu_profile.zig");
-const vulkan_ctx = @import("../../runtime/vulkan_ctx.zig");
+const gpu_profile = @import("../gpu_profile.zig");
+const vulkan_ctx = @import("../vulkan_ctx.zig");
 const record_ring = @import("../../core/record_ring.zig");
 const log = std.log.scoped(.gpu);
 

@@ -25,7 +25,7 @@ const host_memory = @import("../../os/host_memory.zig");
 const parallel = @import("../../runtime/parallel.zig");
 const tensor_lookup = @import("../../runtime/tensor_lookup.zig");
 // The device context resolves to `void` on a CPU build, which never analyzes it.
-const vulkan_ctx_mod = if (fused_build) @import("../../runtime/vulkan_ctx.zig") else void;
+const vulkan_ctx_mod = if (fused_build) @import("../../ops_vulkan/vulkan_ctx.zig") else void;
 
 const log = std.log.scoped(.serve);
 const fused_build = build_options.use_vulkan_fused_ops;

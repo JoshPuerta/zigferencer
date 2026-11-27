@@ -180,7 +180,7 @@ fn refuse(comptime format: []const u8, args: anytype) void {
 
 const llama_layer = @import("llama_layer.zig");
 const qwen_layer = @import("qwen_layer.zig");
-const test_fakes = @import("test_fakes.zig");
+const test_fakes = @import("testing/test_fakes.zig");
 
 /// The two families, each with its anchor card.
 const test_families = .{ llama_layer, qwen_layer };
@@ -230,7 +230,7 @@ const chat = @import("../core/chat.zig");
 const sampler = @import("sampler.zig");
 const parser = @import("../io/gguf/parser.zig");
 const prop = @import("../core/utils/prop.zig");
-const test_gguf = @import("test_gguf.zig");
+const test_gguf = @import("testing/test_gguf.zig");
 const vocab = @import("../core/tokenizer/vocab.zig");
 const CpuRunner = @import("cpu_runner.zig").CpuRunner;
 const Pool = @import("pool.zig").Pool;
@@ -265,7 +265,8 @@ fn stageFile(comptime Family: type, arena: std.mem.Allocator, bytes: []const u8)
         .kv_dtype_default = .f32,
         .context_limit = null,
     };
-    const input: resolve.Input = .{ .engine = .{ .max_seq = 16 } };
+    // A zero GPU layer count keeps the boot on the host in a fused build too.
+    const input: resolve.Input = .{ .engine = .{ .max_seq = 16, .gpu_layers = .{ .count = 0 } } };
     const resolved = switch (resolve.resolve(.run, input, entry, card, .{ .ram_free = null })) {
         .ok => |r| r,
         .refused => return error.Refused,

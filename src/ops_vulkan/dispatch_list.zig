@@ -53,7 +53,7 @@ const std = @import("std");
 const vk = @import("vulkan");
 const build_options = @import("build_options");
 const core_log = @import("../core/utils/log.zig");
-const kernels = @import("kernels.zig");
+const spirv = @import("kernels/spirv.zig");
 
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -793,7 +793,7 @@ pub fn faultReason() ?Fault {
 
 /// The name of the SPIR-V blob at `code`, or `unknown` for an address outside the table.
 pub fn shaderName(code: *const anyopaque) []const u8 {
-    for (kernels.spv_names) |spv_name| {
+    for (spirv.spv_names) |spv_name| {
         if (spv_name.code == code) return spv_name.name;
     }
 
@@ -1276,7 +1276,7 @@ test "every entry kind writes its line, and no handle appears" {
     defer list.deinit();
 
     // Build the tables: one module, one pipeline, two buffers, one set with two bindings.
-    const code = kernels.spv_names[0];
+    const code = spirv.spv_names[0];
     list.createModule(0x51, code.code);
     list.createPipeline(0x61, 0x51);
     list.createBuffer(0x71, 4096);
@@ -1375,7 +1375,7 @@ test "a full table sets the flag, and finish and write return the error" {
 /// A list with one module, one pipeline, one buffer, and one begun command buffer.
 fn knownList() !DispatchList {
     var list: DispatchList = try .init(testing.allocator, test_caps);
-    list.createModule(0x51, kernels.spv_names[0].code);
+    list.createModule(0x51, spirv.spv_names[0].code);
     list.createPipeline(0x61, 0x51);
     list.createBuffer(0x71, 4096);
     list.begin(0x91);
@@ -1476,9 +1476,9 @@ test "a binding keeps the buffer size of its update after the buffer goes away" 
 }
 
 test "a known blob address gives its name, and an unknown address gives unknown" {
-    try testing.expect(kernels.spv_names.len > 0);
+    try testing.expect(spirv.spv_names.len > 0);
 
-    for (kernels.spv_names) |spv_name| {
+    for (spirv.spv_names) |spv_name| {
         try testing.expectEqualStrings(spv_name.name, shaderName(spv_name.code));
         try testing.expect(!std.mem.eql(u8, spv_name.name, "unknown"));
     }

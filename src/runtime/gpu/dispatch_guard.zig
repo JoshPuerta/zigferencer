@@ -11,8 +11,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const limits = @import("../core/limits.zig");
-const loader = @import("../io/gguf/loader.zig");
+const limits = @import("../../core/limits.zig");
+const loader = @import("../../io/gguf/loader.zig");
 
 const log = std.log.scoped(.runner);
 
@@ -54,7 +54,7 @@ pub fn requireHeads(card: *const loader.ModelCard) Error!void {
 
 // -- tests ------------------------------------------------------------------
 
-const test_fakes = @import("test_fakes.zig");
+const test_fakes = @import("../testing/test_fakes.zig");
 
 test "requireHeads: the anchor cards pass, and a head count past one axis refuses" {
     try requireHeads(&test_fakes.testCard(.llama));

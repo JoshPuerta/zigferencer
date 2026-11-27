@@ -47,19 +47,19 @@ const std = @import("std");
 const build_options = @import("build_options");
 const vk = @import("vulkan");
 
-const vulkan_ctx = @import("vulkan_ctx.zig");
-const loader = @import("../io/gguf/loader.zig");
-const naive = @import("../ops/naive.zig");
-const kernels = @import("../ops_vulkan/kernels.zig");
-const attn_split = @import("../core/attn_split.zig");
+const vulkan_ctx = @import("../../ops_vulkan/vulkan_ctx.zig");
+const loader = @import("../../io/gguf/loader.zig");
+const naive = @import("../../ops/naive.zig");
+const kernels = @import("../../ops_vulkan/kernels.zig");
+const attn_split = @import("../../core/attn_split.zig");
 const attn_record = @import("attn_record.zig");
-const gpu_profile = @import("gpu_profile.zig");
+const gpu_profile = @import("../../ops_vulkan/gpu_profile.zig");
 const fused_commands = @import("fused_commands.zig");
-const layer_kernels = @import("layer_kernels.zig");
-const layer_op = @import("../core/layer_op.zig");
-const core_log = @import("../core/utils/log.zig");
-const StepRow = @import("step_row.zig").StepRow;
-const KvKind = @import("../core/kv_index.zig").KvKind;
+const layer_kernels = @import("../layer_kernels.zig");
+const layer_op = @import("../../core/layer_op.zig");
+const core_log = @import("../../core/utils/log.zig");
+const StepRow = @import("../step_row.zig").StepRow;
+const KvKind = @import("../../core/kv_index.zig").KvKind;
 
 const Activation = layer_kernels.Activation;
 const LayerBinding = layer_kernels.LayerBinding;
@@ -76,7 +76,7 @@ const log_dispatch = std.log.scoped(.dispatch);
 
 comptime {
     if (!build_options.use_vulkan) {
-        @compileError("runtime/fused_layer_kernels.zig was included in a non-vulkan build.");
+        @compileError("runtime/gpu/fused_layer_kernels.zig was included in a non-vulkan build.");
     }
 }
 

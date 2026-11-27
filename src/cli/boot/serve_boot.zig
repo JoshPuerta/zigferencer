@@ -1,8 +1,10 @@
 //! The serve boot that `serve` and `serve-openai` share. `buildAndServe` checks the flags, loads
 //! the model, builds the runner of its family on the selected placement, wraps it in the tiered-KV
-//! residency, and hands it to a launcher: a value with a `serve(SessionPool, ...)` method.
+//! residency, and hands it to a launcher: a value with a `serve(SessionPool, ...)` method. It also
+//! prints the READY line that a spawner parses.
 //!
 //! Comptime. `inline else` turns the architecture into a family entry once, so the rest is generic.
+//! `printReady` takes its format string at compile time, so a wrong format stops the build.
 //!
 //! Placement. `--gpu-layers 0` and an auto split that holds no GPU layer take the CPU runner, and
 //! only the first of them skips the device. Every other flag state opens the device, resolves the
@@ -45,7 +47,7 @@ const protocol = @import("../../serve/protocol.zig");
 const Residency = @import("../../serve/residency.zig").Residency;
 const scheduler_mod = @import("../../serve/scheduler.zig");
 // The device context resolves to `void` on a CPU build, which never analyzes it.
-const vulkan_ctx_mod = if (fused_build) @import("../../runtime/vulkan_ctx.zig") else void;
+const vulkan_ctx_mod = if (fused_build) @import("../../ops_vulkan/vulkan_ctx.zig") else void;
 
 const log = std.log.scoped(.serve);
 const fused_build = build_options.use_vulkan_fused_ops;
@@ -206,16 +208,22 @@ pub fn buildAndServe(
     }
 }
 
-/// The one stdout line that a frontend prints before its engine loop. A spawner parses it.
+/// Print `READY tcp ADDRESS` and flush.
 pub fn printReadyTcp(w: *Io.Writer, addr: Io.net.IpAddress) !void {
     try printReady(w, "READY tcp {f}\n", .{addr});
 }
 
+/// Print `READY unix PATH` and flush.
 pub fn printReadyUnix(w: *Io.Writer, path: []const u8) !void {
     try printReady(w, "READY unix {s}\n", .{path});
 }
 
 // -- helpers ----------------------------------------------------------------
+
+fn printReady(w: *Io.Writer, comptime fmt: []const u8, fmt_args: anytype) !void {
+    try w.print(fmt, fmt_args);
+    try w.flush();
+}
 
 /// One scheduler config, built from the values that every placement shares. `launch` sets the
 /// fields that depend on the runner.
@@ -658,11 +666,6 @@ fn kvMiB(runner: anytype) u64 {
     return total >> 20;
 }
 
-fn printReady(w: *Io.Writer, comptime fmt: []const u8, fmt_args: anytype) !void {
-    try w.print(fmt, fmt_args);
-    try w.flush();
-}
-
 // -- tests ------------------------------------------------------------------
 
 test "serve capacity: the resolved dtype sizes the plan and the ledger" {
@@ -816,4 +819,16 @@ test "samplerRam: the Qwen vocab sizes two id sets per session and one scratch" 
     try std.testing.expectEqual(@as(u64, 2 * 31040), s.per_session);
     try std.testing.expectEqual(@as(u64, (248320 + 3880) * 4), s.scratch);
     try std.testing.expectEqual(@as(u64, 4 * 62080 + 1008800), s.total());
+}
+
+test "the READY line is one line that names the transport and the address" {
+    var buf: [64]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try printReadyTcp(&w, try Io.net.IpAddress.parse("127.0.0.1", 8080));
+    try std.testing.expectEqualStrings("READY tcp 127.0.0.1:8080\n", w.buffered());
+
+    var unix_buf: [64]u8 = undefined;
+    var unix_w: Io.Writer = .fixed(&unix_buf);
+    try printReadyUnix(&unix_w, "/tmp/z.sock");
+    try std.testing.expectEqualStrings("READY unix /tmp/z.sock\n", unix_w.buffered());
 }

@@ -15,7 +15,7 @@ const std = @import("std");
 const vk = @import("vulkan");
 const kv_index = @import("../../core/kv_index.zig");
 const limits = @import("../../core/limits.zig");
-const vulkan_ctx = @import("../../runtime/vulkan_ctx.zig");
+const vulkan_ctx = @import("../vulkan_ctx.zig");
 const log = std.log.scoped(.gpu);
 
 const Copy = @import("submit.zig").Copy;

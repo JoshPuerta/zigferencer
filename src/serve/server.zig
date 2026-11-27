@@ -490,7 +490,7 @@ const Sessions = @import("../runtime/session.zig").Sessions;
 const StepRow = @import("../runtime/step_row.zig").StepRow;
 const Client = @import("client.zig").Client;
 
-const test_fakes = @import("../runtime/test_fakes.zig");
+const test_fakes = @import("../runtime/testing/test_fakes.zig");
 const test_vocab = test_fakes.vocab;
 
 const TestRunner = struct {

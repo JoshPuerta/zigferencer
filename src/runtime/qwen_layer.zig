@@ -20,7 +20,7 @@ const std = @import("std");
 const loader = @import("../io/gguf/loader.zig");
 const layer_kernels = @import("layer_kernels.zig");
 const cpu_profile = @import("cpu_profile.zig");
-const qwen_gpu_guard = @import("qwen_gpu_guard.zig");
+const qwen_gpu_guard = @import("gpu/qwen_gpu_guard.zig");
 
 const Activation = layer_kernels.Activation;
 const GpuRunner = @import("../core/span.zig").GpuRunner;
@@ -262,7 +262,7 @@ pub fn fusedGuard(card: *const loader.ModelCard) qwen_gpu_guard.Error!void {
 const testing = std.testing;
 const naive = @import("../ops/naive.zig");
 const kv_cost = @import("kv_cost.zig");
-const test_fakes = @import("test_fakes.zig");
+const test_fakes = @import("testing/test_fakes.zig");
 
 const LogKernels = layer_kernels.LogKernels;
 

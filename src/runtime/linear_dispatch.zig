@@ -24,16 +24,7 @@ const parallel = @import("parallel.zig");
 const Pool = @import("pool.zig").Pool;
 const tensor_lookup = @import("tensor_lookup.zig");
 
-/// The backend that `-Dops-backend` selected. On a GPU build without the `vulkan` backend, the CPU
-/// runners take the `cpu_ops` variant the build resolved.
-const ops = if (build_options.use_vulkan_ops)
-    @import("../ops_vulkan/wrap.zig")
-else if (build_options.cpu_ops_simd_pf)
-    @import("../ops/simd_pf.zig")
-else if (build_options.cpu_ops_simd)
-    @import("../ops/simd.zig")
-else
-    @import("../ops/naive.zig");
+const ops = @import("cpu_ops.zig").ops;
 
 const log = std.log.scoped(.runner);
 

@@ -15,9 +15,9 @@
 //! a per-slot marker, or the swap surface, and calls `writeCannedLogits` for the shared body.
 
 const std = @import("std");
-const limits = @import("../core/limits.zig");
-const loader = @import("../io/gguf/loader.zig");
-const StepRow = @import("step_row.zig").StepRow;
+const limits = @import("../../core/limits.zig");
+const loader = @import("../../io/gguf/loader.zig");
+const StepRow = @import("../step_row.zig").StepRow;
 
 // -- constants --------------------------------------------------------------
 

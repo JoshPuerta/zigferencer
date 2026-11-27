@@ -21,9 +21,13 @@
 //!    `helpers` is private, and neither section declares a type.
 //! 6. Every script keeps the rules that tools/README.md states and a program can check.
 //! 7. An import points down the layers. A file in `src/os/`, the lowest layer,
-//!    reads only `std`, `builtin`, and the files of `src/os/`. The engine reads
-//!    no CLI file. The CLI building blocks read no command. No command reads
-//!    another command. No file outside `src/dev/` reads a developer file.
+//!    reads only `std`, `builtin`, and the files of `src/os/`. The directories
+//!    of `src/` stack in the order of `layer_order`, and a production import
+//!    reaches the same directory or a lower one. Test blocks and the tests
+//!    section of a file are exempt, and one import of `core/` is listed in
+//!    `order_allowed`. The engine reads no CLI file. The CLI building blocks
+//!    read no command. No command reads another command. No file outside
+//!    `src/dev/` reads a developer file.
 //! 8. An interior comment block in `src/` and `tools/` holds at most 6 lines.
 //!    Test blocks are exempt.
 //! 9. A doc comment in `src/` and `tools/` holds at most 3 lines on a function,
@@ -88,13 +92,33 @@ const engine_dirs = [_][]const u8{
 const stream_allowed = [_][]const u8{
     "core/utils/log.zig",
     "io/download.zig",
-    "runtime/gpu_profile.zig",
+    "ops_vulkan/gpu_profile.zig",
 };
 
 const stream_tokens = [_][]const u8{ ".stdout" ++ "()", ".stderr" ++ "()", "lockStderr" ++ "(" };
 
 /// The files that hold a command table. They name every command on purpose.
 const table_files = [_][]const u8{ "cli/command.zig", "dev/dev_command.zig" };
+
+/// The directories of `src/`, from the lowest layer to the highest. A directory that this list
+/// omits (`dev/` and the root files) sits above all of them.
+const layer_order = [_][]const u8{
+    os_dir,
+    "core/",
+    "io/",
+    "ops/",
+    "ops_vulkan/",
+    "runtime/",
+    "resolve/",
+    "serve/",
+    "cli/",
+};
+
+/// The production imports that point up `layer_order` on purpose, as the importing file and the
+/// file it reads. The tokenizer reads the GGUF parser for the vocabulary table.
+const order_allowed = [_][2][]const u8{
+    .{ "core/tokenizer/vocab.zig", "io/gguf/parser.zig" },
+};
 
 /// The CLI files that every command reads. Each one sits below all commands.
 const building_blocks = [_][]const u8{
@@ -759,25 +783,33 @@ fn lineOf(tree: *const Ast, token: Ast.TokenIndex) usize {
     return tree.tokenLocation(0, token).line + 1;
 }
 
-/// Every import of `source` that points up the layers. `path` is relative to `src/`.
+/// Every import of `source` that points up the layers. `path` is relative to `src/`. The tests
+/// section of a file starts at its first `test` declaration or its `// -- tests` banner, and runs
+/// to the end of the file. A file keeps its tests last, so a production import after that point is
+/// not checked.
 fn layerViolations(gpa: Allocator, found: *Found, path: []const u8, source: []const u8) !void {
     const opener = "@import(\"";
+    var in_tests = false;
     var line_no: usize = 0;
     var lines = std.mem.splitScalar(u8, source, '\n');
     while (lines.next()) |line| {
         line_no += 1;
+        if (std.mem.startsWith(u8, line, "test ") or std.mem.startsWith(u8, line, "// -- tests")) {
+            in_tests = true;
+        }
+
         if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "//")) continue;
 
         const at = std.mem.indexOf(u8, line, opener) orelse continue;
         const rest = line[at + opener.len ..];
         const end = std.mem.indexOfScalar(u8, rest, '"') orelse continue;
-        if (importBreaksLayer(path, rest[0..end])) {
+        if (importBreaksLayer(path, rest[0..end], in_tests)) {
             try found.append(gpa, .{ .rule = .layer, .line = line_no });
         }
     }
 }
 
-fn importBreaksLayer(path: []const u8, target: []const u8) bool {
+fn importBreaksLayer(path: []const u8, target: []const u8, in_tests: bool) bool {
     if (std.mem.startsWith(u8, path, os_dir)) {
         const names_std = std.mem.eql(u8, target, "std") or std.mem.eql(u8, target, "builtin");
         const names_sibling = std.mem.endsWith(u8, target, ".zig") and
@@ -794,6 +826,8 @@ fn importBreaksLayer(path: []const u8, target: []const u8) bool {
     const names_cli = std.mem.indexOf(u8, target, "cli/") != null;
     if (startsWithAny(path, &engine_dirs) and names_cli) return true;
 
+    if (!in_tests and importPointsUp(path, target)) return true;
+
     if (containsString(&table_files, path)) return false;
 
     const names_command = std.mem.endsWith(u8, target, "_cmd.zig") or
@@ -807,6 +841,72 @@ fn importBreaksLayer(path: []const u8, target: []const u8) bool {
     if (below_commands) return names_command or std.mem.indexOf(u8, target, "client/") != null;
 
     return false;
+}
+
+/// True when `target`, a relative import of the file `path`, names a file in a higher directory
+/// of `layer_order`, or a file above all of them, and `order_allowed` does not list the pair.
+fn importPointsUp(path: []const u8, target: []const u8) bool {
+    const from = layerRank(path) orelse return false;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const resolved = resolveImport(&buf, path, target) orelse return false;
+    const to = layerRank(resolved) orelse layer_order.len;
+    if (to <= from) return false;
+
+    for (order_allowed) |pair| {
+        if (std.mem.eql(u8, pair[0], path) and std.mem.eql(u8, pair[1], resolved)) return false;
+    }
+
+    return true;
+}
+
+fn layerRank(path: []const u8) ?usize {
+    for (layer_order, 0..) |prefix, rank| {
+        if (std.mem.startsWith(u8, path, prefix)) return rank;
+    }
+
+    return null;
+}
+
+/// The path of the file that `target` names, relative to `src/`. Null for a name that is no
+/// file path, and for a path that leaves `src/`.
+fn resolveImport(buf: []u8, path: []const u8, target: []const u8) ?[]const u8 {
+    if (!std.mem.endsWith(u8, target, ".zig")) return null;
+
+    var parts: [32][]const u8 = undefined;
+    var count: usize = 0;
+    const dir = std.fs.path.dirname(path) orelse "";
+    var names = std.mem.tokenizeScalar(u8, dir, '/');
+    while (names.next()) |name| {
+        parts[count] = name;
+        count += 1;
+    }
+
+    names = std.mem.tokenizeScalar(u8, target, '/');
+    while (names.next()) |name| {
+        if (std.mem.eql(u8, name, ".")) continue;
+        if (std.mem.eql(u8, name, "..")) {
+            if (count == 0) return null;
+            count -= 1;
+            continue;
+        }
+
+        if (count == parts.len) return null;
+        parts[count] = name;
+        count += 1;
+    }
+
+    var len: usize = 0;
+    for (parts[0..count], 0..) |name, i| {
+        if (i > 0) {
+            buf[len] = '/';
+            len += 1;
+        }
+
+        @memcpy(buf[len..][0..name.len], name);
+        len += name.len;
+    }
+
+    return buf[0..len];
 }
 
 fn startsWithAny(path: []const u8, prefixes: []const []const u8) bool {
@@ -1071,9 +1171,18 @@ test "the layer rule finds an import that points up" {
         .{ .path = "os/process.zig", .target = "../core/limits.zig" },
         .{ .path = "os/console.zig", .target = "zigferencer" },
         .{ .path = "os/threads.zig", .target = "build_options" },
+        .{ .path = "core/limits.zig", .target = "../runtime/pool.zig" },
+        .{ .path = "core/tokenizer/vocab.zig", .target = "../../io/gguf/saver.zig" },
+        .{ .path = "ops/naive.zig", .target = "../ops_vulkan/kernels.zig" },
+        .{ .path = "ops_vulkan/kernels.zig", .target = "../runtime/pool.zig" },
+        .{ .path = "runtime/session.zig", .target = "../serve/server.zig" },
+        .{ .path = "runtime/session.zig", .target = "../cli.zig" },
+        .{ .path = "core/limits.zig", .target = "../main.zig" },
+        .{ .path = "resolve/resolve.zig", .target = "../serve/server.zig" },
+        .{ .path = "ops_vulkan/kernels/pipeline.zig", .target = "../../resolve/resolve.zig" },
     };
     for (bad) |case| {
-        try std.testing.expect(importBreaksLayer(case.path, case.target));
+        try std.testing.expect(importBreaksLayer(case.path, case.target, false));
     }
 
     const good = [_]struct { path: []const u8, target: []const u8 }{
@@ -1087,10 +1196,34 @@ test "the layer rule finds an import that points up" {
         .{ .path = "os/console.zig", .target = "std" },
         .{ .path = "os/console.zig", .target = "builtin" },
         .{ .path = "core/span.zig", .target = "../os/threads.zig" },
+        .{ .path = "core/tokenizer/vocab.zig", .target = "../../io/gguf/parser.zig" },
+        .{ .path = "runtime/session.zig", .target = "../core/limits.zig" },
+        .{ .path = "runtime/hybrid_runner.zig", .target = "../ops_vulkan/vulkan_ctx.zig" },
+        .{ .path = "ops_vulkan/kernels/pipeline.zig", .target = "../vulkan_ctx.zig" },
+        .{ .path = "ops_vulkan/kernels.zig", .target = "../ops/naive.zig" },
+        .{ .path = "serve/server.zig", .target = "../resolve/resolve.zig" },
+        .{ .path = "cli/run_cmd.zig", .target = "../serve/server.zig" },
+        .{ .path = "main.zig", .target = "runtime/pool.zig" },
+        .{ .path = "dev/tokens_cmd.zig", .target = "../cli/args.zig" },
     };
     for (good) |case| {
-        try std.testing.expect(!importBreaksLayer(case.path, case.target));
+        try std.testing.expect(!importBreaksLayer(case.path, case.target, false));
     }
+}
+
+test "the layer order exempts an import of the tests section" {
+    try std.testing.expect(importBreaksLayer("core/span.zig", "../runtime/pool.zig", false));
+    try std.testing.expect(!importBreaksLayer("core/span.zig", "../runtime/pool.zig", true));
+
+    const source = "const a = @import(\"../runtime/pool.zig\");\n" ++
+        "// -- tests --\n" ++
+        "const b = @import(\"../runtime/pool.zig\");\n";
+    var found: Found = .empty;
+    defer found.deinit(std.testing.allocator);
+
+    try layerViolations(std.testing.allocator, &found, "core/span.zig", source);
+    try std.testing.expectEqual(@as(usize, 1), found.items.len);
+    try std.testing.expectEqual(@as(usize, 1), found.items[0].line);
 }
 
 test "every import points down the layers" {

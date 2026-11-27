@@ -19,6 +19,7 @@ needs more than 3 lines.
 | `simd_probe.zig` | The export probe of `zig build simd-probe`. |
 | `shader_lint.zig` | The shader rules of `zig build lint-shaders`. |
 | `gate.py` | The token-hash gates of `make gate`. |
+| `deps.py` | The import graph of `src/` and `tests/` as Mermaid or DOT, and the cycles of its production edges. |
 | `simd-report.sh` | The SIMD width of each op, or the assembly of one kernel. |
 | `profile.sh` | The perf driver of `make profile`, see [profiling](../docs/profiling.md). |
 | `profile_convert.py` | The converter of `perf script` text for `profile.sh`: folded stacks, trees, and the Perfetto sample trace. |
@@ -44,6 +45,7 @@ The `make` targets reach the files like this:
   make bench       --> zig build bench --> bench.zig --> the five bench_* sections --> bench_util
   make simd-report --> simd-report.sh --> zig build simd-probe --> simd_probe.zig
   make gate        --> gate.py --> zig build, then zigferencer-dev bench-model
+  make deps        --> deps.py
   make profile     --> profile.sh --> zig_build, perf, then profile_convert.py
   make debug-build --> debug-build.sh
   make help        --> help.awk

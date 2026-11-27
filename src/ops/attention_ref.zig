@@ -1,6 +1,6 @@
 //! Shared test support for the CPU attention kernels: an f64 reference row, a scalar full-row
-//! oracle, the input fillers, and the checks that the scalar and the vector kernel tests and the
-//! control unit test run. Test code imports this file, and no production path reaches it.
+//! oracle, the input fillers, and the checks that the scalar and the vector kernel tests run.
+//! Test code imports this file, and no production path reaches it.
 //!
 //! Comptime. `E` and `Kernels` make the checks generic, so f32 and f16 share one body.
 //!
@@ -25,8 +25,6 @@
 const std = @import("std");
 const attn_cpu = @import("../core/attn_cpu.zig");
 const limits = @import("../core/limits.zig");
-const parallel = @import("../runtime/parallel.zig");
-const Pool = @import("../runtime/pool.zig").Pool;
 
 // -- constants --------------------------------------------------------------
 
@@ -249,86 +247,6 @@ pub fn expectPartMatchesSingleHeads(
             std.mem.sliceAsBytes(single),
             std.mem.sliceAsBytes(in_range),
         );
-    }
-}
-
-/// Fill one row, then demand that every kernel set in `kernel_sets` gives the bits of the
-/// serial row of the first set, serial, on one thread, and fanned out at 2, 3, 4, and 16.
-/// Garbage in the partial buffer before each call proves that the merge reads only fresh records.
-pub fn expectFanOutMatchesRow(
-    comptime kernel_sets: anytype,
-    comptime E: type,
-    r: std.Random,
-    shape: AttnShape,
-    t_len: usize,
-) !void {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const nh = shape.n_heads;
-    const hd = shape.head_dim;
-    const q = try gpa.alloc(f32, nh * hd);
-    defer gpa.free(q);
-
-    const kv_len = t_len * shape.n_kv_heads * hd;
-    const k = try gpa.alloc(E, kv_len);
-    defer gpa.free(k);
-
-    const v = try gpa.alloc(E, kv_len);
-    defer gpa.free(v);
-
-    const parts = try gpa.alloc(f32, attn_cpu.partialLen(@intCast(nh), @intCast(hd)));
-    defer gpa.free(parts);
-
-    const out_row = try gpa.alloc(f32, nh * hd);
-    defer gpa.free(out_row);
-
-    const out = try gpa.alloc(f32, nh * hd);
-    defer gpa.free(out);
-
-    // Take the serial row of the first set as the expected bits.
-    fillAttention(E, r, shape, t_len, &.{}, 0, q, k, v);
-
-    kernel_sets[0].attentionRowTyped(E, q, nh, hd, k, v, shape.n_kv_heads, t_len, parts, out_row);
-
-    // Check every set, serial first and then fanned out.
-    const thread_counts = [_]u32{ 1, 2, 3, 4, 16 };
-    inline for (kernel_sets) |Kernels| {
-        for (parts) |*x| {
-            x.* = r.float(f32) * 200.0 - 100.0;
-        }
-
-        Kernels.attentionRowTyped(E, q, nh, hd, k, v, shape.n_kv_heads, t_len, parts, out);
-        try std.testing.expectEqualSlices(
-            u8,
-            std.mem.sliceAsBytes(out_row),
-            std.mem.sliceAsBytes(out),
-        );
-        for (thread_counts) |n_threads| {
-            for (parts) |*x| {
-                x.* = r.float(f32) * 200.0 - 100.0;
-            }
-
-            @memset(out, 0);
-            var pool: Pool = undefined;
-            try pool.init(io, n_threads, 50_000);
-            defer pool.deinit();
-
-            const fanout: parallel.Policy = .{ .n_threads = n_threads, .min_parallel_flops = 0 };
-            const rows = [1]parallel.AttentionRow(E){.{
-                .q = q,
-                .k_cache = k,
-                .v_cache = v,
-                .t_len = @intCast(t_len),
-                .out = out,
-            }};
-            const nkv = shape.n_kv_heads;
-            parallel.attentionRowsTyped(E, Kernels, &pool, fanout, &rows, nh, hd, nkv, parts);
-            try std.testing.expectEqualSlices(
-                u8,
-                std.mem.sliceAsBytes(out_row),
-                std.mem.sliceAsBytes(out),
-            );
-        }
     }
 }
 
