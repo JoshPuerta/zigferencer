@@ -17,8 +17,8 @@ const gpu_selftest_common = @import("gpu_selftest_common.zig");
 // -- constants --------------------------------------------------------------
 
 /// Values per Q8_0 block, and bytes per block (a 2-byte f16 scale and the quants).
-const q80_block_values = 32;
-const q80_block_bytes = 34;
+const q80_block_values: u32 = zigferencer.dtype.blockSize(.q8_0);
+const q80_block_bytes: u32 = zigferencer.dtype.bytesPerBlock(.q8_0);
 
 /// Matmul shapes as `{ b, k, n }`. They cover aligned tiles and the batch and output
 /// tails. The tile sizes are 8 by 16 for batch and 64 by 64 for gemm.

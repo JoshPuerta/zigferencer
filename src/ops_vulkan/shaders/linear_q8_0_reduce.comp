@@ -1,58 +1,56 @@
-// linear_q8_0_reduce: the Q8_0 decode matvec, one workgroup per output and an LDS reduction.
+// linear_q8_0_reduce: the Q8_0 decode matvec, one workgroup per output group and an LDS reduction.
 //
 // What
 //   This kernel has the result shape of `linear_q8_0.comp` and a different work assignment. That
-//   kernel gives one invocation to an output j. This one gives one workgroup to an output j, with
-//   32 lanes that sum the output together. That is 32 times more workgroups for the same n and 32
-//   times less work per lane. It wins when n is small enough that the per-invocation kernel has
-//   too few workgroups to keep the WGPs busy.
+//   kernel gives one invocation to an output j. This one gives one workgroup to OUTPUTS adjacent
+//   outputs, with 32 lanes that sum them together. It wins when n is small enough that the
+//   per-invocation kernel has too few workgroups to keep the WGPs busy.
 //
 // Math
 //   Here input[blk] is the 32 elements at blk * 32, and blk runs over the k / 32 blocks:
 //
-//     partial[L] = sum_{blk % 32 = L} input[blk] . dequant(weight[j][blk])
-//     out[j]     = sum_{L in 0..31} partial[L]
+//     partial[o][L] = sum_{blk % 32 = L} input[blk] . dequant(weight[j0 + o][blk])
+//     out[j0 + o]   = sum_{L in 0..31} partial[o][L]
 //
-//   Each block belongs to exactly one lane, so the partials cover the output once.
+//   Each block of an output belongs to exactly one lane, so the partials cover the output once.
 //
 // Schedule
-//   grid       (min(n, GRID_X), ceil(n / GRID_X), 1)
-//   workgroup  32 lanes. One workgroup owns one output j = gl_WorkGroupID.y * GRID_X +
-//              gl_WorkGroupID.x, so a vocabulary past one axis of the grid folds onto y.
-//   lane       Lane L owns the weight blocks L, L + 32, L + 64, ... of output j.
+//   grid       (min(G, GRID_X), ceil(G / GRID_X), 1), G = ceil(n / OUTPUTS)
+//   workgroup  32 lanes. Workgroup g = gl_WorkGroupID.y * GRID_X + gl_WorkGroupID.x owns the
+//              outputs j0 = g * OUTPUTS to j0 + OUTPUTS - 1, so a vocabulary past one axis of the
+//              grid folds onto y.
+//   lane       Lane L owns the weight blocks L, L + 32, L + 64, ... of each output of the group.
 //
 //     lane L sums blocks L, L+32, L+64, ...     (strided, so a wave reads one run)
 //           \____________ 32 lane partials ____________/
 //                                  |
-//                        LDS + barrier, lane 0 sums  ->  out[j]
+//                   LDS + barrier, lane o sums  ->  out[j0 + o]
 //
-//     pass 1  sum     each lane sums its strided blocks and stores the partial to LDS
-//     pass 2  reduce  lane 0 sums the 32 partials and writes out[j]
+//     pass 1  sum     a lane reads each input element once and adds its term to each output
+//     pass 2  reduce  lane o sums the 32 partials of output o and writes out[j0 + o]
 //
 // Memory
 //   LDS at 32 lanes. The driver limit is 32 KiB.
 //
-//     lds_partials  [32] f32  128 B  one partial per lane
+//     lds_partials  [OUTPUTS][33] f32  132 B per output  one partial per lane, one pad word
 //
 // Hardware
 //   Waves: local_size_x = 32 is one wave32 wave. Every lane of a workgroup is a lane of the same
-//   wave, so there is no cross-wave synchronization. The closing `barrier()` that the GLSL spec
-//   needs maps to a no-op on the hardware.
-//   Pass 1: the strided assignment is deliberate. Adjacent lanes own adjacent weight blocks, so a
-//   wave reads one contiguous run of each buffer. The lanes sit 32 bytes apart in the quants, so
-//   those loads can share a line, and 128 bytes apart in the input.
-//   Pass 2: the reduction is a sequential lane-0 sum of 32 partials. A log-N tree saves little at
-//   32 elements.
-//   Tails: the workgroups at the last y of the grid can lie past n. Such a workgroup still
-//   stores a zero partial and reaches the barrier, so every lane leaves through the same barrier.
+//   wave, so there is no cross-wave synchronization.
+//   Pass 1: adjacent lanes own adjacent weight blocks, so a wave reads one contiguous run of each
+//   buffer. A block is 8 calls of `add_step` in the source, one for each quant word, so the SPIR-V
+//   holds no inner loop for the optimizer to unroll.
+//   Pass 2: the pad word puts lane 0 and lane 1 on other banks at each step.
+//   Tails: a workgroup past n stores zero partials and leaves through the barrier. An output past
+//   n inside a group reads the weights of output n - 1, and pass 2 writes no value for it.
 //
 // Numerics
-//   Tolerance: `LinearQ80Reduce` declares `.relative = 2e-4`. f32 add is not associative, so the
-//   output drifts from the CPU reference even under `precise`. No `precise` marks the inner chain,
-//   so the device compiler can fuse `in_v * scale * q + partial` into an FMA. The reduce in lane 0
-//   is the irreducible source of the error. A lane adds blk and i ascending, and lane 0 adds
-//   L ascending. This order differs from the CPU reference, but it is stable, which the hash gate
-//   needs. The bench prints the variants side by side, so its tolerance column shows the drift.
+//   Tolerance: `LinearQ80Reduce` declares `.relative = 2e-4` against the CPU reference, because
+//   f32 add is not associative. Each term is `in_v * scale * q`. A lane adds blk and i ascending,
+//   and pass 2 adds L ascending. Every add of both passes is `precise`, so no multiply and add
+//   fuse, and the bits follow from the order alone. The spirv-opt loop unroller drops
+//   NoContraction from the copies it makes, so the source unrolls the block and the inliner keeps
+//   the marks.
 //
 // Bindings
 //   0     readonly   f32   input[k]
@@ -64,16 +62,29 @@
 //   The buffer layouts match `linear_q8_0.comp`.
 //
 // Defines
-//   GRID_X  workgroups on the x axis, from `limits.reduce_grid_x`
+//   GRID_X   workgroups on the x axis, from `limits.reduce_grid_x`
+//   OUTPUTS  outputs of one workgroup, from `limits.reduce_workgroup_outputs`
 
 #version 450
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
 
 // -- configuration ----------------------------------------------------------
-// The shader table gives the same value to the host dispatch that sizes the grid.
+// The shader table gives GRID_X to the host dispatch that sizes the grid.
 #ifndef GRID_X
 #error "GRID_X must come from the build (the vulkan_shaders table)"
+#endif
+
+// The host kernel `LinearQ80Reduce` sizes its grid from the same group size.
+#ifndef OUTPUTS
+#error "OUTPUTS must come from the build (the vulkan_shaders table)"
+#endif
+
+// `add_step` adds the terms of output 0 alone. A larger group would build and leave its other
+// outputs at zero.
+#if OUTPUTS != 1
+#error "OUTPUTS must be 1: add_step adds the terms of output 0 alone"
 #endif
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
@@ -100,14 +111,60 @@ layout(push_constant) uniform Params {
     uint n;
 } params;
 
-shared float lds_partials[32];
+shared float lds_partials[OUTPUTS][33];
+
+// -- helpers ----------------------------------------------------------------
+
+// The 4 input floats of quant word g of block blk.
+vec4 load_input(uint blk, uint g) {
+    uint base = blk * 32u + g * 4u;
+    return vec4(
+        input_buf.data[base],
+        input_buf.data[base + 1u],
+        input_buf.data[base + 2u],
+        input_buf.data[base + 3u]);
+}
+
+// The quant words 4h to 4h + 3 of the block that starts at word_base.
+uvec4 load_words(uint word_base, uint h) {
+    uint base = word_base + h * 4u;
+    return uvec4(
+        quants_buf.data[base],
+        quants_buf.data[base + 1u],
+        quants_buf.data[base + 2u],
+        quants_buf.data[base + 3u]);
+}
+
+// The partial after the 4 terms of one quant word, in element order.
+float add_word(float partial, vec4 in4, uint word, float scale) {
+    precise float sum = partial;
+    sum += in4.x * scale * float(bitfieldExtract(int(word), 0, 8));
+    sum += in4.y * scale * float(bitfieldExtract(int(word), 8, 8));
+    sum += in4.z * scale * float(bitfieldExtract(int(word), 16, 8));
+    sum += in4.w * scale * float(bitfieldExtract(int(word), 24, 8));
+    return sum;
+}
+
+// Step g of a block: one input load, then quant word g of output 0.
+void add_step(
+    inout float partial[OUTPUTS],
+    uvec4 words[OUTPUTS][2],
+    float scale[OUTPUTS],
+    uint blk,
+    uint g)
+{
+    vec4 in4 = load_input(blk, g);
+    partial[0] = add_word(partial[0], in4, words[0][g >> 2][g & 3u], scale[0]);
+}
 
 // -- main -------------------------------------------------------------------
 void main() {
-    uint j = gl_WorkGroupID.y * GRID_X + gl_WorkGroupID.x;
+    uint j0 = (gl_WorkGroupID.y * GRID_X + gl_WorkGroupID.x) * OUTPUTS;
     uint local = gl_LocalInvocationID.x;
-    if (j >= params.n) {
-        lds_partials[local] = 0.0;
+    if (j0 >= params.n) {
+        [[unroll]] for (uint o = 0u; o < OUTPUTS; ++o) {
+            lds_partials[o][local] = 0.0;
+        }
         barrier();
 
         return;
@@ -116,28 +173,44 @@ void main() {
     uint blocks_per_output = params.k / 32u;
     uint words_per_output = params.k / 4u;
 
-    // Pass 1: sum the strided blocks of this lane.
-    float partial = 0.0;
-    for (uint blk = local; blk < blocks_per_output; blk += 32u) {
-        float scale = float(scales_buf.data[j * blocks_per_output + blk]);
-        uint word_base = j * words_per_output + blk * 8u;
-
-        for (uint i = 0u; i < 32u; ++i) {
-            float in_v = input_buf.data[blk * 32u + i];
-            uint word = quants_buf.data[word_base + (i >> 2)];
-            int q = bitfieldExtract(int(word), int((i & 3u) * 8u), 8);
-            partial += in_v * scale * float(q);
-        }
+    float partial[OUTPUTS];
+    [[unroll]] for (uint o = 0u; o < OUTPUTS; ++o) {
+        partial[o] = 0.0;
     }
 
-    lds_partials[local] = partial;
+    // Pass 1: sum the strided blocks of this lane into each output of the group.
+    for (uint blk = local; blk < blocks_per_output; blk += 32u) {
+        float scale[OUTPUTS];
+        uvec4 words[OUTPUTS][2];
+        [[unroll]] for (uint o = 0u; o < OUTPUTS; ++o) {
+            uint j = min(j0 + o, params.n - 1u);
+            uint word_base = j * words_per_output + blk * 8u;
+            scale[o] = float(scales_buf.data[j * blocks_per_output + blk]);
+            words[o][0] = load_words(word_base, 0u);
+            words[o][1] = load_words(word_base, 1u);
+        }
+
+        add_step(partial, words, scale, blk, 0u);
+        add_step(partial, words, scale, blk, 1u);
+        add_step(partial, words, scale, blk, 2u);
+        add_step(partial, words, scale, blk, 3u);
+        add_step(partial, words, scale, blk, 4u);
+        add_step(partial, words, scale, blk, 5u);
+        add_step(partial, words, scale, blk, 6u);
+        add_step(partial, words, scale, blk, 7u);
+    }
+
+    [[unroll]] for (uint o = 0u; o < OUTPUTS; ++o) {
+        lds_partials[o][local] = partial[o];
+    }
     barrier();
 
-    // Pass 2: lane 0 sums the partials in lane order.
-    if (local == 0u) {
+    // Pass 2: lane o sums the partials of output o in lane order.
+    uint j = j0 + local;
+    if (local < OUTPUTS && j < params.n) {
         precise float sum = 0.0;
         for (uint i = 0u; i < 32u; ++i) {
-            sum += lds_partials[i];
+            sum += lds_partials[local][i];
         }
 
         out_buf.data[j] = sum;

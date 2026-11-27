@@ -77,6 +77,8 @@ pub const walkStage = submit.walkStage;
 
 // The resident weights and their upload.
 pub const q4_0_block_bytes = weights.q4_0_block_bytes;
+pub const q8_0_block_elems = weights.q8_0_block_elems;
+pub const q8_0_block_bytes = weights.q8_0_block_bytes;
 pub const Q80Weight = weights.Q80Weight;
 pub const UploadStage = weights.UploadStage;
 

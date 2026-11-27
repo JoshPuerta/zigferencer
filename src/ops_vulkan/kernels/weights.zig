@@ -26,9 +26,9 @@ const runStagingCopies = @import("submit.zig").runStagingCopies;
 
 /// Q8_0 and Q4_0 block layout, in lockstep with `src/core/dtype.zig` and the CPU decoder in
 /// `ops/naive.zig`.
-const q8_0_block_elems: usize = 32;
+pub const q8_0_block_elems: usize = 32;
 
-const q8_0_block_bytes: usize = 2 + q8_0_block_elems; // f16 scale + 32 i8 quants
+pub const q8_0_block_bytes: usize = 2 + q8_0_block_elems; // f16 scale + 32 i8 quants
 
 const q4_0_block_elems: usize = 32;
 

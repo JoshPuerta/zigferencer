@@ -474,6 +474,7 @@ pub const GdnChunkParallel = struct {
             ctx,
             norm_module,
             pipeline_scan.pipeline_layout,
+            .{},
         );
         errdefer ctx.vkd.destroyPipeline(ctx.device, pipeline_norm, null);
 

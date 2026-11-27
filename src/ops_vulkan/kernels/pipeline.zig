@@ -34,6 +34,17 @@ pub const Pipeline = struct {
         binding_count: u32,
         push_size: u32,
     ) InitError!Pipeline {
+        return initFlags(ctx, spv, binding_count, push_size, .{});
+    }
+
+    /// `init` with pipeline create flags, such as the statistics capture of a probe.
+    pub fn initFlags(
+        ctx: *const vulkan_ctx.Context,
+        spv: []align(@alignOf(u32)) const u8,
+        binding_count: u32,
+        push_size: u32,
+        flags: vk.PipelineCreateFlags,
+    ) InitError!Pipeline {
         std.debug.assert(spv.len % 4 == 0);
         std.debug.assert(binding_count >= 1);
         std.debug.assert(push_size >= 4);
@@ -59,7 +70,7 @@ pub const Pipeline = struct {
         const pipeline_layout = try createPipelineLayout(ctx, set_layout, &push_range);
         errdefer ctx.vkd.destroyPipelineLayout(ctx.device, pipeline_layout, null);
 
-        const handle = try createComputePipeline(ctx, shader_module, pipeline_layout);
+        const handle = try createComputePipeline(ctx, shader_module, pipeline_layout, flags);
 
         return .{
             .shader_module = shader_module,
@@ -145,10 +156,13 @@ pub fn updateStorageBindings(
     ctx.vkd.updateDescriptorSets(ctx.device, writes[0..buf_infos.len], null);
 }
 
+/// A compute pipeline over `shader_module`, with the pipeline create `flags` such as the
+/// statistics capture of a probe.
 pub fn createComputePipeline(
     ctx: *const vulkan_ctx.Context,
     shader_module: vk.ShaderModule,
     pipeline_layout: vk.PipelineLayout,
+    flags: vk.PipelineCreateFlags,
 ) !vk.Pipeline {
     // Pin wave32. Every workgroup size must be a multiple of 32. See docs/gpu-rdna2.md section 5.
     // A software device holds fewer lanes, so the size stays with its driver.
@@ -163,6 +177,7 @@ pub fn createComputePipeline(
     };
     const infos = [_]vk.ComputePipelineCreateInfo{
         .{
+            .flags = flags,
             .stage = stage,
             .layout = pipeline_layout,
             .base_pipeline_handle = .null_handle,

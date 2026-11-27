@@ -9,6 +9,10 @@
 //! one invocation per output. Vulkan mandates IEEE 754 single precision for f32 multiply and
 //! add without FMA contraction unless `precise` is set.
 //!
+//! Lane order. The decode matvec `LinearQ80Reduce` sums in another order, so its oracle is
+//! `LinearQ80Reduce.laneOrderOutput`, the f32 order of the shader on the CPU. The kernel must give
+//! those bits.
+//!
 //! Faults. A divergence names one of three faults. The reduction order does not match, the f16 to
 //! f32 decode of the scale differs, or the i8 byte decode differs. A tolerance absorbs all three.
 //!
@@ -22,8 +26,9 @@ const Tensor = zigferencer.tensor.Tensor;
 
 // -- fixtures ---------------------------------------------------------------
 
-const q8_0_block_elems: usize = 32;
-const q8_0_block_bytes: usize = 34;
+const kernels = zigferencer.ops_vulkan;
+const q8_0_block_elems = kernels.q8_0_block_elems;
+const q8_0_block_bytes = kernels.q8_0_block_bytes;
 
 /// Fill `weight_data` with a synthetic Q8_0 weight. Every block takes the f16 scale 1.0, and
 /// the quants step through the full signed i8 range with a per-output offset, which drives sign
@@ -53,12 +58,9 @@ fn buildSyntheticWeight(
     }
 }
 
-fn runLinearQ80Check(
-    allocator: std.mem.Allocator,
-    in_features: usize,
-    out_features: usize,
-) !void {
-    const runner = zigferencer.vulkan_runner.Runner.init(allocator) catch |e| switch (e) {
+/// The runner of the host device, or a skip when the host has no usable Vulkan device.
+fn openRunner(allocator: std.mem.Allocator) !*zigferencer.vulkan_runner.Runner {
+    return zigferencer.vulkan_runner.Runner.init(allocator) catch |e| switch (e) {
         error.NoVulkanDevice,
         error.InitializationFailed,
         error.IncompatibleDriver,
@@ -66,6 +68,14 @@ fn runLinearQ80Check(
         => return error.SkipZigTest,
         else => return e,
     };
+}
+
+fn runLinearQ80Check(
+    allocator: std.mem.Allocator,
+    in_features: usize,
+    out_features: usize,
+) !void {
+    const runner = try openRunner(allocator);
     defer runner.deinit();
 
     const kernel = &runner.linear_q8_0;
@@ -123,6 +133,81 @@ fn runLinearQ80Check(
     }
 }
 
+/// Run `LinearQ80Reduce` and compare each output to the lane-order reference.
+fn runReduceCheck(
+    allocator: std.mem.Allocator,
+    in_features: usize,
+    out_features: usize,
+) !void {
+    const runner = try openRunner(allocator);
+    defer runner.deinit();
+
+    const output_bytes = in_features / q8_0_block_elems * q8_0_block_bytes;
+    const weight_bytes = try allocator.alloc(u8, out_features * output_bytes);
+    defer allocator.free(weight_bytes);
+    buildSyntheticWeight(weight_bytes, in_features, out_features);
+
+    // A scale that is no power of two makes the f16 decode and the multiply order visible.
+    for (0..out_features) |j| {
+        for (0..in_features / q8_0_block_elems) |blk| {
+            const scale: u16 = @intCast(0x3000 + (j * 7 + blk * 13) % 0x400);
+            const at = j * output_bytes + blk * q8_0_block_bytes;
+            std.mem.writeInt(u16, weight_bytes[at..][0..2], scale, .little);
+        }
+    }
+
+    const input = try allocator.alloc(f32, in_features);
+    defer allocator.free(input);
+    for (input, 0..) |*v, i| {
+        v.* = @sin(@as(f32, @floatFromInt(i)));
+    }
+
+    const out = try allocator.alloc(f32, out_features);
+    defer allocator.free(out);
+
+    // The lane-order oracle must also agree with the naive op, so GPU and oracle cannot share one
+    // mistake such as a wrong lane stride.
+    const naive = try allocator.alloc(f32, out_features);
+    defer allocator.free(naive);
+    const w_tensor: Tensor = .{
+        .dtype = .q8_0,
+        .n_dims = 2,
+        .shape = .{ @intCast(in_features), @intCast(out_features), 0, 0 },
+        .byte_stride = .{ @intCast(output_bytes), 0, 0, 0 },
+        .data = weight_bytes,
+    };
+    cpu_ops.linearF32Q80(input, w_tensor, naive);
+    const tolerance = kernels.LinearQ80Reduce.requires.tolerance.relative;
+    var scale_max: f32 = 0;
+    for (naive) |v| {
+        scale_max = @max(scale_max, @abs(v));
+    }
+    for (naive, 0..) |v, j| {
+        const want = kernels.LinearQ80Reduce.laneOrderOutput(weight_bytes, input, @intCast(j));
+        try std.testing.expect(@abs(want - v) <= tolerance * scale_max);
+    }
+
+    var weight = try kernels.Q80Weight.init(&runner.ctx, weight_bytes, in_features, out_features);
+    defer weight.deinit();
+
+    var kernel = try kernels.LinearQ80Reduce.init(&runner.ctx);
+    defer kernel.deinit();
+
+    @memset(out, std.math.nan(f32));
+    try kernel.dispatch(&weight, input, out);
+    for (out, 0..) |got, j| {
+        const want = kernels.LinearQ80Reduce.laneOrderOutput(weight_bytes, input, @intCast(j));
+        if (@as(u32, @bitCast(got)) != @as(u32, @bitCast(want))) {
+            std.debug.print("j={d} gpu={x:0>8} lane_order={x:0>8}\n", .{
+                j,
+                @as(u32, @bitCast(got)),
+                @as(u32, @bitCast(want)),
+            });
+            return error.ReduceDivergesFromLaneOrder;
+        }
+    }
+}
+
 // -- tests ------------------------------------------------------------------
 
 test "linearF32Q80: GPU bit-exact to CPU naive, k=64 n=32" {
@@ -140,4 +225,15 @@ test "linearF32Q80: GPU bit-exact to CPU naive, k=576 n=49" {
     // The SmolLM2 lm_head has k=576. n=49 is a small slice of a 49152-wide
     // head, kept tiny so the test runs fast.
     try runLinearQ80Check(std.testing.allocator, 576, 49);
+}
+
+test "LinearQ80Reduce: the kernel gives the lane-order bits, k=1056 n=49" {
+    // k=1056 is 33 blocks, so lane 0 owns 2 blocks and the other lanes 1.
+    try runReduceCheck(std.testing.allocator, 1056, 49);
+}
+
+test "LinearQ80Reduce: the grid folds onto y, k=32 n=65537" {
+    // 65537 outputs need 65537 groups, so the grid folds onto y, and its last line holds groups
+    // past n.
+    try runReduceCheck(std.testing.allocator, 32, 65537);
 }

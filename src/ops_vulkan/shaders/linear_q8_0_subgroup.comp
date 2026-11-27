@@ -1,8 +1,8 @@
 // linear_q8_0_subgroup: the Q8_0 matvec with staged input and a `subgroupAdd` reduction.
 //
 // What
-//   This is the third Q8_0 matvec. It shares the shape and the tolerance class of
-//   `linear_q8_0_reduce.comp`, one workgroup per output j and 32 lanes that reduce the output. It
+//   This is the third Q8_0 matvec. It shares the shape and the tolerance class of the 1-output
+//   form of `linear_q8_0_reduce.comp`, one workgroup per output j and 32 lanes that reduce it. It
 //   has two changes: every multiply reads the input from LDS, and the reduction is a single
 //   `subgroupAdd` instead of an LDS store, a barrier, and a sequential sum in lane 0. This variant
 //   exists to test whether one `subgroupAdd` beats the LDS round trip. The bench result decides.

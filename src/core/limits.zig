@@ -127,10 +127,15 @@ pub const qwen_qk_head_dim: u32 = 256;
 /// weight rather than corrupt memory.
 pub const subgroup_lds_capacity: u32 = 4096;
 
-/// Workgroups on the x axis of a reduce matvec grid, which gives one workgroup to each output.
-/// The build feeds GRID_X of the reduce shaders, and the outputs past it fold onto the y axis. It
-/// is a power of two under `max_workgroups`, so the launch holds on every conformant device.
+/// Workgroups on the x axis of a reduce matvec grid, which gives one workgroup to each output
+/// group. The build feeds GRID_X of the reduce shaders, and the groups past it fold onto the y
+/// axis. It is a power of two under `max_workgroups`, so the launch holds on every conformant
+/// device.
 pub const reduce_grid_x: u32 = 32768;
+
+/// Outputs that one workgroup of the Q8_0 reduce matvec owns. The build feeds OUTPUTS of that
+/// shader from it, and the host kernel sizes its grid by the same count.
+pub const reduce_workgroup_outputs: u32 = 1;
 
 /// Largest decoder stack the engine allocates scratch for. SmolLM2-135M has 30, Llama-3.1-8B has
 /// 32, and Llama-3.1-70B has 80. 64 covers the 8B with headroom.
@@ -486,21 +491,21 @@ pub fn vramUsable(driver: Driver, available_bytes: u64) u64 {
     return usable;
 }
 
-/// The grid of a reduce matvec over `n` outputs: at most `reduce_grid_x` workgroups on x, and
-/// `ceil(n / x)` on y. Output j runs in workgroup (j % x, j / x), and the workgroups at the last
-/// y index can lie past `n`.
-pub fn reduceGrid(n: u32) ReduceGrid {
-    std.debug.assert(n >= 1);
-    std.debug.assert(n <= max_vocab);
+/// The grid of a reduce matvec over `groups` workgroups (one for each output of the Q4_0 and
+/// subgroup kernels): at most `reduce_grid_x` on x, and `ceil(groups / x)` on y. Workgroup g runs
+/// at (g % x, g / x), and the workgroups at the last y index can lie past `groups`.
+pub fn reduceGrid(groups: u32) ReduceGrid {
+    std.debug.assert(groups >= 1);
+    std.debug.assert(groups <= max_vocab);
 
     const grid: ReduceGrid = .{
-        .x = @min(n, reduce_grid_x),
-        .y = std.math.divCeil(u32, n, reduce_grid_x) catch unreachable,
+        .x = @min(groups, reduce_grid_x),
+        .y = std.math.divCeil(u32, groups, reduce_grid_x) catch unreachable,
     };
     std.debug.assert(grid.x <= max_workgroups);
     std.debug.assert(grid.y <= max_workgroups);
-    std.debug.assert(@as(u64, grid.x) * grid.y >= n);
-    std.debug.assert(@as(u64, grid.x) * (grid.y - 1) < n);
+    std.debug.assert(@as(u64, grid.x) * grid.y >= groups);
+    std.debug.assert(@as(u64, grid.x) * (grid.y - 1) < groups);
     return grid;
 }
 

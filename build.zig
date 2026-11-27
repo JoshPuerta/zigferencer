@@ -93,6 +93,11 @@ const reduce_defines = [_][]const u8{
     print("GRID_X={d}u", .{limits.reduce_grid_x}),
 };
 
+/// The Q8_0 reduce shader sizes its arrays by OUTPUTS, so the value takes no `u` suffix.
+const q8_reduce_defines = reduce_defines ++ [_][]const u8{
+    print("OUTPUTS={d}", .{limits.reduce_workgroup_outputs}),
+};
+
 // -- constants: shader table ------------------------------------------------
 
 /// The shaders that `-Druntime=vulkan` compiles. To add a kernel, add one entry and the `.comp`
@@ -100,7 +105,7 @@ const reduce_defines = [_][]const u8{
 const vulkan_shaders = [_]Shader{
     .{ .name = "vec_add" },
     .{ .name = "linear_q8_0" },
-    .{ .name = "linear_q8_0_reduce", .defines = &reduce_defines },
+    .{ .name = "linear_q8_0_reduce", .defines = &q8_reduce_defines },
     .{ .name = "linear_q4_0_reduce", .defines = &reduce_defines },
     .{ .name = "linear_q8_0_subgroup", .defines = &subgroup_defines },
     .{ .name = "linear_q8_0_batch", .defines = &q8_batch_defines },

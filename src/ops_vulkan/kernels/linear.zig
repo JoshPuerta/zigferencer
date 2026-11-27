@@ -16,8 +16,16 @@ const OneShot = @import("submit.zig").OneShot;
 const Recorded = @import("submit.zig").Recorded;
 const submitOnce = @import("submit.zig").submitOnce;
 const drainStaging = @import("submit.zig").drainStaging;
-const Q80Weight = @import("weights.zig").Q80Weight;
+const weights = @import("weights.zig");
+const Q80Weight = weights.Q80Weight;
+const q80_block_values = weights.q8_0_block_elems;
+const q80_block_bytes = weights.q8_0_block_bytes;
 const VecAdd = @import("elementwise.zig").VecAdd;
+
+// -- constants --------------------------------------------------------------
+
+/// The lanes of one reduce workgroup, the `local_size_x` of `linear_q8_0_reduce.comp`.
+const reduce_lanes = 32;
 
 // -- types ------------------------------------------------------------------
 
@@ -160,10 +168,13 @@ pub const LinearQ80 = struct {
 };
 
 /// Workgroup-cooperative Q8_0 matvec, with the shape and the storage layout of `LinearQ80`. The
-/// caller builds the weight once, and `k` must be a multiple of 32.
+/// caller builds the weight once, and `k` must be a multiple of 32. One workgroup owns one output
+/// and gives the bits of `laneOrderOutput`.
 pub const LinearQ80Reduce = struct {
     ctx: *const vulkan_ctx.Context,
     pipeline: Pipeline,
+    /// Always `workgroup_outputs`. The grid divides `n` by it.
+    outputs: u32,
     oneshot: OneShot,
     buf_in: HostBuffer,
     buf_out: HostBuffer,
@@ -176,16 +187,29 @@ pub const LinearQ80Reduce = struct {
         .tolerance = .{ .relative = 2e-4 },
     };
 
+    /// The OUTPUTS of `linear_q8_0_reduce.comp`. A form of 2 outputs gave the same bits, and it
+    /// was not faster on any driver that the project measured, so the shader keeps 1.
+    pub const workgroup_outputs: u32 = 1;
+
     const PushConsts = extern struct { k: u32, n: u32 };
 
     pub const InitError = LinearQ80.InitError;
 
     pub fn init(ctx: *const vulkan_ctx.Context) InitError!LinearQ80Reduce {
-        const pipeline = try Pipeline.init(
+        return initFlags(ctx, .{});
+    }
+
+    /// The kernel with the pipeline create `flags`, which a statistics read of the pipeline needs.
+    pub fn initFlags(
+        ctx: *const vulkan_ctx.Context,
+        flags: vk.PipelineCreateFlags,
+    ) InitError!LinearQ80Reduce {
+        const pipeline = try Pipeline.initFlags(
             ctx,
             &spirv.linear_q8_0_reduce_spv,
             4,
             @sizeOf(PushConsts),
+            flags,
         );
         errdefer pipeline.deinit(ctx);
 
@@ -194,6 +218,7 @@ pub const LinearQ80Reduce = struct {
         return .{
             .ctx = ctx,
             .pipeline = pipeline,
+            .outputs = workgroup_outputs,
             .oneshot = oneshot,
             .buf_in = .{ .ctx = ctx },
             .buf_out = .{ .ctx = ctx },
@@ -205,6 +230,41 @@ pub const LinearQ80Reduce = struct {
         self.buf_out.deinit();
         self.oneshot.deinit(self.ctx);
         self.pipeline.deinit(self.ctx);
+    }
+
+    /// Output `j` of a GGUF Q8_0 image over `input`, in the f32 order of the shader: lane L sums
+    /// the blocks L, L + 32, ... with i ascending, then the 32 lane partials add in lane order. No
+    /// multiply and add fuse, so a device that keeps the NoContraction marks gives these bits.
+    pub fn laneOrderOutput(gguf: []const u8, input: []const f32, j: u32) f32 {
+        std.debug.assert(input.len % q80_block_values == 0);
+        const blocks = input.len / q80_block_values;
+        const output_bytes = blocks * q80_block_bytes;
+        std.debug.assert(gguf.len >= (@as(usize, j) + 1) * output_bytes);
+
+        const weight = gguf[@as(usize, j) * output_bytes ..][0..output_bytes];
+        var sum: f32 = 0.0;
+        for (0..reduce_lanes) |lane| {
+            var partial: f32 = 0.0;
+            var blk = lane;
+            while (blk < blocks) : (blk += reduce_lanes) {
+                const block = weight[blk * q80_block_bytes ..][0..q80_block_bytes];
+                const scale: f32 = @as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little)));
+                for (block[2..], input[blk * q80_block_values ..][0..q80_block_values]) |b, x| {
+                    const q: f32 = @floatFromInt(@as(i8, @bitCast(b)));
+                    partial += x * scale * q;
+                }
+            }
+            sum += partial;
+        }
+
+        return sum;
+    }
+
+    /// The workgroups of a matvec over `n` outputs, before `limits.reduceGrid` folds them.
+    pub fn groups(outputs: u32, n: u32) u32 {
+        std.debug.assert(outputs >= 1);
+        std.debug.assert(n >= 1);
+        return std.math.divCeil(u32, n, outputs) catch unreachable;
     }
 
     pub const DispatchError = LinearQ80.DispatchError;
@@ -239,7 +299,7 @@ pub const LinearQ80Reduce = struct {
             @sizeOf(PushConsts),
             @ptrCast(&pc),
         );
-        recordReduceGrid(self.ctx, cb, n);
+        recordReduceGrid(self.ctx, cb, groups(self.outputs, n));
     }
 
     pub fn dispatch(
@@ -273,27 +333,8 @@ pub const LinearQ80Reduce = struct {
         try self.ctx.vkd.resetCommandBuffer(self.oneshot.cmd_buffer, .{});
         const begin: vk.CommandBufferBeginInfo = .{ .flags = .{ .one_time_submit_bit = true } };
         try self.ctx.vkd.beginCommandBuffer(self.oneshot.cmd_buffer, &begin);
-        self.ctx.vkd.cmdBindPipeline(self.oneshot.cmd_buffer, .compute, self.pipeline.handle);
-        const desc_sets = [_]vk.DescriptorSet{self.oneshot.desc_set};
-        self.ctx.vkd.cmdBindDescriptorSets(
-            self.oneshot.cmd_buffer,
-            .compute,
-            self.pipeline.pipeline_layout,
-            0,
-            &desc_sets,
-            null,
-        );
-
-        const pc: PushConsts = .{ .k = weight.in_features, .n = weight.out_features };
-        self.ctx.vkd.cmdPushConstants(
-            self.oneshot.cmd_buffer,
-            self.pipeline.pipeline_layout,
-            .{ .compute_bit = true },
-            0,
-            @sizeOf(PushConsts),
-            @ptrCast(&pc),
-        );
-        recordReduceGrid(self.ctx, self.oneshot.cmd_buffer, weight.out_features);
+        const k = weight.in_features;
+        self.recordInto(self.oneshot.cmd_buffer, self.oneshot.desc_set, k, weight.out_features);
         try self.ctx.vkd.endCommandBuffer(self.oneshot.cmd_buffer);
 
         // Submit, wait, and read the result back.
@@ -828,10 +869,10 @@ pub const LinearQ40Batch = struct {
 
 // -- helpers ----------------------------------------------------------------
 
-/// Record the grid of a reduce matvec over `n` outputs, one workgroup per output. The shaders read
-/// the same width through their GRID_X define.
-fn recordReduceGrid(ctx: *const vulkan_ctx.Context, cb: vk.CommandBuffer, n: u32) void {
-    const grid = limits.reduceGrid(n);
+/// Record the grid of a reduce matvec over `groups` workgroups. The shaders read the same width
+/// through their GRID_X define.
+fn recordReduceGrid(ctx: *const vulkan_ctx.Context, cb: vk.CommandBuffer, groups: u32) void {
+    const grid = limits.reduceGrid(groups);
     std.debug.assert(grid.x <= max_workgroups_x);
     std.debug.assert(grid.y <= max_workgroups_x);
     ctx.vkd.cmdDispatch(cb, grid.x, grid.y, 1);
