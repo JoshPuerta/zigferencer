@@ -24,7 +24,6 @@ const build_options = @import("build_options");
 const context = @import("context.zig");
 const args = @import("args.zig");
 const flags_mod = @import("flag_groups.zig");
-const select = @import("select.zig");
 const boot_resources = @import("boot/boot_resources.zig");
 const boot_lines = @import("boot/boot_lines.zig");
 const family = @import("../resolve/family.zig");
@@ -163,43 +162,25 @@ pub fn run(ctx: context.Context) !void {
         return args.fail(ctx.io, "--thinking requires --chat", .{});
     }
 
-    // Resolve the thread policy. The whole-model fused runner starts no workers.
-    const runs_cpu_ops = !fused_build or flags.engine.gpu_layers != null;
-    const thread_flags = flags.engine.threads.policyFlags();
-    const policy = try boot_resources.resolvePolicy(ctx.io, thread_flags, runs_cpu_ops);
-
-    // Pick the model, and refuse what needs no file.
-    const model = try select.model(ctx, flags.pub_name);
     const input: resolve_mod.Input = .{
         .engine = flags.engine,
         .prompt_cache = flags.prompt_cache,
     };
-    const entry = boot_resources.entryOf(model);
-
-    switch (resolve_mod.early(.run, input, entry)) {
-        .ok => {},
-        .refused => |r| return boot_lines.refuse(ctx.io, model.pub_name, r),
-    }
-
-    // Load the file, and resolve again. A device placement needs its context to state the device.
-    const path = try registry.resolveLoadPath(ctx.arena, ctx.io, ctx.models_root, model.*);
-    var loaded = try loader.load(ctx.io, ctx.arena, path);
-    defer loaded.close();
-
-    const resolved = try boot_resources.resolveLoaded(ctx, .run, input, entry, &loaded);
+    var opened = try boot_resources.openModel(ctx, flags.pub_name, .run, input);
+    defer opened.loaded.close();
 
     // Hand the boot to the family of the architecture.
     const boot: Boot = .{
         .ctx = ctx,
         .flags = &flags,
-        .policy = policy,
-        .model = model,
-        .loaded = &loaded,
-        .resolved = &resolved.values,
-        .device = resolved.device,
+        .policy = opened.policy,
+        .model = opened.model,
+        .loaded = &opened.loaded,
+        .resolved = &opened.resolved.values,
+        .device = opened.resolved.device,
     };
 
-    switch (loaded.card.arch) {
+    switch (opened.loaded.card.arch) {
         inline else => |arch| return runFamily(family.Of(arch), &boot),
     }
 }

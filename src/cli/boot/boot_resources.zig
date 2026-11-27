@@ -13,6 +13,7 @@ const build_options = @import("build_options");
 
 const context = @import("../context.zig");
 const args = @import("../args.zig");
+const select = @import("../select.zig");
 const family = @import("../../resolve/family.zig");
 const weight_check = @import("../../runtime/weight_check.zig");
 const resolve_mod = @import("../../resolve/resolve.zig");
@@ -87,6 +88,14 @@ pub const LoadedBoot = struct {
     device: DeviceBoot,
 };
 
+/// A model that `openModel` loaded and resolved. The caller closes `loaded`.
+pub const OpenedModel = struct {
+    policy: parallel.Policy,
+    model: *const registry.Model,
+    loaded: loader.Loaded,
+    resolved: LoadedBoot,
+};
+
 // -- state ------------------------------------------------------------------
 
 /// The heap-size line of `vramFigure` prints once per process.
@@ -124,6 +133,36 @@ pub fn resolveLoaded(
             .ram = .{ .read = ram_free },
         },
     };
+}
+
+/// The boot that every command with a model file shares: the thread policy, the model pick, the
+/// refusals that need no file, the load, and the resolve on the host figures. A refusal prints its
+/// line and returns its error. The caller owns the returned `loaded` and closes it.
+pub fn openModel(
+    ctx: context.Context,
+    pub_name: ?[]const u8,
+    kind: resolve_mod.Kind,
+    input: resolve_mod.Input,
+) !OpenedModel {
+    // The whole-model fused runner starts no workers.
+    const engine = input.engine;
+    const runs_cpu_ops = !fused_build or engine.gpu_layers != null;
+    const policy = try resolvePolicy(ctx.io, engine.threads.policyFlags(), runs_cpu_ops);
+
+    const model = try select.model(ctx, pub_name);
+    const entry = entryOf(model);
+    switch (resolve_mod.early(kind, input, entry)) {
+        .ok => {},
+        .refused => |r| return boot_lines.refuse(ctx.io, model.pub_name, r),
+    }
+
+    const path = try registry.resolveLoadPath(ctx.arena, ctx.io, ctx.models_root, model.*);
+    var loaded = try loader.load(ctx.io, ctx.arena, path);
+    errdefer loaded.close();
+
+    // A device placement needs its context to state the device.
+    const resolved = try resolveLoaded(ctx, kind, input, entry, &loaded);
+    return .{ .policy = policy, .model = model, .loaded = loaded, .resolved = resolved };
 }
 
 /// Refuse a weight that the card does not describe, before any measure or allocation. Every boot

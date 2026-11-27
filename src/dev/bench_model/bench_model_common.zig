@@ -20,8 +20,6 @@ const args = zigferencer.cli.args;
 const context = zigferencer.cli.context;
 const flags_mod = zigferencer.cli.flag_groups;
 const boot_resources = zigferencer.cli.boot_resources;
-const boot_lines = zigferencer.cli.boot_lines;
-const select = zigferencer.cli.select;
 const family = zigferencer.family;
 const prefill_chunk = zigferencer.serve_prefill_chunk;
 const build_options = @import("build_options");
@@ -259,39 +257,21 @@ pub fn loadAndRun(
     comptime handler: anytype,
     extra: anytype,
 ) !void {
-    // A whole-model fused bench runs no CPU op, so its pool starts no workers.
-    const runs_cpu_ops = !build_options.use_vulkan_fused_ops or opt.engine.gpu_layers != null;
-    const flags = opt.engine.threads.policyFlags();
-    const policy = try boot_resources.resolvePolicy(ctx.io, flags, runs_cpu_ops);
-
-    const model = try select.model(ctx, opt.pub_name);
-    const entry = boot_resources.entryOf(model);
-
-    // Every refusal that needs no model file lands here, before the load.
-    switch (resolve_mod.early(kind, input, entry)) {
-        .ok => {},
-        .refused => |r| return boot_lines.refuse(ctx.io, model.pub_name, r),
-    }
-
-    // Load the model and resolve its placement.
-    const path = try registry.resolveLoadPath(ctx.arena, ctx.io, ctx.models_root, model.*);
-    var loaded = try loader.load(ctx.io, ctx.arena, path);
-    defer loaded.close();
-
-    const resolved = try boot_resources.resolveLoaded(ctx, kind, input, entry, &loaded);
+    var opened = try boot_resources.openModel(ctx, opt.pub_name, kind, input);
+    defer opened.loaded.close();
 
     // Hand the bench to the family.
     const bench: Bench = .{
         .ctx = ctx,
         .opt = opt,
-        .model = model,
-        .loaded = &loaded,
-        .boot = &resolved.device,
-        .resolved = &resolved.values,
-        .policy = policy,
+        .model = opened.model,
+        .loaded = &opened.loaded,
+        .boot = &opened.resolved.device,
+        .resolved = &opened.resolved.values,
+        .policy = opened.policy,
     };
 
-    switch (loaded.card.arch) {
+    switch (opened.loaded.card.arch) {
         inline else => |arch| return handler(family.Of(arch), &bench, extra),
     }
 }

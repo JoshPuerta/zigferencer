@@ -185,7 +185,8 @@ pub fn run(ctx: context.Context) !void {
     const thread_flags = flags.engine.threads.policyFlags();
     const policy = try boot_resources.resolvePolicy(ctx.io, thread_flags, !fused_build);
 
-    // Load the model, and fix the window and the KV type as `serve` does.
+    // Load the model, and fix the window and the KV type as `serve` does. This boot resolves on a
+    // one-slot input, so it does not call `openModel`, which resolves on the input as given.
     const model = try select.model(ctx, flags.pub_name);
     const path = try registry.resolveLoadPath(ctx.arena, ctx.io, ctx.models_root, model.*);
     var loaded = try loader.load(ctx.io, ctx.arena, path);

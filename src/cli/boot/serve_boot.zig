@@ -26,7 +26,6 @@ const build_options = @import("build_options");
 const context = @import("../context.zig");
 const args = @import("../args.zig");
 const flags_mod = @import("../flag_groups.zig");
-const select = @import("../select.zig");
 const family = @import("../../resolve/family.zig");
 const resolve_mod = @import("../../resolve/resolve.zig");
 const chat = @import("../../core/chat.zig");
@@ -140,42 +139,22 @@ pub fn buildAndServe(
     wire: serve_checks.Wire,
     launcher: anytype,
 ) !void {
-    // Check the flags. The whole-model fused runner runs no CPU op, so it starts no workers.
+    // Check the flags.
     const checked = try serve_checks.checkFlags(ctx, serve, wire);
 
-    const runs_cpu_ops = !fused_build or serve.engine.gpu_layers != null;
-    const policy = try boot_resources.resolvePolicy(
-        ctx.io,
-        serve.engine.threads.policyFlags(),
-        runs_cpu_ops,
-    );
-
-    // Pick the model, and refuse what needs no file.
-    const model = try select.model(ctx, pub_name);
     const input: resolve_mod.Input = .{ .engine = serve.engine, .serve = checked.shape };
-    const entry = boot_resources.entryOf(model);
-
-    switch (resolve_mod.early(.serve, input, entry)) {
-        .ok => {},
-        .refused => |r| return boot_lines.refuse(ctx.io, model.pub_name, r),
-    }
-
-    // Load the file, and resolve what needs no device.
-    const path = try registry.resolveLoadPath(ctx.arena, ctx.io, ctx.models_root, model.*);
-    var loaded = try loader.load(ctx.io, ctx.arena, path);
-    defer loaded.close();
-
-    const resolved = try boot_resources.resolveLoaded(ctx, .serve, input, entry, &loaded);
+    var opened = try boot_resources.openModel(ctx, pub_name, .serve, input);
+    defer opened.loaded.close();
 
     // Start the one pool that serves every CPU op.
     var pool: Pool = undefined;
-    try parallel.initPool(&pool, ctx.io, policy);
+    try parallel.initPool(&pool, ctx.io, opened.policy);
     defer pool.deinit();
 
     // Build the codec parts and the think tags.
-    var v = try vocab_mod.buildFromParsed(ctx.arena, loaded.parsed);
+    var v = try vocab_mod.buildFromParsed(ctx.arena, opened.loaded.parsed);
     const pieces = try codec_parts.buildPieces(ctx.arena, &v);
-    const kind = resolved.values.early.chat_kind;
+    const kind = opened.resolved.values.early.chat_kind;
     const thinking_budget = serve.engine.thinking_budget;
     const think_tags = try codec_parts.thinkTagsOf(ctx.arena, &v, kind);
     log.info("thinking: {s}, budget {d}", .{
@@ -188,22 +167,22 @@ pub fn buildAndServe(
         .ctx = ctx,
         .flags = serve,
         .checked = &checked,
-        .model = model,
-        .loaded = &loaded,
-        .resolved = &resolved.values,
-        .device = resolved.device,
+        .model = opened.model,
+        .loaded = &opened.loaded,
+        .resolved = &opened.resolved.values,
+        .device = opened.resolved.device,
         .pool = &pool,
-        .policy = policy,
+        .policy = opened.policy,
         .parts = codec_parts.codecParts(&v, pieces, kind, think_tags),
     };
 
     const think = codec_parts.schedulerThink(think_tags, kind, thinking_budget);
     const sched_cfg = schedulerConfig(&boot, wire, think);
-    logSamplerRam(samplerRam(loaded.card.vocab_size, serve.max_sessions));
-    boot_lines.logPrecision(&loaded, boot.kvDtype());
+    logSamplerRam(samplerRam(opened.loaded.card.vocab_size, serve.max_sessions));
+    boot_lines.logPrecision(&opened.loaded, boot.kvDtype());
 
     // Serve with the family of the architecture.
-    switch (loaded.card.arch) {
+    switch (opened.loaded.card.arch) {
         inline else => |arch| return serveFamily(family.Of(arch), &boot, sched_cfg, launcher),
     }
 }
