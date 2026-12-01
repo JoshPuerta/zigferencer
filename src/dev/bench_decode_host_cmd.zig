@@ -1,6 +1,6 @@
 //! `zigferencer-dev bench-decode-host <pub_name>` splits the cost of one decode step
 //! into the host pieces of the fused runners. A step records one command
-//! buffer, submits it, waits for the queue, copies the logits, and runs an
+//! buffer, submits it, waits on a fence, copies the logits, and runs an
 //! argmax. The command times four questions apart:
 //!
 //!   record  how long does the record pass take with the profiler off?
@@ -299,7 +299,7 @@ fn resubmit(comptime RunnerT: type, runner: *RunnerT, io: Io, opt: Opt, w: *Io.W
     }
 
     try w.print(
-        "\nresubmit floor (one recording, submit + queue wait, n={d}, pos={d})\n",
+        "\nresubmit floor (one recording, submit + fence wait, n={d}, pos={d})\n",
         .{ opt.reps, opt.pos },
     );
     try w.writeAll(

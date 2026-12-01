@@ -13,7 +13,10 @@
 //! Decode ring. A submit of another command buffer invalidates the speculative decode record. So
 //! every submit here frees the ring first. A recording never outlives a change to what it reads.
 //!
-//! Failed waits. A failed queue wait with a live device can leave a submission pending. A reset of
+//! Fence. Every submit here signals one reused fence and waits on it. A fence signal covers every
+//! command that the queue took before it, so the wait also ends each earlier submission.
+//!
+//! Failed waits. A failed wait with a live device can leave a submission pending. A reset of
 //! a pending buffer is invalid. A host write to a stage that it reads is invalid too. So `wait`
 //! keeps the error of `cmd_buffer`. `checkWait` returns it, the error of the one-shot submits, or
 //! the error of the decode ring, at every later entry. The runner calls `checkWait` before every
@@ -54,6 +57,8 @@ pub const FusedCommands = struct {
     ctx: *const vulkan_ctx.Context,
     /// The buffer of every submit except a decode step: prefill, `stepBatch`, profiler, probes.
     cmd_buffer: vk.CommandBuffer,
+    /// The fence of each `cmd_buffer` submit. It exists exactly when `cmd_buffer` exists.
+    fence: vk.Fence,
     /// The decode steps, over two own buffers. Every other submit invalidates it first.
     decode: decode_ring.DecodeRing,
     /// The host rows of one step: token embeddings or the residual rows of a hybrid.
@@ -82,6 +87,7 @@ pub const FusedCommands = struct {
         return .{
             .ctx = ctx,
             .cmd_buffer = .null_handle,
+            .fence = .null_handle,
             .decode = undefined, // set by initRecording, after the descriptor sets
             .stage_in = .{ .ctx = ctx },
             .stage_out = .{ .ctx = ctx },
@@ -106,12 +112,13 @@ pub const FusedCommands = struct {
         try self.stage_out.ensure(out_bytes);
     }
 
-    /// Allocate the command buffer, the decode ring, and the profile. The runner calls it after
-    /// it binds the last descriptor set, because a ring recording reads the sets.
+    /// Allocate the command buffer, its fence, the decode ring, and the profile. The runner calls
+    /// it after it binds the last descriptor set, because a ring recording reads the sets.
     pub fn initRecording(self: *FusedCommands) !void {
         std.debug.assert(self.cmd_buffer == .null_handle);
+        std.debug.assert(self.fence == .null_handle);
 
-        // Fill the fields only when all three exist, so `deinit` reads a whole recording or none.
+        // Fill the fields only when all four exist, so `deinit` reads a whole recording or none.
         const ctx = self.ctx;
         const cmd_buffer = try kernels.allocateOnePrimaryCmdBuffer(ctx);
         errdefer ctx.vkd.freeCommandBuffers(
@@ -120,13 +127,18 @@ pub const FusedCommands = struct {
             &[_]vk.CommandBuffer{cmd_buffer},
         );
 
+        const fence = try ctx.vkd.createFence(ctx.device, &.{}, null);
+        errdefer ctx.vkd.destroyFence(ctx.device, fence, null);
+
         var decode = try decode_ring.DecodeRing.init(ctx, self.gpu_runner);
         errdefer decode.deinit();
 
         self.prof = try gpu_profile.GpuProfile.init(ctx, span.gpuLevel(), span.gpuLevel());
         self.decode = decode;
+        self.fence = fence;
         self.cmd_buffer = cmd_buffer;
         std.debug.assert(self.cmd_buffer != .null_handle);
+        std.debug.assert(self.fence != .null_handle);
     }
 
     /// Free the four stages, and what `initRecording` allocated when it ran. An empty stage frees
@@ -143,6 +155,8 @@ pub const FusedCommands = struct {
         if (self.cmd_buffer != .null_handle) {
             self.prof.deinit();
             self.decode.deinit();
+            ctx.vkd.destroyFence(ctx.device, self.fence, null);
+            self.fence = .null_handle;
             const cmds_to_free = [_]vk.CommandBuffer{self.cmd_buffer};
             ctx.vkd.freeCommandBuffers(ctx.device, ctx.command_pool, &cmds_to_free);
             self.cmd_buffer = .null_handle;
@@ -194,22 +208,16 @@ pub const FusedCommands = struct {
         self.decode.invalidate(&self.host);
     }
 
-    /// Submit `cmd_buffer`, wait for the queue, and read its timestamps back.
+    /// Submit `cmd_buffer`, wait on its fence, and read its timestamps back.
     /// The host times exist only when the buffer wrote timestamps or the span
     /// recorder runs, so the off path reads no clock.
     pub fn submitWait(self: *FusedCommands, label: span.GpuLabel) !void {
-        const cmds = [_]vk.CommandBuffer{self.cmd_buffer};
-        const submits = [_]vk.SubmitInfo{
-            .{ .command_buffer_count = 1, .p_command_buffers = &cmds },
-        };
         try self.invalidateDecode();
         const timed = self.prof.level != .off or span.enabled();
         const t0: std.Io.Timestamp = if (timed) core_log.now() else undefined;
-        try self.ctx.vkd.queueSubmit(self.ctx.queue, &submits, .null_handle);
+        try self.submitFenced();
         const t1: std.Io.Timestamp = if (timed) core_log.now() else undefined;
-        const waited = self.ctx.vkd.queueWaitIdle(self.ctx.queue);
-        self.wait.end(waited);
-        try waited;
+        try self.waitFenced();
         if (!timed) return;
 
         const t2 = core_log.now();
@@ -257,18 +265,48 @@ pub const FusedCommands = struct {
         return kernels.walkStage(self.ctx, copies, stage, side, self.swap_chunk_bytes);
     }
 
-    /// Submit `cmd_buffer` and wait for the queue, with no timestamp readback. The profile
+    /// Submit `cmd_buffer` and wait on its fence, with no timestamp readback. The profile
     /// commands and the bench probes read their own clocks.
     pub fn submitWaitUntimed(self: *FusedCommands) !void {
+        try self.invalidateDecode();
+        try self.submitFenced();
+        try self.waitFenced();
+    }
+
+    /// Reset the fence and submit `cmd_buffer` with it. The caller ran `invalidateDecode`, so no
+    /// submission that signals the fence is pending. A failed submit leaves nothing pending.
+    fn submitFenced(self: *FusedCommands) !void {
+        std.debug.assert(self.cmd_buffer != .null_handle);
+        std.debug.assert(self.wait.err == null);
+
+        const fences = [_]vk.Fence{self.fence};
+        try self.ctx.vkd.resetFences(self.ctx.device, &fences);
         const cmds = [_]vk.CommandBuffer{self.cmd_buffer};
         const submits = [_]vk.SubmitInfo{
             .{ .command_buffer_count = 1, .p_command_buffers = &cmds },
         };
-        try self.invalidateDecode();
-        try self.ctx.vkd.queueSubmit(self.ctx.queue, &submits, .null_handle);
-        const waited = self.ctx.vkd.queueWaitIdle(self.ctx.queue);
-        self.wait.end(waited);
-        try waited;
+        try self.ctx.vkd.queueSubmit(self.ctx.queue, &submits, self.fence);
+    }
+
+    /// Wait on the fence of the last submit and store the result in `wait`. A timeout is a broken
+    /// driver at an infinite timeout, and the fence did not signal, so the submission stays
+    /// pending.
+    fn waitFenced(self: *FusedCommands) record_ring.WaitError!void {
+        const fences = [_]vk.Fence{self.fence};
+        const waited = self.ctx.vkd.waitForFences(
+            self.ctx.device,
+            &fences,
+            .true,
+            std.math.maxInt(u64),
+        );
+        const result: record_ring.WaitError!void = if (waited) |r| switch (r) {
+            .success => {},
+            .timeout => error.WaitTimeout,
+            // The wrapper returns every other result code as an error.
+            else => unreachable,
+        } else |err| err;
+        self.wait.end(result);
+        return result;
     }
 };
 

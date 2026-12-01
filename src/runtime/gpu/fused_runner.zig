@@ -664,7 +664,7 @@ pub fn FusedRunner(comptime Family: type) type {
             self.commands.probe_recorded = true;
         }
 
-        /// Submit the buffer that `probeRecordReusable` recorded, and wait for the queue.
+        /// Submit the buffer that `probeRecordReusable` recorded, and wait on its fence.
         pub fn probeSubmitWait(self: *Self) !void {
             assert(self.commands.probe_recorded);
 
