@@ -1,11 +1,13 @@
 //! `zigferencer-dev dispatch-list --model M --out FILE` writes the Vulkan commands that the runner
 //! steps record, one line per command, so `diff -u` compares the runner code of two trees.
 //!
-//! Steps. The file holds six sections. The short sections carry the names of the GPU labels.
+//! Steps. The file holds seven sections. The short sections carry the names of the GPU labels.
 //! `prefill_chunk` is one `prefillBatch` of 7 fixed tokens on slot 0. `decode` is one `step` at
 //! position 7. `decode_batch` is one `stepBatch` of 3 rows over 2 slots. The `_long` sections
 //! repeat the three on slot 0 past `limits.attn_split_len`: prefill chunks of 64 rows, then a step
-//! at position 300. An `argmax` line follows each section.
+//! at position 300. An `argmax` line follows each of these six sections. The last section,
+//! `prefill_chunk_middle`, is one `prefillBatchNoLogits` of the 7 tokens on slot 0 from position
+//! 302. It has no logits, so no `argmax` line follows it.
 //!
 //! Placement. No `--gpu-layers` builds the fused runner. A count builds the hybrid runner of the
 //! family entry through the placement path of `bench-model`. The boot resolves as a serve of 2
@@ -71,13 +73,16 @@ const long_end: u32 = 300;
 /// The chunk where the qwen family picks its GEMM kernel. Both families take it.
 const long_chunk_rows: u32 = 64;
 
-/// The window of the plan. It holds the last row of `decode_batch_long`.
+/// The middle section prefills slot 0 from the row after the slot 0 row of `decode_batch_long`.
+const middle_start: u32 = long_end + 2;
+
+/// The window of the plan. It holds the last row of `prefill_chunk_middle`.
 const window: u32 = 512;
 
 comptime {
     std.debug.assert(long_start == prompt.len + 2);
     std.debug.assert(long_end > limits.attn_split_len);
-    std.debug.assert(window > long_end + 1);
+    std.debug.assert(window > middle_start + prompt.len);
 }
 
 // -- types ------------------------------------------------------------------
@@ -93,8 +98,9 @@ const Flags = struct {
     pub const help: args.Help = .{
         .usage = "zigferencer-dev dispatch-list --model M --out FILE [flags]   " ++
             "(fused trace builds only)",
-        .about = "Write the Vulkan commands of six sections, one line per command.\n" ++
-            "The sections are a prefill, a decode step, and a batched step at two depths.\n" ++
+        .about = "Write the Vulkan commands of seven sections, one line per command.\n" ++
+            "The sections are a prefill, a decode step, and a batched step at two depths,\n" ++
+            "then a prefill chunk that a later chunk follows.\n" ++
             "Compare two trees with `diff -u`.\n",
     };
     pub const docs = .{
@@ -141,6 +147,11 @@ fn ZeroRows(comptime Runner: type) type {
         pub fn prefillBatch(self: *const Self, tokens: []const u32, start_pos: u32) ![]f32 {
             const b: u32 = @intCast(tokens.len);
             return self.runner.prefillBatchHidden(self.rows(b), b, start_pos);
+        }
+
+        pub fn prefillBatchNoLogits(self: *const Self, tokens: []const u32, start_pos: u32) !void {
+            const b: u32 = @intCast(tokens.len);
+            return self.runner.prefillBatchHiddenNoLogits(self.rows(b), b, start_pos);
         }
 
         pub fn step(self: *const Self, token: u32, pos: u32) ![]f32 {
@@ -339,7 +350,7 @@ fn listHybrid(comptime Family: type, b: *const common.Bench, out: Out) !void {
     return runSteps(runner, out);
 }
 
-/// Run the six sections that the header names, each with its `argmax` line.
+/// Run the seven sections that the header names.
 fn runSteps(runner: anytype, out: Out) !void {
     std.debug.assert(runner.n_slots >= slots);
     std.debug.assert(runner.max_seq >= window);
@@ -368,6 +379,10 @@ fn runSteps(runner: anytype, out: Out) !void {
     beginSection(out, "decode_batch_long");
     try runner.stepBatch(&batchRows(sampler.greedy(decode_long), long_end + 1, 2));
     try endSection(out, runner.logits[0..vocab]);
+
+    beginSection(out, "prefill_chunk_middle");
+    try runner.prefillBatchNoLogits(&prompt, middle_start);
+    try endSectionNoLogits(out);
 }
 
 /// Prefill slot 0 over `long_start..long_end` in chunks of `long_chunk_rows` rows or fewer. Returns
@@ -407,6 +422,14 @@ fn beginSection(out: Out, name: []const u8) void {
     if (out.record) {
         dispatch_list.beginSection(name);
     }
+}
+
+/// Close a section that returns no logits, and write its list.
+fn endSectionNoLogits(out: Out) !void {
+    if (!out.record) return;
+
+    dispatch_list.endSection();
+    try dispatch_list.write(out.w);
 }
 
 /// Close the section, write its list, then the argmax of its logits.

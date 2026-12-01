@@ -17,6 +17,7 @@ const layer_op = zigferencer.layer_op;
 const parallel = zigferencer.parallel;
 const Pool = zigferencer.pool.Pool;
 const sampler = zigferencer.sampler;
+const generate = zigferencer.generate;
 const span = zigferencer.span;
 
 const CpuProfile = cpu_profile.CpuProfile;
@@ -81,16 +82,11 @@ fn profileDecode(
 ) !CpuProfile {
     std.debug.assert(prompt_ids.len > 0);
 
-    const n_prompt: u32 = @intCast(@min(prompt_ids.len, max_seq));
-    var pos: u32 = 0;
-    var last: []f32 = undefined;
-    while (pos < n_prompt) {
-        const chunk: u32 = @min(n_prompt - pos, runner.prefill_batch_max);
-        last = try runner.prefillBatch(prompt_ids[pos..][0..chunk], pos);
-        pos += chunk;
-    }
+    std.debug.assert(runner.max_seq == max_seq);
 
-    var tok = sampler.greedy(last);
+    const prefilled = try generate.prefillChunks(runner, prompt_ids);
+    var pos = prefilled.pos;
+    var tok = sampler.greedy(prefilled.last_logits);
 
     var prof: CpuProfile = .{ .family = family };
     span.installSums(&prof.sums);

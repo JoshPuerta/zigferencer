@@ -384,24 +384,41 @@ pub fn HybridRunner(comptime Family: type) type {
         /// crossing, the batched GPU layers. Returns logits for the last token only. Callers chunk
         /// longer prompts.
         pub fn prefillBatch(self: *Self, tokens: []const u32, start_pos: u32) ![]f32 {
+            const b = try self.prefillPrefix(tokens, start_pos, .last_row);
+            return self.suffix.prefillBatchHidden(self.crossing(b), b, start_pos);
+        }
+
+        /// `prefillBatch` for a chunk that a later chunk of the same prompt follows. The GPU
+        /// suffix records no head and returns no logits to read.
+        pub fn prefillBatchNoLogits(self: *Self, tokens: []const u32, start_pos: u32) !void {
+            const b = try self.prefillPrefix(tokens, start_pos, .none);
+            return self.suffix.prefillBatchHiddenNoLogits(self.crossing(b), b, start_pos);
+        }
+
+        /// Check the rows of one chunk and run the host layers over them. Returns the row count.
+        fn prefillPrefix(
+            self: *Self,
+            tokens: []const u32,
+            start_pos: u32,
+            logits: step_row.ChunkLogits,
+        ) !u32 {
             std.debug.assert(tokens.len >= 1);
 
             // The row rules bind the host layers too, so the check runs before the first of them.
             if (tokens.len > self.maxStepRows()) return error.TooManyRows;
 
             var rows_buf: [Fused.prefill_rows_max]StepRow = undefined;
-            const rows = step_row.chunkRows(&rows_buf, tokens, start_pos, .last_row);
-            _ = try step_row.validateRows(rows, self.n_slots, self.maxStepRows(), self.max_seq);
+            const rows = step_row.chunkRows(&rows_buf, tokens, start_pos, logits);
+            const n_logits = try step_row.validateRows(
+                rows,
+                self.n_slots,
+                self.maxStepRows(),
+                self.max_seq,
+            );
+            std.debug.assert(n_logits == @intFromBool(logits == .last_row));
 
-            const b: u32 = @intCast(tokens.len);
             self.hostPrefix(rows);
-            return self.suffix.prefillBatchHidden(self.crossing(b), b, start_pos);
-        }
-
-        /// The method of the CPU runner for a chunk that a later chunk follows. The GPU suffix
-        /// keeps its head, so its dispatch list stays the one of `prefillBatch`.
-        pub fn prefillBatchNoLogits(self: *Self, tokens: []const u32, start_pos: u32) !void {
-            _ = try self.prefillBatch(tokens, start_pos);
+            return @intCast(tokens.len);
         }
 
         // -- slot state -----------------------------------------------------

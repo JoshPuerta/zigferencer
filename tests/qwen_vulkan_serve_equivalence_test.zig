@@ -22,6 +22,10 @@
 //! snapshot. Warm must equal cold. The batched decode test already pins the GPU stream against the
 //! CPU reference, so this test does not repeat it.
 //!
+//! Middle chunks. A prefill chunk that a later chunk follows records no head. The last chunk
+//! then reads nothing that the head wrote, so its logits equal those of a prefill whose every
+//! chunk records the head, bit for bit.
+//!
 //! The Qwen3.5-2B fixture comes from `test_fixtures.path`. The tests return `error.SkipZigTest`
 //! without a Vulkan device.
 
@@ -163,6 +167,27 @@ fn batchedDecodeGate(kv_dtype: zigferencer.dtype.KvDtype) !void {
         try pool.decodeBatch(&.{ sids[0], target }, &pair);
         try std.testing.expectEqual(pair[0], pair[1]);
     }
+}
+
+/// The rows of one chunk of the middle-chunk test.
+const chunk_rows: usize = 2;
+
+/// Prefill `ids` on slot 0 in chunks of `chunk_rows`, and return the logits of the last chunk.
+fn prefillInChunks(
+    fused: *QwenFused,
+    ids: []const u32,
+    head: enum { every_chunk, last_chunk },
+) ![]f32 {
+    var pos: usize = 0;
+    while (pos + chunk_rows < ids.len) : (pos += chunk_rows) {
+        const chunk = ids[pos..][0..chunk_rows];
+        switch (head) {
+            .every_chunk => _ = try fused.prefillBatch(chunk, @intCast(pos)),
+            .last_chunk => try fused.prefillBatchNoLogits(chunk, @intCast(pos)),
+        }
+    }
+
+    return fused.prefillBatch(ids[pos..], @intCast(pos));
 }
 
 // -- tests ------------------------------------------------------------------
@@ -318,4 +343,39 @@ test "qwen GPU prefix restore: a warm-restored prefix continues bit-exactly" {
     }
 
     try std.testing.expectEqualSlices(u32, &cold_stream.tokens, &warm_stream.tokens);
+}
+
+test "qwen GPU middle prefill chunks: a chunk with no head leaves the last logits bit-equal" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const fixture = try zigferencer.test_fixtures.path(arena, "Qwen3.5-2B-Q8_0");
+
+    var loaded = try loader.load(io, arena, fixture);
+    defer loaded.close();
+
+    var v = try vocab_mod.buildFromParsed(arena, loaded.parsed);
+    const ids = try bpe.encodeAlloc(&v, arena, prompts[1], true);
+    std.debug.assert(ids.len > 2 * chunk_rows); // at least two middle chunks
+
+    const ctxp = try arena.create(vulkan_ctx.Context);
+    ctxp.* = vulkan_ctx.Context.init(arena, .{}) catch return error.SkipZigTest;
+    defer ctxp.deinit();
+
+    const fused = QwenFused.init(gpa, ctxp, &loaded, try fusedPlan(&loaded, 1, .f32), .f32) catch
+        return error.SkipZigTest;
+    defer fused.deinit();
+
+    // Every chunk with its head, then the same chunks with no head on the middle ones.
+    const with_head = try arena.dupe(f32, try prefillInChunks(fused, ids, .every_chunk));
+    try fused.resetSlotState(0);
+    const last_only = try prefillInChunks(fused, ids, .last_chunk);
+    try std.testing.expectEqualSlices(
+        u32,
+        std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(with_head)),
+        std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(last_only)),
+    );
 }

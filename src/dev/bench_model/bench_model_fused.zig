@@ -12,6 +12,7 @@ const boot_resources = zigferencer.cli.boot_resources;
 const boot_lines = zigferencer.cli.boot_lines;
 const vocab_mod = zigferencer.vocab;
 const sampler = zigferencer.sampler;
+const generate = zigferencer.generate;
 const vulkan_ctx_mod = zigferencer.vulkan_ctx;
 const device_placement = zigferencer.resolve.device_placement;
 
@@ -104,7 +105,7 @@ fn profileLastChunk(runner: anytype, io: Io, prompt_ids: []const u32) !void {
 
     var pos: usize = 0;
     while (pos < last_start) : (pos += batch_max) {
-        _ = try runner.prefillBatch(prompt_ids[pos..][0..batch_max], @intCast(pos));
+        try runner.prefillBatchNoLogits(prompt_ids[pos..][0..batch_max], @intCast(pos));
     }
 
     std.debug.assert(pos == last_start);
@@ -121,18 +122,9 @@ fn profileLastChunk(runner: anytype, io: Io, prompt_ids: []const u32) !void {
 /// Prefill the prompt, which gives a realistic position and a populated KV and
 /// state. Decode `after` steps untimed, then profile one decode step.
 fn profileOneStep(runner: anytype, io: Io, prompt_ids: []const u32, after: u32) !void {
-    const window: u32 = runner.max_seq;
-    var pos: u32 = 0;
-    var last_logits: []f32 = undefined;
-
-    while (pos < prompt_ids.len and pos < window) {
-        const room = @min(runner.prefill_batch_max, window - pos);
-        const chunk: u32 = @intCast(@min(prompt_ids.len - pos, @as(usize, room)));
-        last_logits = try runner.prefillBatch(prompt_ids[pos..][0..chunk], pos);
-        pos += chunk;
-    }
-
-    const token = try decodeUntimed(runner, io, sampler.greedy(last_logits), pos, after);
+    const prefilled = try generate.prefillChunks(runner, prompt_ids);
+    const pos = prefilled.pos;
+    const token = try decodeUntimed(runner, io, sampler.greedy(prefilled.last_logits), pos, after);
     try runner.profileStep(io, token, pos + after, "profile");
 }
 

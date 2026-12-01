@@ -16,7 +16,7 @@ holds no path back, so the release binary cannot hold a file of this directory.
 | `bench_serve_cmd.zig` | `bench-serve`: concurrent sessions over loopback. |
 | `bench_swap_cmd.zig` | `bench-swap`: the cost of a KV eviction and restore. |
 | `bench_decode_host_cmd.zig` | `bench-decode-host`: the host steps of one decode step. |
-| `dispatch_list_cmd.zig` | `dispatch-list`: the Vulkan commands of six runner sections. |
+| `dispatch_list_cmd.zig` | `dispatch-list`: the Vulkan commands of seven runner sections. |
 | `compare_logits_cmd.zig` | `compare-logits REF CAND`: the entry-by-entry distance of the logits files of a reference run and a candidate run. |
 | `bench_model/bench_model_cmd.zig` | `bench-model`: the flags, the load, and the choice of path. |
 | `bench_model/bench_model_common.zig` | `Options`, `Bench`, `loadAndRun`, and the other shared values. |

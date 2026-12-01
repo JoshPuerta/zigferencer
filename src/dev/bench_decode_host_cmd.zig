@@ -34,6 +34,7 @@ const step_stats = zigferencer.step_stats;
 const time = zigferencer.time;
 const family = zigferencer.family;
 const sampler = zigferencer.sampler;
+const generate = zigferencer.generate;
 const log = std.log.scoped(.bench_decode_host);
 
 const vulkan_ctx_mod = if (build_options.use_vulkan_fused_ops)
@@ -227,22 +228,16 @@ fn benchOne(comptime RunnerT: type, runner: *RunnerT, b: *const Bench) !void {
     });
     try w.flush();
 
-    // Prefill to depth `--pos`. The tokens are synthetic, because every timing is data independent.
-    var last_logits: []f32 = undefined;
-    var pos: u32 = 0;
-    while (pos < opt.pos) {
-        const chunk: u32 = @min(runner.prefill_batch_max, opt.pos - pos);
-        const ids = try ctx.arena.alloc(u32, chunk);
-        for (ids, 0..) |*t, i| {
-            t.* = @intCast(((pos + i) * 131 + 7) % vocab);
-        }
-
-        last_logits = try runner.prefillBatch(ids, pos);
-        pos += chunk;
+    // Prefill to depth `--pos` as `run` does. The tokens are synthetic, because every timing is
+    // data independent.
+    const ids = try ctx.arena.alloc(u32, opt.pos);
+    for (ids, 0..) |*t, i| {
+        t.* = @intCast((i * 131 + 7) % vocab);
     }
 
-    std.debug.assert(pos == opt.pos);
-    const first_token = sampler.greedy(last_logits);
+    const prefilled = try generate.prefillChunks(runner, ids);
+    std.debug.assert(prefilled.pos == opt.pos);
+    const first_token = sampler.greedy(prefilled.last_logits);
 
     // Run the selected modes.
     if (opt.mode == .sync or opt.mode == .all) {

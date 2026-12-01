@@ -18,9 +18,10 @@
 //! hidden entries take the residual rows of the host layers in place of tokens.
 //!
 //! Recording. Each entry records each layer through `Family.forward` and one `FusedLayerKernels`
-//! value of its step kind. The entry records the input copy and the head: the final norm, the
-//! lm_head, and the logits readback, and it marks each as its op (`stage_in`, `final_norm`,
-//! `lm_head`, `readback`). The decode ring records the next position while the GPU runs.
+//! value of its step kind. The entry records the input copy and, when a row wants logits, the head:
+//! the final norm, the lm_head, and the logits readback. It marks each as its op (`stage_in`,
+//! `final_norm`, `lm_head`, `readback`). The decode ring records the next position while the GPU
+//! runs.
 //!
 //! Pipelines. `fused_pipelines` holds the kernels of the runner and builds the optional ones that
 //! the family records.
@@ -801,14 +802,52 @@ pub fn FusedRunner(comptime Family: type) type {
         /// Run `tokens` on slot 0 from `start_pos` in one batched step, and return the logits of
         /// the last token, valid until the next call. Callers chunk a longer prompt.
         pub fn prefillBatch(self: *Self, tokens: []const u32, start_pos: u32) ![]f32 {
+            try self.prefillRows(tokens, start_pos, .last_row);
+            return self.logits[0..self.card.vocab_size];
+        }
+
+        /// `prefillBatch` for a chunk that a later chunk of the same prompt follows. It records no
+        /// final norm, no lm_head, and no readback, and returns no logits to read.
+        pub fn prefillBatchNoLogits(self: *Self, tokens: []const u32, start_pos: u32) !void {
+            return self.prefillRows(tokens, start_pos, .none);
+        }
+
+        /// `prefillBatch` from `b` activation rows instead of `b` token ids.
+        pub fn prefillBatchHidden(self: *Self, x: []const f32, b: u32, start_pos: u32) ![]f32 {
+            try self.prefillHidden(x, b, start_pos, true);
+            return self.logits[0..self.card.vocab_size];
+        }
+
+        /// `prefillBatchNoLogits` from `b` activation rows instead of `b` token ids.
+        pub fn prefillBatchHiddenNoLogits(
+            self: *Self,
+            x: []const f32,
+            b: u32,
+            start_pos: u32,
+        ) !void {
+            return self.prefillHidden(x, b, start_pos, false);
+        }
+
+        fn prefillRows(
+            self: *Self,
+            tokens: []const u32,
+            start_pos: u32,
+            logits: step_row.ChunkLogits,
+        ) !void {
             assert(tokens.len >= 1);
 
             // The row rule refuses a chunk past the scratch or past the window in every build mode.
             if (tokens.len > self.prefill_batch_max) return error.TooManyRows;
 
             var rows_buf: [prefill_rows_max]StepRow = undefined;
-            const rows = step_row.chunkRows(&rows_buf, tokens, start_pos, .last_row);
-            _ = try step_row.validateRows(rows, self.n_slots, self.prefill_batch_max, self.max_seq);
+            const rows = step_row.chunkRows(&rows_buf, tokens, start_pos, logits);
+            const n_logits = try step_row.validateRows(
+                rows,
+                self.n_slots,
+                self.prefill_batch_max,
+                self.max_seq,
+            );
+            assert(n_logits == @intFromBool(logits == .last_row));
 
             const b: u32 = @intCast(tokens.len);
             log.debug("prefill: {d} tokens at start_pos {d}", .{ b, start_pos });
@@ -817,17 +856,16 @@ pub fn FusedRunner(comptime Family: type) type {
                 self.embedRow(i, token);
             }
 
-            return self.prefillStaged(b, start_pos);
+            return self.prefillStaged(b, start_pos, n_logits == 1);
         }
 
-        /// The method of the CPU runner for a chunk that a later chunk follows. This runner keeps
-        /// its head, so its dispatch list stays the one of `prefillBatch`.
-        pub fn prefillBatchNoLogits(self: *Self, tokens: []const u32, start_pos: u32) !void {
-            _ = try self.prefillBatch(tokens, start_pos);
-        }
-
-        /// `prefillBatch` from `b` activation rows instead of `b` token ids.
-        pub fn prefillBatchHidden(self: *Self, x: []const f32, b: u32, start_pos: u32) ![]f32 {
+        fn prefillHidden(
+            self: *Self,
+            x: []const f32,
+            b: u32,
+            start_pos: u32,
+            want_logits: bool,
+        ) !void {
             assert(b >= 1);
             assert(b <= self.prefill_batch_max);
             assert(x.len == @as(usize, b) * self.card.embedding_length);
@@ -835,11 +873,12 @@ pub fn FusedRunner(comptime Family: type) type {
             log.debug("prefill hidden: {d} rows at start_pos {d}", .{ b, start_pos });
             try self.commands.checkWait();
             @memcpy(self.commands.stage_in.sliceTyped(f32, x.len), x);
-            return self.prefillStaged(b, start_pos);
+            return self.prefillStaged(b, start_pos, want_logits);
         }
 
-        /// The prefill body: `stage_in` already holds the rows of the chunk.
-        fn prefillStaged(self: *Self, b: u32, start_pos: u32) ![]f32 {
+        /// The prefill body: `stage_in` already holds the rows of the chunk. With `want_logits`,
+        /// `logits` holds the logits of the last token on return.
+        fn prefillStaged(self: *Self, b: u32, start_pos: u32, want_logits: bool) !void {
             assert(b >= 1);
             assert(b <= self.prefill_batch_max);
 
@@ -850,7 +889,7 @@ pub fn FusedRunner(comptime Family: type) type {
                 t_record = core_log.now();
             }
 
-            try self.recordPrefill(b, start_pos);
+            try self.recordPrefill(b, start_pos, want_logits);
             var record_ms: f64 = 0;
             var t_submit: std.Io.Timestamp = undefined;
             if (live) {
@@ -866,18 +905,39 @@ pub fn FusedRunner(comptime Family: type) type {
                 );
             }
 
+            if (!want_logits) return;
+
             // Copy the logits into heap memory, for the same reason the decode step does.
             const vocab = self.card.vocab_size;
             @memcpy(self.logits[0..vocab], self.commands.stage_out.sliceTyped(f32, vocab));
-            return self.logits[0..vocab];
         }
 
-        /// Record one prefill chunk of `b` rows from `start_pos` into `cmd_buffer`.
-        fn recordPrefill(self: *Self, b: u32, start_pos: u32) !void {
+        /// Record one prefill chunk of `b` rows from `start_pos` into `cmd_buffer`, with the head
+        /// of the last row when `want_logits` is true.
+        fn recordPrefill(self: *Self, b: u32, start_pos: u32, want_logits: bool) !void {
             const cb = self.commands.cmd_buffer;
             const prof = &self.commands.prof;
             try self.openRecord(cb, prof, b, true);
             self.recordLayers(.prefill_chunk, cb, prof, .{ .b = b, .start_pos = start_pos });
+
+            // A chunk that a later chunk follows ends here. The next record writes row 0 of `x`
+            // from `stage_in`, and its first norm writes `x_norm`, before either is read.
+            if (want_logits) {
+                self.recordLastRowHead(cb, prof, b);
+            }
+
+            prof.end(cb);
+            try self.commands.ctx.vkd.endCommandBuffer(cb);
+        }
+
+        /// Record the head of row `b - 1` of a prefill chunk.
+        fn recordLastRowHead(
+            self: *Self,
+            cb: vk.CommandBuffer,
+            prof: *gpu_profile.GpuProfile,
+            b: u32,
+        ) void {
+            assert(b >= 1);
 
             // The head reads row 0 and only the last row samples, so copy row b-1 of `x` to row 0.
             // The source starts at row 1 or later, so the ranges cannot overlap.
@@ -891,8 +951,6 @@ pub fn FusedRunner(comptime Family: type) type {
             }
 
             self.recordRowHead(cb, prof);
-            prof.end(cb);
-            try self.commands.ctx.vkd.endCommandBuffer(cb);
         }
 
         // -- profiling ------------------------------------------------------
@@ -925,7 +983,7 @@ pub fn FusedRunner(comptime Family: type) type {
             }
 
             const t0 = std.Io.Clock.Timestamp.now(io, .awake);
-            try self.recordPrefill(b, start_pos);
+            try self.recordPrefill(b, start_pos, true);
             const t_rec = std.Io.Clock.Timestamp.now(io, .awake);
             try self.commands.submitWaitUntimed();
             const t_wait = std.Io.Clock.Timestamp.now(io, .awake);
