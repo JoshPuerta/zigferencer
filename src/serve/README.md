@@ -11,14 +11,16 @@ persists across turns. One forward pass per tick advances a batch of sessions. `
    the flow.
 2. `server.zig` holds the binary adapter, and `openai/http_server.zig` holds the HTTP adapter. Each
    turns bytes into `Request` values and `OutEvent` values into bytes.
-3. `scheduler.zig` holds the session table and the tick. The `Scheduler` generic and its handlers
-   sit under `types`.
+3. `scheduler.zig` holds the session table and the tick. Inside the `Scheduler` generic, the
+   banners are `types`, `state`, `api`, `request handlers`, `the session lease`,
+   `the tick, in order`, `the turn`, `the prefix cache`, `events`, `session table`, and `reports`.
    `scheduler_test.zig` holds the fake runner and codec, the `Sessions` and `Residency` pools over
    them, and the tests. Its section banners are:
    - The `tests` section holds the main tests.
    - The `lease tests` section replays the anchors of the lease model.
    - The `wire handler tests` section drives the requests of a decoded frame.
    - The `the lease trace property` section checks random traces over the wire surface.
+   - The `tests: shutdown` section checks a shutdown and other requests in an opening prefill.
 4. `residency.zig` holds the tiered pool that the scheduler can take in place of `Sessions`.
 5. The protocol files: `event.zig`, `protocol.zig`, `zmtp.zig`, and `openai/map.zig`.
 

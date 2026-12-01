@@ -257,6 +257,8 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
     return struct {
         const Self = @This();
 
+        // -- types ----------------------------------------------------------
+
         /// The pool can snapshot a KV prefix. Without it the prefix-cache paths compile away.
         const can_snapshot = @hasDecl(SessionPool, "can_snapshot") and SessionPool.can_snapshot;
 
@@ -357,6 +359,12 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
         /// One cache entry that a restore plan offers.
         const PrefixHit = @FieldType(prefix_manager.Restore, "ready");
 
+        /// An entry for a live open or clone. `yielded` names the detached
+        /// session that gave its entry up, or is 0 for a free entry.
+        const Taken = struct { entry: *SessionEntry, yielded: u32 };
+
+        // -- state ----------------------------------------------------------
+
         gpa: Allocator,
         io: Io,
         pool: *SessionPool,
@@ -390,6 +398,8 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
         /// The prefix cache and its counters. The scheduler owns the tokens that the cache keys on.
         prefix: prefix_manager.PrefixManager,
         t_init: Io.Clock.Timestamp,
+
+        // -- api ------------------------------------------------------------
 
         pub fn init(
             arena: Allocator,
@@ -525,203 +535,52 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             return t;
         }
 
-        fn tickWork(self: *Self, sink: anytype) Tick {
-            if (self.leaseNow()) |now| {
-                self.expireDetached(now);
-            }
-
-            self.retryParked(sink);
-            self.finalizeStops(sink);
-            defer self.checkLeases();
-
-            if (self.runComposedStep(sink)) return self.worked();
-
-            for (self.entries) |*entry| {
-                if (entry.state == .decode and entry.stop != null and entry.pending_event == null) {
-                    return self.worked();
-                }
-            }
-
-            return .idle;
-        }
-
-        /// Count a working tick, and emit the stats line every `stats_period_ticks`.
-        fn worked(self: *Self) Tick {
-            self.ticks_worked += 1;
-            if (self.ticks_worked % stats_period_ticks == 0) {
-                self.logStats();
-            }
-
-            return .worked;
-        }
-
-        /// One line of KV-residency pressure. Only the tiered engine keeps
-        /// these counters, so a plain session pool logs nothing here.
-        fn logStats(self: *const Self) void {
-            if (comptime @hasDecl(SessionPool, "stats")) {
-                const s = self.pool.stats();
-                const mib = 1024 * 1024;
-
-                // Only a bounded tier has a ceiling to print. A zero budget
-                // prints as zero MiB, never as one of the other two tiers.
-                var budget_buf: [32]u8 = undefined;
-                const budget_txt: []const u8 = switch (s.blob_budget) {
-                    .absent => "absent",
-                    .unenforced => "unenforced",
-                    .bounded => |bytes| std.fmt.bufPrint(
-                        &budget_buf,
-                        "{d} MiB",
-                        .{bytes / mib},
-                    ) catch "?",
-                };
-
-                // The disk split prints only when the tier exists. A zero on a
-                // RAM-only config reads as a cold disk tier.
-                var disk_buf: [64]u8 = undefined;
-                const disk_txt: []const u8 = if (self.prefix.diskEnabled())
-                    std.fmt.bufPrint(&disk_buf, " (disk {d} hit / {d} ins)", .{
-                        self.prefix.disk_hits,
-                        self.prefix.disk_inserts,
-                    }) catch "?"
-                else
-                    "";
-
-                // Emit the line, then the per-entry and per-blob detail.
-                log.info(
-                    "stats: resident {d}/{d} slots, {d} logical, ram {d} MiB of {s}, evicts " ++
-                        "{d} ({d:.0} ms avg), restores {d} ({d:.0} ms avg), parks {d}, " ++
-                        "prefix {d} hit / {d} miss / {d} ins{s}, leases {d} expired / {d} " ++
-                        "yielded / {d} lost / {d} prefills cut",
-                    .{
-                        s.slots_resident,
-                        s.n_physical,
-                        s.n_logical,
-                        s.ram_used / mib,
-                        budget_txt,
-                        s.evicts,
-                        avgMs(s.evict_ms, s.evicts),
-                        s.restores,
-                        avgMs(s.restore_ms, s.restores),
-                        self.parks,
-                        self.prefix.hits,
-                        self.prefix.misses,
-                        self.prefix.inserts,
-                        disk_txt,
-                        self.lease_expires,
-                        self.lease_yields,
-                        self.lease_yields_lost,
-                        self.lease_prefills_cut,
-                    },
-                );
-                self.prefix.logEntryHits();
-                if (comptime @hasDecl(SessionPool, "logBlobs")) {
-                    self.pool.logBlobs();
-                }
-            }
-        }
-
         // -- request handlers -----------------------------------------------
 
-        /// Stop the server: cancel every turn, log the stats, and acknowledge.
-        fn handleShutdown(self: *Self, req: Request, sink: anytype) HandleResult {
-            // Connection 0 is the process owner.
-            if (!self.cfg.allow_shutdown and req.conn != 0) {
-                self.refuseNoSession(req, sink, .forbidden, "shutdown not allowed");
-                return .ok;
+        pub fn helloAck(self: *const Self, req: Request) OutEvent {
+            var body: OutEvent.Body = .{ .hello_ack = .{
+                .max_seq = self.cfg.max_seq,
+                .max_sessions = self.cfg.max_sessions,
+                .max_batch = self.cfg.max_batch,
+                .vocab_size = self.cfg.vocab_size,
+                .eos_id = self.cfg.eos_id,
+                .think_mode = self.thinkMode(),
+                .think_budget = self.cfg.think.budget,
+                .resume_ttl_max_ms = self.cfg.resume_ttl_max_ms,
+                .recommended_think = self.cfg.recommended_think,
+                .recommended_plain = self.cfg.recommended_plain,
+                .name_len = @intCast(self.cfg.model_name.len),
+                .name = undefined,
+            } };
+            @memcpy(body.hello_ack.name[0..self.cfg.model_name.len], self.cfg.model_name);
+            return .{ .request_id = req.request_id, .session_id = 0, .body = body };
+        }
+
+        fn thinkMode(self: *const Self) protocol.ThinkMode {
+            if (!self.cfg.think.hasTags()) return .none;
+            return if (self.cfg.think.open_default) .on else .off;
+        }
+
+        fn statsAck(self: *const Self, req: Request) OutEvent {
+            var open: u16 = 0;
+            var decoding: u16 = 0;
+            for (self.entries) |*entry| {
+                if (entry.state != .free) {
+                    open += 1;
+                }
+
+                if (entry.state == .decode) {
+                    decoding += 1;
+                }
             }
 
-            self.cancelAll(sink);
-            self.logStats();
-            self.reply(
-                sink,
-                req,
-                .{ .request_id = req.request_id, .session_id = 0, .body = .shutdown_ack },
-            );
-            return .shutdown;
-        }
-
-        /// Refuse `req` with an error event on its session.
-        fn refuse(
-            self: *Self,
-            req: Request,
-            sink: anytype,
-            code: protocol.ErrorCode,
-            detail: []const u8,
-        ) void {
-            self.reply(sink, req, OutEvent.fail(req.request_id, req.session_id, code, detail));
-        }
-
-        /// Refuse `req` with an error event that names no session.
-        fn refuseNoSession(
-            self: *Self,
-            req: Request,
-            sink: anytype,
-            code: protocol.ErrorCode,
-            detail: []const u8,
-        ) void {
-            self.reply(sink, req, OutEvent.fail(req.request_id, 0, code, detail));
-        }
-
-        /// The entry of the session that `req` names. A refusal goes out when none matches.
-        fn sessionOf(self: *Self, req: Request, sink: anytype) ?*SessionEntry {
-            return self.entryByProto(req.session_id, req.conn) orelse {
-                self.refuse(req, sink, .unknown_session, "no such session");
-                return null;
-            };
-        }
-
-        /// The entry of a session between turns, with its parked event sent. A refusal or a
-        /// disconnect ends the request when the session is not ready for a new one.
-        fn idleSession(self: *Self, req: Request, sink: anytype) ?*SessionEntry {
-            const entry = self.sessionOf(req, sink) orelse return null;
-            if (entry.resume_wait != null) {
-                self.refuseWaiting(req, sink);
-                return null;
-            }
-
-            if (!self.flushParked(entry, sink)) return null;
-
-            std.debug.assert(entry.pending_event == null);
-            if (entry.state != .idle) {
-                self.refuse(req, sink, .session_busy, "turn in flight");
-                return null;
-            }
-
-            return entry;
-        }
-
-        /// An entry for a new session, within the share of the connection, or a refusal.
-        fn admitEntry(self: *Self, req: Request, sink: anytype) ?Taken {
-            if (self.leaseNow()) |now| {
-                self.expireDetached(now);
-            }
-
-            if (self.shareFull(req.conn)) {
-                self.refuseNoSession(req, sink, .sessions_exhausted, detail_share_full);
-                return null;
-            }
-
-            return self.freeEntry() orelse {
-                self.refuseNoSession(req, sink, .sessions_exhausted, "no free session");
-                return null;
-            };
-        }
-
-        /// The server has no frequency penalty yet. A request that asks for
-        /// one fails whole and changes nothing, so the value is never dropped.
-        /// Returns true when it refused the request.
-        fn refuseFrequency(
-            self: *Self,
-            req: Request,
-            sampling: protocol.Sampling,
-            sink: anytype,
-        ) bool {
-            std.debug.assert(@abs(sampling.frequency_penalty) <= protocol.frequency_penalty_max);
-
-            if (sampling.frequency_penalty == 0) return false;
-
-            self.refuse(req, sink, .forbidden, protocol.frequency_unsupported_detail);
-            return true;
+            const now = Io.Clock.Timestamp.now(self.io, .awake);
+            return .{ .request_id = req.request_id, .session_id = 0, .body = .{ .stats_ack = .{
+                .sessions_open = open,
+                .sessions_decoding = decoding,
+                .tokens_generated_total = self.tokens_generated_total,
+                .uptime_ms = @intFromFloat(@max(0, time.msBetweenF32(self.t_init, now))),
+            } } };
         }
 
         fn handleOpen(
@@ -1061,78 +920,6 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             self.refuse(req, sink, code, detail);
         }
 
-        /// The reply of a finished open or clone. It names the position of the session.
-        fn emitOpened(self: *Self, entry: *SessionEntry, sink: anytype) void {
-            self.emitOrPark(entry, sink, .{
-                .request_id = entry.request_id,
-                .session_id = entry.proto_id,
-                .body = .{ .session_opened = .{ .kv_pos = self.pool.posOf(entry.engine_id) } },
-            });
-        }
-
-        fn emitAppended(self: *Self, entry: *SessionEntry, sink: anytype) void {
-            std.debug.assert(entry.kind == .append);
-
-            var body: protocol.Appended = .{ .n = entry.append_n };
-            @memcpy(body.kv_pos[0..entry.append_n], entry.append_pos[0..entry.append_n]);
-            std.debug.assert(body.kv_pos[entry.append_n - 1] == self.pool.posOf(entry.engine_id));
-            self.emitOrPark(entry, sink, .{
-                .request_id = entry.request_id,
-                .session_id = entry.proto_id,
-                .body = .{ .appended = body },
-            });
-        }
-
-        /// The sampling params of `entry`, which read the two id sets of the entry.
-        fn samplerParams(self: *Self, entry: *SessionEntry, s: protocol.Sampling) sampler.Params {
-            return .{
-                .temperature = s.temperature,
-                .top_k = s.top_k,
-                .top_p = s.top_p,
-                .min_p = s.min_p,
-                .presence_penalty = s.presence_penalty,
-                .presence = self.presenceOf(entry),
-                .repetition_penalty = s.repetition_penalty,
-                .context = self.contextOf(entry),
-            };
-        }
-
-        pub fn presenceOf(self: *Self, entry: *const SessionEntry) []u64 {
-            return self.setOf(self.presence, entry);
-        }
-
-        pub fn contextOf(self: *Self, entry: *const SessionEntry) []u64 {
-            return self.setOf(self.context, entry);
-        }
-
-        fn setOf(self: *Self, sets: []u64, entry: *const SessionEntry) []u64 {
-            const at = (@intFromPtr(entry) - @intFromPtr(self.entries.ptr)) / @sizeOf(SessionEntry);
-            std.debug.assert(at < self.entries.len);
-            std.debug.assert(sets.len == self.entries.len * self.set_words);
-            return sets[at * self.set_words ..][0..self.set_words];
-        }
-
-        /// Mark ids that enter the KV of `entry` in its context set.
-        fn markFed(self: *Self, entry: *const SessionEntry, ids: []const u32) void {
-            sampler.markIds(self.contextOf(entry), self.cfg.vocab_size, ids);
-        }
-
-        /// The first event of an open turn: the `<think>` id alone, before the prefill. The
-        /// admission check left the cell empty, so this one event can park but never collide.
-        fn emitEcho(self: *Self, entry: *SessionEntry, request_id: u32, sink: anytype) void {
-            std.debug.assert(entry.state == .idle);
-            std.debug.assert(entry.pending_event == null);
-            std.debug.assert(entry.think_open);
-
-            const id = self.cfg.think.open_id;
-            log.debug("echo: session {d} opens in the think block", .{entry.proto_id});
-            self.emitOrPark(
-                entry,
-                sink,
-                OutEvent.token(request_id, entry.proto_id, id, .open_tag, self.codec.piece(id)),
-            );
-        }
-
         fn handleCancel(self: *Self, req: Request, sink: anytype) void {
             const entry = self.sessionOf(req, sink) orelse return;
             if (entry.resume_wait != null) return self.refuseWaiting(req, sink);
@@ -1147,54 +934,6 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 .decode => self.cancelTurn(entry),
                 else => {}, // an idle cancel has nothing in flight, so it is a no-op
             }
-        }
-
-        /// The cancel rule of a turn. A cancel, a drop, and a shutdown share it.
-        fn cancelTurn(self: *Self, entry: *SessionEntry) void {
-            std.debug.assert(entry.state == .prefill or entry.state == .decode);
-
-            if (entry.state == .prefill) {
-                // The partial turn stays in context. A client that cares closes the session.
-                std.debug.assert(entry.kind == .turn);
-
-                log.info("stop: session {d} cancelled (prefill state)", .{entry.proto_id});
-                self.gpa.free(entry.turn_tokens);
-                entry.turn_tokens = &.{};
-                entry.t_prefill_end = Io.Clock.Timestamp.now(self.io, .awake);
-                std.debug.assert(entry.stop == null);
-                entry.stop = .cancelled;
-                entry.state = .decode; // finalizeStops emits the done
-                return;
-            }
-
-            // A natural stop keeps its reason.
-            if (entry.stop == null) {
-                log.info("stop: session {d} cancelled (decode state)", .{entry.proto_id});
-                entry.stop = .cancelled;
-            }
-        }
-
-        /// A cancelled append frees the unfed tokens and returns the entry to idle. The fed rows
-        /// stay, but `turns_done` does not move. The next wrap is then wrong, so the `err` tells
-        /// the client to close.
-        fn cancelAppend(self: *Self, entry: *SessionEntry, sink: anytype) void {
-            std.debug.assert(entry.state == .prefill);
-            std.debug.assert(entry.kind == .append);
-
-            log.info(
-                "stop: session {d} append cancelled after {d} of {d} tokens",
-                .{ entry.proto_id, entry.fed, entry.turn_tokens.len },
-            );
-            self.gpa.free(entry.turn_tokens);
-            entry.turn_tokens = &.{};
-            entry.state = .idle;
-            entry.kind = .turn;
-            self.emitOrPark(
-                entry,
-                sink,
-                OutEvent.fail(entry.request_id, entry.proto_id, .cancelled, "append cancelled"),
-            );
-            self.deliverResume(entry, sink);
         }
 
         fn handleClose(self: *Self, req: Request, sink: anytype) void {
@@ -1214,10 +953,92 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             self.releaseEntry(entry);
         }
 
-        fn sweepConn(self: *Self, conn: u32) void {
-            log.debug("sweep: conn {d}", .{conn});
-            self.detachConn(conn, self.readClock());
+        /// Stop the server: cancel every turn, log the stats, and acknowledge.
+        fn handleShutdown(self: *Self, req: Request, sink: anytype) HandleResult {
+            // Connection 0 is the process owner.
+            if (!self.cfg.allow_shutdown and req.conn != 0) {
+                self.refuseNoSession(req, sink, .forbidden, "shutdown not allowed");
+                return .ok;
+            }
+
+            self.cancelAll(sink);
+            self.logStats();
+            self.reply(
+                sink,
+                req,
+                .{ .request_id = req.request_id, .session_id = 0, .body = .shutdown_ack },
+            );
+            return .shutdown;
         }
+
+        /// Refuse `req` with an error event on its session.
+        fn refuse(
+            self: *Self,
+            req: Request,
+            sink: anytype,
+            code: protocol.ErrorCode,
+            detail: []const u8,
+        ) void {
+            self.reply(sink, req, OutEvent.fail(req.request_id, req.session_id, code, detail));
+        }
+
+        /// Refuse `req` with an error event that names no session.
+        fn refuseNoSession(
+            self: *Self,
+            req: Request,
+            sink: anytype,
+            code: protocol.ErrorCode,
+            detail: []const u8,
+        ) void {
+            self.reply(sink, req, OutEvent.fail(req.request_id, 0, code, detail));
+        }
+
+        /// The entry of the session that `req` names. A refusal goes out when none matches.
+        fn sessionOf(self: *Self, req: Request, sink: anytype) ?*SessionEntry {
+            return self.entryByProto(req.session_id, req.conn) orelse {
+                self.refuse(req, sink, .unknown_session, "no such session");
+                return null;
+            };
+        }
+
+        /// The entry of a session between turns, with its parked event sent. A refusal or a
+        /// disconnect ends the request when the session is not ready for a new one.
+        fn idleSession(self: *Self, req: Request, sink: anytype) ?*SessionEntry {
+            const entry = self.sessionOf(req, sink) orelse return null;
+            if (entry.resume_wait != null) {
+                self.refuseWaiting(req, sink);
+                return null;
+            }
+
+            if (!self.flushParked(entry, sink)) return null;
+
+            std.debug.assert(entry.pending_event == null);
+            if (entry.state != .idle) {
+                self.refuse(req, sink, .session_busy, "turn in flight");
+                return null;
+            }
+
+            return entry;
+        }
+
+        /// The server has no frequency penalty yet. A request that asks for
+        /// one fails whole and changes nothing, so the value is never dropped.
+        /// Returns true when it refused the request.
+        fn refuseFrequency(
+            self: *Self,
+            req: Request,
+            sampling: protocol.Sampling,
+            sink: anytype,
+        ) bool {
+            std.debug.assert(@abs(sampling.frequency_penalty) <= protocol.frequency_penalty_max);
+
+            if (sampling.frequency_penalty == 0) return false;
+
+            self.refuse(req, sink, .forbidden, protocol.frequency_unsupported_detail);
+            return true;
+        }
+
+        // -- the session lease ----------------------------------------------
 
         /// The wire form of `keepLease`. A keep on a waiting resume is busy,
         /// because the client has no `resumed` reply yet. The handler draws
@@ -1350,7 +1171,11 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             };
         }
 
-        // -- the session lease ----------------------------------------------
+        /// The refusal of a request on an entry whose resume still waits. The
+        /// client has no `resumed` answer yet, so the session is busy.
+        fn refuseWaiting(self: *Self, req: Request, sink: anytype) void {
+            self.refuse(req, sink, .session_busy, "resume in flight");
+        }
 
         /// Keep session `proto_id` of connection `conn` with `token` for at most `ttl_ms`. Returns
         /// the granted time to live. A zero drops the lease. A new token replaces the old one. The
@@ -1437,6 +1262,11 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             }
 
             return .{ .session_id = entry.proto_id, .ready = ready };
+        }
+
+        fn sweepConn(self: *Self, conn: u32) void {
+            log.debug("sweep: conn {d}", .{conn});
+            self.detachConn(conn, self.readClock());
         }
 
         /// The end of connection `conn` at `now`. An entry with no lease frees. A leased entry
@@ -1540,32 +1370,125 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             self.emitOrPark(entry, sink, self.resumedEvent(entry, wait.request_id));
         }
 
-        /// The refusal of a request on an entry whose resume still waits. The
-        /// client has no `resumed` answer yet, so the session is busy.
-        fn refuseWaiting(self: *Self, req: Request, sink: anytype) void {
-            self.refuse(req, sink, .session_busy, "resume in flight");
+        /// An entry for a new session, within the share of the connection, or a refusal.
+        fn admitEntry(self: *Self, req: Request, sink: anytype) ?Taken {
+            if (self.leaseNow()) |now| {
+                self.expireDetached(now);
+            }
+
+            if (self.shareFull(req.conn)) {
+                self.refuseNoSession(req, sink, .sessions_exhausted, detail_share_full);
+                return null;
+            }
+
+            return self.freeEntry() orelse {
+                self.refuseNoSession(req, sink, .sessions_exhausted, "no free session");
+                return null;
+            };
         }
 
-        /// The lease clock for a scan, or null when resumption is off. No
-        /// entry then holds a lease, so a scan has nothing to do.
-        fn leaseNow(self: *const Self) ?Io.Clock.Timestamp {
-            if (self.cfg.resume_ttl_max_ms == 0) return null;
-            return self.readClock();
+        /// The first free entry, else the detached entry that yields. A lease
+        /// never blocks a live client. The caller reports the yield with its
+        /// outcome, through `yieldDone` or `yieldLost`, as one event.
+        fn freeEntry(self: *Self) ?Taken {
+            for (self.entries) |*entry| {
+                if (entry.state == .free) return .{ .entry = entry, .yielded = 0 };
+            }
+
+            const i = pickYield(self.entries) orelse return null;
+            const entry = &self.entries[i];
+            const yielded = entry.proto_id;
+            std.debug.assert(yielded != 0);
+            self.releaseDetached(entry);
+            std.debug.assert(entry.state == .free);
+            return .{ .entry = entry, .yielded = yielded };
         }
 
-        /// Pin every lease clock read at `at`. Any thread can move the pin.
-        pub fn pinClock(self: *Self, at: Io.Clock.Timestamp) void {
-            std.debug.assert(at.clock == .awake);
+        fn yieldDone(self: *Self, taken: Taken, proto_id: u32) void {
+            if (taken.yielded == 0) return;
 
-            const ns: i64 = @intCast(at.raw.nanoseconds);
-            std.debug.assert(ns != clock_unpinned);
-            self.clock_pin_ns.store(ns, .monotonic);
+            std.debug.assert(taken.entry.proto_id == proto_id);
+            self.lease_yields += 1;
+            log.info(
+                "yield: session {d} for session {d}, {d} yielded",
+                .{ taken.yielded, proto_id, self.lease_yields },
+            );
         }
 
-        fn readClock(self: *const Self) Io.Clock.Timestamp {
-            const ns = self.clock_pin_ns.load(.monotonic);
-            if (ns == clock_unpinned) return Io.Clock.Timestamp.now(self.io, .awake);
-            return .{ .raw = .fromNanoseconds(ns), .clock = .awake };
+        /// A yield before an engine refusal loses the detached session. The release must come
+        /// first, because the engine has no free session before it. An open cannot fail then,
+        /// because the engine holds one session per KV slot. A clone on tiered KV can.
+        fn yieldLost(self: *Self, taken: Taken, what: []const u8) void {
+            if (taken.yielded == 0) return;
+
+            std.debug.assert(taken.entry.state == .free);
+            self.lease_yields += 1;
+            self.lease_yields_lost += 1;
+            log.info(
+                "yield: session {d} lost, the engine refused the {s}, {d} lost",
+                .{ taken.yielded, what, self.lease_yields_lost },
+            );
+        }
+
+        /// Whether `conn` already holds its share of the session table. Open
+        /// and clone check it before they take an entry, so no connection ever
+        /// holds more than its share.
+        fn shareFull(self: *const Self, conn: u32) bool {
+            const share = self.cfg.sessions_per_connection;
+            std.debug.assert(share >= 1);
+            std.debug.assert(share <= self.cfg.max_sessions);
+            var held: u32 = 0;
+            for (self.entries) |*entry| {
+                if (entry.state != .free and attachedTo(entry, conn)) {
+                    held += 1;
+                }
+            }
+
+            std.debug.assert(held <= share);
+            return held == share;
+        }
+
+        /// The entry that holds `token`. Every compare runs in constant
+        /// time, so the scan time does not depend on the token bytes.
+        fn entryByToken(self: *Self, token: Token) ?*SessionEntry {
+            var found: ?*SessionEntry = null;
+            for (self.entries) |*entry| {
+                const lease = entry.lease orelse continue;
+                if (std.crypto.timing_safe.eql(Token, lease.token, token)) {
+                    std.debug.assert(found == null);
+
+                    found = entry;
+                }
+            }
+
+            if (found) |entry| std.debug.assert(entry.state != .free);
+
+            return found;
+        }
+
+        /// The sessions attached to connection `conn`. The engine thread calls it after a request
+        /// that attaches a session or takes one away.
+        pub fn sessionsOf(self: *const Self, conn: u32) u32 {
+            var n: u32 = 0;
+            for (self.entries) |*entry| {
+                if (entry.state != .free and attachedTo(entry, conn)) {
+                    n += 1;
+                }
+            }
+
+            return n;
+        }
+
+        fn attachedTo(entry: *const SessionEntry, conn: u32) bool {
+            return switch (entry.owner) {
+                .attached => |c| c == conn,
+                .detached => false,
+            };
+        }
+
+        /// The connection of an attached entry. Only an attached entry emits.
+        fn connOf(entry: *const SessionEntry) u32 {
+            return entry.owner.attached;
         }
 
         /// A detached entry at or past its deadline.
@@ -1599,29 +1522,26 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             return best;
         }
 
-        /// The sessions attached to connection `conn`. The engine thread calls it after a request
-        /// that attaches a session or takes one away.
-        pub fn sessionsOf(self: *const Self, conn: u32) u32 {
-            var n: u32 = 0;
-            for (self.entries) |*entry| {
-                if (entry.state != .free and attachedTo(entry, conn)) {
-                    n += 1;
-                }
-            }
-
-            return n;
+        /// The lease clock for a scan, or null when resumption is off. No
+        /// entry then holds a lease, so a scan has nothing to do.
+        fn leaseNow(self: *const Self) ?Io.Clock.Timestamp {
+            if (self.cfg.resume_ttl_max_ms == 0) return null;
+            return self.readClock();
         }
 
-        fn attachedTo(entry: *const SessionEntry, conn: u32) bool {
-            return switch (entry.owner) {
-                .attached => |c| c == conn,
-                .detached => false,
-            };
+        /// Pin every lease clock read at `at`. Any thread can move the pin.
+        pub fn pinClock(self: *Self, at: Io.Clock.Timestamp) void {
+            std.debug.assert(at.clock == .awake);
+
+            const ns: i64 = @intCast(at.raw.nanoseconds);
+            std.debug.assert(ns != clock_unpinned);
+            self.clock_pin_ns.store(ns, .monotonic);
         }
 
-        /// The connection of an attached entry. Only an attached entry emits.
-        fn connOf(entry: *const SessionEntry) u32 {
-            return entry.owner.attached;
+        fn readClock(self: *const Self) Io.Clock.Timestamp {
+            const ns = self.clock_pin_ns.load(.monotonic);
+            if (ns == clock_unpinned) return Io.Clock.Timestamp.now(self.io, .awake);
+            return .{ .raw = .fromNanoseconds(ns), .clock = .awake };
         }
 
         /// Check the rules of "Lease table" and "Shares" in the header after each event.
@@ -1683,43 +1603,37 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             }
         }
 
-        /// A shutdown cuts every entry with work in flight by the cancel rule of its kind. A turn
-        /// ends with a `done`, an append with an `err`, and an opening with no event.
-        fn cancelAll(self: *Self, sink: anytype) void {
-            log.debug("cancel-all", .{});
+        // -- the tick, in order ---------------------------------------------
+
+        fn tickWork(self: *Self, sink: anytype) Tick {
+            if (self.leaseNow()) |now| {
+                self.expireDetached(now);
+            }
+
+            self.retryParked(sink);
+            self.finalizeStops(sink);
+            defer self.checkLeases();
+
+            if (self.runComposedStep(sink)) return self.worked();
+
             for (self.entries) |*entry| {
-                switch (entry.state) {
-                    .free, .idle => {},
-                    .decode => self.cancelTurn(entry),
-                    .prefill => switch (entry.kind) {
-                        .turn => self.cancelTurn(entry),
-                        .append => self.cancelAppend(entry, sink),
-                        .opening => self.stopOpening(entry, sink),
-                    },
+                if (entry.state == .decode and entry.stop != null and entry.pending_event == null) {
+                    return self.worked();
                 }
             }
 
-            self.finalizeStops(sink);
+            return .idle;
         }
 
-        /// A shutdown ends an opening prefill with no event. An opening has no turn, so no `done`
-        /// can name it, and the close of the connection answers the open.
-        fn stopOpening(self: *Self, entry: *SessionEntry, sink: anytype) void {
-            std.debug.assert(entry.state == .prefill);
-            std.debug.assert(entry.kind == .opening);
+        /// Count a working tick, and emit the stats line every `stats_period_ticks`.
+        fn worked(self: *Self) Tick {
+            self.ticks_worked += 1;
+            if (self.ticks_worked % stats_period_ticks == 0) {
+                self.logStats();
+            }
 
-            log.info(
-                "stop: session {d} opening cancelled after {d} of {d} tokens",
-                .{ entry.proto_id, entry.fed, entry.turn_tokens.len },
-            );
-            self.gpa.free(entry.turn_tokens);
-            entry.turn_tokens = &.{};
-            entry.state = .idle;
-            entry.kind = .turn;
-            self.deliverResume(entry, sink);
+            return .worked;
         }
-
-        // -- the tick, in order ---------------------------------------------
 
         fn retryParked(self: *Self, sink: anytype) void {
             for (self.entries) |*entry| {
@@ -2030,7 +1944,73 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             );
         }
 
-        // -- shared turn machinery ------------------------------------------
+        // -- the turn -------------------------------------------------------
+
+        fn startPrefill(
+            self: *Self,
+            entry: *SessionEntry,
+            request_id: u32,
+            tokens: []u32,
+            kind: PrefillKind,
+            sink: anytype,
+        ) void {
+            std.debug.assert(tokens.len > 0);
+            std.debug.assert(entry.state == .idle);
+
+            // Move the entry to prefill.
+            log.debug(
+                "prefill: session {d}, {d} prompt tokens ({t}, budget {d})",
+                .{ entry.proto_id, tokens.len, kind, entry.max_tokens_turn },
+            );
+            entry.state = .prefill;
+            entry.kind = kind;
+            entry.request_id = request_id;
+            entry.turn_tokens = tokens;
+            entry.turn_prompt_len = @intCast(tokens.len);
+            entry.fed = 0;
+            entry.caches_prefix = false;
+            entry.carry = null;
+            entry.prefill_seq = self.next_prefill_seq;
+            self.next_prefill_seq += 1;
+            if (kind != .turn) {
+                entry.t_turn_start = Io.Clock.Timestamp.now(self.io, .awake);
+            }
+
+            // An append takes no prefix.
+            if (kind == .append) return;
+
+            if (comptime can_snapshot) {
+                // A full hit emits the first token at once, and a parked echo
+                // holds the one event cell.
+                if (entry.pending_event == null) {
+                    self.tryRestorePrefix(entry, sink);
+                } else {
+                    log.debug(
+                        "prefix: session {d} skips the restore behind a parked echo",
+                        .{entry.proto_id},
+                    );
+                }
+            }
+        }
+
+        fn endPrefill(self: *Self, entry: *SessionEntry, state: SessionPhase, sink: anytype) void {
+            log.debug("prefill done: session {d} -> {t}", .{ entry.proto_id, state });
+            self.gpa.free(entry.turn_tokens);
+            entry.turn_tokens = &.{};
+            entry.state = state;
+            // A turn reaches idle through its `done`, and an opening adds no
+            // turn. An append adds one turn per pair.
+            if (state == .idle and entry.kind == .append) {
+                entry.turns_done += entry.append_n;
+            }
+
+            if (state == .decode) std.debug.assert(entry.kind == .turn);
+
+            entry.kind = .turn;
+            if (state == .idle) {
+                self.deliverResume(entry, sink);
+            }
+        }
 
         /// Record one accepted token. A pending forced id replaces the sampled one. The token is
         /// the pending token of the engine, and it stays uncommitted until the next step.
@@ -2132,52 +2112,158 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             if (budget > 0) std.debug.assert(entry.think_n <= budget);
         }
 
-        fn startPrefill(
-            self: *Self,
-            entry: *SessionEntry,
-            request_id: u32,
-            tokens: []u32,
-            kind: PrefillKind,
-            sink: anytype,
-        ) void {
-            std.debug.assert(tokens.len > 0);
-            std.debug.assert(entry.state == .idle);
-
-            // Move the entry to prefill.
-            log.debug(
-                "prefill: session {d}, {d} prompt tokens ({t}, budget {d})",
-                .{ entry.proto_id, tokens.len, kind, entry.max_tokens_turn },
-            );
-            entry.state = .prefill;
-            entry.kind = kind;
-            entry.request_id = request_id;
-            entry.turn_tokens = tokens;
-            entry.turn_prompt_len = @intCast(tokens.len);
-            entry.fed = 0;
-            entry.caches_prefix = false;
-            entry.carry = null;
-            entry.prefill_seq = self.next_prefill_seq;
-            self.next_prefill_seq += 1;
-            if (kind != .turn) {
-                entry.t_turn_start = Io.Clock.Timestamp.now(self.io, .awake);
+        fn failTurn(self: *Self, entry: *SessionEntry, sink: anytype, detail: []const u8) void {
+            log.debug("turn failed: session {d}: {s}", .{ entry.proto_id, detail });
+            if (entry.turn_tokens.len > 0) {
+                self.gpa.free(entry.turn_tokens);
             }
 
-            // An append takes no prefix.
-            if (kind == .append) return;
+            entry.turn_tokens = &.{};
+            self.emitOrPark(
+                entry,
+                sink,
+                OutEvent.fail(entry.request_id, entry.proto_id, .internal, detail),
+            );
+            entry.stop = null;
+            entry.state = .idle;
+            entry.kind = .turn;
+            self.deliverResume(entry, sink);
+        }
 
-            if (comptime can_snapshot) {
-                // A full hit emits the first token at once, and a parked echo
-                // holds the one event cell.
-                if (entry.pending_event == null) {
-                    self.tryRestorePrefix(entry, sink);
-                } else {
-                    log.debug(
-                        "prefix: session {d} skips the restore behind a parked echo",
-                        .{entry.proto_id},
-                    );
-                }
+        fn withCarry(self: *Self, entry: *SessionEntry, encoded: []u32) Allocator.Error![]u32 {
+            const carry = entry.carry orelse return encoded;
+            defer self.gpa.free(encoded);
+
+            const tokens = try self.gpa.alloc(u32, encoded.len + 1);
+            tokens[0] = carry;
+            @memcpy(tokens[1..], encoded);
+            entry.carry = null;
+            return tokens;
+        }
+
+        /// The cancel rule of a turn. A cancel, a drop, and a shutdown share it.
+        fn cancelTurn(self: *Self, entry: *SessionEntry) void {
+            std.debug.assert(entry.state == .prefill or entry.state == .decode);
+
+            if (entry.state == .prefill) {
+                // The partial turn stays in context. A client that cares closes the session.
+                std.debug.assert(entry.kind == .turn);
+
+                log.info("stop: session {d} cancelled (prefill state)", .{entry.proto_id});
+                self.gpa.free(entry.turn_tokens);
+                entry.turn_tokens = &.{};
+                entry.t_prefill_end = Io.Clock.Timestamp.now(self.io, .awake);
+                std.debug.assert(entry.stop == null);
+                entry.stop = .cancelled;
+                entry.state = .decode; // finalizeStops emits the done
+                return;
+            }
+
+            // A natural stop keeps its reason.
+            if (entry.stop == null) {
+                log.info("stop: session {d} cancelled (decode state)", .{entry.proto_id});
+                entry.stop = .cancelled;
             }
         }
+
+        /// A cancelled append frees the unfed tokens and returns the entry to idle. The fed rows
+        /// stay, but `turns_done` does not move. The next wrap is then wrong, so the `err` tells
+        /// the client to close.
+        fn cancelAppend(self: *Self, entry: *SessionEntry, sink: anytype) void {
+            std.debug.assert(entry.state == .prefill);
+            std.debug.assert(entry.kind == .append);
+
+            log.info(
+                "stop: session {d} append cancelled after {d} of {d} tokens",
+                .{ entry.proto_id, entry.fed, entry.turn_tokens.len },
+            );
+            self.gpa.free(entry.turn_tokens);
+            entry.turn_tokens = &.{};
+            entry.state = .idle;
+            entry.kind = .turn;
+            self.emitOrPark(
+                entry,
+                sink,
+                OutEvent.fail(entry.request_id, entry.proto_id, .cancelled, "append cancelled"),
+            );
+            self.deliverResume(entry, sink);
+        }
+
+        /// A shutdown cuts every entry with work in flight by the cancel rule of its kind. A turn
+        /// ends with a `done`, an append with an `err`, and an opening with no event.
+        fn cancelAll(self: *Self, sink: anytype) void {
+            log.debug("cancel-all", .{});
+            for (self.entries) |*entry| {
+                switch (entry.state) {
+                    .free, .idle => {},
+                    .decode => self.cancelTurn(entry),
+                    .prefill => switch (entry.kind) {
+                        .turn => self.cancelTurn(entry),
+                        .append => self.cancelAppend(entry, sink),
+                        .opening => self.stopOpening(entry, sink),
+                    },
+                }
+            }
+
+            self.finalizeStops(sink);
+        }
+
+        /// A shutdown ends an opening prefill with no event. An opening has no turn, so no `done`
+        /// can name it, and the close of the connection answers the open.
+        fn stopOpening(self: *Self, entry: *SessionEntry, sink: anytype) void {
+            std.debug.assert(entry.state == .prefill);
+            std.debug.assert(entry.kind == .opening);
+
+            log.info(
+                "stop: session {d} opening cancelled after {d} of {d} tokens",
+                .{ entry.proto_id, entry.fed, entry.turn_tokens.len },
+            );
+            self.gpa.free(entry.turn_tokens);
+            entry.turn_tokens = &.{};
+            entry.state = .idle;
+            entry.kind = .turn;
+            self.deliverResume(entry, sink);
+        }
+
+        /// The reply of a finished open or clone. It names the position of the session.
+        fn emitOpened(self: *Self, entry: *SessionEntry, sink: anytype) void {
+            self.emitOrPark(entry, sink, .{
+                .request_id = entry.request_id,
+                .session_id = entry.proto_id,
+                .body = .{ .session_opened = .{ .kv_pos = self.pool.posOf(entry.engine_id) } },
+            });
+        }
+
+        fn emitAppended(self: *Self, entry: *SessionEntry, sink: anytype) void {
+            std.debug.assert(entry.kind == .append);
+
+            var body: protocol.Appended = .{ .n = entry.append_n };
+            @memcpy(body.kv_pos[0..entry.append_n], entry.append_pos[0..entry.append_n]);
+            std.debug.assert(body.kv_pos[entry.append_n - 1] == self.pool.posOf(entry.engine_id));
+            self.emitOrPark(entry, sink, .{
+                .request_id = entry.request_id,
+                .session_id = entry.proto_id,
+                .body = .{ .appended = body },
+            });
+        }
+
+        /// The first event of an open turn: the `<think>` id alone, before the prefill. The
+        /// admission check left the cell empty, so this one event can park but never collide.
+        fn emitEcho(self: *Self, entry: *SessionEntry, request_id: u32, sink: anytype) void {
+            std.debug.assert(entry.state == .idle);
+            std.debug.assert(entry.pending_event == null);
+            std.debug.assert(entry.think_open);
+
+            const id = self.cfg.think.open_id;
+            log.debug("echo: session {d} opens in the think block", .{entry.proto_id});
+            self.emitOrPark(
+                entry,
+                sink,
+                OutEvent.token(request_id, entry.proto_id, id, .open_tag, self.codec.piece(id)),
+            );
+        }
+
+        // -- the prefix cache -----------------------------------------------
 
         /// Prefix-cache admission for a turn that starts at position zero: restore the prefix that
         /// the manager offers and prefill only the suffix.
@@ -2267,53 +2353,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             });
         }
 
-        fn endPrefill(self: *Self, entry: *SessionEntry, state: SessionPhase, sink: anytype) void {
-            log.debug("prefill done: session {d} -> {t}", .{ entry.proto_id, state });
-            self.gpa.free(entry.turn_tokens);
-            entry.turn_tokens = &.{};
-            entry.state = state;
-            // A turn reaches idle through its `done`, and an opening adds no
-            // turn. An append adds one turn per pair.
-            if (state == .idle and entry.kind == .append) {
-                entry.turns_done += entry.append_n;
-            }
-
-            if (state == .decode) std.debug.assert(entry.kind == .turn);
-
-            entry.kind = .turn;
-            if (state == .idle) {
-                self.deliverResume(entry, sink);
-            }
-        }
-
-        fn failTurn(self: *Self, entry: *SessionEntry, sink: anytype, detail: []const u8) void {
-            log.debug("turn failed: session {d}: {s}", .{ entry.proto_id, detail });
-            if (entry.turn_tokens.len > 0) {
-                self.gpa.free(entry.turn_tokens);
-            }
-
-            entry.turn_tokens = &.{};
-            self.emitOrPark(
-                entry,
-                sink,
-                OutEvent.fail(entry.request_id, entry.proto_id, .internal, detail),
-            );
-            entry.stop = null;
-            entry.state = .idle;
-            entry.kind = .turn;
-            self.deliverResume(entry, sink);
-        }
-
-        fn withCarry(self: *Self, entry: *SessionEntry, encoded: []u32) Allocator.Error![]u32 {
-            const carry = entry.carry orelse return encoded;
-            defer self.gpa.free(encoded);
-
-            const tokens = try self.gpa.alloc(u32, encoded.len + 1);
-            tokens[0] = carry;
-            @memcpy(tokens[1..], encoded);
-            entry.carry = null;
-            return tokens;
-        }
+        // -- events ---------------------------------------------------------
 
         /// Session-scoped event. The entry's single pending cell is the
         /// backpressure bound. A parked event excludes the session from
@@ -2371,118 +2411,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             }
         }
 
-        pub fn helloAck(self: *const Self, req: Request) OutEvent {
-            var body: OutEvent.Body = .{ .hello_ack = .{
-                .max_seq = self.cfg.max_seq,
-                .max_sessions = self.cfg.max_sessions,
-                .max_batch = self.cfg.max_batch,
-                .vocab_size = self.cfg.vocab_size,
-                .eos_id = self.cfg.eos_id,
-                .think_mode = self.thinkMode(),
-                .think_budget = self.cfg.think.budget,
-                .resume_ttl_max_ms = self.cfg.resume_ttl_max_ms,
-                .recommended_think = self.cfg.recommended_think,
-                .recommended_plain = self.cfg.recommended_plain,
-                .name_len = @intCast(self.cfg.model_name.len),
-                .name = undefined,
-            } };
-            @memcpy(body.hello_ack.name[0..self.cfg.model_name.len], self.cfg.model_name);
-            return .{ .request_id = req.request_id, .session_id = 0, .body = body };
-        }
-
-        fn thinkMode(self: *const Self) protocol.ThinkMode {
-            if (!self.cfg.think.hasTags()) return .none;
-            return if (self.cfg.think.open_default) .on else .off;
-        }
-
-        fn statsAck(self: *const Self, req: Request) OutEvent {
-            var open: u16 = 0;
-            var decoding: u16 = 0;
-            for (self.entries) |*entry| {
-                if (entry.state != .free) {
-                    open += 1;
-                }
-
-                if (entry.state == .decode) {
-                    decoding += 1;
-                }
-            }
-
-            const now = Io.Clock.Timestamp.now(self.io, .awake);
-            return .{ .request_id = req.request_id, .session_id = 0, .body = .{ .stats_ack = .{
-                .sessions_open = open,
-                .sessions_decoding = decoding,
-                .tokens_generated_total = self.tokens_generated_total,
-                .uptime_ms = @intFromFloat(@max(0, time.msBetweenF32(self.t_init, now))),
-            } } };
-        }
-
         // -- session table --------------------------------------------------
-
-        /// An entry for a live open or clone. `yielded` names the detached
-        /// session that gave its entry up, or is 0 for a free entry.
-        const Taken = struct { entry: *SessionEntry, yielded: u32 };
-
-        /// The first free entry, else the detached entry that yields. A lease
-        /// never blocks a live client. The caller reports the yield with its
-        /// outcome, through `yieldDone` or `yieldLost`, as one event.
-        fn freeEntry(self: *Self) ?Taken {
-            for (self.entries) |*entry| {
-                if (entry.state == .free) return .{ .entry = entry, .yielded = 0 };
-            }
-
-            const i = pickYield(self.entries) orelse return null;
-            const entry = &self.entries[i];
-            const yielded = entry.proto_id;
-            std.debug.assert(yielded != 0);
-            self.releaseDetached(entry);
-            std.debug.assert(entry.state == .free);
-            return .{ .entry = entry, .yielded = yielded };
-        }
-
-        fn yieldDone(self: *Self, taken: Taken, proto_id: u32) void {
-            if (taken.yielded == 0) return;
-
-            std.debug.assert(taken.entry.proto_id == proto_id);
-            self.lease_yields += 1;
-            log.info(
-                "yield: session {d} for session {d}, {d} yielded",
-                .{ taken.yielded, proto_id, self.lease_yields },
-            );
-        }
-
-        /// A yield before an engine refusal loses the detached session. The release must come
-        /// first, because the engine has no free session before it. An open cannot fail then,
-        /// because the engine holds one session per KV slot. A clone on tiered KV can.
-        fn yieldLost(self: *Self, taken: Taken, what: []const u8) void {
-            if (taken.yielded == 0) return;
-
-            std.debug.assert(taken.entry.state == .free);
-            self.lease_yields += 1;
-            self.lease_yields_lost += 1;
-            log.info(
-                "yield: session {d} lost, the engine refused the {s}, {d} lost",
-                .{ taken.yielded, what, self.lease_yields_lost },
-            );
-        }
-
-        /// Whether `conn` already holds its share of the session table. Open
-        /// and clone check it before they take an entry, so no connection ever
-        /// holds more than its share.
-        fn shareFull(self: *const Self, conn: u32) bool {
-            const share = self.cfg.sessions_per_connection;
-            std.debug.assert(share >= 1);
-            std.debug.assert(share <= self.cfg.max_sessions);
-            var held: u32 = 0;
-            for (self.entries) |*entry| {
-                if (entry.state != .free and attachedTo(entry, conn)) {
-                    held += 1;
-                }
-            }
-
-            std.debug.assert(held <= share);
-            return held == share;
-        }
 
         /// The entry of session `proto_id` for a request on `conn`. Live ids
         /// are unique, so the first match is the only match. A detached entry
@@ -2511,24 +2440,6 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             return null;
         }
 
-        /// The entry that holds `token`. Every compare runs in constant
-        /// time, so the scan time does not depend on the token bytes.
-        fn entryByToken(self: *Self, token: Token) ?*SessionEntry {
-            var found: ?*SessionEntry = null;
-            for (self.entries) |*entry| {
-                const lease = entry.lease orelse continue;
-                if (std.crypto.timing_safe.eql(Token, lease.token, token)) {
-                    std.debug.assert(found == null);
-
-                    found = entry;
-                }
-            }
-
-            if (found) |entry| std.debug.assert(entry.state != .free);
-
-            return found;
-        }
-
         fn releaseEntry(self: *Self, entry: *SessionEntry) void {
             log.info("release: session {d} engine {d}", .{ entry.proto_id, entry.engine_id });
             if (entry.turn_tokens.len > 0) {
@@ -2542,6 +2453,107 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
         fn dropEntry(self: *Self, entry: *SessionEntry) void {
             self.pool.destroy(entry.engine_id);
             entry.* = .{};
+        }
+
+        /// The sampling params of `entry`, which read the two id sets of the entry.
+        fn samplerParams(self: *Self, entry: *SessionEntry, s: protocol.Sampling) sampler.Params {
+            return .{
+                .temperature = s.temperature,
+                .top_k = s.top_k,
+                .top_p = s.top_p,
+                .min_p = s.min_p,
+                .presence_penalty = s.presence_penalty,
+                .presence = self.presenceOf(entry),
+                .repetition_penalty = s.repetition_penalty,
+                .context = self.contextOf(entry),
+            };
+        }
+
+        pub fn presenceOf(self: *Self, entry: *const SessionEntry) []u64 {
+            return self.setOf(self.presence, entry);
+        }
+
+        pub fn contextOf(self: *Self, entry: *const SessionEntry) []u64 {
+            return self.setOf(self.context, entry);
+        }
+
+        fn setOf(self: *Self, sets: []u64, entry: *const SessionEntry) []u64 {
+            const at = (@intFromPtr(entry) - @intFromPtr(self.entries.ptr)) / @sizeOf(SessionEntry);
+            std.debug.assert(at < self.entries.len);
+            std.debug.assert(sets.len == self.entries.len * self.set_words);
+            return sets[at * self.set_words ..][0..self.set_words];
+        }
+
+        /// Mark ids that enter the KV of `entry` in its context set.
+        fn markFed(self: *Self, entry: *const SessionEntry, ids: []const u32) void {
+            sampler.markIds(self.contextOf(entry), self.cfg.vocab_size, ids);
+        }
+
+        // -- reports --------------------------------------------------------
+
+        /// One line of KV-residency pressure. Only the tiered engine keeps
+        /// these counters, so a plain session pool logs nothing here.
+        fn logStats(self: *const Self) void {
+            if (comptime @hasDecl(SessionPool, "stats")) {
+                const s = self.pool.stats();
+                const mib = 1024 * 1024;
+
+                // Only a bounded tier has a ceiling to print. A zero budget
+                // prints as zero MiB, never as one of the other two tiers.
+                var budget_buf: [32]u8 = undefined;
+                const budget_txt: []const u8 = switch (s.blob_budget) {
+                    .absent => "absent",
+                    .unenforced => "unenforced",
+                    .bounded => |bytes| std.fmt.bufPrint(
+                        &budget_buf,
+                        "{d} MiB",
+                        .{bytes / mib},
+                    ) catch "?",
+                };
+
+                // The disk split prints only when the tier exists. A zero on a
+                // RAM-only config reads as a cold disk tier.
+                var disk_buf: [64]u8 = undefined;
+                const disk_txt: []const u8 = if (self.prefix.diskEnabled())
+                    std.fmt.bufPrint(&disk_buf, " (disk {d} hit / {d} ins)", .{
+                        self.prefix.disk_hits,
+                        self.prefix.disk_inserts,
+                    }) catch "?"
+                else
+                    "";
+
+                // Emit the line, then the per-entry and per-blob detail.
+                log.info(
+                    "stats: resident {d}/{d} slots, {d} logical, ram {d} MiB of {s}, evicts " ++
+                        "{d} ({d:.0} ms avg), restores {d} ({d:.0} ms avg), parks {d}, " ++
+                        "prefix {d} hit / {d} miss / {d} ins{s}, leases {d} expired / {d} " ++
+                        "yielded / {d} lost / {d} prefills cut",
+                    .{
+                        s.slots_resident,
+                        s.n_physical,
+                        s.n_logical,
+                        s.ram_used / mib,
+                        budget_txt,
+                        s.evicts,
+                        avgMs(s.evict_ms, s.evicts),
+                        s.restores,
+                        avgMs(s.restore_ms, s.restores),
+                        self.parks,
+                        self.prefix.hits,
+                        self.prefix.misses,
+                        self.prefix.inserts,
+                        disk_txt,
+                        self.lease_expires,
+                        self.lease_yields,
+                        self.lease_yields_lost,
+                        self.lease_prefills_cut,
+                    },
+                );
+                self.prefix.logEntryHits();
+                if (comptime @hasDecl(SessionPool, "logBlobs")) {
+                    self.pool.logBlobs();
+                }
+            }
         }
     };
 }

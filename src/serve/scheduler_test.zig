@@ -4864,6 +4864,8 @@ test "property: random wire traces keep the table, end leases, and stop tokens a
     );
 }
 
+// -- tests: shutdown --------------------------------------------------------
+
 /// The request id of the open in the shutdown cases.
 const open_request: u32 = 41;
 
