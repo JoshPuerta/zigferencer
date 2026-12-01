@@ -187,7 +187,7 @@ const all_integration_tests =
 
 const ops_backend_help = "Op kernel backend. 'auto' (default) picks the strongest variant whose " ++
     "OpRequires the target satisfies. 'naive' = scalar f32 reference. 'simd' = @Vector(8) " ++
-    "AVX2+FMA path. The build fails if the target lacks AVX2.";
+    "path for x86_64 with AVX2+FMA or aarch64 with NEON. The build fails on any other target.";
 
 const runtime_help = "Dispatch runtime. 'cpu' = the ops/ variants alone. " ++
     "'vulkan' = also compile src/ops_vulkan/shaders/*.comp to SPIR-V with glslc, " ++
@@ -354,43 +354,43 @@ fn checkTestThreads(test_threads: u32) u32 {
 }
 
 /// Map `-Dops-backend` to a concrete variant. `.auto` picks the strongest variant that the target
-/// satisfies: `simd_pf` on x86_64 with AVX2+FMA. An explicit choice on an unsupported target fails
-/// the build.
+/// satisfies: `simd_pf` on x86_64 with AVX2+FMA or on aarch64 with NEON. An explicit choice on an
+/// unsupported target fails the build.
 fn resolveOpsBackend(
     requested: OpsBackendOption,
     target: std.Build.ResolvedTarget,
     runtime: RuntimeOption,
 ) OpsBackendResolved {
-    const needs_avx2_fma =
-        " needs AVX2+FMA on x86_64. This target lacks it. Use -Dops-backend=naive or =auto.";
+    const needs_simd = " needs AVX2+FMA on x86_64 or NEON on aarch64. This target lacks it. " ++
+        "Use -Dops-backend=naive or =auto.";
     // The vulkan runtime owns the shader compiles and the vulkan-zig import. Without this refusal
     // the build fails later at a confusing missing-import error.
     const needs_vulkan = " needs -Druntime=vulkan to wire the shaders and the Vulkan bindings.";
 
-    const avx2_fma_ok = simdBackendSupportedBy(target.result.cpu);
+    const simd_ok = simdBackendSupportedBy(target.result.cpu);
     const vulkan_ok = runtime == .vulkan;
     return switch (requested) {
         .naive => .naive,
-        .simd => if (avx2_fma_ok) .simd else @panic("ops-backend=simd" ++ needs_avx2_fma),
-        .simd_pf => if (avx2_fma_ok) .simd_pf else @panic("ops-backend=simd_pf" ++ needs_avx2_fma),
+        .simd => if (simd_ok) .simd else @panic("ops-backend=simd" ++ needs_simd),
+        .simd_pf => if (simd_ok) .simd_pf else @panic("ops-backend=simd_pf" ++ needs_simd),
         .vulkan_fused => if (vulkan_ok)
             .vulkan_fused
         else
             @panic("ops-backend=vulkan_fused" ++ needs_vulkan),
-        .auto => if (avx2_fma_ok) .simd_pf else .naive,
+        .auto => if (simd_ok) .simd_pf else .naive,
     };
 }
 
-/// The build-time mirror of the simd requirements in `core/op_requires.zig`: x86_64, AVX2, and
-/// FMA. The `pub const requires` of the variant file is the source of truth. The two must agree.
+/// The build-time mirror of the simd requirements in `core/op_requires.zig`: x86_64 with AVX2 and
+/// FMA, or aarch64 with NEON. The `pub const requires` of the variant file is the source of truth.
+/// The two must agree.
 fn simdBackendSupportedBy(cpu: std.Target.Cpu) bool {
-    if (cpu.arch != .x86_64) return false;
-
-    const F = std.Target.x86.Feature;
-    if (!std.Target.x86.featureSetHas(cpu.features, F.avx2)) return false;
-    if (!std.Target.x86.featureSetHas(cpu.features, F.fma)) return false;
-
-    return true;
+    return switch (cpu.arch) {
+        .x86_64 => std.Target.x86.featureSetHas(cpu.features, .avx2) and
+            std.Target.x86.featureSetHas(cpu.features, .fma),
+        .aarch64 => std.Target.aarch64.featureSetHas(cpu.features, .neon),
+        else => false,
+    };
 }
 
 /// The CPU variant of a binary. A GPU binary still owns runners that the GPU does not cover, such

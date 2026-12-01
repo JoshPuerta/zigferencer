@@ -22,7 +22,7 @@ the build before it.
 | Backend | Build | Where the ops run |
 | --- | --- | --- |
 | `naive` | `make debug BACKEND=naive` | The CPU, in scalar code. It is the reference. |
-| `simd_pf` | `make debug BACKEND=simd_pf` | The CPU, in AVX2 code with prefetch. |
+| `simd_pf` | `make debug BACKEND=simd_pf` | The CPU, in vector code with prefetch. |
 | `vulkan_fused` | `make debug BACKEND=vulkan_fused` | The GPU, the whole step in one submission. |
 
 ## Step through a command

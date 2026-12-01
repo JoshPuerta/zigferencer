@@ -69,7 +69,8 @@ const lanes = 8;
 /// spells out four outputs, so this size stays out of the tile table.
 const mr = 4;
 
-/// The vector registers of the narrowest target that the SIMD backends accept: AVX2 names 16.
+/// The vector registers of the narrowest target that the SIMD backends accept: AVX2 names 16, and
+/// NEON names 32.
 const vector_registers_min = 16;
 
 /// The L1 data cache of the measured entry, 32 KiB on Zen 3 (AMD publication 56665).

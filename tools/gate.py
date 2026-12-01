@@ -186,7 +186,7 @@ def select_cases(cases: Iterable[Case], scope: Scope, model: str,
             continue
         # The build refuses a vector backend on such a host. Other build failures stop the gate.
         if case.build.startswith("simd") and not has_simd:
-            notes.append(f"skip {case.build}: the host lacks AVX2 or FMA")
+            notes.append(f"skip {case.build}: the host lacks the vector level of the build")
             continue
         chosen.append(replace(case, args=case.args.format(model=model)))
     return tuple(chosen), tuple(notes)
@@ -282,7 +282,10 @@ def note(text: str) -> None:
 
 
 def host_has_simd() -> bool:
-    """Ask Zig for the CPU of a native build. A simd backend needs x86_64 with AVX2 and FMA."""
+    """Ask Zig for the CPU of a native build.
+
+    A simd backend needs x86_64 with AVX2 and FMA, or aarch64 with NEON.
+    """
     argv = [os.environ.get("ZIG") or "zig", "build-exe", "--show-builtin"]
     try:
         text = subprocess.run(argv, capture_output=True, text=True, check=True).stdout
@@ -292,7 +295,9 @@ def host_has_simd() -> bool:
         raise GateError(f"cannot ask zig for the host CPU: {err}\n{err.stderr}") from err
     if "pub const cpu: std.Target.Cpu" not in text:
         raise GateError("zig printed no CPU for the host")
-    return ".avx2," in text and ".fma," in text
+    x86_ok = ".arch = .x86_64," in text and ".avx2," in text and ".fma," in text
+    aarch64_ok = ".arch = .aarch64," in text and ".neon," in text
+    return x86_ok or aarch64_ok
 
 
 def build(backend: str) -> None:

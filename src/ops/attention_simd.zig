@@ -1,4 +1,4 @@
-//! The vector part kernel of CPU decode attention, for the AVX2 and FMA backends. It computes the
+//! The vector part kernel of CPU decode attention, for the SIMD backends. It computes the
 //! record of `naive.attentionPartTyped` over the same part, with `@Vector(8, f32)` lanes over the
 //! head width. The tiles, the online fold, the head blocks, and the record layout are those of
 //! naive. The dot products, the value sums, the exponentials, and the exponential sums run in

@@ -260,11 +260,13 @@ fn printBackend(
     const mark: []const u8 = if (eligible) "+" else "-";
     try w.print("  {s}[{s}]{s} {s:<14} {s}", .{ mark_c, mark, p.reset, b.name, p.dim });
     if (b.req) |req| {
-        if (req.arch == .any and req.min_simd == .none and !req.needs_fma) {
+        const need = op_requires.needFor(req, builtin.cpu.arch);
+        if (need.arch == .any and need.min_simd == .none and !need.needs_fma) {
             try w.writeAll("(no requirements)");
         } else {
-            try w.print("arch={s}  min_simd={s}", .{ @tagName(req.arch), @tagName(req.min_simd) });
-            if (req.needs_fma) {
+            const arch_name = @tagName(need.arch);
+            try w.print("arch={s}  min_simd={s}", .{ arch_name, @tagName(need.min_simd) });
+            if (need.needs_fma) {
                 try w.writeAll("  +fma");
             }
         }

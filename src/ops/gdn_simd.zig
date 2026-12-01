@@ -1,4 +1,4 @@
-//! The lane arithmetic of the Gated DeltaNet step for the AVX2 and FMA backends. `kernels` runs
+//! The lane arithmetic of the Gated DeltaNet step for the SIMD backends. `kernels` runs
 //! the control flow of `gdn.Kernels` over `@Vector(8, f32)` lanes, so the head mapping, the q
 //! scale, and the per-head scalars (`softplus`, the decay `@exp`, `sigmoid(b)`) are those of
 //! `gdn.reference`. The bits differ from the reference inside a measured tolerance, and
@@ -194,7 +194,8 @@ inline fn recurPanel(
     assert(j0 + width <= dim);
     if (padded) assert(width < lanes);
 
-    // Pass 1: read the decayed state once, with k and with q.
+    // Pass 1: read the decayed state once, with k and with q. Each element takes the decay before
+    // the sum, because pass 2 stores the same `s * decay` product and the two must agree in bits.
     var mem: [n]Vec = @splat(@as(Vec, @splat(0)));
     var acc: [n]Vec = @splat(@as(Vec, @splat(0)));
     var i: usize = 0;

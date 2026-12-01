@@ -11,8 +11,8 @@ on no backend.
 | File | Holds |
 | --- | --- |
 | `naive.zig` | The scalar reference and the whole op surface. |
-| `simd.zig` | The AVX2 and FMA backend without prefetch, the control for `simd_pf`. |
-| `simd_pf.zig` | The AVX2 and FMA backend with prefetch, the auto default. |
+| `simd.zig` | The vector backend for AVX2 and FMA or NEON, without prefetch, the control for `simd_pf`. |
+| `simd_pf.zig` | The vector backend for AVX2 and FMA or NEON, with prefetch, the auto default. |
 | `linear_simd.zig` | The Q8_0 linear kernels that both SIMD backends share. |
 | `attention_simd.zig` | The vector attention kernels that both SIMD backends share. |
 | `elementwise_simd.zig` | The vector `residualAdd`, `rmsnorm`, `swiglu`, and `sigmoidGate` of both SIMD backends. |

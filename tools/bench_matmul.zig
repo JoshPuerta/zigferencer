@@ -106,7 +106,7 @@ pub fn runQ80(gpa: std.mem.Allocator, io: std.Io, runner: anytype) !void {
     n += 1;
     variants_buf[n] = .{
         .name = "simd",
-        .desc = "@Vector(8), AVX2 + FMA",
+        .desc = "@Vector(8), AVX2 + FMA or NEON",
         .requires = zigferencer.ops_simd.requires,
         .kernel = .{ .cpu = zigferencer.ops_simd.linearF32Q80 },
     };

@@ -2,13 +2,14 @@
 //! linears from `linear_simd`, the attention kernels from `attention_simd.prefetched`,
 //! `residualAdd`, `rmsnorm`, `swiglu`, and `sigmoidGate` from `elementwise_simd`, the GDN key-head
 //! unit from `gdn_simd`, and every other op from `naive`. The f32 linears are the ones of `simd`,
-//! with no prefetch. This is the auto default on a target with AVX2 and FMA.
+//! with no prefetch. This is the auto default on x86_64 with AVX2 and FMA and on aarch64 with NEON.
 //!
 //! Requirements. Every AVX2 target also carries F16C. Without F16C the f16 widening stays
 //! correct and runs scalar, so `requires` does not list it.
 //!
-//! Q4 and Q6_K. The q4 CPU path exists for completeness, so it reuses the naive scalar
-//! dequant-and-dot. The runner still parallelizes it across outputs.
+//! Q4 and Q6_K. No vector kernel exists for these weight types, so they run the scalar
+//! dequant-and-dot of naive. The runner still parallelizes it across outputs. A Q4_0 model is
+//! much slower on the CPU than its Q8_0 form.
 
 const std = @import("std");
 const attention_simd = @import("attention_simd.zig");
@@ -21,11 +22,12 @@ const Tensor = @import("../core/tensor.zig").Tensor;
 
 // -- constants --------------------------------------------------------------
 
-/// AVX2 and FMA on x86_64.
+/// AVX2 and FMA on x86_64, or NEON on aarch64.
 pub const requires: op_requires.OpRequires = .{
     .arch = .x86_64,
     .min_simd = .avx2,
     .needs_fma = true,
+    .alternative = .{ .arch = .aarch64, .min_simd = .neon, .needs_fma = true },
 };
 
 pub const swiglu_flops_per_element = elementwise_simd.swiglu_flops_per_element;

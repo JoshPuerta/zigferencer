@@ -16,8 +16,9 @@
 //! Requirements. Every AVX2 target also carries F16C. Without F16C the f16 widening stays
 //! correct and runs scalar, so `requires` does not list it.
 //!
-//! Q4 and Q6_K. The q4 CPU path exists for completeness, so it reuses the naive scalar
-//! dequant-and-dot. The runner still parallelizes it across outputs.
+//! Q4 and Q6_K. No vector kernel exists for these weight types, so they run the scalar
+//! dequant-and-dot of naive. The runner still parallelizes it across outputs. A Q4_0 model is
+//! much slower on the CPU than its Q8_0 form.
 //!
 //! Batch. The Q8_0 batch form is the panel path of `linear_simd`, bit-identical to per-row calls.
 //! The f32 batch form runs one B = 1 call per row, so it matches the single-row call bit for bit.
@@ -33,11 +34,13 @@ const Tensor = @import("../core/tensor.zig").Tensor;
 
 // -- constants --------------------------------------------------------------
 
-/// AVX2 and FMA on x86_64. The build system rejects `-Dops-backend=simd` on a lesser target.
+/// AVX2 and FMA on x86_64, or NEON on aarch64. The build system rejects
+/// `-Dops-backend=simd` on a lesser target.
 pub const requires: op_requires.OpRequires = .{
     .arch = .x86_64,
     .min_simd = .avx2,
     .needs_fma = true,
+    .alternative = .{ .arch = .aarch64, .min_simd = .neon, .needs_fma = true },
 };
 
 pub const swiglu_flops_per_element = elementwise_simd.swiglu_flops_per_element;
