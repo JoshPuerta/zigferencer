@@ -30,6 +30,7 @@ persists across turns. One forward pass per tick advances a batch of sessions. `
 | --- | --- |
 | `scheduler.zig` | `Scheduler`, the control unit: the session table and the composed tick. |
 | `scheduler_test.zig` | The fakes, the pools over them, and the tests of `Scheduler`. |
+| `session_id_sets.zig` | `SessionIdSets`, the presence set and the context set of each session. |
 | `engine.zig` | `ServeEngine`, the engine thread, the queues, and the connection lifecycle. |
 | `conn_slots.zig` | `ConnSlots`, the connection slot table and the steps of each thread. |
 | `timed_stream.zig` | The socket reader and writer with a deadline, the wake, the hang-up probe, and the close of a refused socket. |

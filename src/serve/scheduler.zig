@@ -49,11 +49,9 @@
 //! at admission. It samples nothing, emits no token, inserts no prefix, and leaves the think state
 //! alone. It ends with one `appended` reply and moves `turns_done` by the pair count.
 //!
-//! Id sets. Each entry owns two id sets of `set_words` words at its entry index. The presence set
-//! holds the ids accepted since the turn began (the penalty counts this completion only, as the
-//! OpenAI API defines it), and it clears at each admission. The context set
-//! holds every id fed to the session since it opened. The engine reads both through the sampling
-//! params, and the scheduler marks them. They live outside `SessionEntry`, so a reset keeps them.
+//! Id sets. `SessionIdSets` (`session_id_sets.zig`) holds two id sets per entry. The presence set
+//! clears at each turn admission, so the penalty counts this completion only, as the OpenAI API
+//! defines it. The engine reads both sets through the sampling params. The scheduler marks them.
 //!
 //! Prefix cache. The cache is best-effort. Any failure counts a miss and the cold path proceeds.
 //! A `ready` plan finishes the prefill with zero forward rows, and the engine samples the first
@@ -111,6 +109,7 @@ const prefix_manager = @import("prefix_manager.zig");
 const prefill_chunk = @import("prefill_chunk.zig");
 const chat = @import("../core/chat.zig");
 const sampler = @import("../runtime/sampler.zig");
+const SessionIdSets = @import("session_id_sets.zig");
 const Request = event.Request;
 const OutEvent = event.OutEvent;
 
@@ -371,10 +370,8 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
         codec: *const CodecT,
         cfg: Config,
         entries: []SessionEntry,
-        /// One id set per entry.
-        presence: []u64,
-        context: []u64,
-        set_words: usize,
+        /// The presence set and the context set of each entry, at its index in `entries`.
+        id_sets: SessionIdSets,
         /// Session ids only grow. A resume keeps the id, and a yield or an expiry never returns it.
         next_proto_id: u32 = 1,
         next_prefill_seq: u64 = 1,
@@ -445,11 +442,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 s.* = .{};
             }
 
-            const words = sampler.setWords(cfg.vocab_size);
-            const presence = try arena.alloc(u64, words * cfg.max_sessions);
-            @memset(presence, 0);
-            const context = try arena.alloc(u64, words * cfg.max_sessions);
-            @memset(context, 0);
+            const id_sets = try SessionIdSets.init(arena, cfg.max_sessions, cfg.vocab_size);
 
             return .{
                 .gpa = gpa,
@@ -458,9 +451,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 .codec = codec,
                 .cfg = cfg,
                 .entries = entries,
-                .presence = presence,
-                .context = context,
-                .set_words = words,
+                .id_sets = id_sets,
                 .prefix = prefix_manager.PrefixManager.init(gpa, io, cfg.cache, can_snapshot),
                 .t_init = Io.Clock.Timestamp.now(io, .awake),
             };
@@ -608,8 +599,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 .owner = .{ .attached = req.conn },
                 .request_id = req.request_id,
             };
-            @memset(self.presenceOf(entry), 0);
-            @memset(self.contextOf(entry), 0);
+            self.id_sets.clearBoth(self.indexOf(entry));
             self.yieldDone(taken, entry.proto_id);
             log.info(
                 "admit: session {d} engine {d} conn {d}",
@@ -691,8 +681,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 .request_id = req.request_id,
             };
             // A clone shares the context of its source, but its presence set starts empty.
-            @memset(self.presenceOf(entry), 0);
-            @memcpy(self.contextOf(entry), self.contextOf(source));
+            self.id_sets.copyContext(self.indexOf(entry), self.indexOf(source));
             self.yieldDone(taken, entry.proto_id);
             log.info(
                 "clone: session {d} from {d} engine {d}",
@@ -756,7 +745,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             entry.forced_len = 0;
             entry.forced_head = 0;
             entry.t_turn_start = Io.Clock.Timestamp.now(self.io, .awake);
-            @memset(self.presenceOf(entry), 0);
+            self.id_sets.clearPresence(self.indexOf(entry));
 
             // The echo goes out before the prefill.
             if (open) {
@@ -2027,8 +2016,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             self.tokens_generated_total += 1;
             // Every sampled and forced id counts for both penalties of the
             // next draw. The id enters the KV at the next step.
-            sampler.markId(self.presenceOf(entry), self.cfg.vocab_size, token);
-            self.markFed(entry, &.{token});
+            self.id_sets.markAccepted(self.indexOf(entry), token);
             if (comptime core_log.hot) {
                 log_token.debug(
                     "token: session {d} #{d} id {d}",
@@ -2470,23 +2458,24 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
         }
 
         pub fn presenceOf(self: *Self, entry: *const SessionEntry) []u64 {
-            return self.setOf(self.presence, entry);
+            return self.id_sets.presenceOf(self.indexOf(entry));
         }
 
         pub fn contextOf(self: *Self, entry: *const SessionEntry) []u64 {
-            return self.setOf(self.context, entry);
-        }
-
-        fn setOf(self: *Self, sets: []u64, entry: *const SessionEntry) []u64 {
-            const at = (@intFromPtr(entry) - @intFromPtr(self.entries.ptr)) / @sizeOf(SessionEntry);
-            std.debug.assert(at < self.entries.len);
-            std.debug.assert(sets.len == self.entries.len * self.set_words);
-            return sets[at * self.set_words ..][0..self.set_words];
+            return self.id_sets.contextOf(self.indexOf(entry));
         }
 
         /// Mark ids that enter the KV of `entry` in its context set.
         fn markFed(self: *Self, entry: *const SessionEntry, ids: []const u32) void {
-            sampler.markIds(self.contextOf(entry), self.cfg.vocab_size, ids);
+            self.id_sets.markFed(self.indexOf(entry), ids);
+        }
+
+        /// The index of `entry` in the session table, which also indexes its id sets.
+        fn indexOf(self: *const Self, entry: *const SessionEntry) usize {
+            const at = (@intFromPtr(entry) - @intFromPtr(self.entries.ptr)) / @sizeOf(SessionEntry);
+            std.debug.assert(at < self.entries.len);
+            std.debug.assert(self.id_sets.entries == self.entries.len);
+            return at;
         }
 
         // -- reports --------------------------------------------------------
@@ -2568,11 +2557,8 @@ pub fn drawToken(io: Io) error{EntropyUnavailable}!Token {
     return t;
 }
 
-/// The host bytes of the two id sets of one entry over `vocab_size` ids. The
-/// boot RAM line sizes them.
-pub fn sessionSetBytes(vocab_size: u32) u64 {
-    return 2 * @as(u64, sampler.setWords(vocab_size)) * @sizeOf(u64);
-}
+/// The host bytes of the two id sets of one entry over `vocab_size` ids.
+pub const sessionSetBytes = SessionIdSets.bytesPerEntry;
 
 /// The wrap kind that a pair order renders.
 pub fn kindOfOrder(order: chat.PairOrder) event.TurnKind {
@@ -2657,4 +2643,10 @@ fn assertThinkConfig(t: Think, eos_id: u32, vocab_size: u32) void {
     if (t.budget > 0) std.debug.assert(t.force_len >= 1);
 
     if (t.open_default) std.debug.assert(t.hasTags());
+}
+
+// -- tests ------------------------------------------------------------------
+
+test {
+    _ = SessionIdSets;
 }
