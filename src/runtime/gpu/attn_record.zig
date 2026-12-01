@@ -10,9 +10,6 @@
 //! names its command handle `Cmd` and its per-layer bindings `Binding`. The build selects the
 //! Vulkan kernel set with `-Dattn-kernel`.
 //!
-//! Comptime. `assertKernels` checks the kernel set when the recorder is built, so a backend that
-//! lacks a method fails the build.
-//!
 //! Record order. A plan records in this order:
 //!
 //!   1. The resident rows: one dispatch per row for a step, or one run of the resident prefix for

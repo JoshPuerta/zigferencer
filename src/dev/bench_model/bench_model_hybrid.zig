@@ -1,8 +1,6 @@
 //! The split path of `bench-model`: `--gpu-layers` names a count or `auto`, the
 //! real planner sizes the split, and the real hybrid runner runs it. A split that resolves to
 //! zero or all host layers refuses, because a whole-model runner serves it.
-//!
-//! Comptime. Generic over the model family. A block rejects a non-fused build.
 
 const std = @import("std");
 const zigferencer = @import("zigferencer");

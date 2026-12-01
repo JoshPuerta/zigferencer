@@ -4,8 +4,6 @@
 //! rejects truncated or malformed input with a typed `Error`. The loader one level up joins the
 //! map, this parser, and the architecture-specific semantic checks.
 //!
-//! Comptime. The integer reader takes its type at comptime, so one body reads every width.
-//!
 //! File layout (v3).
 //!     magic                "GGUF" (4 bytes)
 //!     version              u32 LE  (asserted == 3)

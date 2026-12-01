@@ -4,8 +4,6 @@
 //! and a time. Each GPU variant also carries a relative error and a pass/fail mark against its
 //! CPU reference.
 //!
-//! Comptime. `build_options.use_vulkan` gates the GPU code, so a CPU build never reads it.
-//!
 //! Layout. `main` owns the lifetime of the GPU runner and drives the section files. `bench_util`
 //! holds the shared timing and printing helpers. The per-family sections live in `bench_matmul`,
 //! `bench_layer`, `bench_gdn`, `bench_parallel`, and `bench_transfer`.

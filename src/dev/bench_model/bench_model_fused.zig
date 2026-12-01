@@ -1,7 +1,5 @@
 //! The whole-model GPU path of `bench-model`, on a fused build. Every run shares
 //! one runner, so the weights upload once.
-//!
-//! Comptime. Generic over the model family. A block rejects a non-fused build.
 
 const std = @import("std");
 const zigferencer = @import("zigferencer");

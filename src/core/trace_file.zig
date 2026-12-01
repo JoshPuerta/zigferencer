@@ -2,9 +2,6 @@
 //! and the `trace_meta` counts, encoded with `perfetto.zig`. Pure functions only. `span.zig`
 //! collects the spans and calls `writeTrace`.
 //!
-//! Comptime. The name tables come from the enums at comptime. Asserts pin the size of `Span` and
-//! the bound of each event packet.
-//!
 //! Tracks. The process track has the process id as its uuid. A thread track has `thread_uuid_tag`,
 //! its ring index, and its tid, so two rings of one reused tid get two tracks. A GPU queue track
 //! has `gpu_uuid_tag` and its runner.

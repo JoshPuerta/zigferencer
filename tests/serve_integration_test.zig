@@ -1,8 +1,6 @@
 //! End-to-end serve gate over a real model and real sockets. Each test boots its own in-process
 //! server through `serve_harness.zig` and drives it through the reference client.
 //!
-//! Comptime. `keptPairsMatchLive` takes the harness type, so each runner family shares one body.
-//!
 //! Batch equality. The load-bearing assertion is exact. A turn that the server runs while other
 //! sessions decode in the same batch produces the same token stream the turn produces alone. This
 //! holds on one connection and across four at once. Batched serving is sequential serving, seen

@@ -5,9 +5,6 @@
 //! override the attention part kernel, the serial row, the elementwise ops, and the GDN key-head
 //! unit.
 //!
-//! Comptime. `E` makes the kernels generic over f32 and f16, and `kernel` binds a row kernel at
-//! build time.
-//!
 //! Reference. This file is the correctness reference. Every other variant must match its output
 //! inside a stated tolerance. No fusion, no shortcuts. Each op asserts its shape preconditions and,
 //! under runtime safety, a finiteness postcondition. Boundary inputs are `Tensor`, and inner

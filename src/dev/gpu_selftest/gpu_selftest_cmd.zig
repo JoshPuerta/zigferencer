@@ -4,8 +4,6 @@
 //! Each check stays small, because a long submit is fragile under a translation-layer driver.
 //! `roof` measures the memory rates of the device and the rate of the Q8_0 decode matvec
 //! against them.
-//!
-//! Comptime. The `use_vulkan` build option removes the check path from a build without Vulkan.
 
 const std = @import("std");
 const build_options = @import("build_options");

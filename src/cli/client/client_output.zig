@@ -1,8 +1,6 @@
 //! What the client prints: the turn summary, the compaction notes, and the shades of a reply. The
 //! values here format themselves, so a test reads each line with no server.
 //!
-//! Comptime. `note` and `dim` take the format at comptime, so the compiler checks its arguments.
-//!
 //! Streams. Model text and command replies go to stdout. Prompts, diagnostics, and summaries go
 //! to stderr.
 //!

@@ -2,8 +2,6 @@
 //! time and consumed by `bpe.encodeAlloc` and `bpe.decodeAlloc`, with storage on the caller's
 //! arena.
 //!
-//! Comptime. The GPT-2 byte table (`gpt2_byte_table`) is built at comptime.
-//!
 //! Byte level. GPT-2 byte-level BPE maps every byte 0..255 to a printable Unicode codepoint, and
 //! the model only ever sees those. The byte-to-codepoint table is fixed and lives in `comptime`.
 //! The table must produce exactly 68 escape codepoints, which is what the GPT-2 byte-to-unicode

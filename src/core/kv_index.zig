@@ -1,7 +1,5 @@
 //! The index algebra of the device KV cache.
 //!
-//! Comptime. An assert pins the widest layout the bounds admit inside a `u64`.
-//!
 //! Regions. The cache holds one region per layer and K or V. Region `t * n_layers + layer` holds
 //! the rows of every slot in row-major order: slot, then position, then element.
 //!

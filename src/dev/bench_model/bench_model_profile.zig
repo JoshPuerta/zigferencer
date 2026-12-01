@@ -3,9 +3,6 @@
 //! prints the breakdown to stderr, because it is a diagnostic and not a result.
 //! The sums fill in a trace build only. The ops of `layer_op.LayerOp` are the one list of lines,
 //! grouped by `OpClass`, so a new op reaches the table with no edit here.
-//!
-//! Comptime. Generic over the model family and the runner, so every CPU runner shares one timer
-//! body.
 
 const std = @import("std");
 const zigferencer = @import("zigferencer");

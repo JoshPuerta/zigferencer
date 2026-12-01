@@ -25,8 +25,6 @@
 //! `limits.openai_max_chunk_overhead_bytes`, so a decode consumes at most `wire_bytes_max`. One
 //! extension holds at most `limits.openai_max_chunk_ext_bytes`, and the trailers at most
 //! `limits.openai_max_header_bytes`, the cap of a head.
-//!
-//! Comptime. Asserts tie the digit bound of a chunk size to the body cap.
 
 const std = @import("std");
 const assert = std.debug.assert;

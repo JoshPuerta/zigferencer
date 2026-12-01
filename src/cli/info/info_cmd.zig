@@ -1,8 +1,6 @@
 //! `zigferencer info`: print the host hardware card, the build options, the threading defaults, and
 //! the architecture support matrix. A Vulkan build also prints the storage-buffer limits of the
 //! device, because they bound the KV window.
-//!
-//! Comptime. A build option decides whether the storage-buffer limits print.
 
 const std = @import("std");
 const Io = std.Io;

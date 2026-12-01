@@ -3,8 +3,6 @@
 //! transport. A ZMQ message carries one frame. The server uses ZMTP 3.x with the NULL security
 //! method, and a DEALER socket is the client.
 //!
-//! Comptime. Asserts pin the largest frames to the frame limits. Codec helpers take the type.
-//!
 //! Frame. One frame is a 20-byte header and a payload:
 //!
 //!     off  field        type  rule

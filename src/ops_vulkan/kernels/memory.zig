@@ -1,8 +1,6 @@
 //! The buffers of the Vulkan backend: the host-visible buffer, the device-local buffer, the device
 //! KV store, and the VRAM arena.
 //!
-//! Comptime. `HostBuffer.sliceTyped` takes the element type of its mapped view.
-//!
 //! VRAM arenas. The driver sets the constraint. A Llama-8B Q8_0 model holds 225 Q8_0 weights, so
 //! one buffer and one memory object each makes 450 device allocations. That count plus a 512 MB KV
 //! cache exhausts the device-local heap of the target driver long before the 16 GB fill up. Ten

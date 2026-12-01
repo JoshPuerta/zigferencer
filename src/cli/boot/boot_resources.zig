@@ -1,9 +1,6 @@
 //! What a boot measures. `run`, `serve`, and the benches read the host and the device once
 //! through these functions, and hand the resources to `resolve/resolve`.
 //!
-//! Comptime. A build option picks the fused placement, and `measureFused` is generic over the
-//! family.
-//!
 //! Logged gaps. A missing figure logs one line, so a skipped guard stays visible. The RAM line
 //! prints once per boot through `DeviceBoot.ram`. The heap-size line prints once per process.
 

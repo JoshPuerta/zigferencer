@@ -1,7 +1,5 @@
 //! What the client reads: the stdin lines, the slash commands, and the queue that feeds the
 //! streaming control unit.
-//!
-//! Comptime. An assert keeps a prompt line inside one `generate` frame.
 
 const std = @import("std");
 const Io = std.Io;

@@ -1,7 +1,5 @@
 //! The geometry of CPU attention.
 //!
-//! Comptime. Asserts keep `tileCount` inside 32 bits and the test walk past one tile.
-//!
 //! Parts. A row of `t_len` positions splits into tiles of `limits.attn_cpu_tile` positions. The
 //! tiles group into `min(limits.attn_cpu_parts, tiles)` contiguous parts. Part `p` of `c` parts
 //! owns the tiles `[p * n / c, (p + 1) * n / c)` of the `n` tiles. The part count never passes the

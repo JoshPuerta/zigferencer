@@ -3,8 +3,6 @@
 //!
 //! Platforms. Linux reads the process id from the kernel, and the resident memory and the open
 //! files from `/proc/self`. Another OS has process id 1 and gives null for the last two figures.
-//!
-//! Comptime. `openFileCount` takes its cap at comptime, so each caller states its own bound.
 
 const std = @import("std");
 const builtin = @import("builtin");

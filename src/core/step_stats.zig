@@ -1,7 +1,5 @@
 //! Lean per-run timers for the decode step. Values only.
 //!
-//! Comptime. `merge` walks the fields, so a new counter joins the sum with no edit.
-//!
 //! Stat. It folds one timed host step into a sum, a max, a min, and a count, so a run keeps its
 //! summary in fixed space and the hot path allocates nothing.
 //!

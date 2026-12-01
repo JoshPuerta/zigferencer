@@ -3,9 +3,6 @@
 //! one token at a time through `step`. A chunk fed through `prefillBatchNoLogits` must leave the
 //! same state for the next chunk, and must not write the logits rows.
 //!
-//! Comptime. Asserts pin the chunk sizes and the prompt length against the production chunk. The
-//! runner type is a parameter.
-//!
 //! Paths. The reference path runs `step` per token at one thread with `max_rows = 0`, the shape of
 //! the per-token prefill. The chunked paths run chunks of 1, 17, and 64 rows over a 70-token
 //! prompt, so a chunk is one row, an odd batch, or the full production chunk.

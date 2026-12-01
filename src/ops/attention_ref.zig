@@ -2,8 +2,6 @@
 //! oracle, the input fillers, and the checks that the scalar and the vector kernel tests run.
 //! Test code imports this file, and no production path reaches it.
 //!
-//! Comptime. `E` and `Kernels` make the checks generic, so f32 and f16 share one body.
-//!
 //! Kernels. A check takes the kernels as a namespace that declares `attentionPartTyped`,
 //! `attentionMerge`, and `attentionRowTyped`, the shape of an ops backend. So one reference and
 //! one tolerance hold every CPU backend.

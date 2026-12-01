@@ -1,9 +1,6 @@
 //! Snapshot gate: the first N greedy-decoded token ids from a fixed prompt against the real
 //! SmolLM2-135M-Instruct GGUFs (Q8_0 and Q4_0).
 //!
-//! Comptime. `checkSnapshot` takes the id count at comptime, so the expected array has a checked
-//! size.
-//!
 //! Anchor. The ids must match the snapshot exactly, because the snapshot is the determinism anchor
 //! of the suite. A regression in the GGUF parser, the tokenizer, any op, the KV cache, the
 //! scheduler or the sampler surfaces here.

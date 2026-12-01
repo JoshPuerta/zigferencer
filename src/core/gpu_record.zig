@@ -1,8 +1,6 @@
 //! The GPU submit records: their vocabulary, their mapping onto the host clock, and the folded
 //! stacks of their op sums. Pure functions only. `span.zig` holds the ring and the writer.
 //!
-//! Comptime. An assert pins the size of `GpuRecord`, which sizes the GPU ring.
-//!
 //! GPU clock. The true offset of a record, host time minus device time, lies at or below
 //! `host_wait - gpu_end` of that record. A device counter that pauses while the GPU idles only lets
 //! the host clock run ahead, so the offset never falls from one record to a later one. The bound of

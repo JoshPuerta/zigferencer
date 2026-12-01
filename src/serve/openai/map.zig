@@ -2,9 +2,6 @@
 //! into a value, and it maps a rejection to an HTTP error. The HTTP shell (`http_server.zig`) calls
 //! it and owns the transport.
 //!
-//! Comptime. The refusal messages and the type probe walk the fields of `ChatRequest`, so a
-//! new field needs no table edit.
-//!
 //! Trust boundary. Every guard turns malformed input into a typed `ReqError` that the shell
 //! renders as a 4xx, never into an assert.
 //!

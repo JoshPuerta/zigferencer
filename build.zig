@@ -2,8 +2,6 @@
 //! SIMD probe. The ops backend is a build-time decision, so an unsupported target fails here and
 //! never as a runtime SIGILL. Only `-Druntime=vulkan` touches glslc and the Vulkan registry.
 //!
-//! Comptime. `debugNoteStep` takes its note at comptime, so the print string joins at build time.
-//!
 //! Vulkan loader. A GPU binary links no Vulkan library and opens the loader at run time, so a
 //! cross build for Windows works from Linux. A Linux GPU binary links libc, because the loader
 //! needs the TLS init of the C runtime and `std.DynLib` calls `dlopen` only with libc. A Windows

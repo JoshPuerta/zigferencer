@@ -2,8 +2,6 @@
 //! and repeats it `--runs` times. It reports TTFT and ITL with mean, stddev, min
 //! and max, and an FNV-1a 64 hash of the generated token ids.
 //!
-//! Comptime. Generic over the model family. The fused build option picks the GPU path.
-//!
 //! A stable hash across runs proves the forward pass is deterministic. A stable
 //! hash across binaries built with different `-Dops-backend` values is the
 //! cross-backend gate, because a backend that changes the tokens changed the math.

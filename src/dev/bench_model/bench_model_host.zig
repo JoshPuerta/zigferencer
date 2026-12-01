@@ -1,7 +1,5 @@
 //! The host path of `bench-model`: the CPU backends. Each run builds a fresh runner, which
 //! starts the KV cache at zero.
-//!
-//! Comptime. Generic over the model family.
 
 const std = @import("std");
 const zigferencer = @import("zigferencer");

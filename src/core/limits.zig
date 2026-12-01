@@ -1,8 +1,6 @@
 //! Project-wide static engine limits. The doc of a constant states what it bounds and why. This
 //! header holds the rules that span constants.
 //!
-//! Comptime. Asserts keep the window and session budget limits consistent with each other.
-//!
 //! Load bounds. The loader rejects a model that exceeds a structural bound with a typed error at
 //! load. It caps a declared context at `max_model_ctx` and logs both numbers. It never truncates in
 //! silence.

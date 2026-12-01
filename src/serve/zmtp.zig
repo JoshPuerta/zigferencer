@@ -3,9 +3,6 @@
 //! frame head, and the commands of the NULL handshake and the heartbeat. ZMTP integers are
 //! big-endian, unlike the little-endian `protocol.zig` frames that the message frames carry.
 //!
-//! Comptime. `take` and `put` are generic over the integer type, and `paddedReady` sizes its
-//! buffer at compile time.
-//!
 //! Greeting. Each peer opens with 64 bytes:
 //!
 //!     off  len  field      rule

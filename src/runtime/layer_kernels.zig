@@ -6,9 +6,6 @@
 //! `LayerOp` over the step rows that the value holds. A decoder layer calls only these methods. It
 //! reads the layer kind from the `card` field, and it passes the model index of the layer.
 //!
-//! Comptime. `assertLayerKernels` checks the methods and the `card` field of a kernel set, and
-//! `assertFamily` and `assertFusedFamily` check the declarations of a layer file.
-//!
 //! Called ops. `LogKernels` computes nothing and logs each call of one layer. `calledOps` runs the
 //! forward of every model layer through it, so a runner builds only the kernels of the ops that a
 //! family calls. The layer tests read the same log.

@@ -2,8 +2,6 @@
 //! run, and the series of runs on one runner. The code is generic over the
 //! runner type, so each family and each placement reach the same body.
 //!
-//! Comptime. A runner declaration picks the recurrent state prong.
-//!
 //! Logits. Under `--logits-out` or `--force-tokens`, `runOnce` decodes through a
 //! `LogitsRecorder`. Without the flags, the decode steps the runner directly.
 

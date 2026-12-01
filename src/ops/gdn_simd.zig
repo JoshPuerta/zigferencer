@@ -4,9 +4,6 @@
 //! `gdn.reference`. The bits differ from the reference inside a measured tolerance, and
 //! `gdn.reference` stays the reference.
 //!
-//! Comptime. `recurPanel` takes its panel width and its padding at compile time, so the wide, the
-//! narrow, and the padded panels share one body.
-//!
 //! Bit rule. The bits of a value are a function of its inputs alone. Five rules hold that:
 //! 1. Every element after the conv takes the vector arithmetic. A last vector under 8 lanes is
 //!    padded with zeros, so a channel or a state column gets the same bits at any lane position.

@@ -3,8 +3,6 @@
 //! against the per-token budget. The bench needs a fused-GPU build, because the swap
 //! is a VRAM to RAM transfer that no CPU engine has.
 //!
-//! Comptime. Generic over the model family and the runner. Build options pick the fused path.
-//!
 //! Two windows answer whether `s` is transfer or fixed overhead: `--budget` off takes
 //! the serve default of the model, and on takes the larger VK_EXT_memory_budget window.
 //! The change in `s` across the slot sizes is the transfer slope.

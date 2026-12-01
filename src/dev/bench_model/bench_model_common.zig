@@ -1,8 +1,5 @@
 //! The values the files of `bench-model` pass to each other, and their leaf
 //! helpers.
-//!
-//! Comptime. An assert pins the depth buckets to divide the model context evenly. `loadAndRun`
-//! turns the architecture into a family entry and calls a handler generic over it.
 
 const std = @import("std");
 const zigferencer = @import("zigferencer");

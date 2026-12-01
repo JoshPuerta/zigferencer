@@ -2,9 +2,6 @@
 //! quantized paths across outputs. Both CPU runners call it, so the dtype ladder cannot drift
 //! between the two families.
 //!
-//! Comptime. The test helper `expectRunnerRefuses` takes the runner type at comptime, so one
-//! check serves every family.
-//!
 //! Load gate. A GGUF names each dtype, so a file can name one that no kernel reads.
 //! `requireWeights` refuses such a file at runner init and names the tensor. The step functions
 //! then carry no dtype error, and the dispatch treats any other dtype as unreachable.

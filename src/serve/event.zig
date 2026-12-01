@@ -3,8 +3,6 @@
 //! thread. `Codec` carries the text and token knowledge (chat template, tokenizer, piece table)
 //! that the scheduler needs without owning it.
 //!
-//! Comptime. An assert pins the token text length to the `u16` wire field.
-//!
 //! Ownership. `OutEvent` is a fixed-size value. Token text, error detail, and model name are
 //! inline bounded arrays, so the bounded output queues hold plain copies and need no ownership
 //! rule. `Request` is the one value that owns bytes across a thread hop. The reader dupes

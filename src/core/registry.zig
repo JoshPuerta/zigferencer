@@ -1,8 +1,6 @@
 //! Hand-curated table of models the engine knows by short name. It is the canonical list of the
 //! models the engine is verified against.
 //!
-//! Comptime. Asserts keep every sampling card inside the `limits` ranges.
-//!
 //! Entries. Each entry carries the on-disk path, the HF resolve URL, the chat-template family the
 //! model expects, the KV dtype it is verified at, and a lower context ceiling where the file cannot
 //! support its declared context. `fetch <pub_name>` and the run, inspect, and bench commands

@@ -13,9 +13,6 @@
 //! Pool. `project` calls the matmul dispatch once per weight. `gdn`, `attention`, and `swiglu` call
 //! their pool function once per step. Every other op takes no pool.
 //!
-//! Comptime. A `comptime` block bounds the stack row arrays, and `attentionRows` takes the KV
-//! element type at comptime.
-//!
 //! Layer index. A method takes the model index of the layer. A CPU runner runs a prefix of the
 //! model, so the model index is also the index of its tables.
 

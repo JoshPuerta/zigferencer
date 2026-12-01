@@ -1,8 +1,5 @@
 //! Command dispatch: argv to a command handler, the entry point from `main.zig`.
 //!
-//! Comptime. The command tables are comptime parameters, and a check rejects a command name in
-//! both tables.
-//!
 //! Tables. Each command is a `{ name, summary, handler }` entry. `zigferencer` dispatches
 //! `release`. `zigferencer-dev` dispatches `release` plus the table of `src/dev/dev_command.zig`.
 //! The usage screen reads the same `summary`, so help and dispatch cannot drift.

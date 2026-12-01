@@ -2,9 +2,6 @@
 //! tokenize, so it weighs each turn in positions and keeps the newest turns that fit beside the
 //! system rows and a reserve.
 //!
-//! Comptime. Asserts order the transcript byte limits, and `splitFormat` splits a format string
-//! at comptime.
-//!
 //! Costs. A live delta errs high when the turn thought, because a kept pair drops its reasoning. A
 //! refused append frame teaches a cost of at least the real one, so each restart keeps fewer pairs.
 //!

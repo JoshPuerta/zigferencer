@@ -1,7 +1,5 @@
 //! The developer commands. `zigferencer-dev` dispatches the release table plus the table here.
 //! The release module cannot read this file, so `command.dev_names` repeats the names.
-//!
-//! Comptime. A block fails the build when `command.dev_names` differs from the table here.
 
 const std = @import("std");
 const zigferencer = @import("zigferencer");

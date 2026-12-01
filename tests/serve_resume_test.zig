@@ -1,8 +1,6 @@
 //! The session resumption gate over a real model and real sockets. Each test boots its own
 //! in-process server through `serve_harness.zig` and drives it through the reference client.
 //!
-//! Comptime. The twin checks take the harness type, so each runner family shares one body.
-//!
 //! Twin. The load-bearing assertion is exact. A session that a client keeps, drops, and resumes on
 //! a new connection continues with the ids and the position of an undropped twin that ran the same
 //! turns. This holds for greedy and for seeded sampling on SmolLM2, and for greedy on the Qwen CPU

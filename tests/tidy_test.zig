@@ -35,9 +35,10 @@
 //! 10. A `//!` header in `src/` and `tools/` holds at most 100 lines.
 //! 11. No import alias of one or two letters, except `vk`. This rule covers
 //!     `src/`, `tests/`, and `tools/`.
-//! 12. A file that holds the keyword `comptime` states what it does in a
-//!     `Comptime.` paragraph of its `//!` header. This rule covers `src/`,
-//!     `tests/`, `tools/`, and `build.zig`.
+//! 12. A file that declares a function that returns `type` states what comptime is
+//!     for in a `Comptime.` paragraph of its `//!` header. A file without such a
+//!     function needs no paragraph. This rule covers `src/`, `tests/`, `tools/`,
+//!     and `build.zig`.
 //! 13. An OS condition lives only in `src/os/`: no other file names
 //!     `builtin.os.tag`, `builtin.target.os`, `std.os.linux`, `std.os.windows`,
 //!     or `std.posix`. This rule covers `src/`, `tests/`, and `tools/`. Test
@@ -604,16 +605,39 @@ fn aliasViolations(gpa: Allocator, found: *Found, source: []const u8) !void {
     }
 }
 
-/// Rule 12: a `comptime` keyword token needs a `Comptime.` paragraph in the `//!` header. The
-/// tokenizer skips comments and strings, so only the keyword counts.
+/// Rule 12: a function that returns `type` needs a `Comptime.` paragraph in the `//!` header.
+/// The tokenizer skips comments and strings, so the signature can span lines.
 fn comptimeViolations(gpa: Allocator, found: *Found, source: [:0]const u8) !void {
     var tokens = std.zig.Tokenizer.init(source);
-    const holds_keyword = while (true) {
+    var seen: u2 = 0; // 1 after `fn`, 2 after the name of the function.
+    var depth: usize = 0; // Parenthesis depth inside the parameter list.
+    var declares_type_fn = false;
+    while (!declares_type_fn) {
         const token = tokens.next();
-        if (token.tag == .eof) break false;
-        if (token.tag == .keyword_comptime) break true;
-    };
-    if (!holds_keyword) return;
+        if (token.tag == .eof) break;
+
+        if (depth > 0) {
+            if (token.tag == .l_paren) {
+                depth += 1;
+            }
+            if (token.tag == .r_paren) {
+                depth -= 1;
+            }
+            if (depth > 0) continue;
+
+            const ret = tokens.next();
+            const word = source[ret.loc.start..ret.loc.end];
+            declares_type_fn = ret.tag == .identifier and std.mem.eql(u8, word, "type");
+        } else if (seen == 2 and token.tag == .l_paren) {
+            depth = 1;
+            seen = 0;
+        } else if (seen == 1 and token.tag == .identifier) {
+            seen = 2;
+        } else {
+            seen = if (token.tag == .keyword_fn) 1 else 0;
+        }
+    }
+    if (!declares_type_fn) return;
 
     var lines = std.mem.splitScalar(u8, source, '\n');
     while (lines.next()) |line| {
@@ -1064,7 +1088,8 @@ test "the shape rules find a bare loop body, a long line, and a section out of p
         .{ .src = "// -- helpers: parse --\nconst T = struct {};\n", .want = .section },
         .{ .src = "// -- api --\n// -- types --\n", .want = .section },
         .{
-            .src = "// -- types --\npub fn T() type {}\n// -- api --\npub fn f() void {}\n",
+            .src = "//! Comptime. A type.\n// -- types --\npub fn T() type {}\n" ++
+                "// -- api --\npub fn f() void {}\n",
             .want = null,
         },
     };
@@ -1115,17 +1140,23 @@ test "the comment rules find a long block, a long doc, a long header, and a shor
     }
 }
 
-test "the comptime rule needs a Comptime paragraph in the header" {
+test "the comptime rule needs a Comptime paragraph for a type function" {
     const header = "//! A file.\n//!\n";
-    const note = "//! Comptime. Asserts pin the sizes.\n";
-    const use = "\nfn f(comptime n: usize) void {\n    _ = n;\n}\n";
+    const note = "//! Comptime. The type depends on `T`.\n";
+    const generic = "\nfn List(comptime T: type) type {\n    return T;\n}\n";
+    const spread = "\nfn Pair(\n    comptime A: type,\n    comptime B: type,\n" ++
+        ") type {\n    return A;\n}\n";
+    const plain = "\nfn f(comptime T: type) void {\n    _ = T;\n    const x: type = u8;\n}\n";
     const Case = struct { src: []const u8, want: ?Rule };
     const cases = [_]Case{
-        .{ .src = header ++ use, .want = .comptime_note },
-        .{ .src = header ++ note ++ use, .want = null },
-        .{ .src = header ++ "\ncomptime {}\n", .want = .comptime_note },
-        .{ .src = header ++ "\n// A comptime word.\nconst s = \"comptime\";\n", .want = null },
-        .{ .src = "const a = 1;\n//! Comptime. Late.\n" ++ use, .want = .comptime_note },
+        .{ .src = header ++ generic, .want = .comptime_note },
+        .{ .src = header ++ note ++ generic, .want = null },
+        .{ .src = header ++ spread, .want = .comptime_note },
+        .{ .src = header ++ note ++ spread, .want = null },
+        .{ .src = header ++ plain, .want = null },
+        .{ .src = header ++ "\ncomptime {}\n", .want = null },
+        .{ .src = header ++ "\n// fn F() type {\nconst s = \"fn F() type\";\n", .want = null },
+        .{ .src = "const a = 1;\n//! Comptime. Late.\n" ++ generic, .want = .comptime_note },
     };
     for (cases, 0..) |c, i| {
         errdefer std.debug.print("tidy comptime case {d}\n", .{i});

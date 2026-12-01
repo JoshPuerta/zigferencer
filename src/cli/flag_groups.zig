@@ -2,9 +2,6 @@
 //! `run`, `serve`, `serve-openai`, and the benches nest it, so each option has one flag name and
 //! one help text. A command that does not take an option names it in `omit`. `ServeFlags` adds the
 //! options of `serve` and `serve-openai`. The docs follow the help dialect in `command.zig`.
-//!
-//! Comptime. Help text builds at comptime from the flag structs and the limits, so the numbers
-//! cannot drift.
 
 const std = @import("std");
 

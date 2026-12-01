@@ -4,9 +4,6 @@
 //! Platforms. One file holds the calls of each OS, and this file selects one at compile time. The
 //! files are `socket_wait_linux.zig`, `socket_wait_windows.zig`, and `socket_wait_none.zig` for an
 //! OS with no deadline. Each OS file states how it makes the calls.
-//!
-//! Comptime. `assertImpl` fails the build when the selected file lacks a function or a capability
-//! constant, or declares one with another type.
 
 const std = @import("std");
 const builtin = @import("builtin");

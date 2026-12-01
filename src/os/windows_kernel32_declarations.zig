@@ -6,8 +6,6 @@
 //! so a reader can compare each one with its page. A constant has a snake_case name, and its doc
 //! comment gives the Windows name.
 //!
-//! Comptime. Each struct has a size check below it. A wrong layout fails the build, not a run.
-//!
 //! Use. A caller reaches a function only under `builtin.os.tag == .windows`. A build for another
 //! OS never analyzes an `extern` here, so it needs no kernel32.
 

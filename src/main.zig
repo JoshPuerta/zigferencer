@@ -1,8 +1,6 @@
 //! Executable entry point. `main` passes control to `entry` with the release command table.
 //! `src/dev/dev_main.zig` calls `entry` with the dev table.
 //!
-//! Comptime. `entry` takes the dispatch function at comptime, so both executables share one body.
-//!
 //! Re-exports. The file re-exports the sub-modules of the engine. An integration test under
 //! `tests/` then imports `zigferencer` and needs no relative path across a module root, which Zig
 //! forbids.

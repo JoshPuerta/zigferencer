@@ -3,8 +3,6 @@
 //! Sources. CPUID leaf 0x80000000 gives the highest extended leaf. Leaves 0x80000002 to 0x80000004
 //! give 16 bytes each, in the register order eax, ebx, ecx, edx, little endian.
 //!
-//! Comptime. Asserts keep the reader on x86_64 and keep the three brand leaves at 48 bytes.
-//!
 //! Use. A caller reaches `readCpuBrandString` only under `builtin.cpu.arch == .x86_64`.
 
 const std = @import("std");

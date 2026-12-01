@@ -2,8 +2,6 @@
 //! interpolates the message into the scaffolding of the model's family (SmolLM2 ChatML, Llama-3
 //! chat, Qwen ChatML, or pass-through).
 //!
-//! Comptime. A test asserts that its case table covers every kind and thinking flag.
-//!
 //! Hand-coded templates. The GGUF embeds a full Jinja2 template, but a Jinja interpreter costs
 //! hundreds of lines against zero deps for marginal value. The hand-coded templates stay legible.
 //! They also pair-validate against the special tokens the BPE encoder matches greedily: a template

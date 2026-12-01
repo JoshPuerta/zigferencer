@@ -1,7 +1,5 @@
 //! The geometry of split-depth GPU attention.
 //!
-//! Comptime. An assert keeps `splitCount` inside 32 bits.
-//!
 //! Splits. A decode or prefill row of `t_len` positions splits its walk into runs of
 //! S = `limits.attn_split_len` positions. Split `j` holds the positions
 //! `[j * S, min((j + 1) * S, t_len))`, so every position lands in one split and no split is empty.

@@ -2,8 +2,6 @@
 //! flags and hands an `OpenAiLauncher` to `serve_boot.buildAndServe`, so it batches requests over
 //! the scheduler of `serve` on every backend. It serves on
 //! `std.http.Server`, which adds no dependency. stdout holds only the READY line.
-//!
-//! Comptime. The launcher is generic over the session pool type, so every backend shares one body.
 
 const std = @import("std");
 

@@ -4,8 +4,6 @@
 //! every fake writes the same logits. Test code imports this file. The root module re-exports it
 //! only for the tests under `tests/`.
 //!
-//! Comptime. Asserts pin the test windows to the model context limit.
-//!
 //! Anchor cards. `testCard` holds one device-free card of each family, a Llama-3.1-8B shape and
 //! the Qwen3.5-2B shape. The layer, runner, cost, and guard tests all read these two cards.
 //!

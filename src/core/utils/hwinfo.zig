@@ -1,8 +1,6 @@
 //! The host hardware capabilities relevant to inference: arch and OS strings, CPU model, core
 //! count, total RAM, GPU presence, and a bool-per-feature SIMD card.
 //!
-//! Comptime. `detectSimd` reads only `builtin.cpu`, so it can evaluate at comptime.
-//!
 //! Role. The card is a boundary value, a plain struct with no hidden state. It feeds
 //! `op_requires.isMetByHost`, which `info` uses to label eligible backends, and `info` prints it.
 //!

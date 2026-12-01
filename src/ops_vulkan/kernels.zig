@@ -1,8 +1,6 @@
 //! Compute-kernel wrappers for the Vulkan op backend, one struct per shader. This file is the
 //! table of contents: it re-exports the names of `kernels/` that callers outside it use.
 //!
-//! Comptime. A build gate refuses non-Vulkan builds.
-//!
 //! Ownership. Each wrapper owns its shader module, descriptor set layout, pipeline layout, and
 //! compute pipeline, but not the buffers. A caller hands it data, and the wrapper records the
 //! dispatch. Each kernel struct declares its own `requires`, because the variants span more than

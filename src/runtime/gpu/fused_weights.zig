@@ -15,8 +15,6 @@
 //! after the upload. A device loss during the upload then has the heap state of its run beside it.
 //!
 //! Head. A Q6_K lm_head of a Q4_0 model converts to Q4_0, because no Q6_K kernel exists.
-//!
-//! Comptime. A build check refuses a build without Vulkan.
 
 const std = @import("std");
 const build_options = @import("build_options");

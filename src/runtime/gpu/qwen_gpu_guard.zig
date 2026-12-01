@@ -4,8 +4,6 @@
 //! a shader array or writes garbage, so the fused runner refuses it here, before the first
 //! allocation. `qwen_layer.fusedGuard` is the one caller.
 //!
-//! Comptime. `refuse` takes its format at comptime, as the log functions do.
-//!
 //! This file touches no device, so a CPU test proves each refusal with an in-memory card.
 
 const std = @import("std");

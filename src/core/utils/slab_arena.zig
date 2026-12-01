@@ -15,8 +15,6 @@
 //!
 //! Threads. Any thread can allocate. The slab list takes a new slab with a compare-and-swap, and
 //! the standard arena is safe for threads. `deinit` runs on one thread, after the last use.
-//!
-//! Comptime. An assert keeps the limit at or above one page, so a slab never shares a page.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

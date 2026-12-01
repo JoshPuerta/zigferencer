@@ -1,8 +1,5 @@
 //! Style and truth rules for the GLSL kernels in `src/ops_vulkan/shaders`.
 //!
-//! Comptime. `add` and `addAt` take the format string at comptime, so the compiler checks each
-//! finding message.
-//!
 //! `glslc` and `spirv-val` own the semantics. This tool owns what they cannot see: the shape of
 //! the header, the comments, the blank lines, and the claims a header states about the code. It
 //! reads text line by line and runs no compiler, so it needs no Vulkan SDK.

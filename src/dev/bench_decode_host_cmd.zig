@@ -3,9 +3,6 @@
 //! buffer, submits it, waits for the queue, copies the logits, and runs an
 //! argmax. The command times four questions apart:
 //!
-//! Comptime. Generic over the model family and the runner. The fused build option picks the GPU
-//! path.
-//!
 //!   record  how long does the record pass take with the profiler off?
 //!   resub   what is the step floor when the buffer records once and replays?
 //!   sync    what does one submit and wait cost for an empty buffer, with a

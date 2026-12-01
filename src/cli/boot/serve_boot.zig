@@ -3,9 +3,6 @@
 //! residency, and hands it to a launcher: a value with a `serve(SessionPool, ...)` method. It also
 //! prints the READY line that a spawner parses.
 //!
-//! Comptime. `inline else` turns the architecture into a family entry once, so the rest is generic.
-//! `printReady` takes its format string at compile time, so a wrong format stops the build.
-//!
 //! Placement. `--gpu-layers 0` and an auto split that holds no GPU layer take the CPU runner, and
 //! only the first of them skips the device. Every other flag state opens the device, resolves the
 //! placement on it, and serves a fused or a hybrid placement. The context stays open until the

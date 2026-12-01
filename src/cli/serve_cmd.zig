@@ -1,8 +1,6 @@
 //! `zigferencer serve <pub_name>` is the binary frontend. It parses the flags and hands a
 //! `BinaryLauncher` to `serve_boot.buildAndServe`.
 //!
-//! Comptime. The launcher is generic over the session pool type, so every backend shares one body.
-//!
 //! Shutdown. A client can stop the server with `shutdown` only under `--allow-shutdown`, because a
 //! shared server must not stop on the request of one client.
 //!

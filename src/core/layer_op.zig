@@ -14,8 +14,6 @@
 //!
 //! Names. A key reads as its op, as `op.part` for a pass, or as `a+b` for a fused set. The span
 //! names, the profile lines, and the trace args read this text.
-//!
-//! Comptime. The key count and the name table come from the enums and from `fused_sets`.
 
 const std = @import("std");
 

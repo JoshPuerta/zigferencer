@@ -1,9 +1,6 @@
 //! The attention kernel wrappers, the attention kernel set that `-Dattn-kernel` selects, and the
 //! f16 commit of the KV rows.
 //!
-//! Comptime. `T` picks the KV dtype of a typed view. An assert block keeps one tolerance across
-//! the kernel set and its resident kernels.
-//!
 //! Attention tolerance. The measured relative error is 5e-4 to 6e-4 on SmolLM2, Llama-1B, and
 //! Llama-8B shapes, with a near-zero-denominator floor of 1e-5 (see `computeErrors` in
 //! tools/bench.zig). The declared 1e-3 leaves a 1.5x cushion. tests/vulkan_attention_test.zig gates

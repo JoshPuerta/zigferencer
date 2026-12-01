@@ -2,8 +2,6 @@
 //! spawns `serve` as a child and drives the whole path: spawn, parse READY, talk, shut
 //! down. `--connect host:port` drives a running server and leaves it running.
 //!
-//! Comptime. The target OS picks how the demo reports the child process.
-//!
 //! The script has four acts:
 //!   act 1  one turn on session a, streamed token by token.
 //!   act 2  `--turns` follow-ups on session a. Each turn prefills only its new prompt.

@@ -1,8 +1,5 @@
 //! The resident Q8_0 and Q4_0 weights of the Vulkan backend, and the bulk upload that fills them.
 //!
-//! Comptime. `UploadStage.uploadOutputs` takes the block form as a comptime value, so one function
-//! uploads both forms.
-//!
 //! Resident weights. Each weight becomes one `Q80Weight` at model-load time and stays in VRAM for
 //! the life of the model. A per-call re-upload costs too much: the lm_head alone is about 27 MB.
 //! Every Q8_0 and Q4_0 kernel reads the same scales-plus-quants layout. The repack turns each GGUF

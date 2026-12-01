@@ -2,8 +2,6 @@
 //! and the integration tests and `bench-serve` drive the server through it. The client uses
 //! ZMTP 3.x as a DEALER, and a ZMQ binding in any language can replace it.
 //!
-//! Comptime. Asserts pin the model name length and the error sets of the turn methods.
-//!
 //! Methods. Each request method is send-only or terminal-wait. A send-only method writes one
 //! frame and returns its request id. The caller then reads frames through `next` or
 //! `collectTurn`. A terminal-wait method writes one frame, consumes frames until the terminal

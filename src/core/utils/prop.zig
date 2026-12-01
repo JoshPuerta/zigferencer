@@ -1,8 +1,5 @@
 //! The property driver. `forAll` generates `opts.cases` cases and checks each one.
 //!
-//! Comptime. `forAll` takes the case type, the generator, and the check at comptime, so each
-//! property gets typed code.
-//!
 //! Cases. Case i has size min(i, max_size), so the first failing case is a small
 //! one. Each case draws from its own generator, seeded from the call site, the
 //! test seed, and the case index. One case therefore replays alone.
