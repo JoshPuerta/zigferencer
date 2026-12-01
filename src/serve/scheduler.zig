@@ -38,12 +38,9 @@
 //! turn before the step that does not fit. The stop reason of a turn is written once, so a natural
 //! stop keeps its reason and its carry while it waits for `done`.
 //!
-//! Think block. A turn can open inside a think block. Its first event is the echo: the `<think>`
-//! id alone, which counts as no generated token and never enters the KV. A parked echo holds the
-//! one event cell, so the turn skips the prefix restore and prefills cold. A think budget forces
-//! ids: at the budget, the close tag and its separator replace the sampled ones. Each forced id
-//! goes into the pending token of the engine, and a carry holds it. The stop decision reads a
-//! forced id like any other. A new turn resets the think state. `done` counts reasoning events.
+//! Think block. `ThinkTurn` (`think_block.zig`) holds the think state of a turn. A forced id also
+//! replaces the pending token of the engine. A parked echo holds the event cell, so the turn
+//! prefills cold.
 //!
 //! Append. An append feeds kept (user, assistant) pairs into an idle session. It is all or nothing
 //! at admission. It samples nothing, emits no token, inserts no prefix, and leaves the think state
@@ -91,6 +88,12 @@
 //! outside the think block. A client picks the entry of the mode of each turn. The launcher reads
 //! the model registry, so the engine holds no per-model table. The default is greedy.
 //!
+//! Map. The inner banners of `Scheduler`, in order: `types` (the entry and the lease values),
+//! `state` (the fields), `api` (init, handle, tick), `request handlers` (one per request, and the
+//! guards), `the session lease` (keep, resume, expiry, admission), `the tick, in order` (the steps
+//! of one tick), `the turn` (prefill, accept, cancel, emits), `the prefix cache` (restore and
+//! insert), `events` (emit and park), `session table` (lookups and release), `reports` (stats).
+//!
 //! Pool boundary. `SessionPool` is the session pool of the runtime (`Sessions(RunnerT)`,
 //! `Residency`, or a test fake). The scheduler calls only its composed `advance`. `CodecT` is the
 //! text-to-token boundary. `sink` is any value with `emit(conn: u32, ev: OutEvent) bool` and
@@ -110,6 +113,9 @@ const prefill_chunk = @import("prefill_chunk.zig");
 const chat = @import("../core/chat.zig");
 const sampler = @import("../runtime/sampler.zig");
 const SessionIdSets = @import("session_id_sets.zig");
+const think_block = @import("think_block.zig");
+const ThinkTurn = think_block.ThinkTurn;
+const tokenChannel = think_block.tokenChannel;
 const Request = event.Request;
 const OutEvent = event.OutEvent;
 
@@ -139,8 +145,7 @@ const detail_advance_failed = "engine advance failed";
 /// The pin value of a scheduler that reads the real clock.
 const clock_unpinned: i64 = std.math.minInt(i64);
 
-/// The id that names no token. A think config without tags holds it.
-pub const no_token: u32 = std.math.maxInt(u32);
+pub const no_token = think_block.no_token;
 
 /// The detail bound of an error event. The reference client keeps the same
 /// number of bytes, so it never cuts a detail this server sends.
@@ -222,25 +227,7 @@ pub const Resumed = struct {
     ready: bool,
 };
 
-/// The think tags as ids. The scheduler sees ids only, so the launcher encodes
-/// the tags and passes the ids here.
-pub const Think = struct {
-    /// A turn opens inside the block unless its request says otherwise.
-    open_default: bool = false,
-    /// `<think>`, echoed as the first event of an open turn.
-    open_id: u32 = no_token,
-    /// `</think>`, which closes the block.
-    close_id: u32 = no_token,
-    /// Think tokens before the forced close. Zero is unbounded.
-    budget: u32 = 0,
-    /// The ids forced at the budget: the close, then its separator.
-    force: [limits.think_force_ids_max]u32 = @splat(no_token),
-    force_len: u8 = 0,
-
-    fn hasTags(self: *const Think) bool {
-        return self.open_id != no_token and self.close_id != no_token;
-    }
-};
+pub const Think = think_block.Think;
 
 pub const Tick = enum { worked, idle };
 pub const HandleResult = enum { ok, shutdown };
@@ -315,17 +302,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             last_token: u32 = 0,
             carry: ?u32 = null,
             stop: ?protocol.FinishReason = null,
-            /// The turn is inside the think block.
-            think_open: bool = false,
-            /// Tokens accepted inside the block, the close excluded.
-            think_n: u32 = 0,
-            /// Think tokens before the forced close, from the request or the server.
-            think_budget: u32 = 0,
-            /// The forced ids still left are `forced[forced_head..forced_len]`.
-            /// A turn loads the queue once, so it needs no wraparound.
-            forced: [limits.think_force_ids_max]u32 = @splat(no_token),
-            forced_len: u8 = 0,
-            forced_head: u8 = 0,
+            think: ThinkTurn = .{},
             pending_event: ?OutEvent = null,
             t_turn_start: Io.Clock.Timestamp = undefined,
             t_prefill_end: Io.Clock.Timestamp = undefined,
@@ -434,7 +411,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 .spare_rows => {},
             }
 
-            assertThinkConfig(cfg.think, cfg.eos_id, cfg.vocab_size);
+            think_block.assertThinkConfig(cfg.think, cfg.eos_id, cfg.vocab_size);
 
             // Allocate the session table and its id sets.
             const entries = try arena.alloc(SessionEntry, cfg.max_sessions);
@@ -535,7 +512,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 .max_batch = self.cfg.max_batch,
                 .vocab_size = self.cfg.vocab_size,
                 .eos_id = self.cfg.eos_id,
-                .think_mode = self.thinkMode(),
+                .think_mode = self.cfg.think.mode(),
                 .think_budget = self.cfg.think.budget,
                 .resume_ttl_max_ms = self.cfg.resume_ttl_max_ms,
                 .recommended_think = self.cfg.recommended_think,
@@ -545,11 +522,6 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             } };
             @memcpy(body.hello_ack.name[0..self.cfg.model_name.len], self.cfg.model_name);
             return .{ .request_id = req.request_id, .session_id = 0, .body = body };
-        }
-
-        fn thinkMode(self: *const Self) protocol.ThinkMode {
-            if (!self.cfg.think.hasTags()) return .none;
-            return if (self.cfg.think.open_default) .on else .off;
         }
 
         fn statsAck(self: *const Self, req: Request) OutEvent {
@@ -703,27 +675,22 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 if (self.refuseFrequency(req, sampling, sink)) return;
             }
 
-            // The switch resolves once. The render and the entry read this one
-            // value, so the tail of the wrap and the think state agree.
-            const open = m.think_open orelse self.cfg.think.open_default;
-
-            // Request data must never reach an assert, so a model with no tags refuses a block
-            // or a budget. A closed block is its only mode, so that switch passes.
-            if ((open or m.think_budget != null) and !self.cfg.think.hasTags()) {
-                return self.refuse(req, sink, .forbidden, "this model has no think tags");
-            }
-
-            // A budget needs a forced close.
-            const budget = m.think_budget orelse self.cfg.think.budget;
-            std.debug.assert(budget <= limits.max_model_ctx);
-            if (budget > 0 and self.cfg.think.force_len == 0) {
-                return self.refuse(req, sink, .forbidden, "this model has no forced close");
-            }
+            // The render and the entry read this one value, so the tail of the wrap and the think
+            // state agree.
+            const think_cfg = &self.cfg.think;
+            const think = ThinkTurn.begin(think_cfg, m.think_open, m.think_budget) catch |err| {
+                const detail = switch (err) {
+                    error.NoThinkTags => "this model has no think tags",
+                    error.NoForcedClose => "this model has no forced close",
+                };
+                return self.refuse(req, sink, .forbidden, detail);
+            };
 
             if (m.reseed) std.debug.assert(m.sampling != null);
 
             // Encode the turn, with any carried token first.
-            const tokens = self.encodeTurn(req, entry, m.text, m.plain, open, sink) orelse return;
+            const tokens =
+                self.encodeTurn(req, entry, m.text, m.plain, think.open, sink) orelse return;
 
             // Every refusal is behind, so a refused turn leaves the sampler
             // of the session unchanged.
@@ -739,21 +706,17 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             // Reset the turn state.
             entry.max_tokens_turn = m.max_tokens;
             entry.generated = 0;
-            entry.think_open = open;
-            entry.think_budget = budget;
-            entry.think_n = 0;
-            entry.forced_len = 0;
-            entry.forced_head = 0;
+            entry.think = think;
             entry.t_turn_start = Io.Clock.Timestamp.now(self.io, .awake);
             self.id_sets.clearPresence(self.indexOf(entry));
 
             // The echo goes out before the prefill.
-            if (open) {
+            if (think.open) {
                 self.emitEcho(entry, req.request_id, sink);
             }
 
-            std.debug.assert(entry.think_open == open);
-            if (entry.think_budget > 0) std.debug.assert(self.cfg.think.hasTags());
+            std.debug.assert(entry.think.open == think.open);
+            if (entry.think.budget > 0) std.debug.assert(self.cfg.think.hasTags());
 
             self.startPrefill(entry, req.request_id, tokens, .turn, sink);
         }
@@ -1309,7 +1272,10 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
 
             switch (entry.state) {
                 .decode => self.cancelTurn(entry),
-                .prefill => if (entry.kind == .turn) self.cancelTurn(entry),
+                .prefill => switch (entry.kind) {
+                    .turn => self.cancelTurn(entry),
+                    .opening, .append => {},
+                },
                 .idle, .free => {},
             }
 
@@ -1660,14 +1626,14 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                         .kv_pos = self.pool.posOf(entry.engine_id),
                         .prefill_ms = time.msBetweenF32(entry.t_turn_start, entry.t_prefill_end),
                         .decode_ms = time.msBetweenF32(entry.t_prefill_end, now),
-                        .reasoning_tokens = entry.think_n,
+                        .reasoning_tokens = entry.think.n,
                     } },
                 });
                 entry.last_done = .{
                     .request_id = entry.request_id,
                     .finish = reason,
                     .gen_tokens = entry.generated,
-                    .reasoning_tokens = entry.think_n,
+                    .reasoning_tokens = entry.think.n,
                 };
                 log.info(
                     "complete: session {d} {s}, {d}+{d} tokens, prefill {d:.0}ms decode {d:.0}ms",
@@ -1681,11 +1647,9 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                     },
                 );
 
-                // End the turn. The idle transition delivers a waiting resume.
-                entry.stop = null;
-                entry.state = .idle;
+                // End the turn. The resumed reply of a waiting resume reads the new turn count.
                 entry.turns_done += 1;
-                self.deliverResume(entry, sink);
+                self.returnToIdle(entry, sink);
             }
         }
 
@@ -1935,6 +1899,12 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
 
         // -- the turn -------------------------------------------------------
 
+        // Work in flight. A cancel, a drop, and a shutdown cut a turn, and `done` follows. An
+        // opening runs on at a cancel and at a drop, and a shutdown stops it with no event. An
+        // append fails with `err` at a cancel and at a shutdown, and runs on at a drop. A drop
+        // frees an entry with no lease at once, and a detached entry sends no event. A release
+        // of a detached entry stops an opening or an append first, with no event.
+
         fn startPrefill(
             self: *Self,
             entry: *SessionEntry,
@@ -2006,11 +1976,9 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
         fn acceptToken(self: *Self, entry: *SessionEntry, sink: anytype, sampled: u32) void {
             std.debug.assert(entry.state == .decode);
             std.debug.assert(entry.stop == null);
-            std.debug.assert(entry.forced_head <= entry.forced_len);
 
             // Take the token, and mark it in both id sets.
-            const forced = entry.forced_head < entry.forced_len;
-            const token = if (forced) self.popForced(entry) else sampled;
+            const token = self.popForced(entry) orelse sampled;
             entry.generated += 1;
             entry.last_token = token;
             self.tokens_generated_total += 1;
@@ -2025,7 +1993,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             }
 
             // The event goes out or parks before the stop decision.
-            const channel = tokenChannel(entry.think_open, token, self.cfg.think.close_id);
+            const channel = tokenChannel(entry.think.open, token, self.cfg.think.close_id);
             self.emitOrPark(
                 entry,
                 sink,
@@ -2045,7 +2013,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 entry.stop = .max_tokens;
             }
 
-            self.acceptThink(entry, token);
+            entry.think.accept(&self.cfg.think, token);
             if (entry.stop) |reason| {
                 log.info(
                     "stop: session {d} {t} after {d} tokens",
@@ -2054,68 +2022,48 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             }
         }
 
-        /// Take the next forced id. The engine steps its own pending token, so
-        /// the forced id must replace it there too. Otherwise the model steps
-        /// the sampled id behind the forced event.
-        fn popForced(self: *Self, entry: *SessionEntry) u32 {
-            std.debug.assert(entry.forced_head < entry.forced_len);
-
-            const id = entry.forced[entry.forced_head];
-            entry.forced_head += 1;
+        /// Take the next forced id, or null. The engine steps its own pending token, so the forced
+        /// id must replace it there too. Otherwise the model steps the sampled id behind the
+        /// forced event.
+        fn popForced(self: *Self, entry: *SessionEntry) ?u32 {
+            const id = entry.think.takeForced() orelse return null;
             std.debug.assert(id != self.cfg.eos_id);
             std.debug.assert(id < self.cfg.vocab_size);
             self.pool.overridePending(entry.engine_id, id);
             if (comptime core_log.hot) {
                 log_token.debug(
                     "forced: session {d} id {d}, {d} left",
-                    .{ entry.proto_id, id, entry.forced_len - entry.forced_head },
+                    .{ entry.proto_id, id, entry.think.forced_len - entry.think.forced_head },
                 );
             }
 
             return id;
         }
 
-        /// The think bookkeeping. The close id closes the block and counts nothing. Every other id
-        /// counts, and a count at a nonzero budget queues the forced ids. The close leads them, so
-        /// the count stays in the budget.
-        fn acceptThink(self: *const Self, entry: *SessionEntry, token: u32) void {
-            if (!entry.think_open) return;
-
-            const t = &self.cfg.think;
-            if (token == t.close_id) {
-                entry.think_open = false;
-                return;
-            }
-
-            entry.think_n += 1;
-            const budget = entry.think_budget;
-            if (budget > 0 and entry.think_n == budget) {
-                std.debug.assert(t.force_len >= 1);
-
-                @memcpy(entry.forced[0..t.force_len], t.force[0..t.force_len]);
-                entry.forced_len = t.force_len;
-                entry.forced_head = 0;
-            }
-
-            if (budget > 0) std.debug.assert(entry.think_n <= budget);
-        }
-
         fn failTurn(self: *Self, entry: *SessionEntry, sink: anytype, detail: []const u8) void {
             log.debug("turn failed: session {d}: {s}", .{ entry.proto_id, detail });
-            if (entry.turn_tokens.len > 0) {
-                self.gpa.free(entry.turn_tokens);
-            }
-
-            entry.turn_tokens = &.{};
             self.emitOrPark(
                 entry,
                 sink,
                 OutEvent.fail(entry.request_id, entry.proto_id, .internal, detail),
             );
+            self.returnToIdle(entry, sink);
+        }
+
+        /// Move an entry with work in flight to idle, and deliver a waiting resume. The caller
+        /// sends its own event first, because the `resumed` reply must be the last event.
+        fn returnToIdle(self: *Self, entry: *SessionEntry, sink: anytype) void {
+            std.debug.assert(entry.state == .prefill or entry.state == .decode);
+
+            if (entry.turn_tokens.len > 0) {
+                self.gpa.free(entry.turn_tokens);
+            }
+            entry.turn_tokens = &.{};
             entry.stop = null;
             entry.state = .idle;
             entry.kind = .turn;
             self.deliverResume(entry, sink);
+            std.debug.assert(entry.resume_wait == null);
         }
 
         fn withCarry(self: *Self, entry: *SessionEntry, encoded: []u32) Allocator.Error![]u32 {
@@ -2165,16 +2113,12 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 "stop: session {d} append cancelled after {d} of {d} tokens",
                 .{ entry.proto_id, entry.fed, entry.turn_tokens.len },
             );
-            self.gpa.free(entry.turn_tokens);
-            entry.turn_tokens = &.{};
-            entry.state = .idle;
-            entry.kind = .turn;
             self.emitOrPark(
                 entry,
                 sink,
                 OutEvent.fail(entry.request_id, entry.proto_id, .cancelled, "append cancelled"),
             );
-            self.deliverResume(entry, sink);
+            self.returnToIdle(entry, sink);
         }
 
         /// A shutdown cuts every entry with work in flight by the cancel rule of its kind. A turn
@@ -2206,11 +2150,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 "stop: session {d} opening cancelled after {d} of {d} tokens",
                 .{ entry.proto_id, entry.fed, entry.turn_tokens.len },
             );
-            self.gpa.free(entry.turn_tokens);
-            entry.turn_tokens = &.{};
-            entry.state = .idle;
-            entry.kind = .turn;
-            self.deliverResume(entry, sink);
+            self.returnToIdle(entry, sink);
         }
 
         /// The reply of a finished open or clone. It names the position of the session.
@@ -2240,7 +2180,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
         fn emitEcho(self: *Self, entry: *SessionEntry, request_id: u32, sink: anytype) void {
             std.debug.assert(entry.state == .idle);
             std.debug.assert(entry.pending_event == null);
-            std.debug.assert(entry.think_open);
+            std.debug.assert(entry.think.open);
 
             const id = self.cfg.think.open_id;
             log.debug("echo: session {d} opens in the think block", .{entry.proto_id});
@@ -2598,14 +2538,6 @@ fn turnKind(has_system_prompt: bool, turns_done: u32) event.TurnKind {
     return kindOfOrder(turnOrder(has_system_prompt, turns_done));
 }
 
-/// The channel of a token accepted while the block is `open`. The flag is
-/// the one before the think bookkeeping, so a forced id follows the rule of
-/// a sampled one.
-fn tokenChannel(open: bool, token: u32, close_id: u32) protocol.Channel {
-    if (!open) return .content;
-    return if (token == close_id) .close_tag else .reasoning;
-}
-
 /// Mean milliseconds per event. No event means no mean, which reads as zero.
 fn avgMs(total_ms: f64, n: u64) f64 {
     if (n == 0) return 0;
@@ -2617,36 +2549,9 @@ fn msDuration(ms: u32) Io.Clock.Duration {
     return .{ .raw = .fromMilliseconds(ms), .clock = .awake };
 }
 
-/// The think config the launcher builds. The forced ids start with the close for every server
-/// budget, because a request can bring its own budget. A nonzero server budget needs forced ids.
-/// No forced id and no close is the end-of-sequence id, so a forced id never ends a turn.
-fn assertThinkConfig(t: Think, eos_id: u32, vocab_size: u32) void {
-    std.debug.assert(t.force_len <= limits.think_force_ids_max);
-
-    for (t.force[0..t.force_len]) |id| {
-        std.debug.assert(id != eos_id);
-        std.debug.assert(id < vocab_size);
-    }
-
-    if (t.close_id != no_token) {
-        std.debug.assert(t.close_id != eos_id);
-        std.debug.assert(t.close_id < vocab_size);
-    }
-
-    if (t.open_id != no_token) std.debug.assert(t.open_id < vocab_size);
-
-    if (t.force_len >= 1) {
-        std.debug.assert(t.hasTags());
-        std.debug.assert(t.force[0] == t.close_id);
-    }
-
-    if (t.budget > 0) std.debug.assert(t.force_len >= 1);
-
-    if (t.open_default) std.debug.assert(t.hasTags());
-}
-
 // -- tests ------------------------------------------------------------------
 
 test {
     _ = SessionIdSets;
+    _ = think_block;
 }

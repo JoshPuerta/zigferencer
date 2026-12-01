@@ -12,7 +12,7 @@ const chat = @import("../../core/chat.zig");
 const limits = @import("../../core/limits.zig");
 const parser = @import("../../io/gguf/parser.zig");
 const vocab_mod = @import("../../core/tokenizer/vocab.zig");
-const scheduler_mod = @import("../../serve/scheduler.zig");
+const think_block = @import("../../serve/think_block.zig");
 
 const log = std.log.scoped(.serve);
 
@@ -77,7 +77,7 @@ pub fn thinkTagsOf(
 
 /// The scheduler think config of `kind`. A kind with no tags gets the empty config, so the
 /// scheduler refuses every open turn and budget.
-pub fn schedulerThink(tags: ?ThinkTags, kind: chat.Kind, budget: u32) scheduler_mod.Think {
+pub fn schedulerThink(tags: ?ThinkTags, kind: chat.Kind, budget: u32) think_block.Think {
     const t = tags orelse return .{};
     return .{
         .open_default = chat.thinkOpen(kind),
@@ -154,7 +154,7 @@ fn thinkTagsFrom(
 
     var tags: ThinkTags = .{
         .ids = .{ .open = open[0], .close = close[0] },
-        .force = @splat(scheduler_mod.no_token),
+        .force = @splat(think_block.no_token),
         .force_len = @intCast(force.len),
     };
     @memcpy(tags.force[0..force.len], force);

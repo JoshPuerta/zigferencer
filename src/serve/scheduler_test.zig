@@ -1720,8 +1720,8 @@ test "think budget: the budget forces the close, and the model steps the forced 
         },
         .reasoning = 2,
     });
-    try std.testing.expect(!fx.sched.entries[0].think_open);
-    try std.testing.expectEqual(@as(u32, 2), fx.sched.entries[0].think_n);
+    try std.testing.expect(!fx.sched.entries[0].think.open);
+    try std.testing.expectEqual(@as(u32, 2), fx.sched.entries[0].think.n);
 }
 
 test "think budget: a close before the budget leaves the unbounded stream" {
@@ -1752,7 +1752,7 @@ test "think budget: a close before the budget leaves the unbounded stream" {
             },
             .reasoning = 1,
         });
-        try std.testing.expectEqual(@as(u32, 1), fx.sched.entries[0].think_n);
+        try std.testing.expectEqual(@as(u32, 1), fx.sched.entries[0].think.n);
     }
 }
 
@@ -1772,7 +1772,7 @@ test "think off: the turn has no echo and no forced id" {
         .reason = .eos,
         .chans = &.{ .content, .content, .content },
     });
-    try std.testing.expectEqual(@as(u32, 0), fx.sched.entries[0].think_n);
+    try std.testing.expectEqual(@as(u32, 0), fx.sched.entries[0].think.n);
 }
 
 test "think budget: the cap lands inside the forced ids, and the next turn has none left" {
@@ -1793,7 +1793,7 @@ test "think budget: the cap lands inside the forced ids, and the next turn has n
         .reasoning = 2,
     });
     const entry = &fx.sched.entries[0];
-    try std.testing.expectEqual(@as(u8, 1), entry.forced_len - entry.forced_head);
+    try std.testing.expectEqual(@as(u8, 1), entry.think.forced_len - entry.think.forced_head);
 
     // The next turn leads with the carried 3 and drops the pending 0. Its first
     // token is therefore the sampled 5, and its stream repeats the budget case.
@@ -1824,7 +1824,7 @@ test "think budget: a full window stops the turn with forced ids left" {
     });
     try std.testing.expectEqual(@as(u32, 2), fx.sink.last().ev.body.done.kv_pos);
     const entry = &fx.sched.entries[0];
-    try std.testing.expectEqual(@as(u8, 2), entry.forced_len - entry.forced_head);
+    try std.testing.expectEqual(@as(u8, 2), entry.think.forced_len - entry.think.forced_head);
 
     // A full window leaves no room for a next turn. The refusal names the
     // numbers, and it leaves the carry and the session as they were.
@@ -1854,8 +1854,8 @@ test "think budget: end-of-sequence inside the block ends the turn open" {
         .reason = .eos,
         .reasoning = 4,
     });
-    try std.testing.expect(fx.sched.entries[0].think_open);
-    try std.testing.expectEqual(@as(u32, 4), fx.sched.entries[0].think_n);
+    try std.testing.expect(fx.sched.entries[0].think.open);
+    try std.testing.expectEqual(@as(u32, 4), fx.sched.entries[0].think.n);
 }
 
 test "a cancel in the prefill of an open turn ends it with the echo alone and no carry" {
@@ -4096,7 +4096,7 @@ test "per-turn budget: a request budget forces the close at its count, not at th
         const from = fx.sink.n;
         try generateWith(&fx, 1, sid, "3", 64, null, null, c.budget);
         fx.drain();
-        try std.testing.expectEqual(c.budget, fx.sched.entries[0].think_budget);
+        try std.testing.expectEqual(c.budget, fx.sched.entries[0].think.budget);
         var ids: [16]u32 = undefined;
         var n: usize = 0;
         for (fx.sink.seen()[from..]) |e| {
@@ -4107,13 +4107,13 @@ test "per-turn budget: a request budget forces the close at its count, not at th
 
         try std.testing.expectEqualSlices(u32, c.want, ids[0..n]);
         try std.testing.expectEqual(c.reasoning, fx.sink.last().ev.body.done.reasoning_tokens);
-        try std.testing.expectEqual(c.open_after, fx.sched.entries[0].think_open);
+        try std.testing.expectEqual(c.open_after, fx.sched.entries[0].think.open);
     }
 
     // A turn with no budget takes the server value again.
     try generateWith(&fx, 1, sid, "3", 64, null, null, null);
     fx.drain();
-    try std.testing.expectEqual(@as(u32, 2), fx.sched.entries[0].think_budget);
+    try std.testing.expectEqual(@as(u32, 2), fx.sched.entries[0].think.budget);
 }
 
 test "per-turn budget: a request budget forces the close when the server budget is zero" {
@@ -4127,7 +4127,7 @@ test "per-turn budget: a request budget forces the close when the server budget 
     const from = fx.sink.n;
     try generateWith(&fx, 1, sid, "3", 64, null, null, budget);
     fx.drain();
-    try std.testing.expectEqual(budget, fx.sched.entries[0].think_budget);
+    try std.testing.expectEqual(budget, fx.sched.entries[0].think.budget);
     var ids: [16]u32 = undefined;
     var n: usize = 0;
     for (fx.sink.seen()[from..]) |e| {
@@ -4165,7 +4165,7 @@ test "per-turn switch: the render and the session read the one resolved value" {
         const from = fx.sink.n;
         try generateWith(&fx, 1, sid, "4", 2, null, c.open, null);
         try std.testing.expectEqual(c.resolved, opens.seen[i]);
-        try std.testing.expectEqual(c.resolved, fx.sched.entries[0].think_open);
+        try std.testing.expectEqual(c.resolved, fx.sched.entries[0].think.open);
         fx.drain();
         try std.testing.expectEqual(c.first, fx.sink.seen()[from].ev.body.token.token_id);
     }
