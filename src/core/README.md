@@ -16,6 +16,12 @@ the host details through `src/os/`, and `registry.locate` checks a path on disk.
 | `dtype.zig` | The GGUF types, their block geometry, and the KV element types. |
 | `limits.zig` | The static engine limits. |
 | `kv_budget.zig` | The two memory planners. |
+| `kv_budget/slot_cost.zig` | What one KV slot costs, for the whole model and per layer. |
+| `kv_budget/kv_plan.zig` | The slot plan, its caps, and its windows. |
+| `kv_budget/layer_split.zig` | The layer split planner and the host RAM plan. |
+| `kv_budget/swap_stage.zig` | The swap stage size, the chunk walk, and the copy clip. |
+| `kv_budget/plan_text.zig` | The printed text of plans and refusals. |
+| `kv_budget/test_anchors.zig` | The test fixtures that the planner files share. |
 | `kv_index.zig` | The index algebra of the device KV cache. |
 | `attn_split.zig` | The split geometry of GPU attention. |
 | `attn_cpu.zig` | The part geometry of CPU attention. |

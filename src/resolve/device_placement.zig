@@ -11,7 +11,7 @@
 //! VRAM budgets. One KV region holds every slot at the window, so the device buffer limits bound
 //! the product of the two. With pinned slots the budget holds the window, so the clamp runs on the
 //! plan and a cut window replans at the same slot count. The budget can still lower a named window,
-//! which is a cap there (`kv_budget.resolveWindow`).
+//! which is a cap there (`kv_plan.resolveWindow`).
 //!
 //! Unpinned budgets. The window is known first: the flag, or the serve default the limits leave for
 //! one slot. The budget sets the slots, so the limits cap the slot count. The limits never shrink a
