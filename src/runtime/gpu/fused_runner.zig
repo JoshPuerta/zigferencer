@@ -653,6 +653,24 @@ pub fn FusedRunner(comptime Family: type) type {
             self.commands.probe_recorded = false;
         }
 
+        /// Record one `stepBatch` of `rows` and stop: no submit. The `record` mode of
+        /// `bench-decode-host --rows` times it as the record cost of a serve step.
+        pub fn probeRecordBatch(self: *Self, rows: []const StepRow) !void {
+            assert(self.commands.prof.level == span.gpuLevel());
+
+            const n_logits = try step_row.validateRows(
+                rows,
+                self.n_slots,
+                self.prefill_batch_max,
+                self.max_seq,
+            );
+            assert(n_logits <= self.logit_rows_max);
+
+            try self.commands.checkWait();
+            try self.recordStepBatch(rows);
+            self.commands.probe_recorded = false;
+        }
+
         /// Record once without the one-time-submit flag, so `probeSubmitWait` can submit the same
         /// buffer again. A resubmit repeats the KV and state writes, so its output has no meaning.
         pub fn probeRecordReusable(self: *Self, pos: u32) !void {

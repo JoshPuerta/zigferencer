@@ -34,6 +34,7 @@ const step_stats = zigferencer.step_stats;
 const time = zigferencer.time;
 const family = zigferencer.family;
 const sampler = zigferencer.sampler;
+const StepRow = zigferencer.step_row.StepRow;
 const generate = zigferencer.generate;
 const log = std.log.scoped(.bench_decode_host);
 
@@ -58,6 +59,12 @@ const warm_reps: u32 = 3;
 
 const Mode = enum { record, resubmit, sync, gap, all };
 
+/// The caps of a built runner that bound `--rows`.
+const RowCaps = struct { step_rows: u32, slots: u32, logit_rows: u32 };
+
+/// The cap that a `--rows` count passes.
+const RowsProblem = enum { past_step_rows, past_slots, past_logit_rows };
+
 /// What every mode of one bench reads.
 const Bench = if (build_options.use_vulkan_fused_ops) struct {
     ctx: context.Context,
@@ -76,6 +83,7 @@ const Opt = struct {
     pos: u32 = 2000,
     reps: u32 = 200,
     mode: Mode = .all,
+    rows: u32 = 1,
     kv_dtype: ?dtype.KvDtype = null,
 
     pub const positional = "pub_name";
@@ -88,6 +96,9 @@ const Opt = struct {
         \\  resubmit  floor of a resubmit: record once, submit and wait many times
         \\  sync      floor of a wait: empty buffer, queue wait against fence wait
         \\  gap       GPU idle gap between decode steps, from device timestamps
+        \\
+        \\With --rows N, the record mode times one batched step of N decode rows on N
+        \\slots. The other modes time one row.
         \\
         \\Modes resubmit and gap change the KV row and the recurrent state. Their output is
         \\not meaningful, so read the times only.
@@ -103,6 +114,11 @@ const Opt = struct {
                 "reps plus 4 positions must fit the model ceiling",
         },
         .mode = args.Doc{ .text = "the host step to time, or all of them (see modes below)" },
+        .rows = args.Doc{
+            .value = "N",
+            .text = "decode rows of the record mode, one row on each slot.\n" ++
+                "N must not pass the rows or the slots of one step",
+        },
         .kv_dtype = args.Doc{ .text = "KV element type", .default = "the model's registered one" },
     };
 };
@@ -120,6 +136,10 @@ pub fn run(ctx: context.Context) !void {
             "--pos must be >= 1 (the decode step attends to committed rows)",
             .{},
         );
+    }
+
+    if (opt.rows == 0) {
+        return args.fail(ctx.io, "--rows must be >= 1", .{});
     }
 
     if (comptime build_options.use_vulkan_fused_ops) return runFused(ctx, opt.pub_name, opt);
@@ -147,6 +167,17 @@ pub fn windowFor(pos: u32, reps: u32) u32 {
 pub fn gapNs(end_prev: u64, start_next: u64, period_ns: f64) error{StampsOutOfOrder}!u64 {
     if (start_next < end_prev) return error.StampsOutOfOrder;
     return @trunc(@as(f64, @floatFromInt(start_next - end_prev)) * period_ns);
+}
+
+/// The cap of the runner that `rows` passes, or null when one step holds the rows. Each row is a
+/// decode row on its own slot that wants logits, as in a serve step.
+pub fn rowsProblem(rows: u32, caps: RowCaps) ?RowsProblem {
+    std.debug.assert(rows >= 1);
+
+    if (rows > caps.step_rows) return .past_step_rows;
+    if (rows > caps.slots) return .past_slots;
+    if (rows > caps.logit_rows) return .past_logit_rows;
+    return null;
 }
 
 // -- helpers ----------------------------------------------------------------
@@ -190,17 +221,18 @@ fn runFused(ctx: context.Context, pub_name: ?[]const u8, opt: Opt) !void {
     }
 }
 
-/// Plan one slot at the window the modes need, then build the fused runner of
-/// `Family` and time it.
+/// Plan one slot for each `--rows` row at the window the modes need, then build the fused
+/// runner of `Family` and time it.
 fn benchFamily(comptime Family: type, b: *const Bench) !void {
     const ctx = b.ctx;
     const card = b.loaded.card;
     const kv_dtype = boot_resources.kvDtypeFor(b.opt.kv_dtype, b.model);
 
     const vram_free = boot_resources.vramFigure(b.ctxp);
-    const caps = Family.Fused.kvCaps(b.loaded, b.ceiling, vram_free, b.ctxp.driver, 1, kv_dtype);
+    const n = b.opt.rows;
+    const caps = Family.Fused.kvCaps(b.loaded, b.ceiling, vram_free, b.ctxp.driver, n, kv_dtype);
     const cost = Family.Fused.kvCostModel(card, kv_dtype);
-    const plan = try kv_budget.kvPlan(caps, cost, .{ .window = b.window, .slots = 1, .batch = 1 });
+    const plan = try kv_budget.kvPlan(caps, cost, .{ .window = b.window, .slots = n, .batch = n });
 
     const runner = try Family.Fused.init(ctx.gpa, b.ctxp, b.loaded, plan, kv_dtype);
     defer runner.deinit();
@@ -215,6 +247,14 @@ fn benchOne(comptime RunnerT: type, runner: *RunnerT, b: *const Bench) !void {
     const vocab = b.loaded.card.vocab_size;
     const w = b.w;
     std.debug.assert(runner.max_seq >= b.window);
+
+    // Refuse a row count past one step of this runner.
+    const caps: RowCaps = .{
+        .step_rows = runner.maxStepRows(),
+        .slots = runner.n_slots,
+        .logit_rows = runner.logitRowsMax(),
+    };
+    if (rowsProblem(opt.rows, caps)) |problem| return refuseRows(ctx.io, opt.rows, caps, problem);
 
     // Print the header.
     const header = "model:    {s}   pos: {d}   reps: {d}   window: {d} tok   " ++
@@ -239,13 +279,18 @@ fn benchOne(comptime RunnerT: type, runner: *RunnerT, b: *const Bench) !void {
     std.debug.assert(prefilled.pos == opt.pos);
     const first_token = sampler.greedy(prefilled.last_logits);
 
+    // Give every other row slot the KV rows and the state of slot 0, as a serve step sees them.
+    for (1..opt.rows) |slot| {
+        try runner.cloneSlotState(0, @intCast(slot), opt.pos);
+    }
+
     // Run the selected modes.
     if (opt.mode == .sync or opt.mode == .all) {
         try syncFloor(ctxp, ctx.io, opt.reps, w);
     }
 
     if (opt.mode == .record or opt.mode == .all) {
-        try recordCost(RunnerT, runner, ctx.io, opt, w);
+        try recordMode(RunnerT, runner, b, first_token);
     }
 
     if (opt.mode == .gap or opt.mode == .all) {
@@ -257,6 +302,19 @@ fn benchOne(comptime RunnerT: type, runner: *RunnerT, b: *const Bench) !void {
     }
 
     try w.flush();
+}
+
+/// Time the record of one decode row, or of one batched step of `--rows` rows.
+fn recordMode(comptime RunnerT: type, runner: *RunnerT, b: *const Bench, token: u32) !void {
+    const opt = b.opt;
+    if (opt.rows == 1) return recordCost(RunnerT, runner, b.ctx.io, opt, b.w);
+
+    const rows = try b.ctx.arena.alloc(StepRow, opt.rows);
+    for (rows, 0..) |*r, slot| {
+        r.* = .{ .slot = @intCast(slot), .token = token, .pos = opt.pos, .want_logits = true };
+    }
+
+    return recordBatchCost(RunnerT, runner, b.ctx.io, opt, rows, b.w);
 }
 
 /// Record the decode buffer `reps` times with the profiler off and no submit.
@@ -277,6 +335,58 @@ fn recordCost(comptime RunnerT: type, runner: *RunnerT, io: Io, opt: Opt, w: *Io
         .{ opt.reps, opt.pos },
     );
     try printStat(w, "record", stat);
+}
+
+/// Record one `stepBatch` of `rows` `reps` times with the profiler off and no submit.
+fn recordBatchCost(
+    comptime RunnerT: type,
+    runner: *RunnerT,
+    io: Io,
+    opt: Opt,
+    rows: []const StepRow,
+    w: *Io.Writer,
+) !void {
+    std.debug.assert(rows.len == opt.rows);
+    std.debug.assert(rows.len >= 2);
+
+    for (0..warm_reps) |_| {
+        try runner.probeRecordBatch(rows);
+    }
+
+    var stat: step_stats.Stat = .{};
+    for (0..opt.reps) |_| {
+        const t0 = Io.Clock.Timestamp.now(io, .awake);
+        try runner.probeRecordBatch(rows);
+        stat.add(time.elapsedNs(t0, Io.Clock.Timestamp.now(io, .awake)));
+    }
+
+    try w.print(
+        "\nrecord cost of one batched step ({d} decode rows on {d} slots, profiler off, " ++
+            "no submit, n={d}, pos={d})\n",
+        .{ rows.len, rows.len, opt.reps, opt.pos },
+    );
+    try printStat(w, "record", stat);
+}
+
+/// Name the cap that `--rows` passes.
+fn refuseRows(io: Io, rows: u32, caps: RowCaps, problem: RowsProblem) error{UsageError} {
+    return switch (problem) {
+        .past_step_rows => args.fail(
+            io,
+            "--rows {d} passes the {d} rows of one step of this runner. Lower --rows",
+            .{ rows, caps.step_rows },
+        ),
+        .past_slots => args.fail(
+            io,
+            "--rows {d} passes the {d} slots that the device budget plans. Lower --rows",
+            .{ rows, caps.slots },
+        ),
+        .past_logit_rows => args.fail(
+            io,
+            "--rows {d} passes the {d} logits rows of one step of this runner. Lower --rows",
+            .{ rows, caps.logit_rows },
+        ),
+    };
 }
 
 /// Record once without the one-time flag, then submit and wait `reps` times.
@@ -457,4 +567,13 @@ test "gapNs: ticks scale by the period, a reversed pair is refused" {
     try std.testing.expectEqual(@as(u64, 2500), try gapNs(100, 200, 25.0));
     try std.testing.expectEqual(@as(u64, 0), try gapNs(100, 100, 25.0));
     try std.testing.expectError(error.StampsOutOfOrder, gapNs(200, 100, 25.0));
+}
+
+test "rowsProblem: a count fits when it passes no cap, and the first cap it passes is named" {
+    const caps: RowCaps = .{ .step_rows = 8, .slots = 4, .logit_rows = 3 };
+    try std.testing.expectEqual(null, rowsProblem(1, caps));
+    try std.testing.expectEqual(null, rowsProblem(3, caps));
+    try std.testing.expectEqual(RowsProblem.past_logit_rows, rowsProblem(4, caps).?);
+    try std.testing.expectEqual(RowsProblem.past_slots, rowsProblem(5, caps).?);
+    try std.testing.expectEqual(RowsProblem.past_step_rows, rowsProblem(9, caps).?);
 }
