@@ -12,11 +12,6 @@
 //! rope factor tensor, the forward of a layer, and the `fused_` values. No line of this file reads
 //! the architecture, except the refusal of a card of another family.
 //!
-//! Kernels. A kernel exists only where the family can record it: the Q4_0 kernels for a family
-//! with Q4_0 weights, the GEMM by `fused_gemm`, and the narrowing at a narrow KV dtype. The
-//! `OpResources` of the layer kernel set build the kernels of the ops that a family can lack, and
-//! `Family.fusedGuard` refuses a shape past their shader arrays.
-//!
 //! Layer range. The runner holds the model layers `[first_layer, L)`, the final norm, and the
 //! lm_head. `initSuffix` builds the GPU half of a hybrid. Every family rule and tensor name takes
 //! the model index, and the KV regions, the sets, and the weight tables take the range index. The
@@ -26,6 +21,9 @@
 //! value of its step kind. The entry records the input copy and the head: the final norm, the
 //! lm_head, and the logits readback, and it marks each as its op (`stage_in`, `final_norm`,
 //! `lm_head`, `readback`). The decode ring records the next position while the GPU runs.
+//!
+//! Pipelines. `fused_pipelines` holds the kernels of the runner and builds the optional ones that
+//! the family records.
 //!
 //! Sets. Vulkan sets persist, so init points each set at its buffers once. The bind pass of
 //! `fused_layer_kernels` makes the sets of every layer from a pool that its count pass sizes.
@@ -78,6 +76,7 @@ const fused_commands = @import("fused_commands.zig");
 const fused_weights = @import("fused_weights.zig");
 const fused_layer_kernels = @import("fused_layer_kernels.zig");
 const gpu_profile = @import("../../ops_vulkan/gpu_profile.zig");
+const fused_pipelines = @import("fused_pipelines.zig");
 const kv_cost = @import("../kv_cost.zig");
 const layer_kernels = @import("../layer_kernels.zig");
 const linear_dispatch = @import("../linear_dispatch.zig");
@@ -104,6 +103,7 @@ const barrierShader = fused_commands.barrierShader;
 const barrierTransferToTransfer = fused_commands.barrierTransferToTransfer;
 const barrierTransferToShader = fused_commands.barrierTransferToShader;
 const barrierShaderToTransfer = fused_commands.barrierShaderToTransfer;
+const Pipelines = fused_pipelines.Pipelines;
 const findOptional = tensor_lookup.find;
 const findTensor = tensor_lookup.findRequired;
 
@@ -140,71 +140,6 @@ const RangeSlotBytes = struct {
 
     fn total(self: RangeSlotBytes) u64 {
         return self.kv + self.recurrent;
-    }
-};
-
-/// The kernels of a runner, each with its pipeline and its set layout. Null: the family records no
-/// such kernel, or the KV dtype needs no narrowing.
-const Pipelines = struct {
-    linear: kernels.LinearQ80Reduce,
-    linear_batch: kernels.LinearQ80Batch,
-    linear_q4: ?kernels.LinearQ40Reduce,
-    linear_batch_q4: ?kernels.LinearQ40Batch,
-    linear_gemm: ?kernels.LinearQ80Gemm,
-    rmsnorm: kernels.Rmsnorm,
-    rmsnorm_batch: kernels.RmsnormBatch,
-    rope: kernels.RopeMulti,
-    rope_batch: kernels.RopeMultiBatch,
-    swiglu: kernels.Swiglu,
-    residual: kernels.ResidualAdd,
-    attention: kernels.Attention,
-    attention_batch: kernels.AttentionBatch,
-    attention_multi: kernels.AttentionMultiStream,
-    attention_split: kernels.AttentionSplit,
-    kv_commit: ?kernels.KvCommitF16,
-
-    /// Free every kernel, in reverse construction order.
-    fn deinit(self: *Pipelines) void {
-        if (self.kv_commit) |*k| {
-            k.deinit();
-        }
-
-        self.attention_split.deinit();
-        self.attention_multi.deinit();
-        self.attention_batch.deinit();
-        self.attention.deinit();
-        self.residual.deinit();
-        self.swiglu.deinit();
-        self.rope_batch.deinit();
-        self.rope.deinit();
-        self.rmsnorm_batch.deinit();
-        self.rmsnorm.deinit();
-        if (self.linear_gemm) |*k| {
-            k.deinit();
-        }
-
-        if (self.linear_batch_q4) |*k| {
-            k.deinit();
-        }
-
-        if (self.linear_q4) |*k| {
-            k.deinit();
-        }
-
-        self.linear_batch.deinit();
-        self.linear.deinit();
-    }
-
-    /// The attention kernel set over the attention pipelines. It marks its passes in `prof`, and
-    /// the bind pass, which records nothing, passes null.
-    fn attnKernels(self: *Pipelines, prof: ?*gpu_profile.GpuProfile) kernels.AttnKernels {
-        return .{
-            .single = &self.attention,
-            .multi = &self.attention_multi,
-            .passes = &self.attention_split,
-            .batch = &self.attention_batch,
-            .prof = prof,
-        };
     }
 };
 
@@ -379,6 +314,7 @@ pub fn FusedRunner(comptime Family: type) type {
             DeviceFailedAtInit,
         } || tensor_lookup.Error || GuardError || OpResources.InitError ||
             vulkan_ctx.InitError ||
+            Pipelines.InitError ||
             kernels.LinearQ80Reduce.InitError ||
             kernels.Q80Weight.InitError ||
             kernels.VramArena.AllocError ||
@@ -559,7 +495,7 @@ pub fn FusedRunner(comptime Family: type) type {
             errdefer if (kernels.drainStaging(ctx)) self.memory.deinit();
 
             // Build the kernels, the op resources, the device scratch, and the KV store.
-            self.pipelines = try initPipelines(ctx, kv_dtype);
+            self.pipelines = try .init(ctx, kv_dtype, .{ .q4 = has_q4, .gemm = Family.fused_gemm });
             errdefer self.pipelines.deinit();
 
             self.op_resources = try .init(Family, ctx, &self.card, self.prefill_batch_max);
@@ -1340,68 +1276,6 @@ pub fn FusedRunner(comptime Family: type) type {
             };
         }
 
-        /// Build the kernels that the family can record. The header names what brings each
-        /// optional kernel.
-        fn initPipelines(
-            ctx: *const vulkan_ctx.Context,
-            kv_dtype: dtype.KvDtype,
-        ) InitError!Pipelines {
-            var p: Pipelines = undefined;
-
-            // Build the matmul kernels.
-            p.linear = try kernels.LinearQ80Reduce.init(ctx);
-            errdefer p.linear.deinit();
-
-            p.linear_batch = try kernels.LinearQ80Batch.init(ctx);
-            errdefer p.linear_batch.deinit();
-
-            p.linear_q4 = if (has_q4) try kernels.LinearQ40Reduce.init(ctx) else null;
-            errdefer if (p.linear_q4) |*k| k.deinit();
-
-            p.linear_batch_q4 = if (has_q4) try kernels.LinearQ40Batch.init(ctx) else null;
-            errdefer if (p.linear_batch_q4) |*k| k.deinit();
-
-            p.linear_gemm = if (Family.fused_gemm) try kernels.LinearQ80Gemm.init(ctx) else null;
-            errdefer if (p.linear_gemm) |*k| k.deinit();
-
-            // Build the norm, rope, and elementwise kernels.
-            p.rmsnorm = try kernels.Rmsnorm.init(ctx);
-            errdefer p.rmsnorm.deinit();
-
-            p.rmsnorm_batch = try kernels.RmsnormBatch.init(ctx);
-            errdefer p.rmsnorm_batch.deinit();
-
-            p.rope = try kernels.RopeMulti.init(ctx);
-            errdefer p.rope.deinit();
-
-            p.rope_batch = try kernels.RopeMultiBatch.init(ctx);
-            errdefer p.rope_batch.deinit();
-
-            p.swiglu = try kernels.Swiglu.init(ctx);
-            errdefer p.swiglu.deinit();
-
-            p.residual = try kernels.ResidualAdd.init(ctx);
-            errdefer p.residual.deinit();
-
-            // Build the four attention kernels, which read the KV regions at the storage element.
-            p.attention = try kernels.Attention.initKv(ctx, kv_dtype);
-            errdefer p.attention.deinit();
-
-            p.attention_batch = try kernels.AttentionBatch.initKv(ctx, kv_dtype);
-            errdefer p.attention_batch.deinit();
-
-            p.attention_multi = try kernels.AttentionMultiStream.initKv(ctx, kv_dtype);
-            errdefer p.attention_multi.deinit();
-
-            p.attention_split = try kernels.AttentionSplit.initKv(ctx, kv_dtype);
-            errdefer p.attention_split.deinit();
-
-            // Build the narrowing of a narrow KV dtype.
-            p.kv_commit = if (kv_dtype != .f32) try kernels.KvCommitF16.init(ctx) else null;
-            return p;
-        }
-
-        /// Allocate the device scratch at `prefill_batch_max` rows, the list that
         /// `scratchVramBytes` sizes, then the logits rows and the rope factors. The caller frees
         /// a partial allocation.
         fn allocBuffers(self: *Self, refs: []const loader.TensorRef) InitError!void {

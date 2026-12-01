@@ -38,6 +38,7 @@ comes in, and token ids go out.
 | `gpu/fused_layer_kernels.zig` | `FusedLayerKernels`, the kernel set that records each layer op into a command buffer. |
 | `gpu/fused_commands.zig` | `FusedCommands`, the command buffers, stages, and barriers of a fused runner. |
 | `gpu/fused_weights.zig` | `WeightMemory`, the weight arenas of a fused runner and their upload through one host stage. |
+| `gpu/fused_pipelines.zig` | `Pipelines`, the kernels of a fused runner with their pipelines. |
 | `gpu/decode_ring.zig` | `DecodeRing`, the two decode command buffers of a GPU runner. |
 | `gpu/attn_record.zig` | The attention recorder of the fused and hybrid runners. |
 | `gpu/dispatch_guard.zig` | The gate of the head counts that a fused kernel dispatches. |
