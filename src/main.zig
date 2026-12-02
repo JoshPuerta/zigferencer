@@ -32,85 +32,47 @@ pub const std_options: std.Options = .{
     .log_level = .debug,
 };
 
-pub const loader = @import("io/gguf/loader.zig");
-pub const parser = @import("io/gguf/parser.zig");
-pub const registry = @import("core/registry.zig");
-pub const limits = @import("core/limits.zig");
-pub const kv_budget = @import("core/kv_budget.zig");
-pub const kv_cost = @import("runtime/kv_cost.zig");
-pub const kv_index = @import("core/kv_index.zig");
-pub const attn_split = @import("core/attn_split.zig");
+// -- re-exports, by directory -----------------------------------------------
+
+// core/: tensors, limits, KV budgets, tokenizer, small utilities
 pub const attn_cpu = @import("core/attn_cpu.zig");
-pub const layer_op = @import("core/layer_op.zig");
-pub const attn_record = @import("runtime/gpu/attn_record.zig");
-pub const tensor = @import("core/tensor.zig");
-pub const dtype = @import("core/dtype.zig");
-pub const step_stats = @import("core/step_stats.zig");
-pub const time = @import("core/utils/time.zig");
-pub const ops = @import("ops/naive.zig");
-pub const gdn = @import("ops/gdn.zig");
-pub const gdn_simd = @import("ops/gdn_simd.zig");
-pub const exp_simd = @import("ops/exp_simd.zig");
-pub const lane_tree_simd = @import("ops/lane_tree_simd.zig");
-pub const vocab = @import("core/tokenizer/vocab.zig");
+pub const attn_split = @import("core/attn_split.zig");
 pub const bpe = @import("core/tokenizer/bpe.zig");
 pub const chat = @import("core/chat.zig");
-pub const family = @import("resolve/family.zig");
-pub const resolve = @import("resolve/resolve.zig");
-pub const generate = @import("runtime/generate.zig");
-pub const cpu_profile = @import("runtime/cpu_profile.zig");
-pub const step_row = @import("runtime/step_row.zig");
-pub const cpu_runner = @import("runtime/cpu_runner.zig");
-const kv_cache = @import("runtime/kv_cache.zig");
-pub const session = @import("runtime/session.zig");
-pub const sampler = @import("runtime/sampler.zig");
-pub const parallel = @import("runtime/parallel.zig");
-pub const pool = @import("runtime/pool.zig");
-pub const prompt_cache = @import("runtime/prompt_cache.zig");
-pub const tensor_lookup = @import("runtime/tensor_lookup.zig");
+pub const dtype = @import("core/dtype.zig");
 pub const hwinfo = @import("core/utils/hwinfo.zig");
-pub const slab_arena = @import("core/utils/slab_arena.zig");
-pub const os_process = @import("os/process.zig");
+pub const kv_budget = @import("core/kv_budget.zig");
+pub const kv_index = @import("core/kv_index.zig");
+pub const layer_op = @import("core/layer_op.zig");
+pub const limits = @import("core/limits.zig");
 pub const op_requires = @import("core/op_requires.zig");
-pub const serve_protocol = @import("serve/protocol.zig");
-pub const serve_zmtp = @import("serve/zmtp.zig");
-pub const serve_event = @import("serve/event.zig");
-pub const serve_residency = @import("serve/residency.zig");
-pub const serve_scheduler = @import("serve/scheduler.zig");
-pub const serve_prefill_chunk = @import("serve/prefill_chunk.zig");
-pub const serve_engine = @import("serve/engine.zig");
-pub const serve_server = @import("serve/server.zig");
-pub const serve_client = @import("serve/client.zig");
-pub const serve_openai_http = @import("serve/openai/http_server.zig");
-pub const serve_timed_stream = @import("serve/timed_stream.zig");
-pub const serve_openai_map = @import("serve/openai/map.zig");
-pub const serve_openai_raw_codec = @import("serve/openai/raw_codec.zig");
-pub const client_transcript = @import("cli/client/client_transcript.zig");
-pub const codec_parts = @import("cli/boot/codec_parts.zig");
+pub const registry = @import("core/registry.zig");
+pub const slab_arena = @import("core/utils/slab_arena.zig");
+pub const step_stats = @import("core/step_stats.zig");
+pub const tensor = @import("core/tensor.zig");
+pub const time = @import("core/utils/time.zig");
+pub const vocab = @import("core/tokenizer/vocab.zig");
+
+// io/: GGUF file parser and model loader
+pub const loader = @import("io/gguf/loader.zig");
+pub const parser = @import("io/gguf/parser.zig");
+
+// ops/: CPU reference and SIMD kernels
+pub const exp_simd = @import("ops/exp_simd.zig");
+pub const gdn = @import("ops/gdn.zig");
+pub const gdn_simd = @import("ops/gdn_simd.zig");
+pub const lane_tree_simd = @import("ops/lane_tree_simd.zig");
+pub const ops = @import("ops/naive.zig");
 pub const ops_simd = @import("ops/simd.zig");
 pub const ops_simd_pf = @import("ops/simd_pf.zig");
 
-pub const vulkan_ctx = if (build_options.use_vulkan)
-    @import("ops_vulkan/vulkan_ctx.zig")
-else
-    struct {};
-
-pub const ops_vulkan = if (build_options.use_vulkan)
-    @import("ops_vulkan/kernels.zig")
-else
-    struct {};
-
+// Build-option aliases: empty namespaces when the build leaves the module out.
 pub const dispatch_list = if (build_options.use_vulkan and log.hot)
     @import("ops_vulkan/dispatch_list.zig")
 else
     struct {};
 
-pub const vulkan_runner = if (build_options.use_vulkan)
-    @import("ops_vulkan/vulkan_runner.zig")
-else
-    struct {};
-
-pub const fused_runner = if (build_options.use_vulkan_fused_ops)
+const fused_runner = if (build_options.use_vulkan_fused_ops)
     @import("runtime/gpu/fused_runner.zig")
 else
     struct {};
@@ -119,6 +81,62 @@ pub const hybrid_runner = if (build_options.use_vulkan_fused_ops)
     @import("runtime/hybrid_runner.zig")
 else
     struct {};
+
+pub const ops_vulkan = if (build_options.use_vulkan)
+    @import("ops_vulkan/kernels.zig")
+else
+    struct {};
+
+pub const vulkan_ctx = if (build_options.use_vulkan)
+    @import("ops_vulkan/vulkan_ctx.zig")
+else
+    struct {};
+
+pub const vulkan_runner = if (build_options.use_vulkan)
+    @import("ops_vulkan/vulkan_runner.zig")
+else
+    struct {};
+
+// os/: host process control
+pub const os_process = @import("os/process.zig");
+
+// resolve/: the model family and the boot decisions
+pub const family = @import("resolve/family.zig");
+pub const resolve = @import("resolve/resolve.zig");
+
+// runtime/: runners, sessions, sampling, caches, thread pool
+pub const attn_record = @import("runtime/gpu/attn_record.zig");
+pub const cpu_profile = @import("runtime/cpu_profile.zig");
+const cpu_runner = @import("runtime/cpu_runner.zig");
+pub const generate = @import("runtime/generate.zig");
+const kv_cache = @import("runtime/kv_cache.zig");
+pub const kv_cost = @import("runtime/kv_cost.zig");
+pub const parallel = @import("runtime/parallel.zig");
+pub const pool = @import("runtime/pool.zig");
+pub const prompt_cache = @import("runtime/prompt_cache.zig");
+pub const sampler = @import("runtime/sampler.zig");
+pub const session = @import("runtime/session.zig");
+pub const step_row = @import("runtime/step_row.zig");
+pub const tensor_lookup = @import("runtime/tensor_lookup.zig");
+
+// serve/: protocol, scheduler, server, client, OpenAI front end
+pub const serve_client = @import("serve/client.zig");
+pub const serve_engine = @import("serve/engine.zig");
+pub const serve_event = @import("serve/event.zig");
+pub const serve_openai_http = @import("serve/openai/http_server.zig");
+pub const serve_openai_map = @import("serve/openai/map.zig");
+pub const serve_openai_raw_codec = @import("serve/openai/raw_codec.zig");
+pub const serve_prefill_chunk = @import("serve/prefill_chunk.zig");
+pub const serve_protocol = @import("serve/protocol.zig");
+pub const serve_residency = @import("serve/residency.zig");
+pub const serve_scheduler = @import("serve/scheduler.zig");
+pub const serve_server = @import("serve/server.zig");
+pub const serve_timed_stream = @import("serve/timed_stream.zig");
+pub const serve_zmtp = @import("serve/zmtp.zig");
+
+// cli/: client transcript and codec parts
+pub const client_transcript = @import("cli/client/client_transcript.zig");
+pub const codec_parts = @import("cli/boot/codec_parts.zig");
 
 // -- api --------------------------------------------------------------------
 
@@ -321,7 +339,7 @@ fn isUserError(err: anyerror) bool {
 
 pub const test_fakes = @import("runtime/testing/test_fakes.zig");
 pub const test_fixtures = @import("core/test_fixtures.zig");
-pub const prop = @import("core/utils/prop.zig");
+const prop = @import("core/utils/prop.zig");
 
 test {
     _ = dtype;
@@ -379,6 +397,7 @@ test {
     _ = gdn;
     _ = prompt_cache;
     _ = kv_cache;
+    _ = cpu_runner;
     _ = session;
     _ = sampler;
     _ = @import("runtime/generate.zig");

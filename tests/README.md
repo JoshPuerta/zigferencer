@@ -113,9 +113,9 @@ gates skip the model and build synthetic inputs.
   `addTest` target that imports the `zigferencer` module. The Vulkan entries
   compile only under `-Druntime=vulkan`, because they reference the Vulkan
   modules and the embedded SPIR-V. The fused entries name a fused or a hybrid
-  runner. `src/main.zig` re-exports those runners under `-Dops-backend=vulkan_fused`
-  alone, so the build appends that list for that backend alone. A helper such
-  as `serve_harness.zig` joins no array, because the test file that imports it
+  runner. `src/main.zig` re-exports the hybrid runner alone, and only under
+  `-Dops-backend=vulkan_fused`, so the build appends that list for that backend alone. A
+  helper such as `serve_harness.zig` joins no array, because the test file that imports it
   compiles it into its own binary. The `zmq_interop_test.zig` module is the one
   test module that links libc, and `build.zig` says why.
 - **Traces inside a test.** The test runner owns `std_options`, so
