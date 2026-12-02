@@ -54,6 +54,7 @@ comes in, and token ids go out.
 | `sampler.zig` | The greedy and the seeded sampling of one logits row. |
 | `sampler_cut.zig` | The exact top_p cut over the full-vocab weights: the radix select and the zero pass. |
 | `prompt_cache.zig` | `PromptCache`, the two-tier store of state snapshots. |
+| `prompt_cache_disk.zig` | `DiskTier`, the disk tier of the prompt cache: the `.zkv` format, the namespace budget, and the prefix index. |
 | `generate.zig` | The single-sequence decode loop, its `sink` boundary, and the prefill loop. |
 
 ### Boot checks
@@ -89,6 +90,7 @@ The runtime owns the middle of that chain.
 | `KvCache` | `kv_cache.zig` | One flat K and V slab per slot | `CpuRunner` | `CpuLayerKernels` |
 | `Sessions` | `session.zig` | The slots, the positions, the RNG, and the sampling params | `cli/boot/serve_boot`, `dev/` tools | `serve/residency`, `serve/scheduler` |
 | `PromptCache` | `prompt_cache.zig` | State snapshots keyed by token prefix | `cli/run_cmd`, `serve/prefix_manager` | The same two |
+| `DiskTier` | `prompt_cache_disk.zig` | One cache directory, one namespace budget, and the prefix index | `PromptCache.enableDisk` | `PromptCache` |
 | `Pool` | `pool.zig` | The workers of the CPU ops | `cli/run_cmd`, `cli/boot/serve_boot` | `parallel`, the CPU runners |
 | `Context` | `ops_vulkan/vulkan_ctx.zig` | The Vulkan device, queue, and command pool | `vulkan_runner.Runner`, `cli/boot/boot_resources` | Every GPU kernel |
 

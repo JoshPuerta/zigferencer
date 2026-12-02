@@ -182,7 +182,7 @@ pub const PrefixManager = struct {
     }
 
     pub fn diskEnabled(self: *const PrefixManager) bool {
-        return self.cache != null and self.cache.?.dir != null;
+        return self.cache != null and self.cache.?.disk != null;
     }
 
     pub fn logEntryHits(self: *const PrefixManager) void {
