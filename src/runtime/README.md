@@ -37,6 +37,7 @@ comes in, and token ids go out.
 | --- | --- |
 | `gpu/fused_runner.zig` | `FusedRunner(Family)`, the GPU runner of one family: one command buffer per step. |
 | `gpu/fused_layer_kernels.zig` | `FusedLayerKernels`, the kernel set that records each layer op into a command buffer. |
+| `gpu/fused_layer_bind.zig` | The bind pass: it makes the descriptor sets of every layer op at init. Each bind method pairs with the record method of the same name in `gpu/fused_layer_kernels.zig`. |
 | `gpu/fused_commands.zig` | `FusedCommands`, the command buffers, stages, and barriers of a fused runner. |
 | `gpu/fused_weights.zig` | `WeightMemory`, the weight arenas of a fused runner and their upload through one host stage. |
 | `gpu/fused_pipelines.zig` | `Pipelines`, the kernels of a fused runner with their pipelines. |

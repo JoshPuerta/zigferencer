@@ -27,7 +27,7 @@
 //! the family records.
 //!
 //! Sets. Vulkan sets persist, so init points each set at its buffers once. The bind pass of
-//! `fused_layer_kernels` makes the sets of every layer from a pool that its count pass sizes.
+//! `fused_layer_bind` makes the sets of every layer from a pool that its count pass sizes.
 //!
 //! Weights. `fused_weights` holds the weights in two arenas and uploads them through one host
 //! stage. The upload order of this file fixes the offset of each weight in an arena.
@@ -76,6 +76,7 @@ const attn_record = @import("attn_record.zig");
 const fused_commands = @import("fused_commands.zig");
 const fused_weights = @import("fused_weights.zig");
 const fused_layer_kernels = @import("fused_layer_kernels.zig");
+const fused_layer_bind = @import("fused_layer_bind.zig");
 const gpu_profile = @import("../../ops_vulkan/gpu_profile.zig");
 const fused_pipelines = @import("fused_pipelines.zig");
 const kv_cost = @import("../kv_cost.zig");
@@ -208,8 +209,8 @@ const LayerStore = struct {
     }
 
     /// The buffers that the sets of the layer bind, keyed by weight role.
-    fn buffers(self: *const LayerStore) fused_layer_kernels.LayerBuffers {
-        var out: fused_layer_kernels.LayerBuffers = .{
+    fn buffers(self: *const LayerStore) fused_layer_bind.LayerBuffers {
+        var out: fused_layer_bind.LayerBuffers = .{
             .weights = .initFill(null),
             .state = if (self.state.capacity > 0) bi(self.state) else null,
             .conv = if (self.conv.capacity > 0) bi(self.conv) else null,
@@ -1610,7 +1611,7 @@ pub fn FusedRunner(comptime Family: type) type {
             assert(b.attn_records.capacity <= ctx.buffer_limits.storage_range);
 
             // Describe the buffers of each layer and of the runner to the bind pass.
-            const views = try self.gpa.alloc(fused_layer_kernels.LayerBuffers, self.n_layers);
+            const views = try self.gpa.alloc(fused_layer_bind.LayerBuffers, self.n_layers);
             defer self.gpa.free(views);
 
             for (views, self.layers) |*view, *store| {
@@ -1643,13 +1644,13 @@ pub fn FusedRunner(comptime Family: type) type {
             };
             const commits: u32 = @intFromBool(self.pipelines.kv_commit != null);
             const always: u32 = norm_infos.len + lm_head_infos.len + merge_infos.len;
-            const head: fused_layer_kernels.SetCount = .{
+            const head: fused_layer_bind.SetCount = .{
                 .sets = 3 + commits,
                 .descriptors = always + commits * @as(u32, commit_infos.len),
             };
 
             // Size the pool to the head sets and to the layer sets that the count pass counts.
-            const layer_sets = fused_layer_kernels.countLayerSets(Family, &input);
+            const layer_sets = fused_layer_bind.countLayerSets(Family, &input);
             try self.createPool(head, layer_sets);
             errdefer ctx.vkd.destroyDescriptorPool(ctx.device, self.desc_pool, null);
 
@@ -1666,15 +1667,15 @@ pub fn FusedRunner(comptime Family: type) type {
             // The pool holds exactly the counted sets, so a bind pass that makes another count
             // leaves a layer unbound or fails an allocation.
             const pool = self.desc_pool;
-            const bound = try fused_layer_kernels.bindLayers(Family, &input, pool, self.bindings);
+            const bound = try fused_layer_bind.bindLayers(Family, &input, pool, self.bindings);
             if (!std.meta.eql(bound, layer_sets)) return error.BindCountMismatch;
         }
 
         /// Create the descriptor pool for exactly the head sets and the layer sets.
         fn createPool(
             self: *Self,
-            head: fused_layer_kernels.SetCount,
-            layer_sets: fused_layer_kernels.SetCount,
+            head: fused_layer_bind.SetCount,
+            layer_sets: fused_layer_bind.SetCount,
         ) InitError!void {
             assert(head.sets >= 1);
             assert(layer_sets.sets >= self.n_layers);
@@ -1720,8 +1721,8 @@ pub fn FusedRunner(comptime Family: type) type {
         /// The buffers and the pipelines of the runner, as the bind pass reads them.
         fn bindInput(
             self: *Self,
-            views: []const fused_layer_kernels.LayerBuffers,
-        ) fused_layer_kernels.BindInput {
+            views: []const fused_layer_bind.LayerBuffers,
+        ) fused_layer_bind.BindInput {
             assert(views.len == self.n_layers);
 
             // Name the buffer of each activation that the family holds.
