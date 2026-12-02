@@ -265,11 +265,11 @@ fn listSuffix(comptime Family: type, b: *const common.Bench, out: Out, host_laye
 
     // Resolve the boot as the hybrid of the same split resolves it.
     const gpu_layers: kv_budget.GpuLayers = .{ .count = n_layers - host_layers };
-    var boot = b.boot.*;
-    boot.input.engine.gpu_layers = gpu_layers;
+    var device_input = b.device_input.*;
+    device_input.input.engine.gpu_layers = gpu_layers;
     var bench = b.*;
     bench.opt.engine.gpu_layers = gpu_layers;
-    bench.boot = &boot;
+    bench.device_input = &device_input;
 
     // The context defer runs last, after the runner releases its borrow.
     const ctxp = try b.ctx.arena.create(vulkan_ctx_mod.Context);

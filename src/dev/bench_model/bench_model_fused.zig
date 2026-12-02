@@ -61,7 +61,7 @@ pub fn bench(comptime Family: type, b: *const Bench) !void {
 
 /// Resolve the whole-model placement on `ctxp` and log it. The runner takes its plan.
 pub fn place(b: *const Bench, ctxp: *vulkan_ctx_mod.Context) !device_placement.Fused {
-    const f = try boot_resources.fusedOn(b.ctx.io, b.boot, ctxp);
+    const f = try boot_resources.fusedOn(b.ctx.io, b.device_input, ctxp);
     _ = try boot_lines.logFused(b.ctx.io, b.model.pub_name, f, true, false, b.kvDtype());
     return f;
 }

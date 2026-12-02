@@ -40,12 +40,12 @@ pub const Bench = struct {
     opt: Options,
     model: *const registry.Model,
     loaded: *const loader.Loaded,
-    boot: *const boot_resources.DeviceBoot,
-    resolved: *const resolve_mod.Resolved,
+    device_input: *const boot_resources.PendingDeviceResolve,
+    plan: *const resolve_mod.BootPlan,
     policy: thread_policy.Policy,
 
     pub fn kvDtype(self: *const Bench) dtype.KvDtype {
-        return self.resolved.early.kv_dtype;
+        return self.plan.early.kv_dtype;
     }
 };
 
@@ -270,8 +270,8 @@ pub fn loadAndRun(
         .opt = opt,
         .model = opened.model,
         .loaded = &opened.loaded,
-        .boot = &opened.resolved.device,
-        .resolved = &opened.resolved.values,
+        .device_input = &opened.boot.device_input,
+        .plan = &opened.boot.plan,
         .policy = opened.policy,
     };
 

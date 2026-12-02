@@ -1,6 +1,6 @@
 //! Role. The boot decisions of `run`, `serve`, and `bench-model` as one step. The CLI
 //! measures the host once (`Resources`), calls `early` before the model loads and `resolve` after,
-//! logs the `Resolved` value, and formats a `Refusal`. A table test runs every boot shape with no
+//! logs the `BootPlan` value, and formats a `Refusal`. A table test runs every boot shape with no
 //! GPU.
 //!
 //! Comptime. Build options pick the Vulkan placements, so a CPU build drops them. `Result` is
@@ -23,7 +23,7 @@
 //! Device placements. The fused and hybrid placements read one VRAM figure, the live
 //! budget, which the CLI measures from one device context and passes in `Resources.device`.
 //!
-//! RAM refusals. A RAM refusal of the host placement sits in `Resolved.cpu`, so the CLI reports it
+//! RAM refusals. A RAM refusal of the host placement sits in `BootPlan.cpu`, so the CLI reports it
 //! where the placement starts, after the boot lines that come before it. A device placement that
 //! falls back to the host calls `hostPlacement` itself.
 //!
@@ -136,7 +136,7 @@ pub const RunHost = struct {
     report: ?kv_budget.LayerSplit,
 };
 
-pub const Resolved = struct {
+pub const BootPlan = struct {
     early: Early,
     window: Window,
     /// The all-host placement, or null for a device placement.
@@ -212,7 +212,7 @@ pub fn resolve(
     entry: Entry,
     card: loader.ModelCard,
     resources: Resources,
-) Result(Resolved) {
+) Result(BootPlan) {
     const e = switch (early(kind, input, entry)) {
         .ok => |v| v,
         .refused => |r| return .{ .refused = r },
@@ -241,7 +241,7 @@ pub fn resolve(
     std.debug.assert(window.base <= window.ceiling);
 
     // Pick the host placement or the device placement.
-    var out: Resolved = .{ .early = e, .window = window, .cpu = null };
+    var out: BootPlan = .{ .early = e, .window = window, .cpu = null };
     if (!needsDevice(kind, input.engine)) {
         out.cpu = hostPlacement(kind, input, card, e.kv_dtype, window, resources);
     } else if (resources.device != null) {

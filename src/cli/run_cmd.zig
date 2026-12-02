@@ -132,11 +132,11 @@ const Boot = struct {
     policy: thread_policy.Policy,
     model: *const registry.Model,
     loaded: *const loader.Loaded,
-    resolved: *const resolve_mod.Resolved,
-    device: boot_resources.DeviceBoot,
+    plan: *const resolve_mod.BootPlan,
+    device_input: boot_resources.PendingDeviceResolve,
 
     fn kvDtype(self: *const Boot) dtype.KvDtype {
-        return self.resolved.early.kv_dtype;
+        return self.plan.early.kv_dtype;
     }
 };
 
@@ -174,8 +174,8 @@ pub fn run(ctx: context.Context) !void {
         .policy = opened.policy,
         .model = opened.model,
         .loaded = &opened.loaded,
-        .resolved = &opened.resolved.values,
-        .device = opened.resolved.device,
+        .plan = &opened.boot.plan,
+        .device_input = opened.boot.device_input,
     };
 
     switch (opened.loaded.card.arch) {
@@ -213,7 +213,7 @@ fn runFamily(comptime Family: type, b: *const Boot) !void {
     };
 
     // Run the placement, and fall back to the host runner.
-    var host = b.resolved.cpu;
+    var host = b.plan.cpu;
     if (comptime fused_build) {
         const layers = gpu_layers orelse return runFused(Family, &turn);
         if (layers.isZeroCount()) {
@@ -242,7 +242,7 @@ fn warnPromptCache(comptime Family: type, flags: *const Flags) void {
 
 /// The token ids of the turn. With `--chat` the text wraps in the template of the model.
 fn promptIds(b: *const Boot, v: *vocab_mod.Vocab) ![]const u32 {
-    const kind: ?chat_mod.Kind = if (b.flags.chat) b.resolved.early.chat_kind else null;
+    const kind: ?chat_mod.Kind = if (b.flags.chat) b.plan.early.chat_kind else null;
     const ids = try textIds(b.ctx.arena, v, kind, b.flags.prompt);
     if (ids.len == 0) {
         log.err("empty prompt", .{});
@@ -275,7 +275,7 @@ fn runHost(
 ) !void {
     const b = t.boot;
     const ctx = b.ctx;
-    const window = b.resolved.window;
+    const window = b.plan.window;
 
     // Plan the KV and log the placement.
     const plan = if (comptime Family.run_logs_every_placement)
@@ -289,7 +289,7 @@ fn runHost(
         boot_lines.logSessionWindow(window);
     }
 
-    try boot_resources.hostRamPlan(ctx.io, &b.device, b.kvDtype(), window, placement);
+    try boot_resources.hostRamPlan(ctx.io, &b.device_input, b.kvDtype(), window, placement);
 
     // Build the runner. One prompt chunk of slot 0 is the most rows a step holds.
     const t_init = Io.Clock.Timestamp.now(ctx.io, .awake);
@@ -314,7 +314,7 @@ fn runFused(comptime Family: type, t: *const Turn) !void {
     const ctxp = try boot_resources.openDevice(b.ctx);
     defer ctxp.deinit();
 
-    const f = try boot_resources.fusedOn(io, &b.device, ctxp);
+    const f = try boot_resources.fusedOn(io, &b.device_input, ctxp);
     return runFusedOn(Family, t, ctxp, f, t_init);
 }
 
@@ -361,7 +361,7 @@ fn attemptDevice(comptime Family: type, t: *const Turn, pin: ?u32) !boot_resourc
     const ctxp = try boot_resources.openDevice(ctx);
     defer ctxp.deinit();
 
-    const dev = try b.device.resolveOn(ctx.io, ctxp);
+    const dev = try b.device_input.resolveOn(ctx.io, ctxp);
     const layer_choice = dev.layer_choice.?;
     if (layer_choice.clamp) |c| {
         boot_lines.logClamp(c);
@@ -461,8 +461,8 @@ fn runHybrid(
 
 /// Log the placement and the window of the host plan, and return the plan. The base window stands.
 fn logHostPlan(b: *const Boot) kv_budget.KvPlan {
-    const window = b.resolved.window;
-    const host = resolve_mod.runHost(b.loaded.card, b.device.model, b.kvDtype(), window);
+    const window = b.plan.window;
+    const host = resolve_mod.runHost(b.loaded.card, b.device_input.model, b.kvDtype(), window);
     logLayerSplit(host.report.?);
     boot_lines.logSessionWindow(window);
     return host.plan;
@@ -827,8 +827,8 @@ fn testTurn(
         .policy = undefined,
         .model = undefined,
         .loaded = undefined,
-        .resolved = undefined,
-        .device = undefined,
+        .plan = undefined,
+        .device_input = undefined,
     };
     tt.turn = .{
         .boot = &tt.boot,

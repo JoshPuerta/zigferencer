@@ -160,7 +160,7 @@ const Curve = struct {
     pool: *Pool,
     policy: thread_policy.Policy,
     flags: *const Flags,
-    boot: *const boot_resources.DeviceBoot,
+    device_input: *const boot_resources.PendingDeviceResolve,
     kv_dtype: dtype.KvDtype,
     max_seq: u32,
     prompt: []const u8,
@@ -196,7 +196,7 @@ pub fn run(ctx: context.Context) !void {
     const input: resolve_mod.Input = .{ .engine = flags.engine };
     const first = resolve_mod.withAllVram(input, 1);
     const boot = try boot_resources.resolveLoaded(ctx, .serve, first, entry, &loaded);
-    const max_seq = boot.values.window.base;
+    const max_seq = boot.plan.window.base;
 
     // A turn ends at the window, so the window bounds the tokens a turn emits.
     if (flags.max_tokens == 0 or flags.max_tokens > max_seq) {
@@ -240,8 +240,8 @@ pub fn run(ctx: context.Context) !void {
         .pool = &pool,
         .policy = policy,
         .flags = &flags,
-        .boot = &boot.device,
-        .kv_dtype = boot.values.early.kv_dtype,
+        .device_input = &boot.device_input,
+        .kv_dtype = boot.plan.early.kv_dtype,
         .max_seq = max_seq,
         .prompt = prompt,
         .prompt_tokens = @intCast(prompt_tokens),
@@ -371,11 +371,13 @@ fn cpuCurve(comptime Family: type, c: *const Curve) !void {
     const cap = c.flags.max_sessions orelse session_cap;
 
     const resources: resolve_mod.Resources = .{
-        .ram_free = c.boot.ramFree(ctx.io),
-        .model = c.boot.model,
+        .ram_free = c.device_input.ramFree(ctx.io),
+        .model = c.device_input.model,
     };
-    const input = c.boot.input;
-    const most = resolve_mod.mostSessions(input, c.boot.entry, c.boot.card, resources, cap) orelse {
+    const input = c.device_input.input;
+    const entry = c.device_input.entry;
+    const card = c.device_input.card;
+    const most = resolve_mod.mostSessions(input, entry, card, resources, cap) orelse {
         return args.fail(ctx.io, "the host RAM holds no session at {d} positions", .{c.max_seq});
     };
 
@@ -424,14 +426,14 @@ fn fusedCurve(comptime Family: type, c: *const Curve) !void {
         .buffer_limits = ctxp.buffer_limits,
     };
     const resources: resolve_mod.Resources = .{
-        .ram_free = c.boot.ramFree(ctx.io),
-        .model = c.boot.model,
+        .ram_free = c.device_input.ramFree(ctx.io),
+        .model = c.device_input.model,
         .device = device,
     };
     const cap = c.flags.max_sessions orelse session_cap;
-    const entry = c.boot.entry;
-    const card = c.boot.card;
-    const input = c.boot.input;
+    const entry = c.device_input.entry;
+    const card = c.device_input.card;
+    const input = c.device_input.input;
     const most = resolve_mod.mostSessions(input, entry, card, resources, cap) orelse {
         return args.fail(ctx.io, "{d} MiB of VRAM holds no session of {s}", .{
             vram >> 20, entry.pub_name,
@@ -479,7 +481,7 @@ fn printDevicePlan(
     const by_vram = kv_budget.derivedX(placed.caps) / slot_bytes;
     const by_device = kv_index.maxSlotsForLimits(
         plan.window,
-        c.boot.card.kvShape().kv_row_elems,
+        c.device_input.card.kvShape().kv_row_elems,
         c.kv_dtype,
         ctxp.buffer_limits,
     );

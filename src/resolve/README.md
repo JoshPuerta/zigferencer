@@ -11,7 +11,7 @@ device, and nothing logs, so a table test runs every boot shape with no GPU.
 | File | Holds |
 | --- | --- |
 | `flags.zig` | `EngineFlags`, the options of one boot. |
-| `resolve.zig` | `early` and `resolve`: flags and resources in, `Resolved` or `Refusal` out. |
+| `resolve.zig` | `early` and `resolve`: flags and resources in, `BootPlan` or `Refusal` out. |
 | `device_placement.zig` | The device placement: the fused fit, the VRAM budgets, and the hybrid split. |
 | `family.zig` | One entry per model family: the runner of each placement. |
 
@@ -28,7 +28,7 @@ device, and nothing logs, so a table test runs every boot shape with no GPU.
 | `Resources` | `resolve.zig` | The free RAM, the `ModelNeeds`, and the `DeviceCapacity` | `cli/boot/boot_resources` | `resolve`, `device_placement` |
 | `ModelNeeds` | `device_placement.zig` | The weight census and the fused runner reservations | `boot_resources.modelNeeds` | `device_placement` |
 | `DeviceCapacity` | `device_placement.zig` | The live VRAM budget and the buffer limits | `boot_resources` | `device_placement` |
-| `Resolved` | `resolve.zig` | The `Early` decisions, the `Window`, the `HostPlacement`, the `DevicePlacement` | `resolve` | `cli/boot/boot_resources`, `dev/bench_model` |
+| `BootPlan` | `resolve.zig` | The `Early` decisions, the `Window`, the `HostPlacement`, the `DevicePlacement` | `resolve` | `cli/boot/boot_resources`, `dev/bench_model` |
 | `Placement` | `device_placement.zig` | The choice of one boot: fused, hybrid, or cpu, with its plan | `choosePlacement` | `cli/run_cmd`, `cli/boot/serve_boot`, `dev/bench_model` |
 | `PlacementKind` | `device_placement.zig` | The tag of `Placement` | `placementKindFor` | `device_placement`, `LayerChoice` |
 | `DevicePlacement` | `device_placement.zig` | A `LayerChoice` and a `Result(Placement)` | `choosePlacement` | `cli/boot/boot_resources`, `cli/run_cmd`, `cli/boot/serve_boot` |
@@ -53,7 +53,7 @@ The boot is one pass:
         +--> core/kv_budget    KvPlan, LayerSplit
         +--> device_placement.choosePlacement    the fused or hybrid placement
         v
-  Resolved | Refusal --> the command logs it and builds the runner it names
+  BootPlan | Refusal --> the command logs it and builds the runner it names
 ```
 
 The runner comes from a family entry:

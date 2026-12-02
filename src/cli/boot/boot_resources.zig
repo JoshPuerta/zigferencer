@@ -2,7 +2,8 @@
 //! through these functions, and hand the resources to `resolve/resolve`.
 //!
 //! Logged gaps. A missing figure logs one line, so a skipped guard stays visible. The RAM line
-//! prints once per boot through `DeviceBoot.ram`. The heap-size line prints once per process.
+//! prints once per boot through `PendingDeviceResolve.ram`. The heap-size line prints once per
+//! process.
 
 const std = @import("std");
 const Io = std.Io;
@@ -41,7 +42,7 @@ pub const DeviceAttempt = union(enum) {
 };
 
 /// What a device boot resolves on: the flags, the registry entry, the card, and the weight census.
-pub const DeviceBoot = struct {
+pub const PendingDeviceResolve = struct {
     kind: resolve_mod.Kind,
     input: resolve_mod.Input,
     entry: resolve_mod.Entry,
@@ -52,7 +53,7 @@ pub const DeviceBoot = struct {
 
     pub const RamFigure = union(enum) { unread, read: ?u64 };
 
-    pub fn ramFree(self: *const DeviceBoot, io: Io) ?u64 {
+    pub fn ramFree(self: *const PendingDeviceResolve, io: Io) ?u64 {
         return switch (self.ram) {
             .unread => hostRamFree(io),
             .read => |free| free,
@@ -61,7 +62,11 @@ pub const DeviceBoot = struct {
 
     /// Measure the device of `ctxp` once and resolve the device placement. Only a device refusal
     /// can follow.
-    pub fn resolveOn(self: *const DeviceBoot, io: Io, ctxp: anytype) !resolve_mod.DevicePlacement {
+    pub fn resolveOn(
+        self: *const PendingDeviceResolve,
+        io: Io,
+        ctxp: anytype,
+    ) !resolve_mod.DevicePlacement {
         const resources: resolve_mod.Resources = .{
             .ram_free = self.ramFree(io),
             .model = self.model,
@@ -81,8 +86,9 @@ pub const DeviceBoot = struct {
 
 /// A boot after the load: what `resolve` states, and the value that a device context resolves on.
 pub const LoadedBoot = struct {
-    values: resolve_mod.Resolved,
-    device: DeviceBoot,
+    /// The boot plan of `resolve`, not a `KvPlan`.
+    plan: resolve_mod.BootPlan,
+    device_input: PendingDeviceResolve,
 };
 
 /// A model that `openModel` loaded and resolved. The caller closes `loaded`.
@@ -90,7 +96,7 @@ pub const OpenedModel = struct {
     policy: thread_policy.Policy,
     model: *const registry.Model,
     loaded: loader.Loaded,
-    resolved: LoadedBoot,
+    boot: LoadedBoot,
 };
 
 // -- state ------------------------------------------------------------------
@@ -114,14 +120,14 @@ pub fn resolveLoaded(
     const model_needs = modelNeeds(loaded);
     const ram_free = hostRamFree(ctx.io);
     const resources: resolve_mod.Resources = .{ .ram_free = ram_free, .model = model_needs };
-    const values = switch (resolve_mod.resolve(kind, input, entry, loaded.card, resources)) {
+    const plan = switch (resolve_mod.resolve(kind, input, entry, loaded.card, resources)) {
         .ok => |r| r,
         .refused => |r| return boot_lines.refuse(ctx.io, entry.pub_name, r),
     };
 
     return .{
-        .values = values,
-        .device = .{
+        .plan = plan,
+        .device_input = .{
             .kind = kind,
             .input = input,
             .entry = entry,
@@ -158,8 +164,8 @@ pub fn openModel(
     errdefer loaded.close();
 
     // A device placement needs its context to state the device.
-    const resolved = try resolveLoaded(ctx, kind, input, entry, &loaded);
-    return .{ .policy = policy, .model = model, .loaded = loaded, .resolved = resolved };
+    const boot = try resolveLoaded(ctx, kind, input, entry, &loaded);
+    return .{ .policy = policy, .model = model, .loaded = loaded, .boot = boot };
 }
 
 /// Refuse a weight that the card does not describe, before any measure or allocation. Every boot
@@ -193,30 +199,43 @@ pub fn openDevice(ctx: context.Context) !*vulkan_ctx_mod.Context {
 }
 
 /// The fused placement of a one-stream boot that names no split, resolved on the context.
-pub fn fusedOn(io: Io, boot: *const DeviceBoot, ctxp: anytype) !device_placement.Fused {
-    const dev = try boot.resolveOn(io, ctxp);
+pub fn fusedOn(
+    io: Io,
+    device_input: *const PendingDeviceResolve,
+    ctxp: anytype,
+) !device_placement.Fused {
+    const dev = try device_input.resolveOn(io, ctxp);
     std.debug.assert(dev.layer_choice == null);
     return switch (dev.placement) {
         .ok => |a| a.fused,
-        .refused => |r| boot_lines.refuse(io, boot.entry.pub_name, r),
+        .refused => |r| boot_lines.refuse(io, device_input.entry.pub_name, r),
     };
 }
 
 /// Log the RAM plan of the all-host placement, or refuse.
 pub fn hostRamPlan(
     io: Io,
-    boot: *const DeviceBoot,
+    device_input: *const PendingDeviceResolve,
     kv_dtype: dtype.KvDtype,
     window: resolve_mod.Window,
     placement: ?resolve_mod.Result(resolve_mod.HostPlacement),
 ) !void {
-    const resources: resolve_mod.Resources = .{ .ram_free = boot.ramFree(io), .model = boot.model };
+    const resources: resolve_mod.Resources = .{
+        .ram_free = device_input.ramFree(io),
+        .model = device_input.model,
+    };
 
-    const result = placement orelse
-        resolve_mod.hostPlacement(boot.kind, boot.input, boot.card, kv_dtype, window, resources);
+    const result = placement orelse resolve_mod.hostPlacement(
+        device_input.kind,
+        device_input.input,
+        device_input.card,
+        kv_dtype,
+        window,
+        resources,
+    );
     switch (result) {
         .ok => |host| boot_lines.logRamPlan(host.ram_plan, false),
-        .refused => |r| return boot_lines.refuse(io, boot.entry.pub_name, r),
+        .refused => |r| return boot_lines.refuse(io, device_input.entry.pub_name, r),
     }
 }
 

@@ -91,7 +91,7 @@ pub fn resolveSplit(b: *const Bench, ctxp: *vulkan_ctx_mod.Context) !device_plac
     const io = b.ctx.io;
     const name = b.model.pub_name;
 
-    const device = try b.boot.resolveOn(io, ctxp);
+    const device = try b.device_input.resolveOn(io, ctxp);
     const layer_choice = device.layer_choice.?;
     if (layer_choice.clamp) |clamp| {
         boot_lines.logClamp(clamp);

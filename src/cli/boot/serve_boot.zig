@@ -89,14 +89,14 @@ const ServeBoot = struct {
     checked: *const serve_checks.CheckedFlags,
     model: *const registry.Model,
     loaded: *const loader.Loaded,
-    resolved: *const resolve_mod.Resolved,
-    device: boot_resources.DeviceBoot,
+    plan: *const resolve_mod.BootPlan,
+    device_input: boot_resources.PendingDeviceResolve,
     pool: *Pool,
     policy: thread_policy.Policy,
     parts: codec_parts.CodecParts,
 
     fn kvDtype(self: *const ServeBoot) dtype.KvDtype {
-        return self.resolved.early.kv_dtype;
+        return self.plan.early.kv_dtype;
     }
 
     fn kvRamNamed(self: *const ServeBoot) bool {
@@ -151,7 +151,7 @@ pub fn buildAndServe(
     // Build the codec parts and the think tags.
     var v = try vocab_mod.buildFromParsed(ctx.arena, opened.loaded.parsed);
     const pieces = try codec_parts.buildPieces(ctx.arena, &v);
-    const kind = opened.resolved.values.early.chat_kind;
+    const kind = opened.boot.plan.early.chat_kind;
     const thinking_budget = serve.engine.thinking_budget;
     const think_tags = try codec_parts.thinkTagsOf(ctx.arena, &v, kind);
     log.info("thinking: {s}, budget {d}", .{
@@ -166,8 +166,8 @@ pub fn buildAndServe(
         .checked = &checked,
         .model = opened.model,
         .loaded = &opened.loaded,
-        .resolved = &opened.resolved.values,
-        .device = opened.resolved.device,
+        .plan = &opened.boot.plan,
+        .device_input = opened.boot.device_input,
         .pool = &pool,
         .policy = opened.policy,
         .parts = codec_parts.codecParts(&v, pieces, kind, think_tags),
@@ -271,7 +271,7 @@ fn serveFamily(
     cfg: scheduler_mod.Config,
     launcher: anytype,
 ) !void {
-    var host_placement = b.resolved.cpu;
+    var host_placement = b.plan.cpu;
     const cpu_pinned = if (b.flags.engine.gpu_layers) |g| g.isZeroCount() else false;
     if (cpu_pinned) {
         log.info("--gpu-layers 0: the {s} CPU runner decodes every layer", .{Family.name});
@@ -312,7 +312,7 @@ fn serveOnDevice(
     defer ctxp.deinit();
 
     // Resolve the placement on the device.
-    const dev = try b.device.resolveOn(ctx.io, ctxp);
+    const dev = try b.device_input.resolveOn(ctx.io, ctxp);
     if (dev.layer_choice) |layer_choice| {
         boot_lines.logLayerChoice(layer_choice, b.loaded.card.n_layers);
     }
@@ -422,7 +422,7 @@ fn serveFused(
     const ram_plan = try boot_lines.logFused(ctx.io, name, f, false, b.kvRamNamed(), kv_dtype);
 
     const plan = f.plan;
-    const ceiling = b.resolved.window.ceiling;
+    const ceiling = b.plan.window.ceiling;
     const cost = kv_budget.costModel(b.loaded.card.kvShape(), kv_dtype);
     std.debug.assert(f.caps.serve_default == kv_budget.defaultWindows(cost, ceiling).serve);
 
