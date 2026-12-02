@@ -68,7 +68,7 @@ const core_log = @import("../core/utils/log.zig");
 const time = @import("../core/utils/time.zig");
 const loader = @import("../io/gguf/loader.zig");
 const KvCache = @import("kv_cache.zig").KvCache;
-const parallel = @import("parallel.zig");
+const thread_policy = @import("thread_policy.zig");
 const Pool = @import("pool.zig").Pool;
 const step_row = @import("step_row.zig");
 const linear_dispatch = @import("linear_dispatch.zig");
@@ -109,7 +109,7 @@ pub fn CpuRunner(comptime Family: type) type {
         /// Output-parallel matmul and attention fan-out. The caller owns the pool and must
         /// outlive it.
         pool: *Pool,
-        policy: parallel.Policy,
+        policy: thread_policy.Policy,
 
         embed: *const Tensor,
         /// The final norm. Empty in a prefix runner.
@@ -161,7 +161,7 @@ pub fn CpuRunner(comptime Family: type) type {
             max_rows: u32,
             /// The caller owns the pool, which must outlive the runner.
             pool: *Pool,
-            policy: parallel.Policy,
+            policy: thread_policy.Policy,
             /// Flag resolution has gated the dtype against the model.
             kv_dtype: dtype.KvDtype,
         };
@@ -583,7 +583,7 @@ pub fn CpuRunner(comptime Family: type) type {
             };
         }
 
-        // -- helpers --------------------------------------------------------
+        // -- inner steps ----------------------------------------------------
 
         /// One decoder layer through `kernels`, under the span of the layer.
         fn runLayer(kernels: *CpuLayerKernels, layer: u32) void {
@@ -879,9 +879,9 @@ fn expectPoolJoins(comptime Family: type) !void {
     defer loaded.close();
 
     // The zero floor forks every op of two units or more, and every op here holds two.
-    const policy: parallel.Policy = .{ .n_threads = 4, .min_parallel_flops = 0 };
+    const policy: thread_policy.Policy = .{ .n_threads = 4, .min_parallel_flops = 0 };
     var pool: Pool = undefined;
-    try parallel.initPool(&pool, io, policy);
+    try thread_policy.initPool(&pool, io, policy);
     defer pool.deinit();
 
     const prompt = [_]u32{ 1, 2, 3, 4, 5, 6, 7 };
@@ -950,7 +950,7 @@ fn expectBlobWalk(comptime Family: type, kv_dtype: dtype.KvDtype) !void {
 
     // Slot 1 of two, so each region must come from the slot that the walk names.
     const plan = kv_budget.pinned(2, 16);
-    const policy: parallel.Policy = .{ .n_threads = 1 };
+    const policy: thread_policy.Policy = .{ .n_threads = 1 };
     const n_rows: u32 = 5;
     const kv: kv_budget.KvStructure = .{
         .n_slots = 1,

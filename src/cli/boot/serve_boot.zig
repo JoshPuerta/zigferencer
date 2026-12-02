@@ -33,7 +33,7 @@ const registry = @import("../../core/registry.zig");
 const time = @import("../../core/utils/time.zig");
 const vocab_mod = @import("../../core/tokenizer/vocab.zig");
 const loader = @import("../../io/gguf/loader.zig");
-const parallel = @import("../../runtime/parallel.zig");
+const thread_policy = @import("../../runtime/thread_policy.zig");
 const Pool = @import("../../runtime/pool.zig").Pool;
 const prompt_cache_mod = @import("../../runtime/prompt_cache.zig");
 const sampler = @import("../../runtime/sampler.zig");
@@ -92,7 +92,7 @@ const ServeBoot = struct {
     resolved: *const resolve_mod.Resolved,
     device: boot_resources.DeviceBoot,
     pool: *Pool,
-    policy: parallel.Policy,
+    policy: thread_policy.Policy,
     parts: codec_parts.CodecParts,
 
     fn kvDtype(self: *const ServeBoot) dtype.KvDtype {
@@ -145,7 +145,7 @@ pub fn buildAndServe(
 
     // Start the one pool that serves every CPU op.
     var pool: Pool = undefined;
-    try parallel.initPool(&pool, ctx.io, opened.policy);
+    try thread_policy.initPool(&pool, ctx.io, opened.policy);
     defer pool.deinit();
 
     // Build the codec parts and the think tags.

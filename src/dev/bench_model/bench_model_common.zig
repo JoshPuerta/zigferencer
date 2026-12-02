@@ -12,7 +12,7 @@ const step_stats = zigferencer.step_stats;
 const registry = zigferencer.registry;
 const loader = zigferencer.loader;
 const resolve_mod = zigferencer.resolve;
-const parallel = zigferencer.parallel;
+const thread_policy = zigferencer.thread_policy;
 const args = zigferencer.cli.args;
 const context = zigferencer.cli.context;
 const flags_mod = zigferencer.cli.flag_groups;
@@ -42,7 +42,7 @@ pub const Bench = struct {
     loaded: *const loader.Loaded,
     boot: *const boot_resources.DeviceBoot,
     resolved: *const resolve_mod.Resolved,
-    policy: parallel.Policy,
+    policy: thread_policy.Policy,
 
     pub fn kvDtype(self: *const Bench) dtype.KvDtype {
         return self.resolved.early.kv_dtype;

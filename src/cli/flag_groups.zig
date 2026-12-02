@@ -10,7 +10,7 @@ const limits = @import("../core/limits.zig");
 const dtype = @import("../core/dtype.zig");
 const chat = @import("../core/chat.zig");
 const kv_budget = @import("../core/kv_budget.zig");
-const parallel = @import("../runtime/parallel.zig");
+const thread_policy = @import("../runtime/thread_policy.zig");
 const engine_flags = @import("../resolve/flags.zig");
 
 const Doc = args.Doc;
@@ -29,24 +29,24 @@ pub const EngineDocs = struct {
             .text = "pool threads. 0 = auto, 1 = serial",
             .default = std.fmt.comptimePrint(
                 "min(physical cores, {d})",
-                .{parallel.max_default_threads},
+                .{thread_policy.max_default_threads},
             ),
         },
         .min_parallel_flops = Doc{
             .group = "tuning",
             .value = "F",
             .text = "ops below this stay serial",
-            .default = groupDigits(parallel.default_min_parallel_flops),
+            .default = groupDigits(thread_policy.default_min_parallel_flops),
         },
         .spin_us = Doc{
             .group = "tuning",
             .text = std.fmt.comptimePrint(
                 "microseconds a pool worker spins before it sleeps\n(0 to {s})",
-                .{groupDigits(parallel.max_spin_us)},
+                .{groupDigits(thread_policy.max_spin_us)},
             ),
             .default = std.fmt.comptimePrint(
                 "{d}",
-                .{parallel.default_spin_ns / std.time.ns_per_us},
+                .{thread_policy.default_spin_ns / std.time.ns_per_us},
             ),
         },
         .kv_dtype = Doc{
@@ -243,16 +243,16 @@ test "EngineFlags: the thread help states the parallel defaults" {
 
     const threads = std.fmt.comptimePrint(
         "[default: min(physical cores, {d})]",
-        .{parallel.max_default_threads},
+        .{thread_policy.max_default_threads},
     );
     try std.testing.expect(std.mem.find(u8, body, threads) != null);
     const floor = "[default: " ++ comptime groupDigits(
-        parallel.default_min_parallel_flops,
+        thread_policy.default_min_parallel_flops,
     ) ++ "]";
     try std.testing.expect(std.mem.find(u8, body, floor) != null);
     const spin = std.fmt.comptimePrint(
         "[default: {d}]",
-        .{parallel.default_spin_ns / std.time.ns_per_us},
+        .{thread_policy.default_spin_ns / std.time.ns_per_us},
     );
     try std.testing.expect(std.mem.find(u8, body, spin) != null);
     try std.testing.expect(std.mem.find(u8, body, "--spin-us N") != null);

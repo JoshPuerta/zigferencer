@@ -40,7 +40,7 @@ const registry = zigferencer.registry;
 const resolve_mod = zigferencer.resolve;
 const vocab_mod = zigferencer.vocab;
 const loader = zigferencer.loader;
-const parallel = zigferencer.parallel;
+const thread_policy = zigferencer.thread_policy;
 const Pool = zigferencer.pool.Pool;
 const Sessions = zigferencer.session.Sessions;
 const Client = zigferencer.serve_client.Client;
@@ -158,7 +158,7 @@ const Curve = struct {
     loaded: *const loader.Loaded,
     codec: *const event.Codec,
     pool: *Pool,
-    policy: parallel.Policy,
+    policy: thread_policy.Policy,
     flags: *const Flags,
     boot: *const boot_resources.DeviceBoot,
     kv_dtype: dtype.KvDtype,
@@ -209,7 +209,7 @@ pub fn run(ctx: context.Context) !void {
 
     // One pool serves every CPU op of the command.
     var pool: Pool = undefined;
-    try parallel.initPool(&pool, ctx.io, policy);
+    try thread_policy.initPool(&pool, ctx.io, policy);
     defer pool.deinit();
 
     // Build the codec and print the intro.
@@ -345,7 +345,7 @@ fn decodePieces(arena: Allocator, v: *const vocab_mod.Vocab) ![]const []const u8
 fn printIntro(
     w: *Io.Writer,
     model_name: []const u8,
-    policy: parallel.Policy,
+    policy: thread_policy.Policy,
     prompt_tokens: usize,
     max_tokens: u32,
 ) !void {

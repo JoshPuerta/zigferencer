@@ -14,7 +14,6 @@ const kv_budget = zigferencer.kv_budget;
 const limits = zigferencer.limits;
 const cpu_profile = zigferencer.cpu_profile;
 const layer_op = zigferencer.layer_op;
-const parallel = zigferencer.parallel;
 const Pool = zigferencer.pool.Pool;
 const sampler = zigferencer.sampler;
 const generate = zigferencer.generate;

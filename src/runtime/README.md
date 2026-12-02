@@ -25,7 +25,8 @@ comes in, and token ids go out.
 | File | Holds |
 | --- | --- |
 | `pool.zig` | `Pool`, the fork-join pool of the CPU ops, and the spans of its work. |
-| `parallel.zig` | The threading `Policy`, the output-parallel matmul, and CPU attention dispatch. |
+| `parallel.zig` | The output-parallel matmul and the CPU attention dispatch on the pool. |
+| `thread_policy.zig` | The threading `Policy` of a process: the host defaults and the thread flags of a command. |
 | `cpu_ops.zig` | `ops`, the op backend module that `cpu_runner`, `cpu_layer_kernels`, and `linear_dispatch` read. |
 | `linear_dispatch.zig` | `linearBatchDispatch`, the batched linear by weight dtype. |
 | `cpu_profile.zig` | The per-op CPU decode profile, summed from the op spans. |

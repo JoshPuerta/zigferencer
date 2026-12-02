@@ -17,7 +17,7 @@ const op_requires = @import("../../core/op_requires.zig");
 const naive_ops = @import("../../ops/naive.zig");
 const simd_ops = @import("../../ops/simd.zig");
 const simd_pf_ops = @import("../../ops/simd_pf.zig");
-const parallel = @import("../../runtime/parallel.zig");
+const thread_policy = @import("../../runtime/thread_policy.zig");
 const limits = @import("../../core/limits.zig");
 const vulkan_ctx = if (build_options.use_vulkan)
     @import("../../ops_vulkan/vulkan_ctx.zig")
@@ -169,8 +169,8 @@ fn printBackends(w: *Io.Writer, p: style.Palette, card: hwinfo.HwCard) !void {
 }
 
 fn printThreading(ctx: context.Context, w: *Io.Writer, p: style.Palette) !void {
-    const cores = parallel.hostCores(ctx.io);
-    const host_policy = parallel.Policy.forHost(ctx.io);
+    const cores = thread_policy.hostCores(ctx.io);
+    const host_policy = thread_policy.Policy.forHost(ctx.io);
 
     try w.print("\n{s}Threading defaults:{s}\n", .{ p.bold, p.reset });
     const source = if (cores.from_os_topology) "OS topology" else "half the logical CPUs";
@@ -179,7 +179,7 @@ fn printThreading(ctx: context.Context, w: *Io.Writer, p: style.Palette) !void {
     });
     try w.print(
         "  threads:               {d}  {s}(min(physical cores, {d})){s}\n",
-        .{ host_policy.n_threads, p.dim, parallel.max_default_threads, p.reset },
+        .{ host_policy.n_threads, p.dim, thread_policy.max_default_threads, p.reset },
     );
     try w.print("  min_parallel_flops:    {d}\n", .{host_policy.min_parallel_flops});
     try w.print("  spin_ns:               {d}\n", .{host_policy.spin_ns});

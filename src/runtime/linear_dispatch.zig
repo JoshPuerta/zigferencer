@@ -16,6 +16,7 @@ const kv_budget = @import("../core/kv_budget.zig");
 const Tensor = @import("../core/tensor.zig").Tensor;
 const loader = @import("../io/gguf/loader.zig");
 const parallel = @import("parallel.zig");
+const thread_policy = @import("thread_policy.zig");
 const Pool = @import("pool.zig").Pool;
 const tensor_lookup = @import("tensor_lookup.zig");
 
@@ -116,7 +117,7 @@ pub fn requireWeights(
 /// stride `w.shape[1]`. `requireWeights` proves the dtype at runner init.
 pub fn linearBatchDispatch(
     pool: *Pool,
-    policy: parallel.Policy,
+    policy: thread_policy.Policy,
     inputs: []const f32,
     w: Tensor,
     outs: []f32,

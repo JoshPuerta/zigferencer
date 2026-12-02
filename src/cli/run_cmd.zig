@@ -36,7 +36,7 @@ const time = @import("../core/utils/time.zig");
 const vocab_mod = @import("../core/tokenizer/vocab.zig");
 const loader = @import("../io/gguf/loader.zig");
 const generate = @import("../runtime/generate.zig");
-const parallel = @import("../runtime/parallel.zig");
+const thread_policy = @import("../runtime/thread_policy.zig");
 const Pool = @import("../runtime/pool.zig").Pool;
 const prompt_cache_mod = @import("../runtime/prompt_cache.zig");
 
@@ -129,7 +129,7 @@ const Flags = struct {
 const Boot = struct {
     ctx: context.Context,
     flags: *const Flags,
-    policy: parallel.Policy,
+    policy: thread_policy.Policy,
     model: *const registry.Model,
     loaded: *const loader.Loaded,
     resolved: *const resolve_mod.Resolved,
@@ -195,7 +195,7 @@ fn runFamily(comptime Family: type, b: *const Boot) !void {
 
     // Start the one pool that serves every CPU op.
     var pool: Pool = undefined;
-    try parallel.initPool(&pool, ctx.io, b.policy);
+    try thread_policy.initPool(&pool, ctx.io, b.policy);
     defer pool.deinit();
 
     // Tokenize the prompt.

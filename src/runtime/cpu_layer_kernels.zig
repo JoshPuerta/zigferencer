@@ -26,6 +26,7 @@ const naive = @import("../ops/naive.zig");
 const GdnDims = @import("../ops/gdn.zig").Dims;
 const KvCache = @import("kv_cache.zig").KvCache;
 const parallel = @import("parallel.zig");
+const thread_policy = @import("thread_policy.zig");
 const Pool = @import("pool.zig").Pool;
 const StepRow = @import("step_row.zig").StepRow;
 const linear_dispatch = @import("linear_dispatch.zig");
@@ -54,7 +55,7 @@ comptime {
 pub const CpuLayerKernels = struct {
     card: *const loader.ModelCard,
     pool: *Pool,
-    policy: parallel.Policy,
+    policy: thread_policy.Policy,
     rows: []const StepRow,
     /// The weights of each layer of the prefix, keyed by role. Null: the layer holds no such role.
     layers: []const std.EnumArray(Weight, ?*const Tensor),
@@ -77,7 +78,7 @@ pub const CpuLayerKernels = struct {
     gdn_state: []const []f32,
     gdn_conv_state: []const []f32,
 
-    // -- api ----------------------------------------------------------------
+    // -- layer ops ----------------------------------------------------------
 
     /// RMS-norm each row of `x` into `x_norm` with the norm weight `weight`.
     pub fn norm(self: *CpuLayerKernels, layer: u32, op: LayerOp, weight: Weight) void {
@@ -317,7 +318,7 @@ pub const CpuLayerKernels = struct {
         });
     }
 
-    // -- helpers ------------------------------------------------------------
+    // -- inner steps --------------------------------------------------------
 
     /// Attend every row at the KV element type `E`, in one call of `parallel.attentionRowsTyped`.
     /// `kvCommit` of the layer stored the K and V of every row before this call.

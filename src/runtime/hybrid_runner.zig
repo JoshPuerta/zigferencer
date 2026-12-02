@@ -51,7 +51,7 @@ const loader = @import("../io/gguf/loader.zig");
 const naive = @import("../ops/naive.zig");
 const vulkan_ctx = @import("../ops_vulkan/vulkan_ctx.zig");
 const kv_cost = @import("kv_cost.zig");
-const parallel = @import("parallel.zig");
+const thread_policy = @import("thread_policy.zig");
 const Pool = @import("pool.zig").Pool;
 const step_row = @import("step_row.zig");
 const tensor_lookup = @import("tensor_lookup.zig");
@@ -150,7 +150,7 @@ pub fn HybridRunner(comptime Family: type) type {
             plan: kv_budget.LayerSplit,
             /// The caller owns the pool, which must outlive the runner.
             pool: *Pool,
-            policy: parallel.Policy,
+            policy: thread_policy.Policy,
             /// Flag resolution has gated the dtype against the model. Both tiers share it.
             kv_dtype: dtype.KvDtype,
         };

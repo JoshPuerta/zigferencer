@@ -44,7 +44,7 @@ const dtype = zigferencer.dtype;
 const kv_budget = zigferencer.kv_budget;
 const resolve_mod = zigferencer.resolve;
 const sampler = zigferencer.sampler;
-const parallel = zigferencer.parallel;
+const thread_policy = zigferencer.thread_policy;
 const Pool = zigferencer.pool.Pool;
 const StepRow = zigferencer.step_row.StepRow;
 const dispatch_list = zigferencer.dispatch_list;
@@ -325,7 +325,7 @@ fn listHybrid(comptime Family: type, b: *const common.Bench, out: Out) !void {
     try boot_resources.refusePastModel(b.ctx.io, pin, b.loaded.card.n_layers);
 
     var pool: Pool = undefined;
-    try parallel.initPool(&pool, b.ctx.io, b.policy);
+    try thread_policy.initPool(&pool, b.ctx.io, b.policy);
     defer pool.deinit();
 
     // The context defer runs last, after the runner releases its borrow.

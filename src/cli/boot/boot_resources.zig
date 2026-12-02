@@ -20,7 +20,7 @@ const limits = @import("../../core/limits.zig");
 const registry = @import("../../core/registry.zig");
 const loader = @import("../../io/gguf/loader.zig");
 const host_memory = @import("../../os/host_memory.zig");
-const parallel = @import("../../runtime/parallel.zig");
+const thread_policy = @import("../../runtime/thread_policy.zig");
 const tensor_lookup = @import("../../runtime/tensor_lookup.zig");
 // The device context resolves to `void` on a CPU build, which never analyzes it.
 const vulkan_ctx_mod = if (fused_build) @import("../../ops_vulkan/vulkan_ctx.zig") else void;
@@ -87,7 +87,7 @@ pub const LoadedBoot = struct {
 
 /// A model that `openModel` loaded and resolved. The caller closes `loaded`.
 pub const OpenedModel = struct {
-    policy: parallel.Policy,
+    policy: thread_policy.Policy,
     model: *const registry.Model,
     loaded: loader.Loaded,
     resolved: LoadedBoot,
@@ -271,11 +271,11 @@ pub fn kvDtypeFor(flag: ?dtype.KvDtype, model: *const registry.Model) dtype.KvDt
 /// op gets a pool of one thread.
 pub fn resolvePolicy(
     io: Io,
-    flags: parallel.Flags,
+    flags: thread_policy.Flags,
     runs_cpu_ops: bool,
-) error{UsageError}!parallel.Policy {
-    const host_policy = parallel.Policy.forHost(io);
-    const resolved = parallel.resolve(host_policy, flags, runs_cpu_ops) catch |err| switch (err) {
+) error{UsageError}!thread_policy.Policy {
+    const host = thread_policy.Policy.forHost(io);
+    const resolved = thread_policy.resolve(host, flags, runs_cpu_ops) catch |err| switch (err) {
         error.TooManyThreads => return args.fail(
             io,
             "--threads is {d}. The limit is {d}.",
@@ -284,10 +284,10 @@ pub fn resolvePolicy(
         error.SpinTooLong => return args.fail(
             io,
             "--spin-us is {d}. The limit is {d}.",
-            .{ flags.spin_us.?, parallel.max_spin_us },
+            .{ flags.spin_us.?, thread_policy.max_spin_us },
         ),
     };
-    parallel.logResolved(resolved);
+    thread_policy.logResolved(resolved);
     return resolved.policy;
 }
 

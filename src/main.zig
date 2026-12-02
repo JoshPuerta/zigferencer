@@ -118,6 +118,7 @@ pub const sampler = @import("runtime/sampler.zig");
 pub const session = @import("runtime/session.zig");
 pub const step_row = @import("runtime/step_row.zig");
 pub const tensor_lookup = @import("runtime/tensor_lookup.zig");
+pub const thread_policy = @import("runtime/thread_policy.zig");
 
 // serve/: protocol, scheduler, server, client, OpenAI front end
 pub const serve_client = @import("serve/client.zig");

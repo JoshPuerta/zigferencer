@@ -6,7 +6,7 @@ const zigferencer = @import("zigferencer");
 const Io = std.Io;
 const build_options = @import("build_options");
 
-const parallel = zigferencer.parallel;
+const thread_policy = zigferencer.thread_policy;
 const step_stats = zigferencer.step_stats;
 const context = zigferencer.cli.context;
 const common = @import("bench_model_common.zig");
@@ -27,7 +27,7 @@ pub fn printTable(
     prompt_tokens: usize,
     decode_len: u32,
     results: []const RunResult,
-    policy: parallel.Policy,
+    policy: thread_policy.Policy,
 ) !void {
     // Print the run header.
     try w.print("model:    {s}\n", .{model_name});
@@ -95,7 +95,7 @@ pub fn printJson(
     prompt_tokens: usize,
     decode_len: u32,
     results: []const RunResult,
-    policy: parallel.Policy,
+    policy: thread_policy.Policy,
 ) !void {
     std.debug.assert(results.len > 0);
 

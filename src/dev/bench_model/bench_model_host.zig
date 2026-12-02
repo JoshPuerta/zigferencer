@@ -13,7 +13,7 @@ const core_log = zigferencer.log;
 const kv_budget = zigferencer.kv_budget;
 const limits = zigferencer.limits;
 const vocab_mod = zigferencer.vocab;
-const parallel = zigferencer.parallel;
+const thread_policy = zigferencer.thread_policy;
 const Pool = zigferencer.pool.Pool;
 const SlabArena = zigferencer.slab_arena.SlabArena;
 
@@ -27,7 +27,7 @@ pub fn bench(comptime Family: type, b: *const Bench) !void {
 
     // Start the pool. One pool serves every CPU op of the command.
     var pool: Pool = undefined;
-    try parallel.initPool(&pool, ctx.io, b.policy);
+    try thread_policy.initPool(&pool, ctx.io, b.policy);
     defer pool.deinit();
 
     // Log the placement and encode the prompt.

@@ -13,7 +13,7 @@ const boot_resources = zigferencer.cli.boot_resources;
 const resolve_mod = zigferencer.resolve;
 const kv_budget = zigferencer.kv_budget;
 const vocab_mod = zigferencer.vocab;
-const parallel = zigferencer.parallel;
+const thread_policy = zigferencer.thread_policy;
 const Pool = zigferencer.pool.Pool;
 const vulkan_ctx_mod = zigferencer.vulkan_ctx;
 
@@ -46,7 +46,7 @@ pub fn bench(comptime Family: type, b: *const Bench) !void {
     try boot_resources.refusePastModel(ctx.io, pin, b.loaded.card.n_layers);
 
     var pool: Pool = undefined;
-    try parallel.initPool(&pool, ctx.io, b.policy);
+    try thread_policy.initPool(&pool, ctx.io, b.policy);
     defer pool.deinit();
 
     // The context defer runs last, after the runner releases its borrow.

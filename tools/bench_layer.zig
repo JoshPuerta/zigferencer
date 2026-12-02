@@ -69,7 +69,10 @@ const rate = bench_util.rate;
 
 /// The fan-out of every threaded attention line. The count is fixed, so the lines of two hosts
 /// compare.
-const bench_threaded: zigferencer.parallel.Policy = .{ .n_threads = 16, .min_parallel_flops = 0 };
+const bench_threaded: zigferencer.thread_policy.Policy = .{
+    .n_threads = 16,
+    .min_parallel_flops = 0,
+};
 
 const atn_cases = [_]AtnCase{
     atnCase("attn 9h,3kv,d64,t128", 9, 3, 64, 128, false),
@@ -928,7 +931,7 @@ fn benchFusedAttention(gpa: std.mem.Allocator, io: std.Io, runner: anytype) !voi
     printSectionHeader("fused attention");
     // One pool serves every threaded line of the section.
     var pool: zigferencer.pool.Pool = undefined;
-    try zigferencer.parallel.initPool(&pool, io, bench_threaded);
+    try zigferencer.thread_policy.initPool(&pool, io, bench_threaded);
     defer pool.deinit();
 
     for (atn_cases) |c| {

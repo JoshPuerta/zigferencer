@@ -24,6 +24,7 @@ const std = @import("std");
 const zigferencer = @import("zigferencer");
 const Tensor = zigferencer.tensor.Tensor;
 const parallel = zigferencer.parallel;
+const thread_policy = zigferencer.thread_policy;
 const Pool = zigferencer.pool.Pool;
 const bench_util = @import("bench_util.zig");
 
@@ -89,7 +90,7 @@ pub fn benchFanoutCost(gpa: std.mem.Allocator, io: std.Io) !void {
     // Define the closure that times one pool dispatch of the near-empty kernel.
     const Ctx = struct {
         pool: *Pool,
-        policy: parallel.Policy,
+        policy: thread_policy.Policy,
         input: []const f32,
         w: Tensor,
         out: []f32,
@@ -122,9 +123,9 @@ pub fn benchFanoutCost(gpa: std.mem.Allocator, io: std.Io) !void {
     const threads = [_]u32{ 1, 2, 4, 8, 16, 32 };
     var base_us: f64 = 0;
     for (threads) |t| {
-        const policy: parallel.Policy = .{ .n_threads = t, .min_parallel_flops = 0 };
+        const policy: thread_policy.Policy = .{ .n_threads = t, .min_parallel_flops = 0 };
         var pool: Pool = undefined;
-        try parallel.initPool(&pool, io, policy);
+        try thread_policy.initPool(&pool, io, policy);
         defer pool.deinit();
 
         const timed = try bench_util.timed(
@@ -160,7 +161,7 @@ pub fn benchDispatchCost(io: std.Io) !void {
     for (participants) |parts| {
         const group = try bench_util.timed(io, 0, GroupCtx{ .io = io, .parts = parts });
         var pool_us: [2]f64 = undefined;
-        for ([_]u64{ 0, parallel.default_spin_ns }, &pool_us) |spin_ns, *us| {
+        for ([_]u64{ 0, thread_policy.default_spin_ns }, &pool_us) |spin_ns, *us| {
             var p: Pool = undefined;
             try p.init(io, parts, spin_ns);
             defer p.deinit();
