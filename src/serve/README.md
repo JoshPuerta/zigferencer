@@ -46,6 +46,9 @@ persists across turns. One forward pass per tick advances a batch of sessions. `
 | `openai/http_server.zig` | The OpenAI HTTP adapter. |
 | `openai/body.zig` | The HTTP body: the framing rules of a head and the strict chunked decoder. |
 | `openai/map.zig` | The HTTP trust boundary: parse, validate, and map a body to a value. |
+| `openai/reasoning_split.zig` | `ReasoningSplit`: routes the token events of a turn to `reasoning_content` and `content`. |
+| `openai/stop_matcher.zig` | `StopMatcher`: cuts the reply text before the first stop string. |
+| `openai/unknown_field_set.zig` | `UnknownFields`: the bounded set of unknown request field names that the server logs once. |
 | `openai/types.zig` | The OpenAI request and response structs. |
 | `openai/raw_codec.zig` | `RawCodec`, the HTTP codec that encodes a render with its plain ranges. |
 

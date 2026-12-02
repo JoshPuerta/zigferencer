@@ -18,23 +18,17 @@
 //! A model with no think tags accepts only the closed modes, the rule of the binary wire. A
 //! budget above 0 also needs the ids of a forced close, or the scheduler refuses it.
 //!
-//! Reasoning split. `ReasoningSplit` routes the token events of one turn to `reasoning_content`
-//! and `content`. Each think tag is one token, so a two-state machine over the token ids splits
-//! the stream, and a tag never straddles two events. It drops the tags and the newlines that lead
-//! the reply after a close. A close outside the block is plain reply text, so a turn that opens
-//! closed and never sees `<think>` keeps every byte as content.
-//!
 //! Content. A message `content` is a string, an array of text parts, or null on an assistant
 //! message. The parse joins the texts of the parts in order with no separator, so the joined text
 //! renders as one plain range, as a string does. A part of another type gets a 400 that names it.
 //!
-//! Stop. `StopMatcher` cuts the reply text before the first stop string. It holds back the longest
-//! tail that can still start a stop string, at most `limits.openai_max_stop_bytes - 1` bytes, so no
-//! emitted byte belongs to a later match.
-//!
 //! UTF-8. A streamed token can be a partial multi-byte sequence (byte-fallback tokens, emoji). A
 //! JSON string must be valid UTF-8, so the shell emits the prefix that `completeUtf8Len` returns
 //! and carries the remainder of at most three bytes into the next chunk.
+//!
+//! Parts. `reasoning_split.zig` routes the token events of a turn to `reasoning_content` and
+//! `content`. `stop_matcher.zig` cuts the reply text before the first stop string.
+//! `unknown_field_set.zig` holds the ignored field names that the parse logs once.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -43,6 +37,9 @@ const limits = @import("../../core/limits.zig");
 const types = @import("types.zig");
 const protocol = @import("../protocol.zig");
 const prop = @import("../../core/utils/prop.zig");
+const reasoning_split = @import("reasoning_split.zig");
+const stop_matcher = @import("stop_matcher.zig");
+const unknown_field_set = @import("unknown_field_set.zig");
 
 const log = std.log.scoped(.serve_openai);
 
@@ -107,53 +104,7 @@ pub const Diag = struct {
     detail: ?[]const u8 = null,
 };
 
-/// The set of unknown top-level field names the server has reported. A name
-/// longer than `name_cap` bytes compares by its first `name_cap` bytes.
-pub const UnknownFields = struct {
-    pub const table_cap = 32;
-    pub const name_cap = 64;
-
-    pub const Verdict = enum { seen, new, full };
-
-    lock: std.atomic.Mutex = .unlocked,
-    count: u32 = 0,
-    full_reported: bool = false,
-    lens: [table_cap]u8 = undefined,
-    names: [table_cap][name_cap]u8 = undefined,
-
-    /// Record `name`. `new` tells the caller to log it once.
-    /// `full` is the first name past the table, so the caller logs that the
-    /// table is full. `seen` needs no log.
-    pub fn note(self: *UnknownFields, name: []const u8) Verdict {
-        const key = capped(name);
-        while (!self.lock.tryLock()) {
-            std.atomic.spinLoopHint();
-        }
-
-        defer self.lock.unlock();
-
-        for (self.names[0..self.count], self.lens[0..self.count]) |*have, len| {
-            if (std.mem.eql(u8, have[0..len], key)) return .seen;
-        }
-
-        if (self.count == table_cap) {
-            if (self.full_reported) return .seen;
-            self.full_reported = true;
-            return .full;
-        }
-
-        @memcpy(self.names[self.count][0..key.len], key);
-        self.lens[self.count] = @intCast(key.len);
-        self.count += 1;
-        std.debug.assert(self.count <= table_cap);
-        return .new;
-    }
-
-    /// The part of `name` that the table compares and the log prints.
-    pub fn capped(name: []const u8) []const u8 {
-        return name[0..@min(name.len, name_cap)];
-    }
-};
+const UnknownFields = unknown_field_set.UnknownFields;
 
 /// The source of an omitted sampling field. `model` takes the card entry of
 /// the resolved thinking mode. `greedy` keeps the greedy
@@ -250,135 +201,6 @@ pub const HttpError = struct {
 
 /// The numbers of a prompt that does not fit the session window.
 pub const ContextOverflow = struct { n_prompt_tokens: u32, n_ctx: u32 };
-
-/// The reply field that a piece of token text goes to.
-pub const Field = enum { reasoning, content };
-
-pub const Routed = struct { field: Field, text: []const u8 };
-
-/// Routes the token events of one turn to `reasoning_content` and `content`.
-pub const ReasoningSplit = struct {
-    tags: ?chat.ThinkIds,
-    field: Field,
-    /// A close sets it. The first piece with a byte other than a newline clears it.
-    trim: bool = false,
-
-    /// `open` is true when the turn opens inside the think block. Only a
-    /// model with think tags can open one.
-    pub fn init(tags: ?chat.ThinkIds, open: bool) ReasoningSplit {
-        if (open) std.debug.assert(tags != null);
-        if (tags) |t| std.debug.assert(t.open != t.close);
-        return .{ .tags = tags, .field = if (open) .reasoning else .content };
-    }
-
-    /// The field and the text of one token event. Null drops the event: a
-    /// tag, or a piece of newlines alone right after a close.
-    pub fn route(self: *ReasoningSplit, id: u32, text: []const u8) ?Routed {
-        if (self.trim) std.debug.assert(self.field == .content);
-
-        const tags = self.tags orelse return .{ .field = .content, .text = text };
-        if (id == tags.open) {
-            self.field = .reasoning;
-            self.trim = false;
-            return null;
-        }
-
-        if (id == tags.close and self.field == .reasoning) {
-            self.field = .content;
-            self.trim = true;
-            return null;
-        }
-
-        if (!self.trim) return .{ .field = self.field, .text = text };
-
-        const reply = std.mem.trimStart(u8, text, "\n");
-        if (reply.len == 0) return null;
-
-        self.trim = false;
-        return .{ .field = .content, .text = reply };
-    }
-};
-
-/// Cuts the content text of one turn before the first stop string. Feed each content piece in
-/// order, and emit what `feed` returns. At the natural end of the turn, emit what `finish`
-/// returns. The returned text borrows the matcher until the next call.
-pub const StopMatcher = struct {
-    const hold_max = limits.openai_max_stop_bytes - 1;
-
-    stops: []const []const u8,
-    /// `buf[start..len]` holds the bytes held back, and `buf[0..start]` the text of the last call.
-    buf: [hold_max + limits.max_token_text_bytes]u8 = undefined,
-    start: usize = 0,
-    len: usize = 0,
-    done: bool = false,
-
-    pub const Out = struct {
-        text: []const u8,
-        /// The text ends just before a stop string, so the turn must stop.
-        stopped: bool,
-    };
-
-    pub fn init(stops: []const []const u8) StopMatcher {
-        std.debug.assert(stops.len <= limits.openai_max_stops);
-        for (stops) |stop| {
-            std.debug.assert(stop.len >= 1 and stop.len <= limits.openai_max_stop_bytes);
-        }
-
-        return .{ .stops = stops };
-    }
-
-    pub fn feed(self: *StopMatcher, piece: []const u8) Out {
-        std.debug.assert(!self.done);
-        std.debug.assert(piece.len <= limits.max_token_text_bytes);
-
-        // Move the held bytes to the front, and append the piece.
-        const held = self.len - self.start;
-        std.debug.assert(held <= hold_max);
-        std.mem.copyForwards(u8, self.buf[0..held], self.buf[self.start..self.len]);
-        @memcpy(self.buf[held..][0..piece.len], piece);
-        self.len = held + piece.len;
-        const text = self.buf[0..self.len];
-
-        // The earliest start of any stop string wins.
-        var cut: ?usize = null;
-        for (self.stops) |stop| {
-            const at = std.mem.find(u8, text, stop) orelse continue;
-            if (cut == null or at < cut.?) {
-                cut = at;
-            }
-        }
-
-        if (cut) |at| {
-            self.done = true;
-            self.start = 0;
-            self.len = 0;
-            return .{ .text = text[0..at], .stopped = true };
-        }
-
-        // Hold back the longest tail that is a proper prefix of a stop string.
-        var keep: usize = 0;
-        for (self.stops) |stop| {
-            var k = @min(stop.len - 1, text.len);
-            while (k > keep) : (k -= 1) {
-                if (std.mem.endsWith(u8, text, stop[0..k])) {
-                    keep = k;
-                    break;
-                }
-            }
-        }
-
-        std.debug.assert(keep <= hold_max);
-        self.start = text.len - keep;
-        return .{ .text = text[0..self.start], .stopped = false };
-    }
-
-    /// The held bytes at the natural end of the turn. No stop string can complete them.
-    pub fn finish(self: *StopMatcher) []const u8 {
-        std.debug.assert(!self.done);
-        self.done = true;
-        return self.buf[self.start..self.len];
-    }
-};
 
 // -- state ------------------------------------------------------------------
 
@@ -612,42 +434,9 @@ fn parseChatRequestWith(
 ) ReqError!Request {
     diag.* = .{};
 
-    // Parse the JSON into a tree.
-    const tree = std.json.parseFromSliceLeaky(
-        std.json.Value,
-        arena,
-        body,
-        .{},
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.BadJson,
-    };
-    if (tree != .object) return error.BadJson;
-
-    // Map the tree onto the request struct. A wrong type names its field.
-    const req = std.json.parseFromValueLeaky(
-        types.ChatRequest,
-        arena,
-        tree,
-        json_options,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            diag.field = try wrongTypedField(arena, tree.object) orelse return error.BadJson;
-            return error.BadField;
-        },
-    };
-
-    // Report each unknown field name once.
-    for (tree.object.keys()) |key| {
-        const known = inline for (@typeInfo(types.ChatRequest).@"struct".fields) |f| {
-            if (std.mem.eql(u8, key, f.name)) break true;
-        } else false;
-
-        if (!known) {
-            reportUnknown(seen, key);
-        }
-    }
+    const tree = try parseTree(arena, body);
+    const req = try parseTyped(arena, tree, diag);
+    reportUnknownKeys(seen, tree.object);
 
     // Check the messages and `n`.
     if (req.messages.len == 0) return error.NoMessages;
@@ -657,12 +446,7 @@ fn parseChatRequestWith(
         if (n > 1) return error.NTooLarge;
     }
 
-    const msgs = try arena.alloc(chat.Message, req.messages.len);
-    for (req.messages, msgs) |src, *dst| {
-        const role = parseRole(src.role);
-        dst.* = .{ .role = role, .content = try messageText(arena, role, src.content, diag) };
-    }
-
+    const msgs = try messagesOf(arena, req.messages, diag);
     const stop = try parseStop(arena, req.stop);
 
     // Resolve the sampling, the budgets, and the thinking switch.
@@ -689,6 +473,70 @@ fn parseChatRequestWith(
         .think_budget = think_budget,
         .stop = stop,
     };
+}
+
+/// The JSON tree of `body`. A body that is not one JSON object is `error.BadJson`.
+fn parseTree(arena: Allocator, body: []const u8) ReqError!std.json.Value {
+    const tree = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        body,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadJson,
+    };
+    if (tree != .object) return error.BadJson;
+
+    return tree;
+}
+
+/// The request struct of `tree`. A value of the wrong type names its field in `diag`.
+fn parseTyped(arena: Allocator, tree: std.json.Value, diag: *Diag) ReqError!types.ChatRequest {
+    std.debug.assert(tree == .object);
+
+    return std.json.parseFromValueLeaky(
+        types.ChatRequest,
+        arena,
+        tree,
+        json_options,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            diag.field = try wrongTypedField(arena, tree.object) orelse return error.BadJson;
+            return error.BadField;
+        },
+    };
+}
+
+/// Report each unknown field name once.
+fn reportUnknownKeys(seen: *UnknownFields, object: std.json.ObjectMap) void {
+    for (object.keys()) |key| {
+        const known = inline for (@typeInfo(types.ChatRequest).@"struct".fields) |f| {
+            if (std.mem.eql(u8, key, f.name)) break true;
+        } else false;
+
+        if (!known) {
+            reportUnknown(seen, key);
+        }
+    }
+}
+
+fn messagesOf(
+    arena: Allocator,
+    sent: []const types.ChatMessage,
+    diag: *Diag,
+) ReqError![]const chat.Message {
+    std.debug.assert(sent.len >= 1);
+    std.debug.assert(sent.len <= limits.openai_max_messages);
+
+    const msgs = try arena.alloc(chat.Message, sent.len);
+    for (sent, msgs) |src, *dst| {
+        const role = parseRole(src.role);
+        dst.* = .{ .role = role, .content = try messageText(arena, role, src.content, diag) };
+    }
+
+    return msgs;
 }
 
 const json_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
@@ -849,6 +697,12 @@ fn parseRole(s: []const u8) chat.Role {
 
 // -- tests ------------------------------------------------------------------
 
+test {
+    _ = stop_matcher;
+    _ = reasoning_split;
+    _ = unknown_field_set;
+}
+
 const ParseWant = struct {
     err: ?ReqError = null,
     /// The field that a `BadField` refusal names.
@@ -980,19 +834,6 @@ test "parseChatRequest: unknown fields parse and each name is recorded once" {
     try std.testing.expectEqual(UnknownFields.Verdict.seen, seen.note("reasoning_effort"));
     try std.testing.expectEqual(UnknownFields.Verdict.seen, seen.note("tools"));
     try std.testing.expectEqual(@as(u32, 2), seen.count);
-}
-
-test "UnknownFields: a full table reports once, then stays quiet" {
-    var seen: UnknownFields = .{};
-    var buf: [8]u8 = undefined;
-    for (0..UnknownFields.table_cap) |i| {
-        const name = std.fmt.bufPrint(&buf, "f{d}", .{i}) catch unreachable;
-        try std.testing.expectEqual(UnknownFields.Verdict.new, seen.note(name));
-    }
-
-    try std.testing.expectEqual(UnknownFields.Verdict.full, seen.note("extra"));
-    try std.testing.expectEqual(UnknownFields.Verdict.seen, seen.note("extra2"));
-    try std.testing.expectEqual(UnknownFields.Verdict.seen, seen.note("f0"));
 }
 
 test "unknownName: the log prints the capped name with no raw control byte" {
@@ -1399,196 +1240,6 @@ test "reqErrorToHttp: thinking on a model without a thinking mode is a 400 in on
     );
 }
 
-const test_tags: chat.ThinkIds = .{ .open = 1, .close = 2 };
-
-const TestEvent = struct { id: u32, text: []const u8 };
-
-const TestSplit = struct { reasoning: []const u8, content: []const u8 };
-
-fn splitAll(
-    arena: Allocator,
-    tags: ?chat.ThinkIds,
-    open: bool,
-    events: []const TestEvent,
-) !TestSplit {
-    var split: ReasoningSplit = .init(tags, open);
-    var reasoning: std.ArrayList(u8) = .empty;
-    var content: std.ArrayList(u8) = .empty;
-    for (events) |ev| {
-        const routed = split.route(ev.id, ev.text) orelse continue;
-        switch (routed.field) {
-            .reasoning => try reasoning.appendSlice(arena, routed.text),
-            .content => try content.appendSlice(arena, routed.text),
-        }
-    }
-
-    return .{ .reasoning = reasoning.items, .content = content.items };
-}
-
-test "ReasoningSplit: a turn that opens in the block splits at the natural close" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    const events = [_]TestEvent{
-        .{ .id = 1, .text = "<think>" },
-        .{ .id = 10, .text = "Let me" },
-        .{ .id = 11, .text = " think.\n" },
-        .{ .id = 2, .text = "</think>" },
-        .{ .id = 12, .text = "\n\n" },
-        .{ .id = 13, .text = "Answer." },
-        .{ .id = 14, .text = "\n" },
-    };
-    const got = try splitAll(arena_state.allocator(), test_tags, true, &events);
-    try std.testing.expectEqualStrings("Let me think.\n", got.reasoning);
-    try std.testing.expectEqualStrings("Answer.\n", got.content);
-}
-
-test "ReasoningSplit: a turn that opens closed keeps every piece as content" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    // A close outside the block is reply text, and no newline drops after it.
-    const events = [_]TestEvent{
-        .{ .id = 10, .text = "Hi" },
-        .{ .id = 2, .text = "</think>" },
-        .{ .id = 12, .text = "\n\n" },
-        .{ .id = 11, .text = " there" },
-    };
-    const got = try splitAll(arena_state.allocator(), test_tags, false, &events);
-    try std.testing.expectEqualStrings("", got.reasoning);
-    try std.testing.expectEqualStrings("Hi</think>\n\n there", got.content);
-}
-
-test "ReasoningSplit: a block with no close before the finish is all reasoning" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    const events = [_]TestEvent{
-        .{ .id = 1, .text = "<think>" },
-        .{ .id = 10, .text = "a" },
-        .{ .id = 12, .text = "\n\n" },
-        .{ .id = 11, .text = "b" },
-    };
-    const got = try splitAll(arena_state.allocator(), test_tags, true, &events);
-    try std.testing.expectEqualStrings("a\n\nb", got.reasoning);
-    try std.testing.expectEqualStrings("", got.content);
-}
-
-test "ReasoningSplit: the newlines after the close drop across events" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    const arena = arena_state.allocator();
-    const spread = [_]TestEvent{
-        .{ .id = 1, .text = "<think>" },
-        .{ .id = 10, .text = "r" },
-        .{ .id = 2, .text = "</think>" },
-        .{ .id = 12, .text = "\n" },
-        .{ .id = 13, .text = "\n\n" },
-        .{ .id = 14, .text = "\n\nA\n" },
-        .{ .id = 15, .text = "\n" },
-    };
-    const got = try splitAll(arena, test_tags, true, &spread);
-    try std.testing.expectEqualStrings("r", got.reasoning);
-    try std.testing.expectEqualStrings("A\n\n", got.content);
-
-    // A close right after the echo leaves the reasoning empty.
-    const immediate = [_]TestEvent{
-        .{ .id = 1, .text = "<think>" },
-        .{ .id = 2, .text = "</think>" },
-        .{ .id = 14, .text = "A" },
-    };
-    const empty = try splitAll(arena, test_tags, true, &immediate);
-    try std.testing.expectEqualStrings("", empty.reasoning);
-    try std.testing.expectEqualStrings("A", empty.content);
-}
-
-test "ReasoningSplit: a model with no think tags passes every piece through" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    const events = [_]TestEvent{
-        .{ .id = 1, .text = "<think>" },
-        .{ .id = 10, .text = "a" },
-        .{ .id = 2, .text = "</think>" },
-        .{ .id = 12, .text = "\n\n" },
-    };
-    const got = try splitAll(arena_state.allocator(), null, false, &events);
-    try std.testing.expectEqualStrings("", got.reasoning);
-    try std.testing.expectEqualStrings("<think>a</think>\n\n", got.content);
-}
-
-fn checkReasoningSplit(_: void, seed: u64) anyerror!void {
-    const pieces = [_][]const u8{ "a", "b c", " ", "\n", "\n\n", "\nd", "e\n", "", "\xc3\xa9" };
-    const run_max = 12;
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    var prng = std.Random.DefaultPrng.init(seed);
-    const r = prng.random();
-    const arena = arena_state.allocator();
-
-    // Build the shapes the scheduler emits: an open turn echoes the tag and can close.
-    const open = r.boolean();
-    const closes = open and r.boolean();
-    var events: std.ArrayList(TestEvent) = .empty;
-    var untagged: std.ArrayList(u8) = .empty;
-    var want_reasoning: std.ArrayList(u8) = .empty;
-    var tail: std.ArrayList(u8) = .empty;
-    if (open) {
-        try events.append(arena, .{ .id = test_tags.open, .text = "<think>" });
-        for (0..r.uintLessThan(usize, run_max + 1)) |_| {
-            const k = r.uintLessThan(usize, pieces.len);
-            try events.append(arena, .{ .id = 10 + @as(u32, @intCast(k)), .text = pieces[k] });
-            try want_reasoning.appendSlice(arena, pieces[k]);
-            try untagged.appendSlice(arena, pieces[k]);
-        }
-    }
-
-    if (closes) {
-        try events.append(arena, .{ .id = test_tags.close, .text = "</think>" });
-    }
-
-    if (!open or closes) {
-        for (0..r.uintLessThan(usize, run_max + 1)) |_| {
-            const k = r.uintLessThan(usize, pieces.len);
-            try events.append(arena, .{ .id = 10 + @as(u32, @intCast(k)), .text = pieces[k] });
-            try tail.appendSlice(arena, pieces[k]);
-            try untagged.appendSlice(arena, pieces[k]);
-        }
-    }
-
-    // Check the split against the model.
-    const want_content = if (closes) std.mem.trimStart(u8, tail.items, "\n") else tail.items;
-    const dropped = tail.items.len - want_content.len;
-
-    const got = try splitAll(arena, test_tags, open, events.items);
-    try std.testing.expectEqualStrings(want_reasoning.items, got.reasoning);
-    try std.testing.expectEqualStrings(want_content, got.content);
-    const at = got.reasoning.len;
-    for (untagged.items[at..][0..dropped]) |b| {
-        try std.testing.expectEqual(@as(u8, '\n'), b);
-    }
-
-    const joined = try std.mem.concat(arena, u8, &.{ got.reasoning, got.content });
-    const kept = try std.mem.concat(
-        arena,
-        u8,
-        &.{ untagged.items[0..at], untagged.items[at + dropped ..] },
-    );
-    try std.testing.expectEqualStrings(kept, joined);
-}
-
-test "ReasoningSplit property: the two fields equal the stream minus tags and dropped newlines" {
-    try prop.forAll(
-        .{ .site = 0x5E1D_7A65, .cases = 2000 },
-        {},
-        u64,
-        prop.genSeed(void),
-        checkReasoningSplit,
-    );
-}
-
 /// The name that the message of each field refusal carries.
 fn refusedField(e: ReqError, diag: Diag) []const u8 {
     return switch (e) {
@@ -1783,77 +1434,6 @@ test "property: a mutated body is a 400 that names its field, or a request all r
         prop.genSeed(void),
         checkChatMutation,
     );
-}
-
-/// Feed `pieces` and return the emitted text, whether a stop cut it, and the held bytes that a
-/// natural end flushes.
-const MatchRun = struct { text: []const u8, stopped: bool };
-
-fn runMatcher(arena: Allocator, stops: []const []const u8, pieces: []const []const u8) !MatchRun {
-    var m: StopMatcher = .init(stops);
-    var out: std.ArrayList(u8) = .empty;
-    for (pieces) |piece| {
-        const o = m.feed(piece);
-        try out.appendSlice(arena, o.text);
-        if (o.stopped) return .{ .text = out.items, .stopped = true };
-    }
-
-    try out.appendSlice(arena, m.finish());
-    return .{ .text = out.items, .stopped = false };
-}
-
-test "StopMatcher: the reply ends just before the first stop string, in every split" {
-    const Case = struct {
-        stops: []const []const u8,
-        pieces: []const []const u8,
-        text: []const u8,
-        stopped: bool,
-    };
-    const cases = [_]Case{
-        // Inside one piece, across two, and across three.
-        .{ .stops = &.{"END"}, .pieces = &.{"abcENDxyz"}, .text = "abc", .stopped = true },
-        .{ .stops = &.{"END"}, .pieces = &.{ "abcE", "NDxyz" }, .text = "abc", .stopped = true },
-        .{ .stops = &.{"END"}, .pieces = &.{ "abE", "N", "Dx" }, .text = "ab", .stopped = true },
-        // Overlapping candidates: the first "aab" fails, the second one matches.
-        .{ .stops = &.{"aab"}, .pieces = &.{ "xa", "a", "aab" }, .text = "xaa", .stopped = true },
-        // Two stop strings: the earlier position wins, whatever the list order.
-        .{ .stops = &.{ "yz", "bc" }, .pieces = &.{"abcxyz"}, .text = "a", .stopped = true },
-        // A stop string that is a prefix of another one.
-        .{ .stops = &.{ "abc", "ab" }, .pieces = &.{ "xa", "bc" }, .text = "x", .stopped = true },
-        // A two-byte code point split at the boundary, inside a stop string.
-        .{
-            .stops = &.{"\u{e9}t"},
-            .pieces = &.{ "caf\xc3", "\xa9t!" },
-            .text = "caf",
-            .stopped = true,
-        },
-        // A held prefix that never completes flushes at the end.
-        .{ .stops = &.{"END"}, .pieces = &.{ "abcE", "N" }, .text = "abcEN", .stopped = false },
-        .{ .stops = &.{"END"}, .pieces = &.{ "abcE", "Nx" }, .text = "abcENx", .stopped = false },
-        // No stop string passes every byte at once.
-        .{ .stops = &.{}, .pieces = &.{ "ab", "c" }, .text = "abc", .stopped = false },
-    };
-    for (cases, 0..) |c, i| {
-        errdefer std.debug.print("StopMatcher case {d}\n", .{i});
-
-        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena_state.deinit();
-
-        const got = try runMatcher(arena_state.allocator(), c.stops, c.pieces);
-        try std.testing.expectEqualStrings(c.text, got.text);
-        try std.testing.expectEqual(c.stopped, got.stopped);
-    }
-}
-
-test "StopMatcher: a held tail stays below the longest stop string" {
-    var m: StopMatcher = .init(&.{"abcd"});
-    // Every byte can start the stop string, so each call holds the longest matching tail.
-    try std.testing.expectEqualStrings("", m.feed("a").text);
-    try std.testing.expectEqualStrings("", m.feed("b").text);
-    try std.testing.expectEqualStrings("", m.feed("c").text);
-    // "abca" holds no stop string, and only its last "a" can still start one.
-    try std.testing.expectEqualStrings("abc", m.feed("a").text);
-    try std.testing.expectEqualStrings("a", m.finish());
 }
 
 test "parseChatRequest: content forms and stop strings" {

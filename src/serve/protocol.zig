@@ -607,43 +607,7 @@ pub fn decodeServerPayload(t: MsgType, payload: []const u8) DecodeError!ServerMs
         .pong => .pong,
         .session_closed => .session_closed,
         .shutdown_ack => .shutdown_ack,
-        .hello_ack => blk: {
-            // Read the limits and the think mode.
-            const ver = try c.take(u16);
-            const max_seq = try c.take(u32);
-            const max_sessions = try c.take(u16);
-            const max_batch = try c.take(u16);
-            const vocab_size = try c.take(u32);
-            const eos_id = try c.take(u32);
-            const think_mode = std.enums.fromInt(
-                ThinkMode,
-                try c.take(u8),
-            ) orelse return error.PayloadMalformed;
-            const think_budget = try c.take(u32);
-            const resume_ttl_max_ms = try c.take(u32);
-            if (resume_ttl_max_ms > limits.max_resume_ttl_ms) return error.PayloadMalformed;
-
-            // Read the recommended sampling and the model name.
-            const recommended_think = try takeSampling(&c);
-            const recommended_plain = try takeSampling(&c);
-            const name = try c.takeSlice(try c.take(u16));
-            if (name.len > limits.max_model_name_bytes) return error.PayloadMalformed;
-
-            break :blk .{ .hello_ack = .{
-                .protocol_version = ver,
-                .max_seq = max_seq,
-                .max_sessions = max_sessions,
-                .max_batch = max_batch,
-                .vocab_size = vocab_size,
-                .eos_id = eos_id,
-                .think_mode = think_mode,
-                .think_budget = think_budget,
-                .resume_ttl_max_ms = resume_ttl_max_ms,
-                .recommended_think = recommended_think,
-                .recommended_plain = recommended_plain,
-                .model_name = name,
-            } };
-        },
+        .hello_ack => .{ .hello_ack = try takeHelloAck(&c) },
         .session_opened => .{ .session_opened = .{ .kv_pos = try c.take(u32) } },
         .token => blk: {
             const id = try c.take(u32);
@@ -772,24 +736,7 @@ pub fn encodeServerMsg(msg: ServerMsg, request_id: u32, session_id: u32, out: []
     var w: Writer = .{ .buf = out[header_bytes..] };
     switch (msg) {
         .pong, .session_closed, .shutdown_ack => {},
-        .hello_ack => |m| {
-            std.debug.assert(m.model_name.len <= limits.max_model_name_bytes);
-
-            w.put(u16, m.protocol_version);
-            w.put(u32, m.max_seq);
-            w.put(u16, m.max_sessions);
-            w.put(u16, m.max_batch);
-            w.put(u32, m.vocab_size);
-            w.put(u32, m.eos_id);
-            w.put(u8, @intFromEnum(m.think_mode));
-            w.put(u32, m.think_budget);
-            std.debug.assert(m.resume_ttl_max_ms <= limits.max_resume_ttl_ms);
-            w.put(u32, m.resume_ttl_max_ms);
-            putSampling(&w, m.recommended_think);
-            putSampling(&w, m.recommended_plain);
-            w.put(u16, @intCast(m.model_name.len));
-            w.putSlice(m.model_name);
-        },
+        .hello_ack => |m| putHelloAck(&w, m),
         .session_opened => |m| w.put(u32, m.kv_pos),
         .token => |m| {
             std.debug.assert(m.text.len <= limits.max_token_text_bytes);
@@ -980,6 +927,65 @@ fn takeSampling(c: *Cursor) DecodeError!Sampling {
     if (!(@abs(s.frequency_penalty) <= frequency_penalty_max)) return error.PayloadMalformed;
 
     return s;
+}
+
+fn takeHelloAck(c: *Cursor) DecodeError!@FieldType(ServerMsg, "hello_ack") {
+    // Read the limits and the think mode.
+    const ver = try c.take(u16);
+    const max_seq = try c.take(u32);
+    const max_sessions = try c.take(u16);
+    const max_batch = try c.take(u16);
+    const vocab_size = try c.take(u32);
+    const eos_id = try c.take(u32);
+    const think_mode = std.enums.fromInt(
+        ThinkMode,
+        try c.take(u8),
+    ) orelse return error.PayloadMalformed;
+    const think_budget = try c.take(u32);
+    const resume_ttl_max_ms = try c.take(u32);
+    if (resume_ttl_max_ms > limits.max_resume_ttl_ms) return error.PayloadMalformed;
+
+    // Read the recommended sampling and the model name.
+    const recommended_think = try takeSampling(c);
+    const recommended_plain = try takeSampling(c);
+    const name = try c.takeSlice(try c.take(u16));
+    if (name.len > limits.max_model_name_bytes) return error.PayloadMalformed;
+
+    return .{
+        .protocol_version = ver,
+        .max_seq = max_seq,
+        .max_sessions = max_sessions,
+        .max_batch = max_batch,
+        .vocab_size = vocab_size,
+        .eos_id = eos_id,
+        .think_mode = think_mode,
+        .think_budget = think_budget,
+        .resume_ttl_max_ms = resume_ttl_max_ms,
+        .recommended_think = recommended_think,
+        .recommended_plain = recommended_plain,
+        .model_name = name,
+    };
+}
+
+fn putHelloAck(w: *Writer, m: @FieldType(ServerMsg, "hello_ack")) void {
+    std.debug.assert(m.model_name.len <= limits.max_model_name_bytes);
+
+    const start = w.i;
+    w.put(u16, m.protocol_version);
+    w.put(u32, m.max_seq);
+    w.put(u16, m.max_sessions);
+    w.put(u16, m.max_batch);
+    w.put(u32, m.vocab_size);
+    w.put(u32, m.eos_id);
+    w.put(u8, @intFromEnum(m.think_mode));
+    w.put(u32, m.think_budget);
+    std.debug.assert(m.resume_ttl_max_ms <= limits.max_resume_ttl_ms);
+    w.put(u32, m.resume_ttl_max_ms);
+    putSampling(w, m.recommended_think);
+    putSampling(w, m.recommended_plain);
+    w.put(u16, @intCast(m.model_name.len));
+    w.putSlice(m.model_name);
+    std.debug.assert(w.i - start == hello_ack_fixed_bytes + m.model_name.len);
 }
 
 fn takeToken(c: *Cursor) DecodeError!Token {

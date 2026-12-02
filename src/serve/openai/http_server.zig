@@ -63,6 +63,8 @@ const chat = @import("../../core/chat.zig");
 const limits = @import("../../core/limits.zig");
 const types = @import("types.zig");
 const map = @import("map.zig");
+const reasoning_split = @import("reasoning_split.zig");
+const stop_matcher = @import("stop_matcher.zig");
 const RawCodec = @import("raw_codec.zig").RawCodec;
 
 const log = std.log.scoped(.serve_openai);
@@ -196,7 +198,7 @@ const BufSink = struct {
     content: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
 
-    fn onPiece(self: *BufSink, field: map.Field, piece: []const u8) !void {
+    fn onPiece(self: *BufSink, field: reasoning_split.Field, piece: []const u8) !void {
         const buf = switch (field) {
             .content => &self.content,
             .reasoning => &self.reasoning,
@@ -217,9 +219,9 @@ const SseSink = struct {
     body: ?http.BodyWriter = null,
     pending: [4]u8 = undefined,
     pending_len: usize = 0,
-    pending_field: map.Field = .content,
+    pending_field: reasoning_split.Field = .content,
 
-    fn onPiece(self: *SseSink, field: map.Field, piece: []const u8) !void {
+    fn onPiece(self: *SseSink, field: reasoning_split.Field, piece: []const u8) !void {
         // A think tag ends the field, so a held tail can never complete. Drop it.
         if (field != self.pending_field) {
             self.pending_len = 0;
@@ -589,8 +591,9 @@ fn HttpTasks(comptime Eng: type) type {
 
             // Drain the events until the turn ends. A stop match cancels the turn, and the events
             // up to its `done` then drop.
-            var split: map.ReasoningSplit = .init(engine.codec.think_ids, input.think_open);
-            var matcher: map.StopMatcher = .init(input.stop);
+            var split: reasoning_split.ReasoningSplit =
+                .init(engine.codec.think_ids, input.think_open);
+            var matcher: stop_matcher.StopMatcher = .init(input.stop);
             var stopped = false;
             while (true) {
                 const ev = c.out_q.getOne(engine.io) catch return error.ConnClosed;
@@ -901,7 +904,7 @@ fn writeChunk(
     try body.writer.writeAll("\n\n");
 }
 
-fn fieldDelta(field: map.Field, text: []const u8) types.Delta {
+fn fieldDelta(field: reasoning_split.Field, text: []const u8) types.Delta {
     return switch (field) {
         .reasoning => .{ .reasoning_content = text },
         .content => .{ .content = text },
