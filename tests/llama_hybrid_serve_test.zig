@@ -154,6 +154,15 @@ fn runServerTask(server: *HybridServer) void {
     server.run() catch {};
 }
 
+/// The last stop of a test. Connection 0 is the process owner, so its shutdown always ends the
+/// engine loop, and the await of the server task returns.
+fn submitOwnerShutdown(server: *HybridServer) void {
+    // A closed request queue means the engine loop already tears down.
+    server.submit(
+        .{ .conn = 0, .request_id = 0, .session_id = 0, .body = .shutdown },
+    ) catch {};
+}
+
 const Stream = struct {
     ids: [turn_tokens_max]u32 = undefined,
     n: usize = 0,
@@ -293,10 +302,13 @@ fn overSubscribedRoundTrip(kv_dtype: dtype.KvDtype) !void {
     defer client.deinit();
     defer {
         client.shutdown() catch blk: {
-            var fallback = Client.connectTcp(gpa, io, server.boundAddress()) catch break :blk;
+            var fallback = Client.connectTcp(gpa, io, server.boundAddress()) catch {
+                submitOwnerShutdown(&server);
+                break :blk;
+            };
             defer fallback.deinit();
 
-            fallback.shutdown() catch {};
+            fallback.shutdown() catch submitOwnerShutdown(&server);
         };
         run_future.await(io);
     }
@@ -385,10 +397,13 @@ test "llama hybrid serve: an interleaved turn matches its solo stream" {
     // Use a fresh connection if the main one is the casualty.
     defer {
         client.shutdown() catch blk: {
-            var fallback = Client.connectTcp(gpa, io, server.boundAddress()) catch break :blk;
+            var fallback = Client.connectTcp(gpa, io, server.boundAddress()) catch {
+                submitOwnerShutdown(&server);
+                break :blk;
+            };
             defer fallback.deinit();
 
-            fallback.shutdown() catch {};
+            fallback.shutdown() catch submitOwnerShutdown(&server);
         };
         run_future.await(io);
     }

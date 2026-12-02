@@ -215,9 +215,10 @@ pub fn run(ctx: context.Context) !void {
     });
     try w.flush();
 
-    // Stop the child. A failed shutdown falls back to the kill in the defer.
+    // Stop the child. A failed shutdown returns its error here, so the kill in the defer reaps
+    // the child and the wait below cannot block on a server that still runs.
     if (child) |*c| {
-        client.shutdown() catch {};
+        try client.shutdown();
         _ = c.wait(ctx.io) catch {};
         child = null;
     }

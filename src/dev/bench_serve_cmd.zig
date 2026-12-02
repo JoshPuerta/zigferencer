@@ -173,6 +173,25 @@ fn ServerTask(comptime ServerT: type) type {
         fn run(server: *ServerT) void {
             server.run() catch |err| log.err("the bench server stopped: {t}", .{err});
         }
+
+        /// Stop the server and wait for its task. Connection 0 is the process owner, so its
+        /// shutdown always ends the engine loop. A closed queue means that teardown already runs.
+        fn stop(server: *ServerT, future: *Io.Future(void), io: Io) void {
+            const owner_stop: event.Request = .{
+                .conn = 0,
+                .request_id = 0,
+                .session_id = 0,
+                .body = .shutdown,
+            };
+            // A lost stop leaves the await below without an end, so no cancel can take it.
+            const protect = io.swapCancelProtection(.blocked);
+            server.submit(owner_stop) catch |err| switch (err) {
+                error.Closed => {},
+                error.Canceled => unreachable,
+            };
+            _ = io.swapCancelProtection(protect);
+            future.await(io);
+        }
     };
 }
 
@@ -526,8 +545,8 @@ fn printPoint(w: *Io.Writer, b: u16, point: CurvePoint) !void {
     try w.flush();
 }
 
-/// One point: a fresh server, `b` concurrent clients, and the server stop. A fresh
-/// server gives clean queues and a clean port, and it lives in a round arena.
+/// One point: a fresh server, `b` concurrent clients, and the owner stop of the server on every
+/// exit. A fresh server gives clean queues and a clean port, and it lives in a round arena.
 fn benchOne(
     comptime SessionPool: type,
     c: *const Curve,
@@ -565,24 +584,19 @@ fn benchOne(
         .max_seq = max_seq,
         .max_step_rows = pool.runner.maxStepRows(),
         .prefill = rule,
-        .allow_shutdown = true,
         .model_name = "bench",
         .vocab_size = c.loaded.card.vocab_size,
         .eos_id = c.codec.eos_id,
     }, .{ .tcp = .{} });
     var server_future = try ctx.io.concurrent(ServerTask(ServerT).run, .{&server});
+    defer ServerTask(ServerT).stop(&server, &server_future, ctx.io);
+
     const addr = server.boundAddress();
 
     const t0 = Io.Clock.Timestamp.now(ctx.io, .awake);
     var results: [limits.max_connections]ClientResult = undefined;
     try driveClients(c, addr, stores[0..b], results[0..b]);
     const t1 = Io.Clock.Timestamp.now(ctx.io, .awake);
-
-    // Stop the server through the protocol.
-    var control = try Client.connectTcp(ctx.gpa, ctx.io, addr);
-    try control.shutdown();
-    control.deinit();
-    server_future.await(ctx.io);
 
     return summarize(results[0..b], itl, time.msBetween(t0, t1) / 1000.0, c.max_tokens);
 }
@@ -600,10 +614,16 @@ fn driveClients(
 
     var futures_buffer: [limits.max_connections]Io.Future(ClientResult) = undefined;
     const futures = futures_buffer[0..stores.len];
+    var started: usize = 0;
+    // Every error exit of a client task returns its result, so a cancel ends each started task.
+    errdefer for (futures[0..started]) |*future| {
+        _ = future.cancel(ctx.io);
+    };
     for (futures, stores) |*future, store| {
         future.* = try ctx.io.concurrent(clientTask, .{
             ctx.gpa, ctx.io, addr, c.prompt, c.max_tokens, store,
         });
+        started += 1;
     }
 
     for (futures, results) |*future, *result| {

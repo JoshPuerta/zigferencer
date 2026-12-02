@@ -217,7 +217,8 @@ pub fn ServeEngine(comptime SessionPool: type, comptime CodecT: type, comptime A
             return self.listener.socket.address;
         }
 
-        /// The engine loop. Returns after a clean `shutdown` handshake.
+        /// The engine loop. Returns after a clean `shutdown` handshake. A cancel of this task is
+        /// not a stop, and the owner stops it with a `shutdown` request on connection 0.
         pub fn run(self: *Self) !void {
             span.nameThread("zf-engine");
             self.acceptor_future = try self.io.concurrent(acceptorTask, .{self});

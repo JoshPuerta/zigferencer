@@ -938,6 +938,34 @@ test "a silent client past the cap does not hold the acceptor" {
     try expectSlotServes(&h);
 }
 
+test "a reply wait past the connection cap ends on the refusal, whatever meets the send first" {
+    var h = try Harness.boot(std.testing.allocator, std.testing.io, .tcp, .{
+        .max_connections = 1,
+    });
+    defer h.deinit();
+
+    // The holder keeps the one slot for the whole test, so every later connection meets the cap.
+    var holder = try h.connect();
+    defer holder.deinit();
+    defer h.stop(&holder);
+
+    try holder.ping();
+    // The send of a refused client can fail on the reset of the closed socket, or it can pass and
+    // the wait reads the refusal. Both orders must end on the refusal.
+    const refused_clients = 200;
+    for (0..refused_clients) |i| {
+        var c = try h.connect();
+        defer c.deinit();
+
+        const result = if (i % 2 == 0) c.shutdown() else if (openGreedy(&c)) |_| {} else |err| err;
+        try std.testing.expectError(error.ServerError, result);
+        try std.testing.expectEqual(
+            protocol.ErrorCode.connections_exhausted,
+            c.last_error.?.code,
+        );
+    }
+}
+
 test "a client that half-closes during a turn ends the turn, and gets no done" {
     var h = try Harness.boot(std.testing.allocator, std.testing.io, .tcp, .{});
     defer h.deinit();

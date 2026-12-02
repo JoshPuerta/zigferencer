@@ -18,6 +18,12 @@
 //! Refusals. A refusal is `error.ServerError` with the reason in `last_error`. Read it
 //! immediately after that error, because a later call overwrites it.
 //!
+//! Connection errors. The server sends an `err` under request id 0 when it refuses a connection at
+//! the cap or meets a bad frame, and then it closes. A reply wait ends on that frame with
+//! `error.ServerError`. It reads the frame in its wait, or after a failed send of its request.
+//! A caller that loops on `next` gets the frame, then `error.EndOfStream` or `error.ReadFailed`.
+//! After a bad frame, the replies to earlier requests can still follow that frame before the close.
+//!
 //! Leases. A keep issues a new token, and the old one opens nothing. A resume also rotates the
 //! token, so the caller stores the token of the reply. `unknown_session` answers an unknown,
 //! rotated, or expired token.
@@ -42,6 +48,9 @@ const timed_stream = @import("timed_stream.zig");
 const log = std.log.scoped(.serve_client);
 
 // -- constants --------------------------------------------------------------
+
+/// The read deadline of `takeRefusal`. Zero means no deadline, so the shortest deadline is one.
+const refusal_read_ms: u32 = 1;
 
 // -- types ------------------------------------------------------------------
 
@@ -261,7 +270,9 @@ pub const Client = struct {
 
     /// Send one client message. This returns the request id the message carried.
     pub fn send(self: *Client, msg: protocol.ClientMsg, session_id: u32) SendError!u32 {
+        // A connection sends at most 2^32 - 1 requests, and the add traps past that bound.
         const request_id = self.next_request_id;
+        std.debug.assert(request_id != 0);
         self.next_request_id += 1;
         const body = self.frame_buf[zmtp.long_head_bytes..];
         const n = protocol.encodeClientMsg(msg, request_id, session_id, body);
@@ -304,6 +315,45 @@ pub const Client = struct {
         }
     }
 
+    /// The next frame of a reply wait. The request ids of this client start at 1, so an `err`
+    /// under request id 0 is a connection error: a refusal at the cap or a bad frame.
+    fn nextReply(self: *Client) CollectError!Event {
+        const ev = try self.next();
+        if (ev.msg == .err and ev.header.request_id == 0) {
+            _ = self.recordErr(ev.msg);
+            return error.ServerError;
+        }
+
+        return ev;
+    }
+
+    /// The error of a reply wait whose send failed: the refusal of the server when one waits
+    /// unread, else the error of the send.
+    fn sendFailed(self: *Client, err: SendError) ReplyError {
+        self.takeRefusal() catch |refused| return refused;
+        return err;
+    }
+
+    /// Read at most one frame after a failed send, and fail when it is a connection error. The
+    /// server writes its refusal before it closes, and a read gets the received bytes first.
+    fn takeRefusal(self: *Client) error{ServerError}!void {
+        if (self.writer.timed_out) return;
+
+        // The short deadline bounds only a silent socket that is still open. A reset or closed
+        // socket answers the read at once.
+        const timeout_ms = self.reader.timeout_ms;
+        self.reader.timeout_ms = refusal_read_ms;
+        defer {
+            self.reader.timeout_ms = timeout_ms;
+            self.reader.timed_out = false;
+        }
+
+        _ = self.nextReply() catch |err| switch (err) {
+            error.ServerError => return error.ServerError,
+            else => return,
+        };
+    }
+
     // -- convenience: one request in flight on this connection --------------
 
     pub const HelloInfo = struct {
@@ -338,8 +388,8 @@ pub const Client = struct {
     };
 
     pub fn hello(self: *Client) ReplyError!HelloInfo {
-        _ = try self.send(.hello, 0);
-        const ev = try self.next();
+        _ = self.send(.hello, 0) catch |err| return self.sendFailed(err);
+        const ev = try self.nextReply();
         if (self.recordErr(ev.msg)) return error.ServerError;
         if (ev.msg != .hello_ack) return error.UnexpectedReply;
 
@@ -355,8 +405,8 @@ pub const Client = struct {
     };
 
     pub fn stats(self: *Client) ReplyError!Stats {
-        _ = try self.send(.stats, 0);
-        const ev = try self.next();
+        _ = self.send(.stats, 0) catch |err| return self.sendFailed(err);
+        const ev = try self.nextReply();
         if (self.recordErr(ev.msg)) return error.ServerError;
         if (ev.msg != .stats_ack) return error.UnexpectedReply;
 
@@ -364,8 +414,8 @@ pub const Client = struct {
     }
 
     pub fn ping(self: *Client) ReplyError!void {
-        _ = try self.send(.ping, 0);
-        const ev = try self.next();
+        _ = self.send(.ping, 0) catch |err| return self.sendFailed(err);
+        const ev = try self.nextReply();
         if (self.recordErr(ev.msg)) return error.ServerError;
         if (ev.msg != .pong) return error.UnexpectedReply;
     }
@@ -388,11 +438,11 @@ pub const Client = struct {
         system_prompt: []const u8,
         sampling: protocol.Sampling,
     ) ReplyError!Opened {
-        _ = try self.send(
+        _ = self.send(
             .{ .session_open = .{ .sampling = sampling, .system_prompt = system_prompt } },
             0,
-        );
-        const ev = try self.next();
+        ) catch |err| return self.sendFailed(err);
+        const ev = try self.nextReply();
         if (self.recordErr(ev.msg)) return error.ServerError;
         if (ev.msg != .session_opened) return error.UnexpectedReply;
 
@@ -415,8 +465,9 @@ pub const Client = struct {
         source_id: u32,
         sampling: protocol.Sampling,
     ) ReplyError!Opened {
-        _ = try self.send(.{ .session_clone = .{ .sampling = sampling } }, source_id);
-        const ev = try self.next();
+        const clone: protocol.ClientMsg = .{ .session_clone = .{ .sampling = sampling } };
+        _ = self.send(clone, source_id) catch |err| return self.sendFailed(err);
+        const ev = try self.nextReply();
         if (self.recordErr(ev.msg)) return error.ServerError;
         if (ev.msg != .session_opened) return error.UnexpectedReply;
 
@@ -426,9 +477,9 @@ pub const Client = struct {
     /// Close a session and wait for `session_closed`. A close mid-turn sends no `done`.
     /// The frames queued for that turn arrive first, and this call skips them.
     pub fn closeSession(self: *Client, session_id: u32) ReplyError!void {
-        _ = try self.send(.session_close, session_id);
+        _ = self.send(.session_close, session_id) catch |err| return self.sendFailed(err);
         while (true) {
-            const ev = try self.next();
+            const ev = try self.nextReply();
             switch (ev.msg) {
                 .token, .done => {},
                 .session_closed => return,
@@ -449,8 +500,10 @@ pub const Client = struct {
         session_id: u32,
         pairs: []const protocol.Pair,
     ) ReplyError!protocol.Appended {
-        const request_id = try self.sendAppend(session_id, pairs);
-        const ev = try self.next();
+        const request_id = self.sendAppend(session_id, pairs) catch |err| {
+            return self.sendFailed(err);
+        };
+        const ev = try self.nextReply();
         if (self.recordErr(ev.msg)) return error.ServerError;
         if (ev.msg != .appended or ev.header.request_id != request_id) return error.UnexpectedReply;
         if (ev.msg.appended.n != pairs.len) return error.UnexpectedReply;
@@ -534,7 +587,8 @@ pub const Client = struct {
     /// Keep `session_id` past a drop of this connection for at most `ttl_ms`, and wait for
     /// `kept`. A `ttl_ms` of 0 drops the lease. Store the token to resume on a new connection.
     pub fn keepSession(self: *Client, session_id: u32, ttl_ms: u32) ReplyError!Kept {
-        const request_id = try self.send(.{ .session_keep = .{ .ttl_ms = ttl_ms } }, session_id);
+        const keep: protocol.ClientMsg = .{ .session_keep = .{ .ttl_ms = ttl_ms } };
+        const request_id = self.send(keep, session_id) catch |err| return self.sendFailed(err);
         const ev = try self.replyTo(request_id);
         if (self.recordErr(ev.msg)) return error.ServerError;
         if (ev.msg != .kept or ev.header.session_id != session_id) return error.UnexpectedReply;
@@ -548,7 +602,8 @@ pub const Client = struct {
     /// Attach the session of `token` to this connection, and wait for `resumed`.
     /// The server answers when the session is idle. Store the new token of the reply.
     pub fn resumeSession(self: *Client, token: protocol.Token) ReplyError!ResumedSession {
-        const request_id = try self.send(.{ .session_resume = .{ .token = token } }, 0);
+        const attach: protocol.ClientMsg = .{ .session_resume = .{ .token = token } };
+        const request_id = self.send(attach, 0) catch |err| return self.sendFailed(err);
         const ev = try self.replyTo(request_id);
         if (self.recordErr(ev.msg)) return error.ServerError;
         if (ev.msg != .resumed or ev.header.session_id == 0) return error.UnexpectedReply;
@@ -560,7 +615,7 @@ pub const Client = struct {
     /// skips its `token` and `done` frames. Every other frame is an unexpected reply.
     fn replyTo(self: *Client, request_id: u32) !Event {
         while (true) {
-            const ev = try self.next();
+            const ev = try self.nextReply();
             if (ev.header.request_id == request_id) return ev;
             switch (ev.msg) {
                 .token, .done => {},
@@ -609,7 +664,7 @@ pub const Client = struct {
         var text_len: usize = 0;
         var text_total: usize = 0;
         while (true) {
-            const ev = try self.next();
+            const ev = try self.nextReply();
             switch (ev.msg) {
                 .token => |t| {
                     // Count the token and keep its id while the buffer has room.
@@ -652,9 +707,9 @@ pub const Client = struct {
     /// Ask the server to exit, and wait for the ack. A server that bars a wire shutdown answers
     /// `err{forbidden}` under this request id.
     pub fn shutdown(self: *Client) ReplyError!void {
-        const request_id = try self.send(.shutdown, 0);
+        const request_id = self.send(.shutdown, 0) catch |err| return self.sendFailed(err);
         while (true) {
-            const ev = try self.next();
+            const ev = try self.nextReply();
             if (ev.msg == .shutdown_ack) return;
             if (ev.msg == .err and ev.header.request_id == request_id) {
                 _ = self.recordErr(ev.msg);
@@ -780,8 +835,18 @@ const HookLog = struct {
 };
 
 fn appendServerFrame(gpa: Allocator, out: *std.ArrayList(u8), msg: protocol.ServerMsg) !void {
+    return appendServerFrameFor(gpa, out, msg, 2, 1);
+}
+
+fn appendServerFrameFor(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    msg: protocol.ServerMsg,
+    request_id: u32,
+    session_id: u32,
+) !void {
     var body: [protocol.max_server_frame_bytes]u8 = undefined;
-    const n = protocol.encodeServerMsg(msg, 2, 1, &body);
+    const n = protocol.encodeServerMsg(msg, request_id, session_id, &body);
     var head: [zmtp.long_head_bytes]u8 = undefined;
     const head_len = zmtp.encodeFrameHead(n, false, &head);
     try out.appendSlice(gpa, head[0..head_len]);
@@ -848,6 +913,108 @@ test "collectTurnWith: the hook sees every token frame, the end-of-sequence fram
     try std.testing.expectEqual(turn.text_len, turn.text_total);
     try std.testing.expectEqual(@as(u32, 5), turn.gen_tokens);
     try std.testing.expectEqual(@as(u32, 1), turn.reasoning_tokens);
+}
+
+/// The reply waits of the client, one call each.
+const ReplyWait = enum {
+    hello,
+    stats,
+    ping,
+    open,
+    clone,
+    close,
+    append,
+    keep,
+    @"resume",
+    collect,
+    shutdown,
+};
+
+fn callReplyWait(client: *Client, wait: ReplyWait) Client.ReplyError!void {
+    const greedy = protocol.Sampling.greedy;
+    var ids: [4]u32 = undefined;
+    var text: [16]u8 = undefined;
+    switch (wait) {
+        .hello => _ = try client.hello(),
+        .stats => _ = try client.stats(),
+        .ping => try client.ping(),
+        .open => _ = try client.openSession("", greedy),
+        .clone => _ = try client.cloneSession(1, greedy),
+        .close => try client.closeSession(1),
+        .append => _ = try client.append(1, &.{.{ .user = "a", .assistant = "b" }}),
+        .keep => _ = try client.keepSession(1, 1_000),
+        .@"resume" => _ = try client.resumeSession(@splat(1)),
+        .collect => _ = try client.collectTurn(&ids, &text),
+        .shutdown => try client.shutdown(),
+    }
+}
+
+/// The first reply wait that does not end on the refusal in the reader. A failing writer stands
+/// for a send that meets the reset of the closed socket.
+fn firstUnrefusedWait(writer_fails: bool) !?ReplyWait {
+    // The bytes are what the server writes after its greeting and READY, so the handshake is
+    // outside the test.
+    const gpa = std.testing.allocator;
+    var frames: std.ArrayList(u8) = .empty;
+    defer frames.deinit(gpa);
+
+    // The refusal at the cap: `OutEvent.fail(0, 0, .connections_exhausted, ...)`, then the end.
+    const refusal: protocol.ServerMsg = .{
+        .err = .{ .code = .connections_exhausted, .detail = "connection slots full" },
+    };
+    try appendServerFrameFor(gpa, &frames, refusal, 0, 0);
+
+    const payload = try gpa.alloc(u8, protocol.max_frame_payload_bytes);
+    defer gpa.free(payload);
+
+    const frame_bytes = zmtp.long_head_bytes + protocol.header_bytes +
+        protocol.max_frame_payload_bytes;
+    const frame = try gpa.alloc(u8, frame_bytes);
+    defer gpa.free(frame);
+
+    const pairs = try gpa.alloc(u8, protocol.append_pairs_bytes_max);
+    defer gpa.free(pairs);
+
+    for (std.enums.values(ReplyWait)) |wait| {
+        // A wait reads the reader and writes the writer and the frame buffers, and nothing else.
+        // An empty fixed writer fails its first write.
+        var sent: [256]u8 = undefined;
+        var client: Client = undefined;
+        client.reader.interface = .fixed(frames.items);
+        client.reader.timeout_ms = 0;
+        client.reader.timed_out = false;
+        client.writer.interface = .fixed(if (writer_fails) sent[0..0] else &sent);
+        client.writer.timed_out = false;
+        client.payload_buf = payload;
+        client.frame_buf = frame;
+        client.pair_buf = pairs;
+        client.next_request_id = 1;
+        client.eos_id = null;
+        client.last_error = null;
+
+        callReplyWait(&client, wait) catch |err| {
+            if (err != error.ServerError) return wait;
+            if (client.last_error.?.code != .connections_exhausted) return wait;
+            continue;
+        };
+        return wait;
+    }
+
+    return null;
+}
+
+test "every reply wait ends on a connection error with the code of the server" {
+    if (try firstUnrefusedWait(false)) |wait| {
+        std.debug.print("{t} did not end on the refusal\n", .{wait});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "every reply wait whose send fails reads the refusal that waits unread" {
+    if (try firstUnrefusedWait(true)) |wait| {
+        std.debug.print("{t} did not end on the refusal\n", .{wait});
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "the public methods name their error sets" {
