@@ -70,7 +70,7 @@ const slots: u16 = 2;
 const long_start: u32 = 9;
 const long_end: u32 = 300;
 
-/// The chunk where the qwen family picks its GEMM kernel. Both families take it.
+/// The chunk where a fused family picks its GEMM kernel.
 const long_chunk_rows: u32 = 64;
 
 /// The middle section prefills slot 0 from the row after the slot 0 row of `decode_batch_long`.
