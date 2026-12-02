@@ -65,6 +65,62 @@ fn fusedPlan(
     });
 }
 
+/// The logits of one decode row stepped alone, and of the same row in a step of `rows` rows.
+const MixedLogits = struct { alone: []f32, mixed: []f32 };
+
+/// Prefill `ids` on slot 0, clone it to slot 1, and step one decode row of slot 0 alone. Then step
+/// `rows - 1` prompt rows of slot 2 and the same decode row on slot 1 in one step.
+fn mixedStepLogits(
+    arena: std.mem.Allocator,
+    fused: *LlamaFused,
+    ids: []const u32,
+    rows: u32,
+) !MixedLogits {
+    std.debug.assert(rows >= 2);
+    const vocab_size = fused.card.vocab_size;
+    try fused.resetSlotState(0);
+    const token = zigferencer.sampler.greedy(try fused.prefillBatch(ids, 0));
+    const pos: u32 = @intCast(ids.len);
+    try fused.cloneSlotState(0, 1, pos);
+    try fused.resetSlotState(2);
+
+    try fused.stepBatch(&.{.{ .slot = 0, .token = token, .pos = pos, .want_logits = true }});
+    const alone = try arena.dupe(f32, fused.logits[0..vocab_size]);
+
+    const step = try arena.alloc(zigferencer.step_row.StepRow, rows);
+    for (step[0 .. rows - 1], 0..) |*row, i| {
+        row.* = .{ .slot = 2, .token = ids[i % ids.len], .pos = @intCast(i), .want_logits = false };
+    }
+    step[rows - 1] = .{ .slot = 1, .token = token, .pos = pos, .want_logits = true };
+    try fused.stepBatch(step);
+    const mixed = try arena.dupe(f32, fused.logits[0..vocab_size]);
+    return .{ .alone = alone, .mixed = mixed };
+}
+
+/// The logits of one decode row stepped alone, and of the same row on two clones in one step.
+const PairLogits = struct { alone: []f32, pair: []f32 };
+
+/// Prefill `ids` on slot 0 and clone it to slots 1 and 2. Step one decode row of slot 0 alone, then
+/// the same row on slots 1 and 2 in one step with both logits rows.
+fn pairStepLogits(arena: std.mem.Allocator, fused: *LlamaFused, ids: []const u32) !PairLogits {
+    const vocab_size = fused.card.vocab_size;
+    try fused.resetSlotState(0);
+    const token = zigferencer.sampler.greedy(try fused.prefillBatch(ids, 0));
+    const pos: u32 = @intCast(ids.len);
+    try fused.cloneSlotState(0, 1, pos);
+    try fused.cloneSlotState(0, 2, pos);
+
+    try fused.stepBatch(&.{.{ .slot = 0, .token = token, .pos = pos, .want_logits = true }});
+    const alone = try arena.dupe(f32, fused.logits[0..vocab_size]);
+
+    try fused.stepBatch(&.{
+        .{ .slot = 1, .token = token, .pos = pos, .want_logits = true },
+        .{ .slot = 2, .token = token, .pos = pos, .want_logits = true },
+    });
+    const pair = try arena.dupe(f32, fused.logits[0 .. 2 * vocab_size]);
+    return .{ .alone = alone, .pair = pair };
+}
+
 // -- tests ------------------------------------------------------------------
 
 test "llama GPU batched decode matches the CPU reference streams (greedy, exact)" {
@@ -324,4 +380,57 @@ test "llama GPU init: the host buffers of an init do not grow with the tensor co
     // holds 272 tensors, so one stage per tensor exceeds this bound many times.
     const created = zigferencer.ops_vulkan.hostBufferCount() - before;
     try std.testing.expect(created <= 5);
+}
+
+test "llama GPU mixed step: a decode row keeps its one-row logits up to the per-row bound" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const fixture = try zigferencer.test_fixtures.path(arena, "SmolLM2-135M-Instruct-Q8_0");
+
+    var loaded = try loader.load(io, arena, fixture);
+    defer loaded.close();
+
+    var v = try vocab_mod.buildFromParsed(arena, loaded.parsed);
+    const ids = try bpe.encodeAlloc(&v, arena, prompts[0], true);
+
+    const ctxp = try arena.create(zigferencer.vulkan_ctx.Context);
+    ctxp.* = zigferencer.vulkan_ctx.Context.init(arena, .{}) catch return error.SkipZigTest;
+    defer ctxp.deinit();
+
+    const fused = try LlamaFused.init(gpa, ctxp, &loaded, try fusedPlan(&loaded, 3), .f32);
+    defer fused.deinit();
+
+    // Up to the bound of the driver, each row of a step takes the one-row matvec.
+    const bound = limits.rowMatvecMax(ctxp.driver);
+    for ([_]u32{ 2, bound }) |rows| {
+        if (rows < 2) continue;
+        const got = try mixedStepLogits(arena, fused, ids, rows);
+        try std.testing.expectEqualSlices(
+            u32,
+            std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got.alone)),
+            std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got.mixed)),
+        );
+    }
+
+    // One row past the bound takes the batch kernel, so only the greedy token must match.
+    const past = try mixedStepLogits(arena, fused, ids, bound + 1);
+    const sampler = zigferencer.sampler;
+    try std.testing.expectEqual(sampler.greedy(past.alone), sampler.greedy(past.mixed));
+
+    // Two decode rows with logits run the lm_head over two rows, the main serve shape.
+    if (bound < 2) return;
+    const two = try pairStepLogits(arena, fused, ids);
+    const vocab_size = fused.card.vocab_size;
+    for (0..2) |r| {
+        const logits = two.pair[r * vocab_size ..][0..vocab_size];
+        try std.testing.expectEqualSlices(
+            u32,
+            std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(two.alone)),
+            std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(logits)),
+        );
+    }
 }

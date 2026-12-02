@@ -406,6 +406,7 @@ test {
     _ = @import("runtime/linear_dispatch.zig");
     _ = @import("runtime/weight_check.zig");
     _ = @import("runtime/gpu/dispatch_guard.zig");
+    _ = @import("runtime/gpu/matmul_kernel.zig");
     _ = parallel;
     _ = pool;
     _ = hwinfo;

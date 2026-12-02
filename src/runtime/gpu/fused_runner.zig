@@ -33,7 +33,8 @@
 //! stage. The upload order of this file fixes the offset of each weight in an arena.
 //!
 //! Scratch. Every activation buffer holds `prefill_batch_max` rows, and decode reads row 0. The
-//! batch kernels read [b, width] through a push constant, so one set serves every entry.
+//! batch kernels read [b, width] through a push constant, and the reduce kernel reads the offsets
+//! of its row the same way. So one set serves every entry.
 //! `scratchVramBytes` sizes the buffers of `allocBuffers`, so the reservation of the planner is
 //! the sum of the preflight.
 //!
@@ -121,8 +122,8 @@ comptime {
 
 // -- constants --------------------------------------------------------------
 
-/// The row count where the tiled GEMM wins. The layer kernel set reads the same threshold.
-const gemm_min_batch = fused_layer_kernels.gemm_min_batch;
+/// The kernel choice of the layer kernel set. The lm_head takes the same choice by its rows.
+const matmulKernel = fused_layer_kernels.matmulKernel;
 
 // -- types ------------------------------------------------------------------
 
@@ -262,6 +263,8 @@ pub fn FusedRunner(comptime Family: type) type {
         embed: *const Tensor,
         /// The quant of every matmul weight. It picks the kernel form at every record site.
         quant: WeightQuant,
+        /// The most rows of a step that take one Q8_0 matvec per row on the driver of the device.
+        row_matvec_max: u32,
 
         pipelines: Pipelines,
         /// The kernels and the scratch of the ops that a family can lack.
@@ -1331,6 +1334,7 @@ pub fn FusedRunner(comptime Family: type) type {
                 .kv_dtype = kv_dtype,
                 .embed = embed,
                 .quant = quant,
+                .row_matvec_max = limits.rowMatvecMax(ctx.driver),
                 .pipelines = undefined, // built by `initRange` right after this value
                 .op_resources = undefined, // built by `initRange` after the pipelines
                 .buffers = .empty(ctx),
@@ -1813,6 +1817,7 @@ pub fn FusedRunner(comptime Family: type) type {
                 .k_linear_q4 = if (p.linear_q4) |*k| k else null,
                 .k_linear_batch_q4 = if (p.linear_batch_q4) |*k| k else null,
                 .k_linear_gemm = self.gemmKernel(),
+                .row_matvec_max = self.row_matvec_max,
                 .k_rmsnorm = &p.rmsnorm,
                 .k_rmsnorm_batch = &p.rmsnorm_batch,
                 .k_rope = &p.rope,
@@ -1959,32 +1964,38 @@ pub fn FusedRunner(comptime Family: type) type {
             self.recordReadback(cb, prof, n_logits);
         }
 
-        /// Record the lm_head over `rows` rows. The row count picks the kernel and the quant picks
+        /// Record the lm_head over `rows` rows. `matmulKernel` picks the kernel and the quant picks
         /// its form, as in the layer kernel set.
         fn recordHeadMatmul(self: *Self, cb: vk.CommandBuffer, rows: u32) void {
             const p = &self.pipelines;
             const set = self.set_lm_head;
             const k = self.card.embedding_length;
             const n = self.card.vocab_size;
-            const gemm = if (rows >= gemm_min_batch) self.gemmKernel() else null;
+            // The set binds the whole `x_norm` and logits buffers, so each row must fit in them.
+            assert(rows <= self.logit_rows_max);
+            assert(@as(u64, rows) * n * @sizeOf(f32) <= self.buffers.logits.capacity);
+            assert(@as(u64, rows) * k * @sizeOf(f32) <= self.buffers.acts.get(.x_norm).capacity);
+
+            const gemm = self.gemmKernel();
+            const choice = matmulKernel(rows, self.quant, gemm != null, self.row_matvec_max);
             if (comptime core_log.hot) {
-                const name = if (rows == 1) "reduce" else if (gemm != null) "gemm" else "batch";
-                const args = .{ name, self.quant, rows, k, n };
-                log_dispatch.debug("  matmul lm_head {s} ({t}): b {d} k {d} n {d}", args);
+                const args = .{ choice, self.quant, rows, k, n };
+                log_dispatch.debug("  matmul lm_head {t} ({t}): b {d} k {d} n {d}", args);
             }
 
-            if (rows == 1) {
-                switch (self.quant) {
-                    .q8_0 => p.linear.recordInto(cb, set, k, n),
-                    .q4_0 => p.linear_q4.?.recordInto(cb, set, k, n),
-                }
-            } else if (gemm) |kernel| {
-                kernel.recordInto(cb, set, rows, k, n);
-            } else {
-                switch (self.quant) {
+            switch (choice) {
+                .reduce => switch (self.quant) {
+                    .q8_0 => p.linear.recordRows(cb, set, k, n, rows),
+                    .q4_0 => {
+                        assert(rows == 1);
+                        p.linear_q4.?.recordInto(cb, set, k, n);
+                    },
+                },
+                .gemm => gemm.?.recordInto(cb, set, rows, k, n),
+                .batch => switch (self.quant) {
                     .q8_0 => p.linear_batch.recordInto(cb, set, rows, k, n),
                     .q4_0 => p.linear_batch_q4.?.recordInto(cb, set, rows, k, n),
-                }
+                },
             }
         }
 

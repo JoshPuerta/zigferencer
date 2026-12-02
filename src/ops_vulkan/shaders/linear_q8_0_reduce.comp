@@ -7,7 +7,7 @@
 //   per-invocation kernel has too few workgroups to keep the WGPs busy.
 //
 // Math
-//   Here input[blk] is the 32 elements at blk * 32, and blk runs over the k / 32 blocks:
+//   Here input[blk] is the 32 elements of the row at blk * 32, and blk runs over the k / 32 blocks:
 //
 //     partial[o][L] = sum_{blk % 32 = L} input[blk] . dequant(weight[j0 + o][blk])
 //     out[j0 + o]   = sum_{L in 0..31} partial[o][L]
@@ -53,13 +53,15 @@
 //   the marks.
 //
 // Bindings
-//   0     readonly   f32   input[k]
+//   0     readonly   f32   input[in_off + k]
 //   1     readonly   f16   scales[(k / 32) * n]
 //   2     readonly   uint  quants_packed[(k / 4) * n]
-//   3     writeonly  f32   out[n]
-//   push  uint k, uint n
+//   3     writeonly  f32   out[out_off + n]
+//   push  uint k, uint n, uint in_off, uint out_off
 //
-//   The buffer layouts match `linear_q8_0.comp`.
+//   The buffer layouts match `linear_q8_0.comp`. The offsets count elements. A step of several
+//   rows records one dispatch per row at the offsets of that row, so each row gets the bits of a
+//   one-row step. The offsets change only the indices, and the float operations stay the same.
 //
 // Defines
 //   GRID_X   workgroups on the x axis, from `limits.reduce_grid_x`
@@ -109,6 +111,8 @@ layout(std430, set = 0, binding = 3) writeonly buffer OutBuf {
 layout(push_constant) uniform Params {
     uint k;
     uint n;
+    uint in_off;
+    uint out_off;
 } params;
 
 shared float lds_partials[OUTPUTS][33];
@@ -117,7 +121,7 @@ shared float lds_partials[OUTPUTS][33];
 
 // The 4 input floats of quant word g of block blk.
 vec4 load_input(uint blk, uint g) {
-    uint base = blk * 32u + g * 4u;
+    uint base = params.in_off + blk * 32u + g * 4u;
     return vec4(
         input_buf.data[base],
         input_buf.data[base + 1u],
@@ -213,6 +217,6 @@ void main() {
             sum += lds_partials[local][i];
         }
 
-        out_buf.data[j] = sum;
+        out_buf.data[params.out_off + j] = sum;
     }
 }

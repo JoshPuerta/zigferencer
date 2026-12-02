@@ -26,10 +26,11 @@
 //! `attention`. So those three switch on the kind, and `gdn` and `kvCommit` switch for a prefill
 //! chunk alone. The other methods loop over the step rows.
 //!
-//! Matmul. The row count picks the kernel: the reduce kernel for one row, the GEMM from
-//! `gemm_min_batch` rows when the value holds one, and the batch kernel for the other counts. The
-//! weight quant picks the Q8_0 or the Q4_0 form of the reduce and the batch kernel. The GEMM has
-//! no Q4_0 form, so a Q4_0 value holds no GEMM.
+//! Matmul. `matmulKernel` of `matmul_kernel.zig` picks the kernel from the row count, and the
+//! lm_head of the runner takes the same choice. A Q8_0 matmul of 2 to `row_matvec_max` rows takes
+//! the reduce kernel once per row, so each row gets the bits of a one-row step. The weight quant
+//! picks the Q8_0 or the Q4_0 form of the reduce and the batch kernel. The GEMM has no Q4_0 form,
+//! so a Q4_0 value holds no GEMM.
 //!
 //! Bind pass. The bind half of this set lives in `fused_layer_bind.zig`. Each record method here
 //! has a bind method of the same name there, and the two pair up through `assertSets`: the bind
@@ -49,6 +50,7 @@ const loader = @import("../../io/gguf/loader.zig");
 const naive = @import("../../ops/naive.zig");
 const kernels = @import("../../ops_vulkan/kernels.zig");
 const attn_split = @import("../../core/attn_split.zig");
+const matmul_kernel = @import("matmul_kernel.zig");
 const attn_record = @import("attn_record.zig");
 const gpu_profile = @import("../../ops_vulkan/gpu_profile.zig");
 const fused_commands = @import("fused_commands.zig");
@@ -79,9 +81,7 @@ comptime {
 
 // -- constants --------------------------------------------------------------
 
-/// The row count where the tiled GEMM beats the single-wave batch kernel. The GEMM computes a full
-/// 64-row tile, so it amortizes its weight reads only once the rows fill that height.
-pub const gemm_min_batch: u32 = 64;
+pub const gemm_min_batch = matmul_kernel.gemm_min_batch;
 
 comptime {
     // One set binds each projection of a `project` call.
@@ -89,6 +89,8 @@ comptime {
 }
 
 // -- types ------------------------------------------------------------------
+
+pub const MatmulKernel = matmul_kernel.MatmulKernel;
 
 /// The layer kernel set of the step entry `kind`.
 pub fn FusedLayerKernels(comptime kind: StepKind) type {
@@ -124,8 +126,10 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
         /// Null in a family without Q4_0 weights.
         k_linear_q4: ?*kernels.LinearQ40Reduce,
         k_linear_batch_q4: ?*kernels.LinearQ40Batch,
-        /// Null: the batch kernel serves every row count past one.
+        /// Null: the batch kernel serves every row count past the per-row reduce counts.
         k_linear_gemm: ?*kernels.LinearQ80Gemm,
+        /// The most rows that take one Q8_0 matvec per row, from `limits.rowMatvecMax`.
+        row_matvec_max: u32,
         k_rmsnorm: *kernels.Rmsnorm,
         k_rmsnorm_batch: *kernels.RmsnormBatch,
         k_rope: *kernels.RopeMulti,
@@ -548,30 +552,31 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
             return w;
         }
 
-        /// Record one matmul over the step rows. The row count picks the kernel, and the quant
+        /// Record one matmul over the step rows. `matmulKernel` picks the kernel, and the quant
         /// picks its form.
         fn recordMatmul(self: *Self, weight: Weight, set: vk.DescriptorSet, k: u32, n: u32) void {
             const rows = self.rowCount();
-            const gemm = rows >= gemm_min_batch and self.k_linear_gemm != null;
             if (self.quant == .q4_0) assert(self.k_linear_gemm == null);
+            const has_gemm = self.k_linear_gemm != null;
+            const choice = matmulKernel(rows, self.quant, has_gemm, self.row_matvec_max);
             if (comptime core_log.hot) {
-                const name = if (rows == 1) "reduce" else if (gemm) "gemm" else "batch";
-                const args = .{ weight, name, self.quant, rows, k, n };
-                log_dispatch.debug("  matmul {t} {s} ({t}): b {d} k {d} n {d}", args);
+                const args = .{ weight, choice, self.quant, rows, k, n };
+                log_dispatch.debug("  matmul {t} {t} ({t}): b {d} k {d} n {d}", args);
             }
 
-            if (rows == 1) {
-                switch (self.quant) {
-                    .q8_0 => self.k_linear.recordInto(self.cb, set, k, n),
-                    .q4_0 => self.k_linear_q4.?.recordInto(self.cb, set, k, n),
-                }
-            } else if (gemm) {
-                self.k_linear_gemm.?.recordInto(self.cb, set, rows, k, n);
-            } else {
-                switch (self.quant) {
+            switch (choice) {
+                .reduce => switch (self.quant) {
+                    .q8_0 => self.k_linear.recordRows(self.cb, set, k, n, rows),
+                    .q4_0 => {
+                        assert(rows == 1);
+                        self.k_linear_q4.?.recordInto(self.cb, set, k, n);
+                    },
+                },
+                .gemm => self.k_linear_gemm.?.recordInto(self.cb, set, rows, k, n),
+                .batch => switch (self.quant) {
                     .q8_0 => self.k_linear_batch.recordInto(self.cb, set, rows, k, n),
                     .q4_0 => self.k_linear_batch_q4.?.recordInto(self.cb, set, rows, k, n),
-                }
+                },
             }
         }
 
@@ -757,6 +762,8 @@ pub fn assertSets(sets: *const [op_sets_max]vk.DescriptorSet, count: usize) void
         }
     }
 }
+
+pub const matmulKernel = matmul_kernel.matmulKernel;
 
 // -- helpers ----------------------------------------------------------------
 

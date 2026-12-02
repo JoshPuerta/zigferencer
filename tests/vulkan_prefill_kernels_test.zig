@@ -13,8 +13,9 @@
 //! position, so a chunk start does not change their input.
 //!
 //! GEMM. The tiled kernel runs at the batch widths 64 and 128 on the three projection shapes of the
-//! 2B model. The single-wave batch kernel runs at width 7 on one shape, because it serves every
-//! width below 64.
+//! 2B model. The single-wave batch kernel runs at width 7 on one shape. The Q8_0 runners record it
+//! from 9 rows below the GEMM bound, and the Q4_0 batch kernel has its form. So the digest pins a
+//! kernel that ships.
 //!
 //! Edge tiles. One GEMM test needs no digest. It runs a cut edge tile and a full tile over the same
 //! leading data, and every output of the cut run must keep its bits in the full run.
@@ -268,7 +269,8 @@ fn runGdnDigests() !void {
 
 const GemmCase = struct { b: u32, k: u32, n: u32 };
 
-/// The tiled kernel serves widths from 64. The batch kernel serves the rest.
+/// The tiled kernel serves widths from 64. The batch kernel serves the widths below 64 that do not
+/// take one matvec per row.
 const gemm_min_batch: u32 = 64;
 
 const gemm_cases = [_]GemmCase{

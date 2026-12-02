@@ -58,6 +58,20 @@ fn buildSyntheticWeight(
     }
 }
 
+/// Fill `weight_data` as `buildSyntheticWeight` does, then give each block a scale that is no
+/// power of two, so the f16 decode and the multiply order show in the bits.
+fn buildScaledWeight(weight_data: []u8, in_features: usize, out_features: usize) void {
+    buildSyntheticWeight(weight_data, in_features, out_features);
+    const output_bytes = in_features / q8_0_block_elems * q8_0_block_bytes;
+    for (0..out_features) |j| {
+        for (0..in_features / q8_0_block_elems) |blk| {
+            const scale: u16 = @intCast(0x3000 + (j * 7 + blk * 13) % 0x400);
+            const at = j * output_bytes + blk * q8_0_block_bytes;
+            std.mem.writeInt(u16, weight_data[at..][0..2], scale, .little);
+        }
+    }
+}
+
 /// The runner of the host device, or a skip when the host has no usable Vulkan device.
 fn openRunner(allocator: std.mem.Allocator) !*zigferencer.vulkan_runner.Runner {
     return zigferencer.vulkan_runner.Runner.init(allocator) catch |e| switch (e) {
@@ -145,16 +159,7 @@ fn runReduceCheck(
     const output_bytes = in_features / q8_0_block_elems * q8_0_block_bytes;
     const weight_bytes = try allocator.alloc(u8, out_features * output_bytes);
     defer allocator.free(weight_bytes);
-    buildSyntheticWeight(weight_bytes, in_features, out_features);
-
-    // A scale that is no power of two makes the f16 decode and the multiply order visible.
-    for (0..out_features) |j| {
-        for (0..in_features / q8_0_block_elems) |blk| {
-            const scale: u16 = @intCast(0x3000 + (j * 7 + blk * 13) % 0x400);
-            const at = j * output_bytes + blk * q8_0_block_bytes;
-            std.mem.writeInt(u16, weight_bytes[at..][0..2], scale, .little);
-        }
-    }
+    buildScaledWeight(weight_bytes, in_features, out_features);
 
     const input = try allocator.alloc(f32, in_features);
     defer allocator.free(input);
@@ -208,6 +213,63 @@ fn runReduceCheck(
     }
 }
 
+/// Run `LinearQ80Reduce.recordRows` over `rows` distinct input rows. Each output row must hold the
+/// lane-order bits of its own input row, and the guard outputs after the last row must stay NaN.
+fn runReduceRowsCheck(
+    allocator: std.mem.Allocator,
+    in_features: usize,
+    out_features: usize,
+    rows: u32,
+) !void {
+    const runner = try openRunner(allocator);
+    defer runner.deinit();
+
+    const output_bytes = in_features / q8_0_block_elems * q8_0_block_bytes;
+    const weight_bytes = try allocator.alloc(u8, out_features * output_bytes);
+    defer allocator.free(weight_bytes);
+    buildScaledWeight(weight_bytes, in_features, out_features);
+
+    // A row offset in the input pattern gives each row its own outputs.
+    const input = try allocator.alloc(f32, rows * in_features);
+    defer allocator.free(input);
+    for (input, 0..) |*v, i| {
+        v.* = @sin(@as(f32, @floatFromInt(i)));
+    }
+
+    // One guard block of `out_features` outputs follows the last row.
+    const out = try allocator.alloc(f32, (rows + 1) * out_features);
+    defer allocator.free(out);
+    @memset(out, std.math.nan(f32));
+
+    var weight = try kernels.Q80Weight.init(&runner.ctx, weight_bytes, in_features, out_features);
+    defer weight.deinit();
+
+    var kernel = try kernels.LinearQ80Reduce.init(&runner.ctx);
+    defer kernel.deinit();
+
+    try kernel.dispatchRows(&weight, input, rows, out);
+    for (0..rows) |r| {
+        const row_in = input[r * in_features ..][0..in_features];
+        for (out[r * out_features ..][0..out_features], 0..) |got, j| {
+            const want = kernels.LinearQ80Reduce.laneOrderOutput(weight_bytes, row_in, @intCast(j));
+            if (@as(u32, @bitCast(got)) != @as(u32, @bitCast(want))) {
+                std.debug.print("rows={d} row={d} j={d} gpu={x:0>8} lane_order={x:0>8}\n", .{
+                    rows,
+                    r,
+                    j,
+                    @as(u32, @bitCast(got)),
+                    @as(u32, @bitCast(want)),
+                });
+                return error.RowDivergesFromLaneOrder;
+            }
+        }
+    }
+
+    for (out[rows * out_features ..]) |guard| {
+        try std.testing.expect(std.math.isNan(guard));
+    }
+}
+
 // -- tests ------------------------------------------------------------------
 
 test "linearF32Q80: GPU bit-exact to CPU naive, k=64 n=32" {
@@ -236,4 +298,16 @@ test "LinearQ80Reduce: the grid folds onto y, k=32 n=65537" {
     // 65537 outputs need 65537 groups, so the grid folds onto y, and its last line holds groups
     // past n.
     try runReduceCheck(std.testing.allocator, 32, 65537);
+}
+
+test "LinearQ80Reduce: each row of `recordRows` gives the lane-order bits, none past the last row" {
+    // The counts hold the widest per-row step of the fused runners and one row past it.
+    for ([_]u32{ 1, 2, 7, 8, 9 }) |rows| {
+        try runReduceRowsCheck(std.testing.allocator, 1056, 49, rows);
+    }
+}
+
+test "LinearQ80Reduce: a row offset on a grid that folds onto y, k=32 n=65537 rows=2" {
+    // Row 1 writes at the offset 65537 through a grid whose last line holds groups past n.
+    try runReduceRowsCheck(std.testing.allocator, 32, 65537, 2);
 }

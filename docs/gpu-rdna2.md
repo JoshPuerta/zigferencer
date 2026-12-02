@@ -230,13 +230,16 @@ reads a different line, the wave sends 32 requests for the same work.
 How the kernels use this:
 
 - The elementwise kernels give lane `i` element `i`.
-- The decode matrix-vector kernel `linear_q8_0_reduce` gives one workgroup to each
-  output. Lane `L` reads the quant blocks `L`, `L + 32`, `L + 64`, and so on, so
-  the lanes of the wave read adjacent blocks. Lane 0 then adds the 32 partial sums
-  in LDS. Vulkan guarantees only 65535 workgroups on each grid axis, and an lm_head
-  of a registered model has up to 248320 outputs. The loader takes up to
-  `limits.max_vocab` (262144). So the outputs past `limits.reduce_grid_x` (32768) fold
-  onto the y axis of the grid.
+- The decode matrix-vector kernel `linear_q8_0_reduce` gives one workgroup to one
+  output. Lane `L` reads the quant blocks `L`, `L + 32`, `L + 64`, and so on, so the
+  lanes of the wave read adjacent blocks. Lane 0 then adds the 32 partial sums in LDS.
+  A form with 2 outputs for each workgroup gave the same bits and was slower on both
+  drivers. A decode step took 26.13 ms against 26.54 ms for Qwen3.5-9B and 7.64 ms
+  against 7.75 ms for Qwen3.5-2B on the native driver. On Dozen it took 24.59 ms
+  against 25.84 ms and 7.27 ms against 7.64 ms. Vulkan guarantees only 65535
+  workgroups on each grid axis, and an lm_head of a registered model has up to 248320
+  outputs. The loader takes up to `limits.max_vocab` (262144). So the groups past
+  `limits.reduce_grid_x` (32768) fold onto the y axis of the grid.
 - Split attention loads K in 16-byte vectors, eight loads for each 128-byte line.
 - One counter-example stays on purpose. The resident decode attention gives each
   lane its own K row, so the K reads do not coalesce across the wave. Its V pass
@@ -258,9 +261,15 @@ A tile helps only when the same bytes feed more than one output.
 - LDS has 32 banks of 4 bytes, so the word at index i sits in bank i % 32 (AMD
   GPUOpen, *RDNA Performance Guide*). The pad word after each k of a GEMM tile
   spreads the staging stores of a wave over all 32 banks.
-- The Qwen3.5 fused runner selects the kernel by the row count of a step. One row
-  takes the matrix-vector kernel, fewer than 64 rows take the batch kernel, and 64
-  rows or more take the GEMM. On a 9B prefill the GEMM cut the matrix time from 564 ms to 379 ms.
+- The fused runners select the kernel by the row count of a step (`matmulKernel`).
+  One row takes the matrix-vector kernel. A Q8_0 matmul of 2 to
+  `limits.rowMatvecMax` rows (`limits.max_batch` on both drivers) records the
+  matrix-vector kernel once for each row. At these widths the batch kernel reads the
+  weights at a fraction of the matrix-vector rate. Each row of a serve step then also
+  gets the bits of a one-row step. The other counts below 64 take the batch kernel,
+  and 64 rows or more take the GEMM where the family has one. The lm_head follows the
+  same rule by its logits rows. On a 9B prefill the GEMM cut the matrix time from
+  564 ms to 379 ms.
 
 ## 9. Quantized weights without 8-bit storage
 

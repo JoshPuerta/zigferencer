@@ -142,6 +142,8 @@ const BindKernels = struct {
         const layout = self.input.k_linear.pipeline.set_layout;
         var sets: [layer_kernels.projections_max]vk.DescriptorSet = undefined;
         for (outs, sets[0..outs.len]) |p, *set| {
+            // No barrier sits between the per-row matvecs of one weight.
+            assert(self.act(in).buffer != self.act(p.out).buffer);
             const w = self.matrix(layer, p.weight);
             assert(w.in_features == self.input.widths.get(in));
             assert(w.out_features == self.input.widths.get(p.out));

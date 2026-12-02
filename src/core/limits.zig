@@ -168,7 +168,8 @@ pub const serve_session_kv_bytes: u64 = 128 << 20;
 pub const window_granule: u32 = 256;
 
 /// Ceiling on rows per `stepBatch`, the conversations advanced per engine tick. It sizes every
-/// `[max_batch]` stack array on the step path, so it must stay small.
+/// `[max_batch]` stack array on the step path, so it must stay small. A raise past 8 fails the
+/// comptime check of `row_matvec_max_by_driver`, because the per-row bound needs a new reading.
 pub const max_batch: u32 = 8;
 
 /// Ceiling on physical VRAM KV slots, the conversations a device holds resident at once. 128 is the
@@ -386,6 +387,15 @@ pub const vram_shares: std.EnumArray(Driver, VramShare) = .init(.{
     .other = vram_share_default,
 });
 
+/// The most rows of a fused step that take one Q8_0 matvec per row. A wider step keeps the batch
+/// kernel. Both kernels stay within their declared tolerance of the CPU reference, and a row under
+/// the bound gets the bits of a one-row step. Every driver except `vulkan_on_d3d12` takes `other`,
+/// which a reading on the native AMD driver alone set.
+pub const row_matvec_max_by_driver: std.EnumArray(Driver, u32) = .init(.{
+    .vulkan_on_d3d12 = max_batch,
+    .other = max_batch,
+});
+
 /// Usable share of the RAM that `MemAvailable` reports at boot. It covers anonymous memory: host
 /// KV, swap stages, blobs, and the prefix cache. An anonymous overrun crashes the process, so the
 /// planner refuses over this line with a typed error.
@@ -498,6 +508,11 @@ pub fn vramUsable(driver: Driver, available_bytes: u64) u64 {
     if (available_bytes > 0) std.debug.assert(usable < available_bytes);
 
     return usable;
+}
+
+/// The most rows of a fused step on `driver` that take one Q8_0 matvec per row.
+pub fn rowMatvecMax(driver: Driver) u32 {
+    return row_matvec_max_by_driver.get(driver);
 }
 
 /// The grid of a reduce matvec over `groups` workgroups (one for each output of the Q4_0 and
@@ -712,6 +727,13 @@ comptime {
     for (vram_shares.values) |share| {
         std.debug.assert(share.num >= 1);
         std.debug.assert(share.num < share.den);
+    }
+
+    // The per-row readings cover 2, 4, and 8 rows, so a larger entry needs a new reading.
+    for (row_matvec_max_by_driver.values) |rows| {
+        std.debug.assert(rows >= 1);
+        std.debug.assert(rows <= max_batch);
+        std.debug.assert(rows <= 8);
     }
 
     // A default window floors at `min_kv_window` and otherwise lands on a

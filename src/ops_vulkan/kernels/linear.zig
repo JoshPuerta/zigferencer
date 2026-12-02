@@ -191,7 +191,11 @@ pub const LinearQ80Reduce = struct {
     /// was not faster on any driver that the project measured, so the shader keeps 1.
     pub const workgroup_outputs: u32 = 1;
 
-    const PushConsts = extern struct { k: u32, n: u32 };
+    comptime {
+        std.debug.assert(workgroup_outputs == limits.reduce_workgroup_outputs);
+    }
+
+    const PushConsts = extern struct { k: u32, n: u32, in_off: u32, out_off: u32 };
 
     pub const InitError = LinearQ80.InitError;
 
@@ -279,6 +283,30 @@ pub const LinearQ80Reduce = struct {
         k: u32,
         n: u32,
     ) void {
+        self.recordRows(cb, desc_set, k, n, 1);
+    }
+
+    /// Record one matvec for each of `rows` rows. Row i reads input[i*k ..] and writes out[i*n ..].
+    /// The bound buffers hold `rows` rows of each width, and the input and the output are different
+    /// buffers, because no barrier sits between the rows.
+    pub fn recordRows(
+        self: *LinearQ80Reduce,
+        cb: vk.CommandBuffer,
+        desc_set: vk.DescriptorSet,
+        k: u32,
+        n: u32,
+        rows: u32,
+    ) void {
+        std.debug.assert(rows >= 1);
+        // This is the rows of one step, not the per-row bound, because the caller picks the kernel.
+        std.debug.assert(rows <= limits.step_rows_max);
+        std.debug.assert(k >= 1);
+        std.debug.assert(n >= 1);
+        // The shader reads a 32-bit index as signed, so the last element of each row must stay
+        // below 2^31.
+        std.debug.assert(@as(u64, rows) * k <= limits.max_kv_index_elems);
+        std.debug.assert(@as(u64, rows) * n <= limits.max_kv_index_elems);
+
         self.ctx.vkd.cmdBindPipeline(cb, .compute, self.pipeline.handle);
         const desc_sets = [_]vk.DescriptorSet{desc_set};
         self.ctx.vkd.cmdBindDescriptorSets(
@@ -290,7 +318,16 @@ pub const LinearQ80Reduce = struct {
             null,
         );
 
-        const pc: PushConsts = .{ .k = k, .n = n };
+        // The rows write disjoint outputs and read one input, so no barrier sits between them.
+        var row: u32 = 0;
+        while (row < rows) : (row += 1) {
+            self.recordRow(cb, k, n, row);
+        }
+    }
+
+    /// Push the offsets of `row` and record its grid. The caller bound the pipeline and the set.
+    fn recordRow(self: *LinearQ80Reduce, cb: vk.CommandBuffer, k: u32, n: u32, row: u32) void {
+        const pc: PushConsts = .{ .k = k, .n = n, .in_off = row * k, .out_off = row * n };
         self.ctx.vkd.cmdPushConstants(
             cb,
             self.pipeline.pipeline_layout,
@@ -308,10 +345,24 @@ pub const LinearQ80Reduce = struct {
         input: []const f32,
         out: []f32,
     ) DispatchError!void {
-        if (input.len != weight.in_features) return error.InputShapeMismatch;
         if (out.len != weight.out_features) return error.OutputShapeMismatch;
+        try self.dispatchRows(weight, input, 1, out);
+    }
 
-        // Stage the inputs in host-visible memory.
+    /// Run `recordRows` over `rows` input rows once and wait. `out` holds at least `rows` output
+    /// rows. Only the tail past those rows goes to the stage, so the tail keeps its values.
+    pub fn dispatchRows(
+        self: *LinearQ80Reduce,
+        weight: *const Q80Weight,
+        input: []const f32,
+        rows: u32,
+        out: []f32,
+    ) DispatchError!void {
+        if (rows == 0) return error.InputShapeMismatch;
+        if (input.len != @as(usize, rows) * weight.in_features) return error.InputShapeMismatch;
+        if (out.len < @as(usize, rows) * weight.out_features) return error.OutputShapeMismatch;
+
+        // Stage the input and the whole output in host-visible memory.
         const in_bytes: vk.DeviceSize = @intCast(input.len * @sizeOf(f32));
         const out_bytes: vk.DeviceSize = @intCast(out.len * @sizeOf(f32));
 
@@ -319,6 +370,8 @@ pub const LinearQ80Reduce = struct {
         try self.buf_out.ensure(out_bytes);
 
         @memcpy(self.buf_in.sliceTyped(f32, input.len), input);
+        const written = @as(usize, rows) * weight.out_features;
+        @memcpy(self.buf_out.sliceTyped(f32, out.len)[written..], out[written..]);
 
         // Bind the input, the weight, and the output.
         const buf_infos = [_]vk.DescriptorBufferInfo{
@@ -329,12 +382,13 @@ pub const LinearQ80Reduce = struct {
         };
         updateStorageBindings(self.ctx, self.oneshot.desc_set, &buf_infos);
 
-        // Record the dispatch.
+        // Record the dispatches.
         try self.ctx.vkd.resetCommandBuffer(self.oneshot.cmd_buffer, .{});
         const begin: vk.CommandBufferBeginInfo = .{ .flags = .{ .one_time_submit_bit = true } };
         try self.ctx.vkd.beginCommandBuffer(self.oneshot.cmd_buffer, &begin);
         const k = weight.in_features;
-        self.recordInto(self.oneshot.cmd_buffer, self.oneshot.desc_set, k, weight.out_features);
+        const n = weight.out_features;
+        self.recordRows(self.oneshot.cmd_buffer, self.oneshot.desc_set, k, n, rows);
         try self.ctx.vkd.endCommandBuffer(self.oneshot.cmd_buffer);
 
         // Submit, wait, and read the result back.
