@@ -69,7 +69,7 @@ comes in, and token ids go out.
 
 | File | Holds |
 | --- | --- |
-| [`testing/`](./testing) | `test_fakes.zig`, the shared test windows and the canned-logits fakes. `test_gguf.zig`, a tiny valid GGUF file of each family, written in memory for the tests. |
+| [`testing/`](./testing) | `test_fakes.zig`, the shared test windows, the canned-logits fakes, and `CannedLogitsRunner`, the minimal runner. `test_gguf.zig`, a tiny valid GGUF file of each family, written in memory for the tests. |
 
 ## How the pieces fit
 

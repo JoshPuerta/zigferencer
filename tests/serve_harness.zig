@@ -110,19 +110,7 @@ pub const Options = struct {
 pub const ChatKind = @FieldType(event.Codec, "kind");
 
 /// The canned-logits runner of `test_fakes`. Its chain is `next = (token + 1) % 8`.
-pub const FakeRunner = struct {
-    n_slots: u32,
-    max_seq: u32,
-    logits: []f32,
-
-    pub fn maxStepRows(self: *const FakeRunner) u32 {
-        return self.n_slots;
-    }
-
-    pub fn stepBatch(self: *FakeRunner, rows: []const zigferencer.step_row.StepRow) !void {
-        zigferencer.test_fakes.writeCannedLogits(self.logits, rows);
-    }
-};
+pub const FakeRunner = zigferencer.test_fakes.CannedLogitsRunner;
 
 pub const Stream = struct {
     ids: [turn_tokens_max]u32 = undefined,

@@ -223,6 +223,8 @@ pub fn Residency(comptime SessionsT: type) type {
             if (self.blob_budget) |budget| std.debug.assert(self.ram_used <= budget);
         }
 
+        // -- slot choice and swap -------------------------------------------
+
         fn bump(self: *Self) u64 {
             self.lru_clock += 1;
             return self.lru_clock;

@@ -14,8 +14,9 @@ persists across turns. One forward pass per tick advances a batch of sessions. `
 3. `scheduler.zig` holds the session table and the tick. Inside the `Scheduler` generic, the
    banners are `types`, `state`, `api`, `request handlers`, `the session lease`,
    `the tick, in order`, `the turn`, `the prefix cache`, `events`, `session table`, and `reports`.
-   `scheduler_test.zig` holds the fake runner and codec, the `Sessions` and `Residency` pools over
-   them, and the tests. Its section banners are:
+   `test_fakes_serve.zig` holds the codec fake. `scheduler_test.zig` holds the fake runner with the
+   swap surface, the `Sessions` and `Residency` pools over it, and the tests. Its section banners
+   are:
    - The `tests` section holds the main tests.
    - The `lease tests` section replays the anchors of the lease model.
    - The `wire handler tests` section drives the requests of a decoded frame.
@@ -29,7 +30,8 @@ persists across turns. One forward pass per tick advances a batch of sessions. `
 | File | Holds |
 | --- | --- |
 | `scheduler.zig` | `Scheduler`, the control unit: the session table and the composed tick. |
-| `scheduler_test.zig` | The fakes, the pools over them, and the tests of `Scheduler`. |
+| `scheduler_test.zig` | The fake runner with the swap surface, the fake sink, the pools over them, and the tests of `Scheduler`. |
+| `test_fakes_serve.zig` | `FakeCodec`, the codec fake of the server and scheduler tests. |
 | `session_id_sets.zig` | `SessionIdSets`, the presence set and the context set of each session. |
 | `think_block.zig` | `Think` and `ThinkTurn`, the think config and the think state of one turn. |
 | `engine.zig` | `ServeEngine`, the engine thread, the queues, and the connection lifecycle. |

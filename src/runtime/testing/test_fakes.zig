@@ -11,6 +11,7 @@
 //! i is `(rows[i].token + 1) % vocab`. Greedy parameters then give fully predictable streams, so a
 //! reader derives every expected stream by hand. Each fake keeps its own hooks, such as a row log,
 //! a per-slot marker, or the swap surface, and calls `writeCannedLogits` for the shared body.
+//! `CannedLogitsRunner` is the minimal form, with no hook, for a test that needs only the chain.
 
 const std = @import("std");
 const limits = @import("../../core/limits.zig");
@@ -33,6 +34,24 @@ comptime {
 
 /// Vocabulary size of every canned-logits fake.
 pub const vocab: usize = 8;
+
+// -- types ------------------------------------------------------------------
+
+/// The minimal canned-logits runner. It has no row log, no marker, and no swap surface, so
+/// `Sessions` finds no clone or snapshot hook on it.
+pub const CannedLogitsRunner = struct {
+    n_slots: u32,
+    max_seq: u32,
+    logits: []f32,
+
+    pub fn maxStepRows(self: *const CannedLogitsRunner) u32 {
+        return self.n_slots;
+    }
+
+    pub fn stepBatch(self: *CannedLogitsRunner, rows: []const StepRow) !void {
+        writeCannedLogits(self.logits, rows);
+    }
+};
 
 // -- api --------------------------------------------------------------------
 

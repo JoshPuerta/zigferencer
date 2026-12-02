@@ -27,7 +27,6 @@ const protocol = @import("protocol.zig");
 const span = @import("../core/span.zig");
 const zmtp = @import("zmtp.zig");
 const event = @import("event.zig");
-const chat = @import("../core/chat.zig");
 const engine_mod = @import("engine.zig");
 const timed_stream = @import("timed_stream.zig");
 const limits = @import("../core/limits.zig");
@@ -487,85 +486,16 @@ fn encodeMessage(ev: *const OutEvent, frame: []u8) usize {
 // -- tests ------------------------------------------------------------------
 
 const Sessions = @import("../runtime/session.zig").Sessions;
-const StepRow = @import("../runtime/step_row.zig").StepRow;
 const Client = @import("client.zig").Client;
 
 const test_fakes = @import("../runtime/testing/test_fakes.zig");
+const test_fakes_serve = @import("test_fakes_serve.zig");
 const test_vocab = test_fakes.vocab;
 
-const TestRunner = struct {
-    n_slots: u32,
-    max_seq: u32,
-    logits: []f32,
+const CannedLogitsRunner = test_fakes.CannedLogitsRunner;
+const FakeCodec = test_fakes_serve.FakeCodec;
 
-    pub fn maxStepRows(self: *const TestRunner) u32 {
-        return self.n_slots;
-    }
-
-    pub fn stepBatch(self: *TestRunner, rows: []const StepRow) !void {
-        test_fakes.writeCannedLogits(self.logits, rows);
-    }
-};
-
-const FakeCodec = struct {
-    piece_table: [test_vocab][1]u8,
-
-    fn initFake() FakeCodec {
-        var t: [test_vocab][1]u8 = undefined;
-        for (&t, 0..) |*p, i| {
-            p[0] = @intCast('0' + i);
-        }
-
-        return .{ .piece_table = t };
-    }
-
-    pub fn turnTokens(
-        self: *const FakeCodec,
-        gpa: Allocator,
-        turn: event.TurnKind,
-        text: []const u8,
-        plain: []const chat.PlainRange,
-        open: bool,
-    ) ![]u32 {
-        _ = self;
-        _ = turn;
-        _ = plain;
-        _ = open;
-        const ids = try gpa.alloc(u32, text.len);
-        for (text, 0..) |b, i| {
-            ids[i] = @intCast(b % test_vocab);
-        }
-
-        return ids;
-    }
-
-    pub fn pairTokens(
-        self: *const FakeCodec,
-        gpa: Allocator,
-        order: chat.PairOrder,
-        user: []const u8,
-        assistant: []const u8,
-    ) ![]u32 {
-        _ = self;
-        _ = order;
-        const ids = try gpa.alloc(u32, user.len + assistant.len);
-        for (user, 0..) |b, i| {
-            ids[i] = @intCast(b % test_vocab);
-        }
-
-        for (assistant, 0..) |b, i| {
-            ids[user.len + i] = @intCast(b % test_vocab);
-        }
-
-        return ids;
-    }
-
-    pub fn piece(self: *const FakeCodec, id: u32) []const u8 {
-        return &self.piece_table[id];
-    }
-};
-
-const TestServer = Server(Sessions(TestRunner), FakeCodec);
+const TestServer = Server(Sessions(CannedLogitsRunner), FakeCodec);
 
 fn runServerTask(server: *TestServer) void {
     server.run() catch {};
@@ -579,13 +509,13 @@ test "loopback: hello, system-prompt session, one turn, clean shutdown" {
 
     const arena = arena_state.allocator();
 
-    var runner: TestRunner = .{
+    var runner: CannedLogitsRunner = .{
         .n_slots = 2,
         .max_seq = 64,
         .logits = try arena.alloc(f32, 2 * test_vocab),
     };
     @memset(runner.logits, 0);
-    var engine = try Sessions(TestRunner).init(arena, &runner);
+    var engine = try Sessions(CannedLogitsRunner).init(arena, &runner);
     const codec = FakeCodec.initFake();
 
     var server = TestServer.init(arena, gpa, io, &engine, &codec, .{
@@ -662,13 +592,13 @@ test "loopback: keep, hang up, resume, and the next turn equals an undropped twi
 
     const arena = arena_state.allocator();
 
-    var runner: TestRunner = .{
+    var runner: CannedLogitsRunner = .{
         .n_slots = 3,
         .max_seq = 64,
         .logits = try arena.alloc(f32, 3 * test_vocab),
     };
     @memset(runner.logits, 0);
-    var engine = try Sessions(TestRunner).init(arena, &runner);
+    var engine = try Sessions(CannedLogitsRunner).init(arena, &runner);
     const codec = FakeCodec.initFake();
 
     var server = TestServer.init(arena, gpa, io, &engine, &codec, .{

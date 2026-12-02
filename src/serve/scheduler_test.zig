@@ -26,7 +26,6 @@ const HandleResult = scheduler.HandleResult;
 const SessionPhase = scheduler.SessionPhase;
 const no_token = scheduler.no_token;
 const drawToken = scheduler.drawToken;
-const kindOfOrder = scheduler.kindOfOrder;
 const detail_max = scheduler.detail_max;
 const turnTooLongDetail = scheduler.turnTooLongDetail;
 const systemTooLongDetail = scheduler.systemTooLongDetail;
@@ -57,6 +56,7 @@ const Residency = @import("residency.zig").Residency;
 const StepRow = @import("../runtime/step_row.zig").StepRow;
 
 const test_fakes = @import("../runtime/testing/test_fakes.zig");
+const test_fakes_serve = @import("test_fakes_serve.zig");
 const test_vocab = test_fakes.vocab;
 
 /// Admission times that `worthwhile` admits, from its own unit test. The fake runner has no real
@@ -142,114 +142,8 @@ const TestRunner = struct {
 };
 
 /// `TestRunner` minus the swap surface, so `can_snapshot` is false for it.
-const NoSnapRunner = struct {
-    n_slots: u32,
-    max_seq: u32,
-    logits: []f32,
-
-    pub fn maxStepRows(self: *const NoSnapRunner) u32 {
-        return self.n_slots;
-    }
-
-    pub fn stepBatch(self: *NoSnapRunner, rows: []const StepRow) !void {
-        test_fakes.writeCannedLogits(self.logits, rows);
-    }
-};
-
-const FakeCodec = struct {
-    piece_table: [test_vocab][1]u8,
-    /// The turn kinds that the scheduler asked for, in order, when a test reads them.
-    kinds: ?*KindLog = null,
-    /// The think switch of each render, in order, when a test reads it.
-    opens: ?*OpenLog = null,
-
-    const OpenLog = struct {
-        seen: [16]bool = undefined,
-        n: usize = 0,
-
-        fn add(self: *OpenLog, open: bool) void {
-            std.debug.assert(self.n < self.seen.len);
-
-            self.seen[self.n] = open;
-            self.n += 1;
-        }
-    };
-
-    const KindLog = struct {
-        seen: [16]event.TurnKind = undefined,
-        n: usize = 0,
-
-        fn add(self: *KindLog, turn: event.TurnKind) void {
-            std.debug.assert(self.n < self.seen.len);
-
-            self.seen[self.n] = turn;
-            self.n += 1;
-        }
-    };
-
-    fn initFake() FakeCodec {
-        var t: [test_vocab][1]u8 = undefined;
-        for (&t, 0..) |*p, i| {
-            p[0] = @intCast('0' + i);
-        }
-
-        return .{ .piece_table = t };
-    }
-
-    pub fn turnTokens(
-        self: *const FakeCodec,
-        gpa: Allocator,
-        turn: event.TurnKind,
-        text: []const u8,
-        plain: []const chat.PlainRange,
-        open: bool,
-    ) ![]u32 {
-        _ = plain;
-        if (self.kinds) |k| {
-            k.add(turn);
-        }
-
-        if (self.opens) |o| {
-            o.add(open);
-        }
-
-        const ids = try gpa.alloc(u32, text.len);
-        for (text, 0..) |b, i| {
-            ids[i] = @intCast(b % test_vocab);
-        }
-
-        return ids;
-    }
-
-    /// The pair renders as the user bytes then the reply bytes. A reply
-    /// written as the pieces of its ids therefore re-encodes to those ids.
-    pub fn pairTokens(
-        self: *const FakeCodec,
-        gpa: Allocator,
-        order: chat.PairOrder,
-        user: []const u8,
-        assistant: []const u8,
-    ) ![]u32 {
-        if (self.kinds) |k| {
-            k.add(kindOfOrder(order));
-        }
-
-        const ids = try gpa.alloc(u32, user.len + assistant.len);
-        for (user, 0..) |b, i| {
-            ids[i] = @intCast(b % test_vocab);
-        }
-
-        for (assistant, 0..) |b, i| {
-            ids[user.len + i] = @intCast(b % test_vocab);
-        }
-
-        return ids;
-    }
-
-    pub fn piece(self: *const FakeCodec, id: u32) []const u8 {
-        return &self.piece_table[id];
-    }
-};
+const NoSnapRunner = test_fakes.CannedLogitsRunner;
+const FakeCodec = test_fakes_serve.FakeCodec;
 
 const FakeSink = struct {
     const Seen = struct { conn: u32, ev: OutEvent };
