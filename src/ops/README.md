@@ -19,6 +19,7 @@ on no backend.
 | `exp_simd.zig` | The vector `expNeg` and `sigmoid`. |
 | `lane_tree_simd.zig` | The sum of the 8 lanes of a vector in one fixed order (`laneSum`, `transposeAdd`), and the `dot` and `sumSquares` that use it. |
 | `attention_ref.zig` | The f64 reference and the checks for the CPU attention tests. |
+| `attention_naive.zig` | The scalar attention part, merge, and row that `naive.zig` re-exports. |
 | `gdn.zig` | The control flow of the Gated DeltaNet step of the Qwen layers, and its scalar reference. |
 | `gdn_simd.zig` | The lane arithmetic of the GDN step that both SIMD backends share. |
 
@@ -30,7 +31,7 @@ fallback, never a gap.
 
 | Value | File | Holds | Made by | Read by |
 | --- | --- | --- | --- | --- |
-| The op surface | `naive.zig` | The linears with `Batch` forms, the dequants, `embedLookup`, `rmsnorm`, `swiglu`, `sigmoidGate`, `residualAdd`, `ropeInplace`, `ropeHeads`, the attention part, merge, and row, `swiglu_flops_per_element`, and `gdnStepKeyHead` | the file itself | `simd`, `simd_pf`, `linear_dispatch`, the runners |
+| The op surface | `naive.zig` (attention in `attention_naive.zig`) | The linears with `Batch` forms, the dequants, `embedLookup`, `rmsnorm`, `swiglu`, `sigmoidGate`, `residualAdd`, `ropeInplace`, `ropeHeads`, the attention part, merge, and row, `swiglu_flops_per_element`, and `gdnStepKeyHead` | the file itself | `simd`, `simd_pf`, `linear_dispatch`, the runners |
 | `requires` | each backend | An `OpRequires`: the target and the tolerance against `naive` | each backend | `cli/info`, `tools/bench_util` |
 | The Q8_0 linears | `linear_simd.zig` | `plain` and `prefetched` sets of `linearF32Q80` and `linearF32Q80Batch` | the file itself | `simd`, `simd_pf` |
 | The attention kernels | `attention_simd.zig` | `plain` and `prefetched` sets of part, merge, and row | the file itself | `simd`, `simd_pf` |
