@@ -99,6 +99,14 @@ pub const gemm_m_tile: u32 = 64;
 
 pub const gemm_n_tile: u32 = 64;
 
+/// BK of `linear_q8_0_gemm.comp`: the k values of one k-tile. One k-tile is one Q8_0 block, so it
+/// holds one scale for each output column.
+pub const gemm_k_tile: u32 = 32;
+
+/// LDS_PAD of `linear_q8_0_gemm.comp`: the pad words after each k of the LDS tiles. With a
+/// stride of 65 words, the staging stores of one wave go to 32 banks, not one.
+pub const gemm_lds_pad: u32 = 1;
+
 /// CSUB of `gdn_chunk_scan.comp`: the sub-chunk of tokens of one GDN prefill scan solve step. It
 /// aligns to the chunk start. A change of it changes the summation order of every output.
 pub const gdn_scan_sub: u32 = 16;
@@ -649,6 +657,15 @@ pub fn gdnScanLdsBytes() u32 {
     return (rows + delta + pairs + per_token) * @sizeOf(f32);
 }
 
+/// Shared memory of one GEMM workgroup in bytes. It mirrors the `shared` arrays of
+/// `linear_q8_0_gemm.comp`: `As[BK][BM + LDS_PAD]` for the A tile and `Bs[BK][BN + LDS_PAD]` for
+/// the W tile. TM, TN, and the 16 x 16 lane grid stay in the shader text.
+pub fn gemmLdsBytes() u32 {
+    const a_tile = gemm_k_tile * (gemm_m_tile + gemm_lds_pad);
+    const w_tile = gemm_k_tile * (gemm_n_tile + gemm_lds_pad);
+    return (a_tile + w_tile) * @sizeOf(f32);
+}
+
 /// Workgroups of one GDN scan dispatch: `gdn_head_dim / gdn_scan_cols` column
 /// blocks for each value head.
 pub fn gdnScanGroups(n_v_heads: u32) u32 {
@@ -739,6 +756,13 @@ comptime {
     std.debug.assert(gdn_scan_sub >= 1);
     std.debug.assert(gdn_scan_sub <= gdn_scan_cols);
     std.debug.assert(gdnScanLdsBytes() <= 32 * 1024);
+    // The GEMM lanes are a 16 x 16 grid of 4 x 4 outputs, so a tile side is 16 lanes of 4 outputs.
+    // Lane tx owns the columns tx + 16 * nn, which cover the tile only at this width.
+    std.debug.assert(gemm_m_tile == 16 * 4);
+    std.debug.assert(gemm_n_tile == 16 * 4);
+    // A k-tile is one Q8_0 block, and the GEMM tiles fit the 32 KiB of workgroup shared memory.
+    std.debug.assert(gemm_k_tile == 32);
+    std.debug.assert(gemmLdsBytes() <= 32 * 1024);
     // A CPU prompt chunk fits the stack row array of `prefillBatch`, which
     // holds `max_prefill_chunk` rows.
     std.debug.assert(cpu_prefill_chunk >= 1);
@@ -1053,6 +1077,10 @@ test "gdnScanCell: every state column of every head has exactly one owner lane" 
 
     try std.testing.expectEqual(@as(u32, 64), gdnScanGroups(16));
     try std.testing.expectEqual(@as(u32, 20_736), gdnScanLdsBytes());
+}
+
+test "gemmLdsBytes: two padded tiles of 32 x 65 words" {
+    try std.testing.expectEqual(@as(u32, 16_640), gemmLdsBytes());
 }
 
 test "gemmTileCount: the tiles of the 2B projections, and a partial tile" {

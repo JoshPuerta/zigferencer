@@ -30,6 +30,7 @@ const matmul_shapes = [_][3]u32{
     .{ 64, 64, 64 }, // exact one gemm tile
     .{ 70, 128, 200 }, // multi-tile with b & n tails
     .{ 128, 512, 128 }, // prefill-shaped
+    .{ 67, 64, 117 }, // b & n tails cut inside a 16-column group
     // The Qwen3.5-2B projections: the widths 64 and 128 take the tiled kernel.
     .{ 64, 2048, 2048 },
     .{ 128, 2048, 6144 },

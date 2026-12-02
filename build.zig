@@ -76,6 +76,8 @@ const q4_batch_defines = [_][]const u8{
 const gemm_defines = [_][]const u8{
     print("BM={d}u", .{limits.gemm_m_tile}),
     print("BN={d}u", .{limits.gemm_n_tile}),
+    print("BK={d}u", .{limits.gemm_k_tile}),
+    print("LDS_PAD={d}u", .{limits.gemm_lds_pad}),
 };
 const gdn_scan_defines = [_][]const u8{
     print("CSUB={d}u", .{limits.gdn_scan_sub}),

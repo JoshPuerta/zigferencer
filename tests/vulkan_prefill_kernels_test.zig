@@ -16,6 +16,9 @@
 //! 2B model. The single-wave batch kernel runs at width 7 on one shape, because it serves every
 //! width below 64.
 //!
+//! Edge tiles. One GEMM test needs no digest. It runs a cut edge tile and a full tile over the same
+//! leading data, and every output of the cut run must keep its bits in the full run.
+//!
 //! Skips. Each test returns `error.SkipZigTest` when no Vulkan device is reachable.
 
 const std = @import("std");
@@ -354,6 +357,72 @@ fn runGemmDigests() !void {
     try settle("batch_digests", 1, 1, batch_digests, got_batch, batch_label);
 }
 
+/// A cut edge tile: 67 rows and 117 columns, 3 rows into a row tile and 5 columns into a
+/// 16-column group. The full case pads both to whole tiles over the same leading data.
+const cut_case: GemmCase = .{ .b = 67, .k = 64, .n = 117 };
+const full_case: GemmCase = .{ .b = 128, .k = 64, .n = 128 };
+
+comptime {
+    std.debug.assert(cut_case.b >= gemm_min_batch);
+    std.debug.assert(cut_case.b % 64 != 0);
+    std.debug.assert(cut_case.n % 16 != 0);
+    std.debug.assert(cut_case.k == full_case.k);
+    std.debug.assert(full_case.b % 64 == 0);
+    std.debug.assert(full_case.n % 64 == 0);
+    std.debug.assert(cut_case.b <= full_case.b);
+    std.debug.assert(cut_case.n <= full_case.n);
+}
+
+/// Run the GEMM on `full_case` and on the leading rows and columns of the same data. Every
+/// output of the cut run must keep the bits of the same output in the full run.
+fn runGemmCutTile() !void {
+    const allocator = std.testing.allocator;
+    const runner = try openRunner(allocator);
+    defer runner.deinit();
+
+    var gemm = try zigferencer.ops_vulkan.LinearQ80Gemm.init(&runner.ctx);
+    defer gemm.deinit();
+
+    const k = full_case.k;
+    const output_bytes: usize = (k / 32) * 34;
+    const weight = try allocator.alloc(u8, @as(usize, full_case.n) * output_bytes);
+    defer allocator.free(weight);
+
+    const input = try allocator.alloc(f32, @as(usize, full_case.b) * k);
+    defer allocator.free(input);
+
+    const out_full = try allocator.alloc(f32, @as(usize, full_case.b) * full_case.n);
+    defer allocator.free(out_full);
+
+    const out_cut = try allocator.alloc(f32, @as(usize, cut_case.b) * cut_case.n);
+    defer allocator.free(out_cut);
+
+    var prng = std.Random.DefaultPrng.init(0x6EA77C07);
+    const r = prng.random();
+    buildRandomQ80(r, weight, k, full_case.n);
+    fillN(r, input, 1.0);
+
+    // The weight is row-major by output and the input by row, so a prefix holds the cut data.
+    const weight_cut = weight[0 .. @as(usize, cut_case.n) * output_bytes];
+    const input_cut = input[0 .. @as(usize, cut_case.b) * k];
+    try gemm.runOneShot(input, weight, full_case.b, k, full_case.n, out_full);
+    try gemm.runOneShot(input_cut, weight_cut, cut_case.b, k, cut_case.n, out_cut);
+    try std.testing.expect(allFinite(out_full));
+
+    var differ: u32 = 0;
+    for (0..cut_case.b) |row| {
+        for (0..cut_case.n) |col| {
+            const cut: u32 = @bitCast(out_cut[row * cut_case.n + col]);
+            const full: u32 = @bitCast(out_full[row * full_case.n + col]);
+            if (cut != full) {
+                differ += 1;
+            }
+        }
+    }
+
+    try std.testing.expectEqual(@as(u32, 0), differ);
+}
+
 // -- tests ------------------------------------------------------------------
 
 test "prefill kernels keep their minted digests: GDN chunk conv and scan at three widths" {
@@ -362,4 +431,8 @@ test "prefill kernels keep their minted digests: GDN chunk conv and scan at thre
 
 test "prefill kernels keep their minted digests: Q8_0 GEMM at two widths, batch kernel at width 7" {
     try runGemmDigests();
+}
+
+test "Q8_0 GEMM keeps the bits of each output in a cut edge tile and in a full tile" {
+    try runGemmCutTile();
 }

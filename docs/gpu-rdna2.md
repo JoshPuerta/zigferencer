@@ -253,8 +253,11 @@ A tile helps only when the same bytes feed more than one output.
   holds an input tile of 16 rows in LDS. Each lane keeps the quant block of one
   weight column in its registers and applies it to all 16 rows. Each weight byte
   therefore serves 16 rows. `linear_q8_0_gemm` computes a 64 x 64 output tile. Both
-  inputs sit in 16 KB of LDS, and each lane keeps a 4 x 4 block of outputs in its
-  registers.
+  inputs sit in 16640 bytes of LDS, two 64 x 32 tiles with one pad word per k, and
+  each lane keeps 4 x 4 outputs in its registers.
+- LDS has 32 banks of 4 bytes, so the word at index i sits in bank i % 32 (AMD
+  GPUOpen, *RDNA Performance Guide*). The pad word after each k of a GEMM tile
+  spreads the staging stores of a wave over all 32 banks.
 - The Qwen3.5 fused runner selects the kernel by the row count of a step. One row
   takes the matrix-vector kernel, fewer than 64 rows take the batch kernel, and 64
   rows or more take the GEMM. On a 9B prefill the GEMM cut the matrix time from 564 ms to 379 ms.
