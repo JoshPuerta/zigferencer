@@ -50,6 +50,7 @@ comes in, and token ids go out.
 | --- | --- |
 | `session.zig` | `Sessions(RunnerT)`, the conversation slots over the KV slots of a runner. |
 | `sampler.zig` | The greedy and the seeded sampling of one logits row. |
+| `sampler_cut.zig` | The exact top_p cut over the full-vocab weights: the radix select and the zero pass. |
 | `prompt_cache.zig` | `PromptCache`, the two-tier store of state snapshots. |
 | `generate.zig` | The single-sequence decode loop, its `sink` boundary, and the prefill loop. |
 

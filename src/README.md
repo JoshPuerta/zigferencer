@@ -50,7 +50,8 @@ read.
 ## Rules
 
 - **A file holds one type or one state machine.** A Zig file is a struct, so a self-contained type
-  gets its own file. The size rule is the cap on the length of a function, not a line count of the
+  gets its own file. A part of a file is such a type when its functions read only its own fields
+  and plain inputs. The size rule is the cap on the length of a function, not a line count of the
   file. One state machine stays in one file, however long it is. The tests of a leaf type sit in
   its file. A parent file such as `ops_vulkan/kernels.zig` re-exports the names of its child
   files, so each caller keeps one import.
