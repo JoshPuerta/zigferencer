@@ -72,7 +72,11 @@ const testing_token = "std." ++ "testing";
 const print_token = "std.debug." ++ "print(";
 
 /// Files that import `std.testing` and sleep in production code on purpose.
-const sleep_allowed = [_][]const u8{ "cli/client/client_reconnect.zig", "core/span.zig" };
+const sleep_allowed = [_][]const u8{
+    "cli/client/client_reconnect.zig",
+    "core/span.zig",
+    "serve/engine.zig",
+};
 
 /// Files whose job is to print on a test failure.
 const print_allowed = [_][]const u8{ "core/utils/prop.zig", "core/test_fixtures.zig" };

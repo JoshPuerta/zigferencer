@@ -299,6 +299,17 @@ pub fn HarnessFor(comptime Runner: type) type {
             self.stopFromOwner();
         }
 
+        /// Stop the server through the first client after the others end their input. A stop that
+        /// lingers for the client input then ends at once. No client stops only the owner.
+        pub fn stopAll(self: *Self, clients: []Client) void {
+            if (clients.len == 0) return self.stopFromOwner();
+
+            for (clients[1..]) |*c| {
+                c.stream.shutdown(self.io, .send) catch {};
+            }
+            self.stop(&clients[0]);
+        }
+
         /// Stop the server through a `shutdown` on connection 0, which the server
         /// obeys whatever `allow_shutdown` says, then wait for the engine loop.
         pub fn stopFromOwner(self: *Self) void {

@@ -661,7 +661,7 @@ test "four connections interleave sessions and each stream equals its solo refer
     var clients: [n_clients]Client = undefined;
     var n_live: usize = 0;
     defer for (clients[0..n_live]) |*c| c.deinit();
-    defer if (n_live > 0) h.stop(&clients[0]);
+    defer h.stopAll(clients[0..n_live]);
 
     while (n_live < n_clients) : (n_live += 1) {
         clients[n_live] = try h.connect();
@@ -706,7 +706,7 @@ test "the connection past the cap is refused after the handshake" {
     var clients: [n_clients]Client = undefined;
     var n_live: usize = 0;
     defer for (clients[0..n_live]) |*c| c.deinit();
-    defer if (n_live > 0) h.stop(&clients[0]);
+    defer h.stopAll(clients[0..n_live]);
 
     while (n_live < n_clients) : (n_live += 1) {
         clients[n_live] = try h.connect();
@@ -1121,8 +1121,9 @@ test "a stop while the acceptor refuses a client returns" {
 
 test "a stop while a binary client does not read returns before the io deadline" {
     // The deadline is far longer than the bound below, so only the teardown can end the write.
+    // The stop waits for the writer until its own deadline, `limits.close_linger_ms`.
     const io_timeout_ms = 30_000;
-    const stop_bound_ms = 5_000;
+    const stop_bound_ms = limits.close_linger_ms + 5_000;
     var h = try Harness.boot(std.testing.allocator, std.testing.io, .tcp, .{
         .io_timeout_ms = io_timeout_ms,
     });
@@ -1195,6 +1196,8 @@ test "shutdown from the wire is refused unless allowed" {
     try std.testing.expectError(error.ServerError, client.shutdown());
     try std.testing.expectEqual(protocol.ErrorCode.forbidden, client.last_error.?.code);
     try client.ping();
+    // The end of the input ends the linger of the stop at once.
+    try client.stream.shutdown(h.io, .send);
     h.stopFromOwner();
 }
 

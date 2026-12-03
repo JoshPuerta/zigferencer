@@ -229,8 +229,26 @@ pub fn dropArrived(io: Io, stream: net.Stream) void {
 /// `limits.close_drain_bytes`. The drop waits for more input for at most `wait_ms`. The client of a
 /// refused request or of a refused connection can still be sending.
 pub fn lingerOutput(io: Io, stream: net.Stream, wait_ms: u32) void {
+    _ = lingerUntil(io, stream, deadlineAfter(io, wait_ms));
+}
+
+/// `lingerOutput` with an absolute deadline, so the writers of one stop share one bound. A `wake`
+/// also ends the drop. True at the end of the input.
+pub fn lingerUntil(io: Io, stream: net.Stream, deadline: Io.Clock.Timestamp) bool {
     stream.shutdown(io, .send) catch {};
-    _ = socket_wait.drainUntil(io, stream, limits.close_drain_bytes, deadlineAfter(io, wait_ms));
+    return socket_wait.drainUntil(io, stream, limits.close_drain_bytes, deadline);
+}
+
+/// The longest wait of a close for the client: the io deadline, at most `limits.close_linger_ms`.
+/// No io deadline gives the whole linger, so a close always has a bound.
+pub fn closeLingerMs(io_timeout_ms: u32) u32 {
+    const linger_ms = if (io_timeout_ms > 0)
+        @min(io_timeout_ms, limits.close_linger_ms)
+    else
+        limits.close_linger_ms;
+    std.debug.assert(linger_ms > 0);
+    std.debug.assert(linger_ms <= limits.close_linger_ms);
+    return linger_ms;
 }
 
 /// Read and drop input with no shutdown until its end or `limits.close_drain_bytes`. The drop

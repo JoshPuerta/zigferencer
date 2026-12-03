@@ -43,10 +43,10 @@
 //! HTTP/1.0. A connection ends after one reply, and no interim reply goes out. A whole reply
 //! carries its length, and a stream ends at the close, because HTTP/1.0 has no chunked coding.
 //!
-//! Teardown. The task can block in `receiveHead` or while it drains its out-queue. `beginClose`
-//! closes the queue and wakes the socket, which ends a blocked read or write. It wakes only after
-//! it claims the socket. If the task already exited and claimed it, the task closes the socket
-//! itself, and a wake after that close meets a closed socket.
+//! Teardown. The task can block in `receiveHead` or while it drains its out-queue. Teardown closes
+//! the queue, and `beginClose` wakes the socket at once, which ends a blocked read or write. It
+//! wakes only after it claims the socket. If the task already exited and claimed it, the task
+//! closes the socket itself, and a wake after that close meets a closed socket.
 
 const std = @import("std");
 const Io = std.Io;
@@ -157,6 +157,9 @@ const HttpAdapter = struct {
     };
 
     pub const conn_tasks: u8 = 1;
+    /// An idle task blocks in the read of the next head, so a wait for it lasts the whole bound.
+    /// A stop promises no HTTP reply, so teardown wakes the task at once.
+    pub const has_writer = false;
 
     pub fn onAccept(engine: anytype, conn: anytype) bool {
         const Tasks = HttpTasks(@TypeOf(engine.*));
@@ -167,9 +170,8 @@ const HttpAdapter = struct {
         return true;
     }
 
-    /// Unblock the task: close the queue, and wake the socket.
+    /// Unblock the task: wake the socket. Teardown closed the queue before this call.
     pub fn beginClose(engine: anytype, conn: anytype) void {
-        engine.closeOutput(conn);
         if (engine.claimStreamForTeardown(conn)) {
             timed_stream.wake(engine.io, conn.stream);
         }
@@ -301,13 +303,11 @@ fn HttpTasks(comptime Eng: type) type {
             // allocation. That end sends no shutdown, so the end of stream comes with the close in
             // `taskExit`, after the slot leaves `live`, and a client can connect again at once.
             switch (serveRequests(engine, c, &server)) {
-                .refused => {
-                    const wait_ms = if (timeout_ms > 0)
-                        @min(timeout_ms, limits.close_linger_ms)
-                    else
-                        limits.close_linger_ms;
-                    timed_stream.lingerOutput(engine.io, c.stream, wait_ms);
-                },
+                .refused => timed_stream.lingerOutput(
+                    engine.io,
+                    c.stream,
+                    timed_stream.closeLingerMs(timeout_ms),
+                ),
                 .ended => timed_stream.dropArrived(engine.io, c.stream),
             }
         }

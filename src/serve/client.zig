@@ -704,13 +704,21 @@ pub const Client = struct {
         }
     }
 
-    /// Ask the server to exit, and wait for the ack. A server that bars a wire shutdown answers
-    /// `err{forbidden}` under this request id.
+    /// Ask the server to exit, wait for the ack, and then shut the send side. A server that bars
+    /// a wire shutdown answers `err{forbidden}` under this request id.
     pub fn shutdown(self: *Client) ReplyError!void {
         const request_id = self.send(.shutdown, 0) catch |err| return self.sendFailed(err);
         while (true) {
             const ev = try self.nextReply();
-            if (ev.msg == .shutdown_ack) return;
+            if (ev.msg == .shutdown_ack) {
+                // A server that lingers at its stop then sees the end of the input and closes.
+                // The ack arrived, so only a cancel of the caller matters, and it stays pending.
+                self.stream.shutdown(self.io, .send) catch |err| switch (err) {
+                    error.Canceled => self.io.recancel(),
+                    else => {},
+                };
+                return;
+            }
             if (ev.msg == .err and ev.header.request_id == request_id) {
                 _ = self.recordErr(ev.msg);
                 return error.ServerError;

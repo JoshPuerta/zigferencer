@@ -29,7 +29,6 @@ const zmtp = @import("zmtp.zig");
 const event = @import("event.zig");
 const engine_mod = @import("engine.zig");
 const timed_stream = @import("timed_stream.zig");
-const limits = @import("../core/limits.zig");
 const Request = event.Request;
 const OutEvent = event.OutEvent;
 
@@ -59,6 +58,8 @@ const BinaryAdapter = struct {
     };
 
     pub const conn_tasks: u8 = 2;
+    /// Teardown waits for the writer, so the writer sends the events that its closed queue holds.
+    pub const has_writer = true;
 
     /// Spawn the writer then the reader, and store their futures in `conn.ext`. A spawn failure
     /// leaves the stream closed and returns false, so the engine reclaims the slot.
@@ -79,11 +80,10 @@ const BinaryAdapter = struct {
         return true;
     }
 
-    /// Close the out-queue, and wake the socket. A writer blocked on a client that does not read
-    /// and a reader blocked on a silent client then return at once.
+    /// Wake the socket after the writer exit or the close deadline. A writer blocked on a client
+    /// that does not read and a reader blocked on a silent client then return at once.
     pub fn beginClose(engine: anytype, conn: anytype) void {
         log.debug("close: conn {d}", .{engine.connId(conn)});
-        engine.closeOutput(conn);
         if (engine.claimStreamForTeardown(conn)) {
             timed_stream.wake(engine.io, conn.stream);
         }
@@ -137,31 +137,64 @@ fn BinaryTasks(comptime Eng: type) type {
             };
 
             var frame: [writer_frame_bytes]u8 = undefined;
-            send: {
-                // Send the opening first.
-                writeOpening(&w.interface, &frame) catch break :send;
-                w.interface.flush() catch break :send;
-                log.debug("handshake: conn {d} sent greeting and READY", .{engine.connId(conn)});
-                while (true) {
-                    const ev = conn.out_q.getOne(engine.io) catch break;
-                    const sp = span.begin(.socket_write);
-                    defer sp.end();
-
-                    writeEvent(&w.interface, &frame, &ev) catch break;
-                    w.interface.flush() catch break;
-                    if (conn.parked_hint.swap(false, .acq_rel)) {
-                        engine.wake(engine.connId(conn));
-                    }
-                }
+            if (sendOpening(engine, conn, &w.interface, &frame)) {
+                while (sendNextEvent(engine, conn, &w.interface, &frame)) {}
             }
 
-            timed_stream.wake(engine.io, conn.stream);
+            endWriter(engine, conn);
             engine.taskExit(conn, .writer);
         }
     };
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/// The first pass of the writer: the greeting and READY. False ends the writer.
+fn sendOpening(engine: anytype, conn: anytype, w: *Io.Writer, frame: *[writer_frame_bytes]u8) bool {
+    writeOpening(w, frame) catch return false;
+    w.flush() catch return false;
+    log.debug("handshake: conn {d} sent greeting and READY", .{engine.connId(conn)});
+    return true;
+}
+
+/// One pass of the writer: one event from the out-queue to the stream. False ends the writer: the
+/// queue is closed and empty, or a write failed.
+fn sendNextEvent(
+    engine: anytype,
+    conn: anytype,
+    w: *Io.Writer,
+    frame: *[writer_frame_bytes]u8,
+) bool {
+    const ev = conn.out_q.getOne(engine.io) catch return false;
+    const sp = span.begin(.socket_write);
+    defer sp.end();
+
+    writeEvent(w, frame, &ev) catch return false;
+    w.flush() catch return false;
+    if (conn.parked_hint.swap(false, .acq_rel)) {
+        engine.wake(engine.connId(conn));
+    }
+
+    return true;
+}
+
+/// The writer after its loop, on any exit. In a stop, where late input drops an unread reply, it
+/// lingers in place of its wake: until the end of the input, the byte cap, the stop deadline, or
+/// the teardown wake. The wake of teardown then ends the reader.
+fn endWriter(engine: anytype, conn: anytype) void {
+    std.debug.assert(!conn.writer_exited.isSet());
+    if (timed_stream.late_input_drops_reply and engine.stopping.load(.acquire)) {
+        conn.writer_lingers.store(true, .release);
+        if (!timed_stream.lingerUntil(engine.io, conn.stream, engine.stop_deadline)) {
+            log.debug("write: conn {d}, the stop linger ended before the end of the input", .{
+                engine.connId(conn),
+            });
+        }
+        return;
+    }
+
+    timed_stream.wake(engine.io, conn.stream);
+}
 
 /// Wait for the first byte of the next frame. False ends the reader: a closed socket, or the
 /// deadline of a connection that holds no session and no request. A connection that holds one
@@ -336,11 +369,7 @@ fn fatalHandshake(engine: anytype, conn: anytype, reason: []const u8) void {
 fn dropInputAfterFatal(engine: anytype, conn: anytype) void {
     if (!timed_stream.late_input_drops_reply) return;
 
-    const timeout_ms = engine.io_timeout_ms;
-    const wait_ms = if (timeout_ms > 0)
-        @min(timeout_ms, limits.close_linger_ms)
-    else
-        limits.close_linger_ms;
+    const wait_ms = timed_stream.closeLingerMs(engine.io_timeout_ms);
     if (!timed_stream.dropInputUntilEnd(engine.io, conn.stream, wait_ms)) {
         log.debug("read: conn {d}, the drop of input stopped before its end", .{
             engine.connId(conn),
@@ -532,6 +561,8 @@ test "loopback: hello, system-prompt session, one turn, clean shutdown" {
     }, .{ .tcp = .{} }) catch return error.SkipZigTest;
 
     var run_future = try io.concurrent(runServerTask, .{&server});
+    // A failed check must not free the arena under a live server task.
+    defer server.stopFromOwner(&run_future);
 
     var client = try Client.connectTcp(gpa, io, server.boundAddress());
     defer client.deinit();
@@ -578,7 +609,8 @@ test "loopback: hello, system-prompt session, one turn, clean shutdown" {
     try std.testing.expectEqualSlices(u32, &.{ 3, 4 }, appended.positions());
     try client.closeSession(kept);
 
-    // The client holds its socket open, so the wake alone must end the connection tasks.
+    // The client ends its input after the ack, so its reader ends at the end of the input. The
+    // close order cases and the owner stop tests hold the input open.
     try client.shutdown();
     const shut_at: Io.Clock.Timestamp = .now(io, .awake);
     run_future.await(io);
@@ -615,6 +647,8 @@ test "loopback: keep, hang up, resume, and the next turn equals an undropped twi
         .resume_ttl_max_ms = 60_000,
     }, .{ .tcp = .{} }) catch return error.SkipZigTest;
     var run_future = try io.concurrent(runServerTask, .{&server});
+    // A failed check must not free the arena under a live server task.
+    defer server.stopFromOwner(&run_future);
 
     var ids: [8]u32 = undefined;
     var text: [64]u8 = undefined;
@@ -682,8 +716,285 @@ test "loopback: keep, hang up, resume, and the next turn equals an undropped twi
     try std.testing.expectEqual(t2.kv_pos, r2.kv_pos);
 
     try second.closeSession(resumed.id);
+    // The end of the input ends the linger of the stop at once.
+    try second.stream.shutdown(io, .send);
     try twin.shutdown();
     run_future.await(io);
+}
+
+// Each close-order case builds one order of the teardown steps on purpose, with no sleep. The
+// rig calls the product functions of the writer and of teardown in that order on one thread.
+
+/// The bytes that the peer of case C or D sends before it ends its input. The server reads none.
+const close_peer_input = [_]u8{'x'} ** 16;
+
+const close_ack: OutEvent = .{ .request_id = 1, .session_id = 0, .body = .shutdown_ack };
+
+/// The connection that a close-order case drives by hand, because a test cannot hold a real task
+/// at a chosen point. Only `setUp` and `engineEmits` copy statements of the product, and their
+/// docs name them. The rig must not move after `setUp`, because the writer finds it by address.
+const CloseRig = struct {
+    io: Io,
+    arena_state: std.heap.ArenaAllocator,
+    runner: CannedLogitsRunner,
+    pool: Sessions(CannedLogitsRunner),
+    codec: FakeCodec,
+    server: TestServer,
+    conn: *TestServer.Conn,
+    peer: net.Stream,
+    stream_closed: bool,
+    write_buf: [4096]u8,
+    writer: timed_stream.Writer,
+    frame: [writer_frame_bytes]u8,
+
+    /// The io deadline of the server, and so the stop deadline. Each case ends the peer input
+    /// before the writer end, so a linger returns at once. The deadline bounds a linger that
+    /// misses the end of the input.
+    const io_timeout_ms: u32 = 1_000;
+    /// The deadline of each peer read and write, longer than the stop deadline. A lost end of
+    /// stream then fails the read and does not hang the runner.
+    const peer_wait_ms: u32 = @intCast(timed_stream.wake_bound_ms);
+
+    /// Make a server that never runs, connect a peer, and open slot 0 with the statements of
+    /// `acceptorTask` and of the writer task before its first pass. The peer sends nothing yet.
+    fn setUp(rig: *CloseRig) !void {
+        if (!timed_stream.has_deadline) return error.SkipZigTest;
+        const gpa = std.testing.allocator;
+        rig.io = std.testing.io;
+        rig.arena_state = .init(gpa);
+        errdefer rig.arena_state.deinit();
+
+        const arena = rig.arena_state.allocator();
+        rig.runner = .{ .n_slots = 1, .max_seq = 64, .logits = try arena.alloc(f32, test_vocab) };
+        @memset(rig.runner.logits, 0);
+        rig.pool = try Sessions(CannedLogitsRunner).init(arena, &rig.runner);
+        rig.codec = FakeCodec.initFake();
+        rig.server = TestServer.init(arena, gpa, rig.io, &rig.pool, &rig.codec, .{
+            .max_sessions = 1,
+            .max_batch = 1,
+            .max_seq = 64,
+            .max_step_rows = 1,
+            .io_timeout_ms = io_timeout_ms,
+            .allow_shutdown = true,
+            .model_name = "fake",
+            .vocab_size = test_vocab,
+            .eos_id = 7,
+        }, .{ .tcp = .{} }) catch return error.SkipZigTest;
+        errdefer {
+            rig.server.listener.deinit(rig.io);
+            rig.server.sched.deinit();
+        }
+
+        rig.peer = try rig.server.boundAddress().connect(rig.io, .{ .mode = .stream });
+        errdefer rig.peer.close(rig.io);
+        const stream = engine_mod.acceptNext(&rig.server.listener, rig.io) orelse {
+            return error.AcceptFailed;
+        };
+
+        const claim = rig.server.slots.claim().?;
+        std.debug.assert(claim.index == 0);
+        std.debug.assert(!claim.reused);
+        timed_stream.enableKeepalive(rig.io, stream);
+        rig.conn = &rig.server.conns[claim.index];
+        rig.conn.stream = stream;
+        rig.conn.out_q = .init(&rig.conn.out_buf);
+        rig.server.last_conn_id = rig.server.slots.nextId(rig.server.last_conn_id);
+        rig.server.slots.open(claim.index, rig.server.last_conn_id, BinaryAdapter.conn_tasks);
+        rig.stream_closed = false;
+        rig.writer = .init(rig.conn.stream, rig.io, &rig.write_buf, io_timeout_ms);
+    }
+
+    fn tearDown(rig: *CloseRig) void {
+        if (!rig.stream_closed) {
+            rig.conn.stream.close(rig.io);
+        }
+
+        rig.peer.close(rig.io);
+        rig.server.listener.deinit(rig.io);
+        rig.server.sched.deinit();
+        rig.arena_state.deinit();
+    }
+
+    fn writerSendsOpening(rig: *CloseRig) !void {
+        const sent = sendOpening(&rig.server, rig.conn, &rig.writer.interface, &rig.frame);
+        try std.testing.expect(sent);
+    }
+
+    /// The `put` of `Sink.emit`.
+    fn engineEmits(rig: *CloseRig, ev: OutEvent) !void {
+        const queued = try rig.conn.out_q.put(rig.io, &.{ev}, 0);
+        try std.testing.expectEqual(@as(usize, 1), queued);
+    }
+
+    fn writerSendsNext(rig: *CloseRig) void {
+        _ = sendNextEvent(&rig.server, rig.conn, &rig.writer.interface, &rig.frame);
+    }
+
+    /// The steps of `teardown` before its wait for the writers: the request queue closes, and
+    /// the stop starts.
+    fn engineClosesOutput(rig: *CloseRig) void {
+        rig.server.request_q.close(rig.io);
+        rig.server.beginStop();
+    }
+
+    fn writerEnds(rig: *CloseRig) void {
+        endWriter(&rig.server, rig.conn);
+    }
+
+    fn engineWakes(rig: *CloseRig) void {
+        BinaryAdapter.beginClose(&rig.server, rig.conn);
+    }
+
+    /// The close of `teardown` after the await, for the socket that teardown claimed.
+    fn engineCloses(rig: *CloseRig) void {
+        std.debug.assert(!rig.server.claimStreamForTeardown(rig.conn));
+        rig.conn.stream.close(rig.io);
+        rig.stream_closed = true;
+    }
+
+    fn peerEnds(rig: *CloseRig) !void {
+        try rig.peer.shutdown(rig.io, .send);
+    }
+
+    fn peerWritesAndEnds(rig: *CloseRig, bytes: []const u8) !void {
+        var w: timed_stream.Writer = .init(rig.peer, rig.io, &.{}, peer_wait_ms);
+        try w.interface.writeAll(bytes);
+        try rig.peer.shutdown(rig.io, .send);
+    }
+
+    /// Read until the end of the stream, and return the count of bytes in `out`. A reset after the
+    /// bytes counts as the end. A full `out` stops the read, so the count shows extra bytes.
+    fn peerReadsToEnd(rig: *CloseRig, out: []u8) !usize {
+        var buf: [256]u8 = undefined;
+        var r: timed_stream.Reader = .init(rig.peer, rig.io, &buf, peer_wait_ms);
+        for (out, 0..) |*byte, i| {
+            byte.* = r.interface.takeByte() catch {
+                if (r.timed_out) return error.PeerReadTimedOut;
+                return i;
+            };
+        }
+
+        return out.len;
+    }
+
+    /// The task of the peer of case E: it reads to the end of the stream, and only then ends its
+    /// input.
+    fn peerReadsThenEnds(rig: *CloseRig, out: []u8) !usize {
+        const n = try rig.peerReadsToEnd(out);
+        try rig.peer.shutdown(rig.io, .send);
+        return n;
+    }
+
+    /// The peer reads the opening and one `shutdown_ack` frame, then the end of the stream.
+    fn expectAckThenEnd(rig: *CloseRig) !void {
+        var expected_buf: [ack_bytes_max]u8 = undefined;
+        const expected = try ackBytes(&expected_buf);
+        var got: [ack_bytes_max + 1]u8 = undefined;
+        const n = try rig.peerReadsToEnd(got[0 .. expected.len + 1]);
+        try std.testing.expectEqualSlices(u8, expected, got[0..n]);
+    }
+
+    const ack_bytes_max = zmtp.greeting_bytes + 2 * writer_frame_bytes;
+
+    /// The bytes of the opening and of one `shutdown_ack` frame, as the writer sends them.
+    fn ackBytes(out: *[ack_bytes_max]u8) ![]const u8 {
+        var expected: Io.Writer = .fixed(out);
+        var frame: [writer_frame_bytes]u8 = undefined;
+        try writeOpening(&expected, &frame);
+        try writeEvent(&expected, &frame, &close_ack);
+        return expected.buffered();
+    }
+};
+
+test "close order A: an ack that the writer sent before the stop reaches the peer, then the end" {
+    var rig: CloseRig = undefined;
+    try rig.setUp();
+    defer rig.tearDown();
+
+    try rig.writerSendsOpening();
+    try rig.engineEmits(close_ack);
+    rig.writerSendsNext();
+    rig.engineClosesOutput();
+    try rig.peerEnds();
+    rig.writerEnds();
+    rig.engineWakes();
+    rig.engineCloses();
+    try rig.expectAckThenEnd();
+}
+
+test "close order B: an ack still in the out-queue at the stop reaches the peer, then the end" {
+    var rig: CloseRig = undefined;
+    try rig.setUp();
+    defer rig.tearDown();
+
+    try rig.writerSendsOpening();
+    try rig.engineEmits(close_ack);
+    rig.engineClosesOutput();
+    rig.writerSendsNext();
+    try rig.peerEnds();
+    rig.writerEnds();
+    rig.engineWakes();
+    rig.engineCloses();
+    try rig.expectAckThenEnd();
+}
+
+test "close order C: with peer input unread at the stop, the ack reaches the peer, then the end" {
+    var rig: CloseRig = undefined;
+    try rig.setUp();
+    defer rig.tearDown();
+
+    try rig.writerSendsOpening();
+    try rig.engineEmits(close_ack);
+    rig.writerSendsNext();
+    try rig.peerWritesAndEnds(&close_peer_input);
+    rig.engineClosesOutput();
+    rig.writerEnds();
+    rig.engineWakes();
+    rig.engineCloses();
+    try rig.expectAckThenEnd();
+}
+
+test "close order D: with peer input after the stop, the ack reaches the peer, then the end" {
+    var rig: CloseRig = undefined;
+    try rig.setUp();
+    defer rig.tearDown();
+
+    try rig.writerSendsOpening();
+    try rig.engineEmits(close_ack);
+    rig.engineClosesOutput();
+    rig.writerSendsNext();
+    try rig.peerWritesAndEnds(&close_peer_input);
+    rig.writerEnds();
+    rig.engineWakes();
+    rig.engineCloses();
+    try rig.expectAckThenEnd();
+}
+
+test "close order E: a peer that reads to the end and then ends its input ends the linger" {
+    var rig: CloseRig = undefined;
+    try rig.setUp();
+    defer rig.tearDown();
+
+    try rig.writerSendsOpening();
+    try rig.engineEmits(close_ack);
+    rig.writerSendsNext();
+    rig.engineClosesOutput();
+    var got: [CloseRig.ack_bytes_max + 1]u8 = undefined;
+    var peer_task = try rig.io.concurrent(CloseRig.peerReadsThenEnds, .{ &rig, &got });
+    defer if (peer_task.cancel(rig.io)) |_| {} else |_| {};
+
+    // The linger of `endWriter`, called direct, because on Linux `endWriter` wakes in place of a
+    // linger. The peer ends its input only after it reads the end of the stream. So a linger
+    // without its shutdown of the send side waits until the deadline, and returns false.
+    const at_end = timed_stream.lingerUntil(rig.io, rig.conn.stream, rig.server.stop_deadline);
+    rig.engineWakes();
+    rig.engineCloses();
+    const n = try peer_task.await(rig.io);
+    try std.testing.expect(at_end);
+
+    var expected_buf: [CloseRig.ack_bytes_max]u8 = undefined;
+    const expected = try CloseRig.ackBytes(&expected_buf);
+    try std.testing.expectEqualSlices(u8, expected, got[0..n]);
 }
 
 // Each case fixes the state at the call of `stopFromOwner` with queues that the test owns.
@@ -910,7 +1221,7 @@ test "owner stop: a stop that meets a closed request queue still awaits the run 
     try std.testing.expect(consumed);
 }
 
-test "owner stop: run ends with a turn in flight, and the read of the client ends" {
+test "owner stop: run ends with a turn in flight, and the client reads the end of the turn" {
     const gpa = std.testing.allocator;
     var case: StopCase = undefined;
     try case.init(gpa, std.testing.io);
@@ -941,18 +1252,11 @@ test "owner stop: run ends with a turn in flight, and the read of the client end
     try std.testing.expectError(error.Canceled, stopper.cancel(io));
     try std.testing.expectEqual(null, case.run_future.any_future);
 
-    // Teardown closes a connection with no wait for its writer, so a slow client cannot hold the
-    // stop. The client reads the cut turn, or the end of the stream when the close came first.
+    // Teardown wakes the socket only after the writer sent its queue, so the cut turn arrives.
     var ids: [32]u32 = undefined;
     var text: [64]u8 = undefined;
-    if (client.collectTurn(&ids, &text)) |turn| {
-        try std.testing.expectEqual(protocol.FinishReason.cancelled, turn.finish_reason);
-    } else |err| {
-        switch (err) {
-            error.EndOfStream, error.ReadFailed => {},
-            else => return err,
-        }
-    }
+    const turn = try client.collectTurn(&ids, &text);
+    try std.testing.expectEqual(protocol.FinishReason.cancelled, turn.finish_reason);
 }
 
 test "owner stop: a cancel before the stop stays pending, and the run task sees none" {

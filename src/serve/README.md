@@ -239,6 +239,20 @@ session table consumes. The manager makes the calls whose result only the cache 
   the queue of a later connection. An event for a connection that holds no slot is dropped, because
   the engine closed its queue. At shutdown the request queue closes, so a `conn_closed` can be lost.
   Teardown then awaits the tasks and frees the slot.
+- **A stop sends the queued replies before the close.** A wire `shutdown` and an owner stop take
+  the same teardown. It closes the out-queue of each connection, and each binary writer sends what
+  its queue holds: the `shutdown_ack` and the `done` with `cancelled` of each turn that the stop
+  cut. Teardown waits for the writers, and only then wakes the sockets. One deadline bounds the
+  wait for all connections: the `--io-timeout`, at most 5 seconds (`limits.close_linger_ms`), and
+  5 seconds with `--io-timeout 0`. So a client that does not read holds the stop at most that
+  long, and then it can lose its last replies. The HTTP frontend promises no reply at a stop, so
+  teardown wakes its connections at once.
+- **On Windows a stop lingers for the client input.** There, input that arrives after the last read
+  makes the close reset the connection, and the client loses every reply that it has not read. So
+  a binary writer in a stop shuts its send side and drops client input until the end of the input,
+  528 KiB (`limits.close_drain_bytes`), or the deadline of the stop. A client that holds its input
+  open holds the stop until that deadline. `Client.shutdown` shuts its send side after it reads
+  `shutdown_ack`, so its stop closes at once. On Linux the writer wakes the socket with no linger.
 - **A half-close is a hang-up.** A client that closes its send side ends its turns on the binary
   frontend. On Linux and Windows it also ends a buffered HTTP turn at the next token. A streamed
   HTTP turn runs to its end, because a write to a half-closed client succeeds. The sweep cancels a
