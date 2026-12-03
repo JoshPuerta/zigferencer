@@ -38,7 +38,12 @@ $ curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json'
 
 One of the main goals of this project is to provide a sandbox to tinker with small models and kernels implemented on
 non-typical hardware, using Zig. Don't expect a production-grade inference engine (not because of Zig, but due to the scope).
-Another side-quest was to minimize dependencies (that's one of the reasons for the size of the repo).
+Another side-quest was to minimize dependencies (that's one of the reasons for the size of the repo). Along the way, I heavily used
+AI assistance to research and build most of this repo, which is proving to be a good learning exercise on how to steer from
+abstract and obscure code towards a human/AI extensible and maintainable codebase. Lastly, part of the thesis behind this repo is
+that as experimenting with and evaluating algorithms got way cheaper thanks to AI assistance, having an inference engine where
+extensions, debuggability and comparison are low-friction (or lower than summoning huge Python deps, or extending an opset for a
+given HW target + op fusions) might be of use to anyone interested.
 
 - **Models:** the Llama 3 family and the Qwen3.5 hybrid family (not all quantizations, check registered models with `list`)
 - **Hardware:** x86_64 CPUs, with scalar and AVX2 paths, and GPUs through Vulkan.
@@ -211,7 +216,7 @@ Planned after this release, in no fixed order:
 ## How this was built
 
 AI assistance was and is heavily used in the development. Most decisions came from experiments and iterations,
-but each relevant aspect was agreed, so in case of a complaint, blame the author and not the tool.
+but each relevant aspect was agreed, so in case of a complaint, blame the author and not the tool (AI).
 
 ## License
 

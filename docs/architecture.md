@@ -1,356 +1,87 @@
-# Architecture
+# Zigferencer Architecture
 
-This document explains how zigferencer works, from the build to a served token.
+This document explains how Zigferencer turns a model file and a text prompt into generated tokens (on a CPU, on a Vulkan GPU, or split across both) and how it serves many concurrent conversations from a single process.
+
+It is written for two audiences: developers who already know LLM inference internals and want to see Zigferencer's design choices and trade-offs, and developers who are newer to inference engines and want clear mental models before reading the code. Unfamiliar terms are defined and collected in the [Appendix: Glossary](#appendix-glossary).
 
 **Contents**
 
-- [1. Glossary](#1-glossary)
-- [2. Build approach](#2-build-approach)
-- [3. From a prompt to text](#3-from-a-prompt-to-text)
-- [4. Control and datapath](#4-control-and-datapath)
-- [5. Code placement](#5-code-placement)
-- [6. The core data types](#6-the-core-data-types)
-- [7. The forward pass](#7-the-forward-pass)
-- [8. CPU threads](#8-cpu-threads)
-- [9. Memory](#9-memory)
-- [10. Serving](#10-serving)
-- [11. Correctness](#11-correctness)
-- [12. What calls what](#12-what-calls-what)
-- [13. Operating notes](#13-operating-notes)
+1. [Overview: From a Prompt to Text](#1-overview-from-a-prompt-to-text)
+2. [Design Philosophy and Code Layout](#2-design-philosophy-and-code-layout)
+3. [Build Configuration and Compile-Time Specialization](#3-build-configuration-and-compile-time-specialization)
+4. [The Forward Pass: Models, Kernels, and Placements](#4-the-forward-pass-models-kernels-and-placements)
+5. [CPU Execution and Threading](#5-cpu-execution-and-threading)
+6. [Memory Architecture and Upfront Planning](#6-memory-architecture-and-upfront-planning)
+7. [Multi-Session Serving](#7-multi-session-serving)
+8. [Correctness, Determinism, and Verification](#8-correctness-determinism-and-verification)
+9. [What calls what](#9-what-calls-what)
+10. [Operating Notes](#10-operating-notes)
+11. [Appendix: Glossary](#appendix-glossary)
 
-## 1. Glossary
+---
 
-**The model**
+## 1. Overview: From a Prompt to Text
 
-| Term | Meaning |
-| --- | --- |
-| token | An integer id for a piece of text. The tokenizer turns text into tokens and tokens back into text. |
-| GGUF | The model file format. One file holds the metadata and every weight tensor. |
-| weights | The tensors of the model. A quantized weight stores blocks of 8-bit or 4-bit integers with one scale per block. |
-| layer | One decoder layer of the model. A model is a stack of layers, and each layer reads the output of the layer before it. |
-| forward pass | The computation of the model over a set of tokens. It ends in logits. |
-| logits | One score for each entry of the vocabulary. The sampler picks the next token from them. |
-| attention | The op that lets a token read all earlier positions. |
-| KV cache | The keys and values that attention keeps for each earlier position, so that a new token does not compute them again. |
-| position | The index of a token in the sequence of one session, counted from 0. Each attention layer keeps one K row and one V row for each position, and RoPE encodes the position into Q and K. A session keeps counting across its turns, so the second turn starts where the first turn ended. |
-| Gated-DeltaNet (GDN) | A linear-attention layer of Qwen3.5. It keeps a state of fixed size instead of a KV cache that grows with each token. |
-| convolution ring | The last inputs of the convolution of one GDN layer, `conv_kernel - 1` for each channel. It is part of the GDN state of a slot. |
+Running a large language model (LLM) means taking a sequence of text, turning it into integer token IDs, running those tokens through a stack of neural-network layers to produce a score (logit) for every word or subword in the model's vocabulary, picking the next token from those scores, and repeating until the model stops.
 
-**The engine**
+Every text-generating command in Zigferencer drives the same core pipeline:
 
-| Term | Meaning |
-| --- | --- |
-| engine | The library: every directory under `src/` but `cli/` and `dev/`. The directory `src/resolve/` holds its boot decisions: it resolves the flags and the host resources into a setup or a refusal. In the serve layer, `ServeEngine` is the thread that owns the scheduler, and the type parameter `SessionPool` is the session pool under it. |
-| op | One operation of the model: a matrix product, a norm, attention. `LayerOp` in `core/layer_op.zig` lists them. Every op span of a CPU trace and every GPU mark names an op of that list, or one pass of an op. The other spans name a stage, for example `sched_tick`. |
-| kernel | One implementation of an op: a Zig function on the CPU, a compute shader on the GPU. |
-| backend | The set of kernels that the build selects (`-Dops-backend`). |
-| layer kernel set | The ten methods that a decoder layer calls: `norm`, `project`, `qkNorm`, `rope`, `kvCommit`, `attention`, `gate`, `residual`, `swiglu`, and `gdn`. `CpuLayerKernels` computes each one, and `FusedLayerKernels` records each one into a command buffer. A decoder layer file (`llama_layer`, `qwen_layer`) calls them in the order of its `forward`. |
-| runtime | What the binary links and can drive: the CPU only, or the CPU and a Vulkan GPU (`-Druntime`). |
-| runner | The code that runs the forward pass of one model family on one placement. It owns all the state of that pass. |
-| placement | Where the layers of a model run: `fused` (all on the GPU), `hybrid` (a CPU prefix and a GPU suffix), or `cpu`. It says nothing about sessions. A session enters a VRAM slot and is then resident. |
-| layer split | The numbers of a hybrid placement (`LayerSplit`): the layer where the GPU part starts, and the cost of each side. An attention split is another idea: it divides one attention row across GPU workgroups. |
-| step | One call of a runner, `stepBatch(rows)`: one forward pass over a batch of rows. It runs every layer once for all its rows together, and it writes the KV of each row into the slot of that row. The serve layer puts rows of several sessions into one step: the decode rows of some, and a prompt chunk of another. |
-| row | One `(slot, token, position)` entry of a step, plus a flag that asks for logits. A row carries one token of one session through every layer, at the position that the row names. The rows of one slot are adjacent and ascend by one position, and only the rows that ask for logits reach the lm_head. |
-| prefill | The steps that feed the prompt into the model. Only the last prompt row needs logits. |
-| decode | The steps that make one new token for each session. |
-| host, device | The CPU side and the GPU side. |
-| decode ring | The two decode command buffers of a fused runner (`DecodeRing`). While the GPU runs one decode step, the host records the next step into the other buffer. `RecordRing` in `core/record_ring.zig` holds its state. |
-| span ring | The trace buffer of one thread in `core/span.zig`. [profiling.md](profiling.md) calls it the span log. |
-
-**Memory**
-
-| Term | Meaning |
-| --- | --- |
-| slot | The KV storage of one session inside a runner. It has room for a full window of positions in every attention layer, plus the GDN state on Qwen3.5. A runner allocates all its slots at start, and a session keeps its slot from turn to turn. With the KV tiers, a server keeps more sessions than slots, and a session with no slot waits in RAM as a blob. |
-| window | How many positions one session can hold (`--max-seq`). The window sets the size of every slot, so the KV memory is fixed before the first step. When a session reaches the end of its window, decode stops, and `serve` refuses a turn whose prompt does not fit what is left. The default comes from a byte budget for each session (section 9). |
-| model ceiling | The largest window of a model. |
-| plan | A value that the engine computes before it allocates: the slots, the window, the bytes of each part. |
-| refusal | A stop at boot, before any large allocations. |
-| tier | One level of KV storage: VRAM slots, RAM blobs, the disk. |
-
-**Serving**
-
-| Term | Meaning |
-| --- | --- |
-| session | One conversation that the server keeps. |
-| turn | One prompt of a session and its reply. |
-| scheduler | The code that decides, on each tick, which rows go into the next step. |
-| tick | One iteration of the scheduler loop. |
-| frontend | The protocol side of the server: the binary frontend (`serve`) or the OpenAI frontend (`serve-openai`). The code calls a frontend an `Adapter`. |
-| prefix cache | Stored model state after a prompt prefix, so that a repeated system prompt needs no prefill. |
-
-**Checks**
-
-| Term | Meaning |
-| --- | --- |
-| reference | The `naive` backend. Every other backend must match its output. |
-| token hash | The FNV-1a hash of the generated token ids. Two runs with equal hashes generated equal text. |
-| gate | A check that must pass before a merge or a release. |
-
-## 2. Build approach
-
-`zig build` reads `build.zig` and makes these artifacts:
-
-| Artifact | Root file | Where it goes | What it is |
-| --- | --- | --- | --- |
-| `zigferencer` | `src/main.zig` | `zig-out/bin/` | The release binary: `list`, `fetch`, `inspect`, `info`, `run`, `serve`, `serve-openai`, and `client`. |
-| `zigferencer-dev` | `src/dev/dev_main.zig` | `zig-out/bin/` | The release commands, plus the developer commands: `bench-model`, `bench-serve`, `bench-swap`, `bench-decode-host`, `gpu-selftest`, `tokens`, `serve-demo`, `dispatch-list`, and `compare-logits`. |
-| `zigferencer-bench` | `tools/bench.zig` | not installed | The op micro-benchmarks. `zig build bench` builds and runs it. |
-| `zigferencer-simd-probe` | `tools/simd_probe.zig` | `zig-out/` | The assembly of each op, for `make simd-report`. `zig build simd-probe` installs only the `.s` file. |
-| test binaries | `src/main.zig`, `src/dev/dev_main.zig`, `tools/shader_lint.zig`, `tests/*_test.zig` | `zig-out/test/` | The unit tests of each module, the shader lint tests, and one binary for each integration test. Only `test-install` installs one. |
-| SPIR-V blobs | `src/ops_vulkan/shaders/*.comp` | inside the binary | The GPU kernels. Only a GPU build compiles them. |
-
-A plain `zig build` installs only the release binary. `zig build install dev`
-installs both. The release binary refuses a developer command, and its message
-names `zigferencer-dev`.
-
-### Binaries
-
-`build.zig` makes two Zig modules, one for each binary, with the same target and
-the same optimize mode. The dev binary therefore computes the same numbers as the
-release binary.
-
-- The **release module** roots at `src/main.zig`. It holds the engine and the release
-  commands, and `src/main.zig` re-exports the engine modules under the package name.
-- The **dev module** roots at `src/dev/dev_main.zig`. It holds the developer commands.
-  The build gives it the release module as the import `zigferencer`.
-
-The layers inside the tree point one way:
-
-```
-  src/dev/  -->  zigferencer.cli  (src/cli.zig)  -->  src/cli/
-     |                                                   |
-     +---------------->  resolve/, runtime/, serve/, io/, ops*/, core/  <--+
+```text
+   GGUF model file                           Prompt text
+         │                                        │
+         v                                        v
+  ┌──────────────┐                         ┌──────────────┐
+  │    Loader    │                         │  Tokenizer   │
+  │ (mmap+parse) │                         │ (byte BPE)   │
+  └──────┬───────┘                         └──────┬───────┘
+         │ weights, ModelCard                     │ token IDs
+         └───────────────────┬────────────────────┘
+                             v
+  ┌────────────────────────────────────────────────────────┐
+  │                        Runner                          │
+  │  1. Prefill: process the prompt in chunks              │
+  │  2. Decode:  step > logits > sample > feed token back  │
+  └──────────────────────────┬─────────────────────────────┘
+                             │ generated token IDs
+                             v
+                       Detokenizer ──> Output text
 ```
 
-1. The engine (`resolve/`, `runtime/`, `serve/`, `io/`, `ops/`, `ops_vulkan/`, `core/`)
-   reads no file of `src/cli/` or `src/dev/`.
-2. A building block of `src/cli/` (the flag parser, the boot steps, the styles) reads
-   no command file.
-3. A command reads no other command.
-4. No file outside `src/dev/` reads a file of `src/dev/`.
+Two properties of autoregressive generation shape the entire engine:
 
-**Extending commands**
+- **Prefill** processes all tokens of the user's prompt at once. Because every token multiplies against the same weight matrices, prefill can load each weight matrix once and reuse it across many tokens. Prefill is mostly limited by arithmetic throughput.
+- **Decode** generates one new token at a time, feeding each generated token back into the model to predict the next. Because each step processes only one token per conversation, the hardware reads gigabytes of model weights from memory only to perform a tiny amount of math per byte. Decode is strictly limited by memory bandwidth.
 
-1. A release command takes `src/cli/NAME_cmd.zig`, or a directory with its name when it
-   needs more than one file. Add one entry to `command.release` in `src/cli/command.zig`.
-2. A developer command takes `src/dev/NAME_cmd.zig`, or a directory. Add one entry to the
-   table in `src/dev/dev_command.zig` and the name to `command.dev_names`. Add a file
-   that holds tests to the `test {}` block of `src/dev/dev_main.zig`.
-3. When a dev file needs an engine module that `src/main.zig` does not re-export, add one
-   `pub const` line there. When it needs a CLI building block, add one line to `src/cli.zig`.
+To avoid recomputing earlier prompt and response tokens on every decode step, transformer layers store previously computed keys and values in a **KV cache** (and linear-attention layers keep a fixed-size recurrent state).
 
-The main build steps:
+### One Engine, Two Execution Modes
 
-| Step | What it does |
-| --- | --- |
-| `zig build` | Builds and installs the release binary. |
-| `zig build dev` | Builds and installs the dev binary. |
-| `zig build check` | Type-checks both executables. It installs nothing. |
-| `zig build test` | Runs the unit tests of both modules (`unit` and `dev_unit`), every integration test of this build, the format check, and the shader style rules. |
-| `zig build test-unit` | Runs the unit tests of both modules and the tests of `tools/shader_lint.zig`. It runs no integration test. |
-| `zig build test-build` | Compiles every test and runs none. |
-| `zig build test-install -Dtest-bin=NAME` | Installs one test binary, so that a debugger can run it. |
-| `zig build bench` | Builds and runs the op micro-benchmarks. |
-| `zig build bench-build` | Compiles the benchmarks and runs none. |
-| `zig build lint-shaders` | Checks the style rules of the shaders (`tools/shader_lint.zig`). It needs no Vulkan SDK. With `-Druntime=vulkan` it also runs `glslc -Werror` and `spirv-val`. |
+Zigferencer exposes three generation commands built on the same runners:
 
-### Code paths
-
-Two build options decide which code computes the model:
-
-- `-Druntime` decides what the binary links. `cpu` links only the Zig standard
-  library. `vulkan` adds the `vulkan-zig` bindings, and it compiles the shaders. It
-  links no Vulkan library. The binary opens the Vulkan loader of the system at run
-  time. On Linux it also links `libc`, because the loader uses thread-local storage
-  and the libc allocator.
-- `-Dops-backend` decides which kernels compute the ops: `naive`, `simd`, or
-  `simd_pf` on the CPU, `vulkan_fused` on the GPU. `auto`, the
-  default, selects `simd_pf` on an x86_64 target with AVX2 and FMA, and `naive` on
-  any other target.
-
-They are two options because a GPU binary also runs CPU kernels. A hybrid runs its
-first layers on the CPU, and a GPU build can also run the CPU placement. A GPU build
-resolves a CPU backend next to its GPU backend: `simd_pf` where the target
-supports it, otherwise `naive`. A GPU backend selects `-Druntime=vulkan` when the flag is
-absent, and it refuses `-Druntime=cpu`. Any other pair is legal.
-
-| Build command | Runtime | GPU kernels | CPU kernels |
-| --- | --- | --- | --- |
-| `zig build` (x86_64 with AVX2) | `cpu` | none | `simd_pf` |
-| `zig build -Dops-backend=naive` | `cpu` | none | `naive` |
-| `zig build -Druntime=vulkan -Dops-backend=vulkan_fused` | `vulkan` | the fused kernels | `simd_pf` |
-
-The build turns the choice into compile-time constants in `build_options`, and each
-runner imports exactly one op module:
-
-```
--Dops-backend=auto                                         cpu_ops.zig
--Druntime=cpu       --> resolveOpsBackend -->  build_options  -->  const ops = if (cpu_ops_simd_pf) simd_pf.zig
-                        (build.zig)           cpu_ops_simd_pf         else if (cpu_ops_simd) simd.zig
-                                              = true                  else naive.zig;
-```
-
-The compiler sees one import, so the binary holds no backend branch and no CPU
-feature check at run time. An explicit `simd` or `simd_pf` on a target without AVX2
-and FMA stops the build with a message.
-
-All SIMD work lives inside the op modules. A runner calls `ops.rmsnorm` and the
-other op names, and it does not know which module answers. A new CPU backend is
-therefore a new module. It holds the op functions and a
-`pub const requires: OpRequires` that declares its target requirements. In
-`build.zig`, `OpsBackendOption`, `OpsBackendResolved`, `resolveOpsBackend`, and
-`cpuOpsBackend` get a case for it, and `addBuildOptions` gets a flag. The `ops`
-alias in `cpu_runner.zig`, `cpu_layer_kernels.zig`, and `linear_dispatch.zig`
-gets one branch each. `op_requires.ops_backend_names` and the backend tables of
-`cli/info/` get an entry, so that `info` lists it. No layer file changes.
-
-### The other build options
-
-| Option | Effect |
-| --- | --- |
-| `-Doptimize` | `Debug` (the default of `zig build`), `ReleaseSafe` (keeps every assertion), or `ReleaseFast` (every measurement). |
-| `-Dtrace` | Compiles the trace: the span sites, the per-op CPU timer, and the hot log scopes (`layer`, `dispatch`, `token`). It is off by default in every mode. |
-| `-Dllvm` | Forces the LLVM code generator. A debugger needs it to show local variables. |
-| `-Dvk-registry` | The path of the Vulkan registry, `vk.xml`. The default is the Debian and Ubuntu location. On a Windows host it is the registry of the Vulkan SDK that `VULKAN_SDK` names. |
-| `-Dattn-kernel` | The set of GPU attention kernels. `split` is the only set. |
-| `-Dtest-filter`, `-Dtest-threads`, `-Dtest-bin` | Run only the tests whose name holds a string, the thread count of the runner tests, and the binary that `test-install` installs. |
-
-A GPU build compiles each shader with `glslc` and embeds the SPIR-V in the binary
-with `@embedFile`. The attention shaders that read KV compile twice, once for f32
-KV and once for f16 KV (`-DKV_F16`), so the two variants share one source.
-`attention_merge` reads no KV and compiles once. The tile sizes come from
-`core/limits.zig` as `-D` defines, so a shader and the host code that sizes its
-buffers read the same value.
-
-### The Makefile
-
-The `Makefile` is a small layer over `zig build`, and `make help` lists the targets.
-[../tools/README.md](../tools/README.md) holds the rule for a new target.
-
-- `BACKEND=` sets `-Dops-backend`. A GPU backend selects `-Druntime=vulkan` by itself.
-- `OPT`, `ReleaseFast` by default, sets the optimize mode of `build`, `run`, `bench`, and
-  `simd-report`. `make test` builds ReleaseSafe, and `make debug` builds Debug with LLVM.
-- `ARGS=` holds the words after the binary or the script name. `FLAGS=` holds more `zig build`
-  flags.
-- `make build` and `make run` install both executables in one `zig build install dev` call.
-  `make run` runs `zigferencer-dev`, which holds every command.
-- `make ci` runs the Linux CPU job of CI. `make ci-gpu` compiles every GPU path and runs none.
-- `make gate`, `make profile`, and `make simd-report` call the scripts of `tools/`, and
-  `ARGS=` carries their arguments. `make debug-build` calls `tools/debug-build.sh` with no
-  arguments.
-
-## 3. From a prompt to text
-
-The three commands that generate text drive one pipeline:
-
-```
-     model file (GGUF)                          prompt text
-            |                                        |
-            v                                        v
-     +-------------+                         +---------------+
-     |    load     |                         |   tokenize    |
-     +-------------+                         +---------------+
-            | weights, metadata                      | token ids
-            +-------------------+--------------------+
-                                v
-            +-------------------------------------------+
-            | runner                                    |
-            |   prefill: the prompt rows, chunk by chunk|
-            |   decode:  step -> logits -> sample       |
-            |            -> the next token, fed back    |
-            +-------------------------------------------+
-                                | token ids
-                                v
-                           detokenize --> text
-```
-
-The three commands differ in what sits around the runner.
-
-- **`run`** generates text for one prompt, then exits. It prefills the prompt and
-  decodes with greedy sampling, so the same prompt always gives the same tokens.
-  `run` and the benchmark `bench-model` share this loop (`runtime/generate.zig`).
-- **`serve`** stays up and keeps many sessions. It loads the model once. A
-  scheduler advances all active sessions together, so one step carries one decode
-  row for each active session, plus prompt rows of a waiting turn. One step then
-  reads the weights from memory once for all sessions, not once for each session. A
-  session keeps its KV cache between turns, so a follow-up turn prefills only its new
-  tokens. Clients use a small binary protocol over ZMQ (the goal for this small
-  protocol is to make it easily embeddable in other systems).
-- **`serve-openai`** runs the same engine and scheduler behind the OpenAI HTTP API.
-
-`run` and `serve` are separate commands because they need different parts. `run`
-is the shortest path from a prompt to text: no queue, no scheduler, no session
-state. That makes it the reference for checks and measurements. `serve` adds the
-parts that only matter when many conversations share one model:
-
-| | `run` | `serve`, `serve-openai` |
+| Aspect | `run` | `serve` and `serve-openai` |
 | --- | --- | --- |
-| Lifetime | One prompt, then exit | Until stopped |
-| Sessions | One | Many (`--max-sessions`) |
-| Decode | One row for each step | One row for each active session in one step |
-| KV cache after a turn | Freed at exit | Kept for the session. The prefix cache and the RAM tier extend it |
-| Sampling | Greedy | Set for each session: temperature, top-k, top-p, min-p, penalties, seed |
-| Output | stdout | Frames of the binary protocol, or HTTP: one JSON body, or server-sent events when the request sets `stream` |
+| **Purpose** | Shortest path from one prompt to text; exits when done. Acts as the clean baseline for correctness checks and benchmarks. | Long-lived server that loads a model once and runs many conversations concurrently. |
+| **Conversations** | 1 session. | Up to `--max-sessions` concurrent sessions, keeping KV state between turns so follow-ups only prefill new text. |
+| **Batching** | 1 row per decode step. | Advances active sessions together in one batched step so model weights are read once for all of them (**continuous batching**). |
+| **Sampling** | Always greedy (picks the highest logit), so repeated runs are deterministic. | Per-session sampling: temperature, top-k, top-p, min-p, presence and repetition penalties, and explicit RNG seeds. |
+| **Transport** | Standard output (`stdout`). | `serve`: compact binary framing over ZMTP 3.1 (compatible with ZeroMQ `DEALER` clients). `serve-openai`: HTTP JSON and Server-Sent Events (SSE) matching the OpenAI Chat Completions API. |
 
-### The options
+---
 
-`zigferencer <command> --help` prints the flags of a command with their defaults.
+## 2. Design Philosophy and Code Layout
 
-| Options | Kind | Section |
-| --- | --- | --- |
-| `-Druntime`, `-Dops-backend`, and the other build options | build option | 2 |
-| the model family and the weight type | read from the GGUF at load | 7 |
-| `--gpu-layers` | flag | 7 |
-| `--threads`, `--min-parallel-flops`, `--spin-us` | flag | 8 |
-| `--max-seq`, `--kv-dtype` | flag | 9 |
-| `--kv-vram`, `--vram-slots`, `--kv-ram`, `--prefix-disk`, `--preload` | flag of `serve` and `serve-openai` | 9, 10 |
-| `--max-sessions`, `--max-batch`, `--prefill-chunk`, `--io-timeout` | flag of `serve` and `serve-openai` | 10 |
-| `--max-connections`, `--sessions-per-connection`, `--allow-shutdown`, `--resume-ttl` | flag of `serve` (`--max-connections` also of `serve-openai`) | 10 |
-| `--thinking`, `--thinking-budget`, and the sampling fields | flag, and a field of each turn | 10 |
-| `$ZIGFERENCER_VK_STORAGE_RANGE` | environment variable | 9 |
-| `$ZIGFERENCER_VK_SOFTWARE` | environment variable | [debugging.md](debugging.md) |
-| `$ZIGFERENCER_LOG`, `$ZIGFERENCER_MODELS_DIR`, `$ZIGFERENCER_CACHE_DIR` | environment variable | 13 |
-| `$ZIGFERENCER_TRACE_OUT` and the other trace variables | environment variable | [profiling.md](profiling.md) |
+### Control and Datapath
 
-## 4. Control and datapath
+Zigferencer borrows an organizational principle from hardware design (specifically VHDL): separating the datapath from control.
 
-The code has two kinds of modules:
+- **Datapath modules** contain pure, stateless transformations: bytes into parsed metadata, input activations into output activations, host metrics into memory plans. They own no long-lived state and perform no I/O, so they can be tested directly without test gimmicks or hardware setup. The datapath lives in `src/ops/`, `src/ops_vulkan/shaders/`, `src/io/gguf/parser.zig`, `src/resolve/`, and most of `src/core/`.
+- **Control modules** own mutable state and sequence calls to the datapath: KV caches, recurrent states, scratch buffers, GPU command buffers, thread pools, and active sessions. Control lives in `src/runtime/` and `src/serve/`.
 
-- A **datapath** module holds as-pure-as-possible functions: bytes into metadata, 
-  activations into activations. It holds no state and does no I/O, so a test can call 
-  it with no setup. The datapath is the kernels in `ops/` and in the shaders, the GGUF 
-  parser (`io/gguf/parser.zig`), the boot decisions in `resolve/`, and most of `core/`.
-- A **control** module owns state and calls the datapath in order. The state is the
-  KV cache, the GDN state, the scratch buffers, the decode position, the GPU command
-  buffers, and the sessions. Control lives in `runtime/` and `serve/`.
+A small set of process-wide services in `src/core/` hold state on purpose: logging (`core/utils/log.zig`), span tracing (`core/span.zig`), and hardware probing (`core/utils/hwinfo.zig`).
 
-`core/` also holds three small services with state: the log, the span recorder,
-and the host probe. The `cli/` layer is the entrypoint. It reads the command line and the
-host, calls the boot decisions, and builds the runners.
+### Layered Dependency Graph
 
-Note: This is just an organizational metaphor I tried to respect in this repo. I tried to carry
-the lessons from digital design in VHDL I had many years ago.
-
-## 5. Code placement
-
-| Directory | What it holds | Files to start with |
-| --- | --- | --- |
-| [`src/`](../src/README.md) | The two root files. | `main.zig` (the entry of `zigferencer`, the re-exports, and the test list), `cli.zig` (the CLI building blocks that `src/dev/` can read) |
-| [`src/cli/`](../src/cli/README.md) | The commands: the command line in, one handler for each command. | `command.zig` (the command tables), `args.zig` (the flag parser), `run_cmd.zig`, `boot/serve_boot.zig` (builds the serve engine) |
-| [`src/dev/`](../src/dev/README.md) | The developer commands of `zigferencer-dev`. | `dev_command.zig` (the developer table), `bench_model/bench_model_cmd.zig`, `gpu_selftest/gpu_selftest_cmd.zig` |
-| [`src/resolve/`](../src/resolve/README.md) | The boot decisions. | `resolve.zig`, `device_placement.zig` (the GPU fit), `family.zig` (the runners of each family) |
-| [`src/core/`](../src/core/README.md) | The shared values and helpers. | `tensor.zig`, `dtype.zig`, `limits.zig` (every bound), `kv_budget.zig` (the plans), `registry.zig` (the model table), `tokenizer/` |
-| [`src/io/`](../src/io/README.md) | Files and the network. | `gguf/parser.zig`, `gguf/loader.zig`, `mmap.zig`, `download.zig` |
-| [`src/os/`](../src/os/README.md) | Every OS condition: the calls that differ between Linux and Windows. | `host_memory.zig`, `file_map.zig`, `socket_wait.zig` (the selector of the serve socket calls) |
-| [`src/ops/`](../src/ops/README.md) | The CPU kernels. | `naive.zig` (the reference), `simd_pf.zig` (the default), `gdn.zig` |
-| [`src/ops_vulkan/`](../src/ops_vulkan/README.md) | The GPU kernels. | `shaders/`, `kernels.zig` and `kernels/` (one pipeline for each shader) |
-| [`src/runtime/`](../src/runtime/README.md) | The runners and their state. | `cpu_runner.zig`, `gpu/fused_runner.zig`, `hybrid_runner.zig`, `session.zig`, `sampler.zig`, `parallel.zig` |
-| [`src/serve/`](../src/serve/README.md) | The server. | `scheduler.zig`, `engine.zig`, `protocol.zig`, `server.zig`, `openai/`, `residency.zig`, `prefix_manager.zig` |
-| [`tests/`](../tests/README.md) | The integration tests against real model files. | `snapshot_smollm2_test.zig`, the `*_equivalence_test.zig` files |
-| [`tools/`](../tools/README.md) | The op micro-benchmarks, the gates, the profiler driver, and the shader lint. | `bench.zig`, `gate.py`, `profile.sh`, `shader_lint.zig` |
-
-### The layers
+The codebase tries to enforce a strict one-way dependency hierarchy. Rather than relying on convention alone, `tests/tidy_test.zig` verifies these boundaries during `zig build test`:
 
 ```mermaid
 graph BT
@@ -418,907 +149,445 @@ graph BT
 
 `make deps ARGS=dirs` prints the live directory graph with its import counts. `make deps ARGS=cycles` lists the directory and file cycles.
 
-### The surface between the CLI and the engine
+These rules hold across the repository:
 
-The CLI is one client of the engine. It owns what belongs to a process: the command line, the
-environment, stdout, the terminal, and the exit code. No engine file reads the command line or
-the environment, sets the exit code, or imports `src/cli/`. Three engine files write to stdout
-or stderr. `core/utils/log.zig` writes the log, and `io/download.zig` writes the download progress,
-both on stderr. `ops_vulkan/gpu_profile.zig` writes the GPU profile table on stdout.
+1. Layer order: A production import reaches the same directory or a lower one, in the order `os/`, `core/`, `io/`, `ops/`, `ops_vulkan/`, `runtime/`, `resolve/`, `serve/`, `cli/`. `dev/` and the root files sit above all of them. `src/os/` reads only `std`, `builtin`, and its own files. Test code is exempt, and one import is a listed exception: the tokenizer reads the GGUF parser.
+2. OS isolation: Only `src/os/` (plus `build.zig`, test blocks, and three explicit test/demo exceptions in `tests/tidy_test.zig`) branches on operating-system APIs (`std.os.linux`, `std.os.windows`, `std.posix`, `builtin.os.tag`, `builtin.target.os`).
+3. Library independence: Engine directories never import `src/cli/` or `src/dev/`, never read CLI flags or environment variables, and never set process exit codes. Only three engine files write directly to standard streams: `core/utils/log.zig` and `io/download.zig` (`stderr`), and `ops_vulkan/gpu_profile.zig` (`stdout`).
+4. Command isolation: Shared CLI building blocks (`args.zig`, `context.zig`, `flag_groups.zig`, `prompt.zig`, `select.zig`, `style.zig`, `boot/`) never import individual command handlers or `client/`, and commands never import each other.
+5. Dev isolation: Nothing outside `src/dev/` imports files from `src/dev/`.
+6. Socket isolation: In `src/serve/` and `src/cli/`, all socket reads and writes pass through `serve/timed_stream.zig` so timeouts and cancellation behave identically on Linux and Windows.
 
-| Step | CLI -> Engine | Engine -> CLI |
+### Directory Map
+
+| Directory | Responsibility | Starting Files |
 | --- | --- | --- |
-| Parse | `EngineFlags` | |
-| Measure | | `Resources`, `ModelNeeds`, `DeviceCapacity`, filled by `cli/boot/boot_resources.zig` |
-| Decide | `Input`, `Entry`, `Resources` | `Resolved` or `Refusal` |
-| Build | `KvPlan`, `Policy`, `KvDtype`, `*Pool`, `*Loaded` | a runner of the family and the placement |
-| `run` | token ids and a sink | `Generated` |
-| `serve` | `scheduler.Config`, `Codec`, `*Residency` | `OutEvent` values, through the frontend |
+| `src/` | Package entry point, library re-exports, and CLI surface for `dev/`. | `main.zig`, `cli.zig` |
+| `src/os/` | Platform abstractions for Linux and Windows. | `file_map.zig`, `host_memory.zig`, `socket_wait.zig`, `threads.zig` |
+| `src/core/` | Shared data structures, limits, KV planning, model registry, tokenizer, tracing. | `tensor.zig`, `dtype.zig`, `limits.zig`, `kv_budget.zig`, `registry.zig`, `tokenizer/bpe.zig` |
+| `src/io/` | Memory-mapped file I/O, GGUF parsing/loading, HTTPS model downloads. | `gguf/parser.zig`, `gguf/loader.zig`, `mmap.zig`, `download.zig` |
+| `src/resolve/` | Pure boot-time decision logic: validates flags and host resources into a concrete plan or an early refusal. | `resolve.zig`, `device_placement.zig`, `family.zig`, `flags.zig` |
+| `src/ops/` | CPU numerical kernels (scalar reference, and SIMD for AVX2 or NEON). | `naive.zig`, `simd.zig`, `simd_pf.zig`, `linear_simd.zig`, `attention_simd.zig`, `gdn.zig` |
+| `src/ops_vulkan/` | GLSL compute shaders and Vulkan pipeline wrappers. | `shaders/*.comp`, `kernels.zig`, `kernels/*.zig` |
+| `src/runtime/` | Forward-pass runners, decoder layer definitions, thread pool, sampler, prompt cache. | `cpu_runner.zig`, `gpu/fused_runner.zig`, `hybrid_runner.zig`, `llama_layer.zig`, `qwen_layer.zig`, `pool.zig`, `sampler.zig` |
+| `src/serve/` | Multi-session scheduler, transport-agnostic engine, ZMTP binary wire, OpenAI HTTP API, KV residency. | `engine.zig`, `scheduler.zig`, `protocol.zig`, `zmtp.zig`, `openai/http_server.zig`, `residency.zig`, `prefix_manager.zig` |
+| `src/cli/` | User-facing commands (`run`, `serve`, `serve-openai`, `client`, `fetch`, `list`, `inspect`, `info`). | `command.zig`, `run_cmd.zig`, `boot/serve_boot.zig` |
+| `src/dev/` | Developer commands compiled into `zigferencer-dev` only. | `dev_command.zig`, `bench_model/bench_model_cmd.zig`, `gpu_selftest/gpu_selftest_cmd.zig` |
+| `tests/` | Integration tests against real GGUF files plus repo-wide lint tests. | `snapshot_smollm2_test.zig`, `*_equivalence_test.zig`, `tidy_test.zig` |
+| `tools/` | Micro-benchmarks, correctness gates, profiler helpers, shader style linter. | `bench.zig`, `gate.py`, `shader_lint.zig`, `simd_probe.zig` |
 
-## 6. The core data types
+### Core Data Types
 
-| Type | File | What it holds | Made by, read by |
-| --- | --- | --- | --- |
-| `Tensor` | `core/tensor.zig` | A view of one tensor: the dtype, the rank, the shape, the byte stride, and a borrowed slice of bytes. | The loader makes it over the memory map. Every op reads it. |
-| `ModelCard` | `io/gguf/loader.zig` | The dimensions of the model, the end token, and the chat template. | The loader makes it. The runners and the boot decisions read it. |
-| `Vocab` | `core/tokenizer/vocab.zig` | The token, merge, and byte tables of the tokenizer. | Built once at load. The BPE tokenizer reads it, and nothing changes it after the load. |
-| `OpRequires` | `core/op_requires.zig` | What a backend needs from the target (architecture, SIMD level, FMA) and its tolerance against the reference. | Each op module declares one. `info` and the benchmarks read it. |
-| `EngineFlags` | `resolve/flags.zig` | The flags that several commands share: the KV dtype, the window, the GPU layers, the threads, and the thinking mode. | The flag parser fills it. `resolve` reads it. |
-| `Resources` | `resolve/resolve.zig` | What the host measured once: free RAM and, on a GPU build, the free VRAM and the device buffer limits. | The CLI measures it. `resolve` reads it. |
-| `Resolved`, `Refusal` | `resolve/resolve.zig` | The result of the boot decision: the window, the KV dtype, the placement, the plan, or the reason the boot stops. | `resolve` makes it as a pure function. The CLI builds the runner from it or prints the refusal. |
-| `KvPlan` | `core/kv_budget.zig` | The slot count, the window, and the bytes that each part reserves in VRAM and RAM. | The planner makes it. The CPU and fused runner constructors read it. The hybrid constructor reads a `LayerSplit`. |
-| `LayerSplit` | `core/kv_budget.zig` | The layer split of a hybrid and the cost of each side. | The device decision makes it. A hybrid runner reads it, and `run` and `serve` print it. |
-| `Policy` | `runtime/parallel.zig` | The thread count, the fan-out floor, and the spin budget of the CPU pool. | Set from the host and the thread flags. The pool and every parallel op read it. |
-| `StepRow` | `runtime/step_row.zig` | One row of a step: the slot, the token, the position, and whether the row needs logits. | Sessions and the decode loop make it. Every runner step reads it. |
-| `Request`, `OutEvent` | `serve/event.zig` | A request from a client, and an event back to a client. | The front-end tasks make the requests, and the scheduler makes the events. |
+Understanding a handful of central types makes most of the codebase immediately readable:
 
-## 7. The forward pass
-
-### Two model families
-
-The model architecture comes from the GGUF at load, so one binary runs both
-families.
-
-- **Llama family** (`runtime/llama_layer.zig`). Each layer has two blocks. The
-  first block is attention: RMSNorm, the Q, K, and V projections, RoPE, the KV
-  write, grouped-query attention, and the output projection. The second block is a
-  SwiGLU feed-forward network. Each block adds its output back to the residual
-  stream. The same code runs SmolLM2-135M and Llama-3.1-8B.
-- **Qwen3.5 hybrid family** (`runtime/qwen_layer.zig`). Most layers replace
-  attention with Gated-DeltaNet (`ops/gdn.zig`). A GDN layer keeps a recurrent state
-  of fixed size for each head. A KV cache grows with the sequence, and this state
-  does not. Every Nth layer is full attention with a norm on Q and K and an output
-  gate. The model file sets N in the GGUF key `qwen35.full_attention_interval`.
-  Qwen3.5-2B sets 4.
-
-### Runners and placements
-
-With `-Dops-backend=vulkan_fused`, the fused runner records the whole step as one
-command buffer and submits it once. Its weights, KV, and activations stay in VRAM.
-
-A runner runs the forward pass of one family on one placement. Two families on
-three placements give six runners:
-
-| Placement | Llama | Qwen3.5 | Weights | KV |
-| --- | --- | --- | --- | --- |
-| CPU | `CpuRunner(llama_layer)` | `CpuRunner(qwen_layer)` | the memory map | host RAM |
-| GPU (fused) | `FusedRunner(llama_layer)` | `FusedRunner(qwen_layer)` | VRAM | VRAM slots |
-| Hybrid | `HybridRunner(Llama)` | `HybridRunner(Qwen)` | the memory map for the CPU layers, VRAM for the GPU layers | each side holds the KV of its own layers |
-
-```
-  hybrid, split = 10 of 24 layers
-  token --> [ layers 0..9 on the CPU ] --residual--> [ layers 10..23 on the GPU ] --> final norm, lm_head --> logits
-                                        one copy
-                                        per token
-```
-
-On a fused GPU build, `--gpu-layers` selects the placement:
-
-- no flag: the fused runner.
-- `0`: the CPU runner. The process opens no GPU context.
-- `N`: the top `N` layers run on the GPU, and the rest on the CPU. `N` equal to the
-  layer count is the fused runner.
-- `auto`: the most layers that the free VRAM can hold.
-
-A hybrid always keeps the final norm and the lm_head on the GPU, so the residual
-stream crosses from the host to the device once for each token.
-
-Every runner checks the weight type of each tensor when it starts. A tensor with a type
-that the kernels of the runner do not read stops the start with
-`error.UnsupportedWeightDtype`, before any forward pass runs.
-
-### Steps and rows
-
-Every runner has one entry point for work, `stepBatch(rows)`. Each `StepRow` names
-a slot, a token, a position, and whether the row needs logits. `step` is the
-single row form. The rows of one slot are adjacent and ascend by one position, and the
-rows that need logits come last.
-
-- **Prefill** feeds the prompt as rows of one slot, a chunk at a time. Only the last
-  row of the prompt needs logits. The CPU runner runs the lm_head on that row only. The
-  fused and the hybrid runners run it on the last row of each chunk.
-- **Decode** feeds the last token of each session as one row and asks for logits.
-
-A row in a batch gets the same inputs as the same row alone. A batched step
-therefore gives each session the result it gets alone. The serve layer depends on
-this rule (section 10).
-
-### The fused step and the rings
-
-A fused step is one command buffer that holds every dispatch of the step. The
-buffer copies the input rows from the host, runs every layer, the final norm, and
-the lm_head, and copies the logits rows back. The host submits it once and waits
-once.
-
-The host writes every dispatch and barrier of the step into the buffer, and the
-GPU idles while a record runs before its submit. A decode record reads no token,
-because the token is data in the input stage and the descriptor sets are fixed at
-start. So while the GPU runs the step at position `p`, the decode ring records
-the step at `p + 1` into its other buffer. The key of a record is its position
-and its GPU timestamp level.
-
-A step whose key equals the key of a recorded buffer is a hit, and it submits that
-buffer with no record. Any other step is a miss, and it records first. A wasted
-record is a recording that no step submitted. A new record, or a submit that is
-not a decode step, discards it. Only `step`, the one-row decode of `run` and
-`bench-model`, uses the ring. `serve` calls `stepBatch`, which records its buffer
-on every step.
-
-| Ring | File | What it holds | Slots | When it is full |
-| --- | --- | --- | --- | --- |
-| decode ring | `runtime/gpu/decode_ring.zig`, the state in `core/record_ring.zig` | The decode command buffers of a fused runner. | 2, one for each value of `record_ring.Buf` | It never blocks. A new record replaces a recording, which counts as wasted. |
-| span ring | `core/span.zig` | The trace spans of one thread. One more ring holds the GPU submit records. | `limits.spans_per_thread` by default, `limits.trace_gpu_records` | It drops the new entry and counts it. |
-| convolution ring | `ops/gdn.zig` | The last inputs of the convolution of one GDN layer and slot. | `conv_kernel - 1` for each channel | It never fills. Each token drops the oldest input. |
-
-In this document, "the ring" is the decode ring. The `host_ring` line of
-`bench-model` counts its hits, misses, speculative records, and wasted records.
-
-### The op API
-
-A family writes the forward pass of a decoder layer once, as calls of the layer
-kernel set that each runner supplies. `CpuLayerKernels`, the set of the CPU runner,
-turns each call into op calls (**The calls of one layer**, below). The name `ops`
-is a compile-time alias for the op module of the build, and the CPU modules export
-the same names and signatures:
-
-```
-                llama_layer.forward, qwen_layer.forward
-                                 |
-                                 |  calls the kernel set of the runner
-                                 v
-      CpuLayerKernels                         FusedLayerKernels
-      the CPU runner, and the CPU layers      the fused runner, and the GPU layers
-      of a hybrid                             of a hybrid. It records each call
-                                              into one command buffer.
-              |
-              |  calls  ops.<name>
-              v
-      +----------------+------------------+
-      | ops/naive.zig  | ops/simd_pf.zig  |
-      | scalar Zig     | AVX2, prefetch   |
-      | the reference  | the CPU default  |
-      +----------------+------------------+
-        the ops alias names exactly one op module.
-        simd_pf.zig re-exports some naive kernels.
-```
-
-Attention is the one op with a split form. A CPU module exports a part kernel and a
-merge, and `runtime/parallel.zig` runs them on the pool (section 8).
-
-The fused runners do not call the `ops` module. They record every kernel of a step into one
-command buffer and submit it once. Their layer weights, the lm_head, the KV, and the
-scratch stay in VRAM, and their descriptor sets are bound once at start. The
-embedding lookup reads the memory map on the host. The two paths compare like
-this:
-
-| Path | Build | How a step runs | Use |
-| --- | --- | --- | --- |
-| CPU | any CPU backend | The runner calls the kernels directly. The large ops fan out on the thread pool. | The default without a GPU. |
-| Fused GPU | `-Dops-backend=vulkan_fused` | The whole step is one command buffer and one submit. | The fast GPU path, also for the GPU layers of a hybrid. |
-
-**Attention on the CPU.** The runner splits a row into parts of whole tiles
-(`limits.attn_cpu_tile`, at most `limits.attn_cpu_parts` parts). One unit of work is
-one KV head group over one part. A merge adds the parts in part order. The parts
-depend only on the row length, so a row gives the same bits at any thread count.
-
-**Attention on the GPU.** A row up to `limits.attn_split_len` positions runs in one
-workgroup for each query head. A longer row splits its positions across workgroups,
-and a merge pass adds the splits in a fixed order. A row length therefore gives the
-same bits in any batch. Each runner plans the attention rows of a step once
-(`AttnPlan` in `core/attn_split.zig`).
-
-**The calls of one layer.** A decoder layer calls the layer kernel set in the order
-of its `forward`. The first table numbers the calls of each kind of layer. The
-second table names the CPU function and the fused shader behind each call. `ops`
-is the op module of the build, and a shader name is its file in
-`ops_vulkan/shaders/` without `.comp`.
-
-| Op | Call | Llama | Qwen3.5 attention | Qwen3.5 GDN |
-| --- | --- | --- | --- | --- |
-| `attn_norm` | `norm` | 1 | 1 | 1 |
-| `attn_proj` | `project` | 2: Q, K, V | 2: Q with its gate, K, V | |
-| `qk_norm` | `qkNorm` | | 3 | |
-| `rope` | `rope` | 3: adjacent pairs | 4: half-split pairs | |
-| `kv_commit` | `kvCommit` | 4 | 5 | |
-| `attention` | `attention` | 5 | 6 | |
-| `attn_gate` | `gate` | | 7 | |
-| `o_proj` | `project` | 6 | 8 | |
-| `gdn_proj` | `project` | | | 2: qkv, z, alpha, beta |
-| `gdn` | `gdn` | | | 3 |
-| `gdn_out` | `project` | | | 4 |
-| `mixer_residual` | `residual` | 7 | 9 | 5 |
-| `ffn_norm` | `norm` | 8 | 10 | 6 |
-| `gate_up_proj` | `project` | 9 | 11 | 7 |
-| `swiglu` | `swiglu` | 10 | 12 | 8 |
-| `down_proj` | `project` | 11 | 13 | 9 |
-| `ffn_residual` | `residual` | 12 | 14 | 10 |
-
-| Call | CPU function (`CpuLayerKernels`) | Fused shader (`FusedLayerKernels`) |
+| Type | Location | Role |
 | --- | --- | --- |
-| `norm` | `ops.rmsnorm` | `rmsnorm` for `step`, `rmsnorm_batch` for the other steps |
-| `project` | `ops.linearF32Q80Batch`, or the batch op of the weight type, on the pool | `linear_q8_0_reduce` for one row, `linear_q8_0_batch` for more. Qwen3.5 records `linear_q8_0_gemm` from `gemm_min_batch` rows. A Llama Q4_0 model records the `linear_q4_0_` forms. |
-| `qkNorm` | `ops.rmsnorm` on each head | `qwen_qk_norm` |
-| `rope` | `ops.ropeHeads` once per row, with the base angles that the runner fills at init | `rope_multi` for `step`, `rope_multi_batch` for the other steps |
-| `kvCommit` | a copy into the slot, narrowed to the KV type | a buffer copy, after `kv_commit_f16` at f16 KV |
-| `attention` | `ops.attentionPartTyped` for each part on the pool, then `ops.attentionMerge` | `attention` for `step`, `attention_multi_stream` for `stepBatch`, `attention_batch` for a prompt chunk. A row past `limits.attn_split_len` adds `attention_split` and `attention_merge`. |
-| `gate` | `ops.sigmoidGate` once per row | `sigmoid_gate` |
-| `residual` | `ops.residualAdd` | `residual_add` |
-| `swiglu` | `parallel.swiglu` on the pool, which runs `ops.swiglu` over element ranges | `swiglu` |
-| `gdn` | `ops.gdnStepKeyHead` for each key head on the pool: `gdn.stepKeyHead` under naive, the lane step of `ops/gdn_simd.zig` under the SIMD backends | `gdn_decode` for `step` and `stepBatch`. A prompt chunk records `gdn_chunk_conv`, `gdn_chunk_scan`, and `gdn_chunk_norm`. |
+| `Tensor` | `core/tensor.zig` | Non-owning view over a tensor: dtype, rank, shape, byte strides, and a byte slice pointing directly into the memory-mapped GGUF file. |
+| `ModelCard` | `io/gguf/loader.zig` | Architectural metadata parsed from GGUF: model family, layer/head dimensions, context length, RoPE settings, EOS token, and optional GDN parameters. |
+| `Vocab` | `core/tokenizer/vocab.zig` | Immutable token strings, BPE merge ranks, special tokens, and byte tables built once at load time. |
+| `EngineFlags` | `resolve/flags.zig` | Shared runtime flags (`--kv-dtype`, `--max-seq`, `--gpu-layers`, `--threads`, `--thinking`). |
+| `Resources`, `BootPlan`, `Refusal` | `resolve/resolve.zig` | Host measurements collected once at boot (`Resources`), and the pure decision result: either a validated boot plan (`BootPlan`) or a structured refusal before large allocations occur. |
+| `KvPlan`, `LayerSplit` | `core/kv_budget.zig` (defined in `kv_budget/kv_plan.zig` and `kv_budget/layer_split.zig`) | Exact slot count, sequence window, and byte reservations in VRAM and host RAM; `LayerSplit` adds the CPU/GPU layer boundary for hybrid runs. |
+| `StepRow` | `runtime/step_row.zig` | One unit of forward-pass work: `(slot, token, position, want_logits)`. Every runner executes slices of `StepRow`. |
+| `Request`, `OutEvent` | `serve/event.zig` | Transport-independent messages passed between protocol adapters and the serve scheduler. |
 
-All three layers share the norms, the projections, the residual adds, and the
-feed-forward, on the same CPU functions. The Qwen3.5 attention layer adds
-`qkNorm` and `gate`, and it rotates half-split pairs where Llama rotates adjacent
-pairs. A GDN layer keeps a fixed-size recurrent state and no KV, so `gdn` replaces
-RoPE, the KV commit, and attention.
+---
 
-### Support by path
+## 3. Build Configuration and Compile-Time Specialization
 
-| Path | Llama | Qwen3.5 | Weight types | KV types |
-| --- | --- | --- | --- | --- |
-| CPU (`naive`, `simd`, `simd_pf`) | yes | yes | Q8_0, Q4_0, Q4_1, Q6_K | f32, f16 |
-| Fused GPU and hybrid (`vulkan_fused`) | yes | yes | Llama: Q8_0, Q4_0. Qwen3.5: Q8_0 | f32, f16 |
+Zigferencer uses Zig's build system (`build.zig`) to produce two executables from the same engine module (`src/main.zig`):
 
-Activations are f32 on every path. The KV type sets the element of every K and V row:
-f16 halves the bytes of the cache. The Gated-DeltaNet state stays f32. A run at one
-KV type gives the same bits batched and alone. Across KV types and across backends
-the checks compare the greedy tokens, not the bytes.
+- `zigferencer` (`zig build`): the release binary containing the 8 user commands (`list`, `fetch`, `inspect`, `info`, `run`, `serve`, `serve-openai`, `client`).
+- `zigferencer-dev` (`zig build dev` or `zig build install dev`): adds developer commands (`bench-model`, `bench-serve`, `bench-swap`, `bench-decode-host`, `gpu-selftest`, `tokens`, `serve-demo`, `dispatch-list`, `compare-logits`). Because both binaries compile the same engine module with the same target and optimization mode, benchmark numbers match release execution.
 
-## 8. CPU threads
+External Zig packages can also import the engine library via `dep.module("zigferencer")`.
 
-### Why decode and prefill differ
+### `-Druntime` and `-Dops-backend`
 
-Decode multiplies each weight matrix by one vector. Each weight byte is read once
-and used for a few floating-point operations, so the memory bandwidth limits the
-speed, not the arithmetic. More threads help only until they fill the memory
-bandwidth. Prefill feeds a chunk of prompt rows through one step. One read of a
-weight then serves every row of the chunk, so prefill gains from more threads for
-longer. `run` prefills in chunks of `limits.cpu_prefill_chunk` rows. `bench-model`
-takes the chunk from `--prefill-chunk`, and the default is the same limit. Only
-the last chunk of a prompt runs the final norm and the `lm_head`.
+Kernel selection happens at compile time along two options:
 
-### The pool
+1. `-Druntime=cpu|vulkan` controls what the binary depends on and compiles:
+   - `cpu` links no libc and needs only the Zig 0.16 toolchain, producing a static binary.
+   - `vulkan` pulls the lazy `vulkan-zig` binding generator, compiles `src/ops_vulkan/shaders/*.comp` with `glslc`, and embeds the resulting SPIR-V blobs directly into the executable via `@embedFile`. The binary never links `libvulkan` at build time. It opens the system Vulkan loader dynamically at runtime (`ops_vulkan/vulkan_loader_library.zig`), allowing Linux hosts to cross-compile Windows GPU binaries. (On Linux, `-Druntime=vulkan` links `libc` because the Vulkan loader uses `dlopen` and C thread-local storage.)
+2. `-Dops-backend=auto|naive|simd|simd_pf|vulkan_fused` selects the active kernel implementation:
+   - `naive`: scalar Zig reference kernels. Every other backend is validated against it.
+   - `simd` / `simd_pf`: vector kernels for AVX2 + FMA or NEON (`simd_pf` adds software prefetching). `auto` selects `simd_pf` on `x86_64` targets with AVX2 and FMA and on `aarch64` targets with NEON, and `naive` otherwise.
+   - `vulkan_fused`: records an entire forward step into a single Vulkan command buffer, keeping weights, KV cache, and scratch buffers resident in VRAM.
 
-`runtime/pool.zig` holds a persistent fork-join pool. A command makes one pool and
-passes it to the runner. The calling thread is participant 0 of every dispatch:
+A GPU binary still needs CPU kernels: for hybrid CPU+GPU execution (`--gpu-layers N`) or fallback to CPU placement (`--gpu-layers 0`). Therefore, a GPU build resolves a companion CPU backend (`simd_pf` if supported by the target, otherwise `naive`).
 
-```
-  caller (participant 0)               workers 1 .. N-1
-  ----------------------               ----------------
-  publish the job and a new epoch -->  see the new epoch (spinning) or wake (futex)
-  run its first unit                   run its first unit
-  claim more units from one counter    claim more units from the same counter
-  wait until every participant is done <--  report done, spin a short time, then sleep
+```text
+  -Dops-backend / -Druntime  ──>  build.zig (resolveOpsBackend)
+                                         │
+                                         v
+                                   build_options
+                                         │
+            ┌────────────────────────────┴────────────────────────────┐
+            v                                                         v
+   CpuRunner / CpuLayerKernels                              FusedRunner (vulkan_fused)
+   imports exactly one ops module:                          embeds SPIR-V directly
+   naive.zig | simd.zig | simd_pf.zig                       via @embedFile
 ```
 
-A dispatch takes no lock and allocates nothing.
+Because each op module declares its hardware requirements (`pub const requires: OpRequires` in `core/op_requires.zig`) and `build.zig` checks a hand-kept mirror of them against the compilation target, an unsupported backend fails at compile time instead of crashing with `SIGILL` at runtime.
 
-### The policy controls
+### Shared Host/Shader Geometry
 
-- **`--threads N`** sets the participants. `0` or no flag takes the physical cores
-  from the OS topology (sysfs on Linux, the processor records on Windows), at most 8.
-  Without a topology it takes half the logical CPUs.
-  On a desktop with two memory channels, decode fills the bandwidth between 4 and 8 threads, 
-  and prefill gains up to 8. A named value can go up to `limits.max_threads`.
-  A placement that runs no CPU op, such as the fused GPU placement, gets one thread.
-- **`--min-parallel-flops F`** is the fan-out floor. An op below `F`
-  operations runs on the caller and does not touch the pool. A dispatch has a fixed
-  cost, and a small op ends before the workers wake. For example, a 576 x 576
-  matrix-vector product is 2 x 576 x 576 = 663,552 operations, above the default
-  floor, so it fans out. A 64 x 64 product is 8,192 operations, so it runs inline.
-  One floor serves every op class.
-- **`--spin-us N`** is the time that a worker spins after its last unit before it
-  sleeps on a futex. The ops of one decode step follow each other quickly, so a
-  spinning worker sees the next dispatch at once. A sleeping worker uses no CPU while
-  the engine waits. `0` sleeps at once.
+A common source of GPU bugs is mismatching tile sizes between host dispatch grids and shader code. Zigferencer keeps all tile values in one place: `src/core/limits.zig`. `build.zig` passes these constants to `glslc` as `-D` preprocessor defines (`ATTN_SPLIT`, `ATTN_D_MAX`, `ATTN_QUERIES`, `BM`, `BN`, `B_TILE`, `N_TILE`, `GRID_X`, `CSUB`, `W`, `DH`, `LDS_CAPACITY`, `OUTPUTS`), and the host kernel wrappers read the exact same Zig constants. A shader fails compilation if a required define is missing (most through `#error`). Attention shaders that read KV cache compile twice from one source file (once for `f32` and once with `-DKV_F16`), so both precisions share identical arithmetic structure.
 
-### Units and determinism
+### Additional Build Flags
 
-| Op | One unit |
-| --- | --- |
-| Matrix product | A chunk of outputs, a multiple of 4, about four chunks for each participant. |
-| Attention | One KV head group over one part of one row of the step. |
-| Gated-DeltaNet | One key head with its value heads, over every row of the step, in row order. No serial part runs on the caller. |
-| `swiglu` | A range of elements of the flat gate buffer, about four ranges for each participant. |
+- `-Doptimize=Debug|ReleaseSafe|ReleaseFast`: `ReleaseSafe` keeps every `std.debug.assert` active and is used by `make test`; `ReleaseFast` strips assertions for measurements.
+- `-Dtrace=true`: compiles in zero-overhead trace spans, per-op CPU timers, and hot log scopes (`layer`, `dispatch`, `token`). Disabled by default so normal builds pay zero instrumentation cost.
+- `-Dllvm=true`: forces the LLVM backend so `lldb`/`gdb` can inspect local variables in `Debug` builds.
 
-The result of a unit does not depend on the thread that runs it. A chunk of outputs is one
-kernel call. An attention part writes its own record, and the caller adds the parts
-in order. A key head and its value heads write only their own channels, conv ring
-entries, and states. The token hash therefore holds across thread counts, floors,
-spin budgets, and claim orders. `tools/gate.py threads` checks the thread counts.
+---
 
-## 9. Memory
+## 4. The Forward Pass: Models, Kernels, and Placements
 
-### The terms
+### Supported Model Families
 
-| Term | Meaning |
-| --- | --- |
-| window | The positions that one session can hold. |
-| named window | A window that you set with `--max-seq`. A default window comes from a byte budget instead. |
-| model ceiling | The largest window of a model: the context that the file declares, capped by `limits.max_model_ctx` and by the `context_limit` of the registry entry. |
-| slot | The KV of one session for a full window, plus the GDN state on Qwen3.5. |
-| region | One K or one V buffer of one layer, holding the KV rows of every slot. The device buffer limits apply to one region. |
-| KV row | The K or the V of one layer at one position, for every KV head. It is a different thing from a row of a step. |
-| budget | The bytes that a plan can use: a VRAM budget, a RAM budget, or the default budget of one session. |
-| preflight | The check, before the first device allocation, that a plan fits the usable share of the free VRAM (`limits.vram_shares`). |
-| RAM plan | The host RAM that a placement needs, checked before the runner allocates. |
-| blob | The RAM copy of the KV of a session that left its VRAM slot. It is the only copy of that session. |
-| ledger | The running total of blob bytes against the blob budget. |
+The GGUF header identifies the model architecture at load time, so one binary handles both families without recompilation:
 
-```
-  model card: KV layers, KV heads, head size --+
-  --kv-dtype: bytes of one element ------------+--> KV bytes of one position
-                                                              |
-  budget of one session --> budget / KV bytes, rounded down to 256, capped at the ceiling
-  (run or serve)                                              |
-                                          --max-seq ------> window  (a named window skips the budget)
-                                                              |
-                                 slot = window x KV bytes of one position + GDN state
-                                                              |
-                        --max-sessions, --vram-slots --> KV plan = slots x slot
-                                                              |
-                    +-----------------------------------------+---------------------------+
-                    v                                                                     v
-    region check: one region (one layer, K or V,             VRAM preflight: weights + KV plan
-    every slot) fits the device buffer limits                + scratch + logits fit the usable free VRAM
+1. **Llama 3 family (`runtime/llama_layer.zig`)**: Runs models such as SmolLM2-135M and Llama-3.1-8B. Every decoder layer has two residual blocks:
+   - **Grouped-Query Attention (GQA):** RMSNorm -> Q, K, V projections -> adjacent-pair RoPE (with optional Llama 3.1 frequency scaling factors) -> KV cache write -> causal attention -> output projection -> residual add.
+   - **Feed-Forward Network (FFN):** RMSNorm -> Gate and Up projections -> SwiGLU activation -> Down projection -> residual add.
+2. **Qwen3.5 hybrid family (`runtime/qwen_layer.zig`)**: Runs models such as Qwen3.5-2B and Qwen3.5-9B. Instead of using full attention in every layer, Qwen3.5 uses **Gated DeltaNet (GDN)** linear-attention layers for most of the stack, inserting a full-attention layer every `N` layers (`qwen35.full_attention_interval`, which is `4` in Qwen3.5-2B: 18 GDN layers and 6 full-attention layers).
+   - **GDN layers** maintain a **fixed-size recurrent state** (`D x D` matrix per value head plus a short depthwise convolution ring of `conv_kernel - 1` inputs) that never grows with sequence length.
+   - **Full-attention layers** add per-head Q/K RMSNorm, half-split (`neox`-style) RoPE, and a learned sigmoid output gate applied before `attn_o`.
+
+### The Layer Kernel Set Abstraction
+
+Writing separate CPU and Vulkan forward loops for every model family would duplicate model topology across every backend. Instead, each model family writes its decoder layer once as `forward(comptime Kernels: type, kernels: *Kernels, layer: u32)`, calling a fixed set of 10 methods verified at compile time (`layer_kernels.assertLayerKernels`):
+
+```text
+                llama_layer.forward / qwen_layer.forward
+                                   │
+               ┌───────────────────┼───────────────────┐
+               v                   v                   v
+       CpuLayerKernels     FusedLayerKernels      LogKernels
+    (executes ops.<fn>    (records dispatches    (dry-run: lists
+     on CPU / thread       + barriers into one    the called ops
+     pool)                 Vulkan cmd buffer)     and tests topology)
 ```
 
-### A worked example: Qwen3.5-2B
+Using `LogKernels` to execute `Family.forward` lists the ops that a family calls, so a runner builds only the kernels of those ops, and lets unit tests verify every layer's op order, weight roles, and activation buffers with no GPU present. At `FusedRunner` initialization, a private kernel set of the bind pass runs the same `forward` to count the exact number of Vulkan descriptor sets each layer requires and bind them once at startup.
 
-The numbers below are for Qwen3.5-2B at Q8_0 with f16 KV.
+| Method | Layer Op(s) | Llama | Qwen3.5 Full Attn | Qwen3.5 GDN | CPU Execution (`CpuLayerKernels`) | Fused GPU Shaders (`FusedLayerKernels`) |
+| --- | --- | :---: | :---: | :---: | --- | --- |
+| `norm` | `attn_norm`, `ffn_norm` | yes | yes | yes | `ops.rmsnorm` | `rmsnorm` (`step`), `rmsnorm_batch` (other steps) |
+| `project` | `attn_proj`, `o_proj`, `gdn_proj`, `gdn_out`, `gate_up_proj`, `down_proj` | yes | yes | yes | `linear_dispatch` on thread pool | `linear_q8_0_reduce` (1 row, and once per row up to `limits.max_batch` rows), `linear_q8_0_batch`, `linear_q8_0_gemm` (Q8_0, 64 rows or more); `linear_q4_0_*` for Llama Q4_0 |
+| `qkNorm` | `qk_norm` | no | yes | no | `ops.rmsnorm` per head | `qwen_qk_norm` |
+| `rope` | `rope` | yes (adjacent) | yes (half-split) | no | `ops.ropeHeads` with precomputed base angles | `rope_multi` (`step`), `rope_multi_batch` (other steps) |
+| `kvCommit` | `kv_commit` | yes | yes | no | Copy into slot, narrowing to `kv_dtype` | Optional `kv_commit_f16` narrow + `vkCmdCopyBuffer` |
+| `attention` | `attention` | yes | yes | no | `parallel.attentionRowsTyped` + `attentionMerge` | `attention` / `attention_multi_stream` / `attention_batch`; a row past `attn_split_len` positions adds `attention_split` + `attention_merge` |
+| `gate` | `attn_gate` | no | yes | no | `ops.sigmoidGate` | `sigmoid_gate` |
+| `gdn` | `gdn` | no | no | yes | `ops.gdnStepKeyHead` on thread pool | `gdn_decode` (step/batch); prefill chunks run `gdn_chunk_conv` -> `gdn_chunk_scan` -> `gdn_chunk_norm` |
+| `swiglu` | `swiglu` | yes | yes | yes | `parallel.swiglu` on thread pool | `swiglu` |
+| `residual` | `mixer_residual`, `ffn_residual` | yes | yes | yes | `ops.residualAdd` | `residual_add` |
+
+### Steps and Rows
+
+Every runner exposes one primary execution entry point: `stepBatch(rows: []const StepRow)`. Each `StepRow` specifies:
+
+- `slot`: which KV/GDN session slot owns this token,
+- `token`: input token ID,
+- `pos`: sequence position in that slot, and
+- `want_logits`: whether the caller needs output vocabulary scores for this row.
+
+Two ordering invariants keep execution simple and deterministic: rows belonging to the same slot appear adjacently in ascending position order (so GDN recurrence and KV commits happen in time order), and rows with `want_logits == true` form a contiguous suffix (so `lm_head` only computes logits for rows that need them, compacting results to `logits[0..n_logits * vocab_size]`).
+
+- **Prefill** feeds a prompt as consecutive rows of one slot in chunks (`limits.cpu_prefill_chunk = 64` on CPU; up to `256` on Llama fused and `128` on Qwen fused). Only the final prompt row needs logits. Every runner skips the final norm, `lm_head`, and the logits readback on a chunk that a later chunk follows (`prefillBatchNoLogits`), and `stepBatch` skips them whenever no row asks for logits.
+- **Decode** feeds one row per active session, each with `want_logits = true`.
+- **Composed ticks in `serve`** place `[prompt chunk rows | active decode rows]` in a single `stepBatch` call so every weight matrix streams from memory once for both prefill and decode.
+
+A core correctness invariant holds across all runners: **a row computed inside a batch receives the exact same inputs and produces the same output as that row computed alone.**
+
+### Placements: CPU, Fused GPU, and Hybrid
+
+Combining the two model families with three execution placements yields six runner instantiations:
+
+| Placement | Runner Type | Where Weights Live | Where KV / GDN State Lives |
+| --- | --- | --- | --- |
+| **CPU** | `CpuRunner(Family)` | Memory-mapped GGUF file | Host RAM (`KvCache` per slot) |
+| **Fused GPU** | `FusedRunner(Family)` | Device-local VRAM arenas | VRAM regions (`KvStore`) + VRAM GDN slabs |
+| **Hybrid** | `HybridRunner(Family)` | Layers `0..host_layers-1` mmap'd on host; layers `host_layers..L-1` + head in VRAM | Each tier stores KV/GDN state for its own layers |
+
+On a `vulkan_fused` build, `--gpu-layers` selects the placement: omitted runs all layers on the GPU (`FusedRunner`), `0` runs purely on the CPU without opening Vulkan, `N` puts the last `N` layers (plus final norm and `lm_head`) on the GPU, and `auto` places as many top layers on the GPU as free VRAM permits.
+
+```text
+  Hybrid placement (example: host_layers = 10 of 24)
+
+  token ID ─> [ Layers 0..9 on CPU ] ──residual rows──> [ Layers 10..23 + final norm + lm_head on GPU ] ─> logits
+                                      (1 host->device copy
+                                           per step)
+```
+
+### Single-Submit Execution and the Decode Ring
+
+A single decode step executes shader dispatches for every op of every layer. Submitting and waiting on each op individually adds one host synchronization per op to every token. `FusedRunner` instead records the entire step (host-to-device input copy, all layer dispatches and barriers, final norm, `lm_head`, and device-to-host logits copy) into one Vulkan command buffer, submits once, and waits once. Descriptor sets are bound once at runner initialization, and embedding lookup runs on the host directly from the memory-mapped GGUF file.
+
+Recording every command of a step on the CPU still leaves the GPU idle if recording happens synchronously before each submit. For single-row decode (`run` and `bench-model`), `FusedRunner` uses a two-buffer **Decode Ring** (`runtime/gpu/decode_ring.zig`, state machine in `core/record_ring.zig`). Because the token embedding is written into a fixed host staging buffer and descriptor sets never change, a recorded command buffer depends only on `(pos, gpu_timestamp_level)`. While the GPU executes position `p`, the CPU speculatively records position `p + 1` into the second command buffer. When the next step arrives with a matching key, it submits immediately without recording. Any non-decode submission (or a key mismatch) invalidates the speculative buffer.
+
+### Supported Matrix by Path
+
+| Execution Path | Families | Supported Weight Quantizations | KV Cache Dtypes |
+| --- | --- | --- | --- |
+| CPU (`naive`, `simd`, `simd_pf`) | Llama 3, Qwen3.5 | `Q8_0`, `Q4_0`, `Q4_1`, `Q6_K` *(note: `simd`/`simd_pf` accelerate `Q8_0` and `f32`; `Q4_*` and `Q6_K` fall back to `naive` kernels parallelized across outputs)* | `f32`, `f16` |
+| Fused GPU & Hybrid (`vulkan_fused`) | Llama 3, Qwen3.5 | Llama: `Q8_0`, `Q4_0`, Qwen3.5: `Q8_0` | `f32`, `f16` |
+
+Activations are `f32` across all paths, and GDN recurrent states remain `f32` regardless of `--kv-dtype`.
+
+---
+
+## 5. CPU Execution and Threading
+
+### The Persistent Fork-Join Pool
+
+Spawning threads or acquiring mutexes per matrix multiplication would dominate runtime on small models. `runtime/pool.zig` implements a persistent, allocation-free, lock-free fork-join thread pool where the calling thread always participates as worker `0`:
+
+```text
+  Owner (participant 0)                     Workers 1 .. N-1
+  ─────────────────────                     ────────────────
+  1. Write job descriptor                   Spin on `ctl` for `spin_ns`,
+  2. Set `claim = parts`, `pending = N-1`   then increment `sleepers` (seq_cst),
+  3. Store new epoch word `ctl` (seq_cst)   re-read `ctl` (seq_cst), and
+  4. If `sleepers` (seq_cst) > 0,           futex-wait on old `ctl`.
+     futex-wake waiters
+  5. Run unit 0, then atomically claim      Run unit `w`, then atomically claim
+     remaining units until counter >= total remaining units; decrement `pending` (release).
+  6. Wait until `pending == 0` (acquire)
+```
+
+Each shared atomic counter (`ctl`, `claim`, `pending`, `sleepers`) occupies its own cache line (`align(std.atomic.cache_line)`) to prevent false sharing. The symmetric `seq_cst` store/load handshake between `ctl` and `sleepers` guarantees no worker can miss a wake-up between checking the epoch and entering `futexWait`.
+
+### Threading Policy and Determinism
+
+Three flags tune the pool (`runtime/thread_policy.zig`):
+
+- **`--threads N`**: Defaults (`0`) to physical core count from OS topology capped at 8 (on dual-channel desktop RAM, decode saturates memory bandwidth around 4 to 8 threads, and prefill keeps gaining up to 8; a named value can go up to `limits.max_threads = 64`). A pure GPU placement gets 1 thread.
+- **`--min-parallel-flops F`**: Operations below `F` FLOPs run inline on the caller without touching the pool, avoiding dispatch overhead on tiny layers.
+- **`--spin-us N`**: How long workers spin before sleeping on a futex. Short spins let back-to-back ops in a decode step start immediately while letting idle servers sleep at 0% CPU.
+
+Crucially, work-unit outputs never depend on which thread claims them or in what order:
+
+- **Matrix products** partition output features into independent chunks (multiples of 4).
+- **CPU Attention** divides a sequence into contiguous tiles (`limits.attn_cpu_tile = 2048`, up to `limits.attn_cpu_parts = 16` parts). Each worker computes one `(KV head group, part)` record; the caller merges parts in fixed ascending part order.
+- **GDN** partitions by key head (along with its paired value heads), processing step rows in ascending time order per head.
+
+As a result, changing `--threads`, `--min-parallel-flops`, or `--spin-us` produces bit-identical outputs on the CPU.
+
+---
+
+## 6. Memory Architecture and Upfront Planning
+
+Inference engines fail badly when they allocate optimistically and hit out-of-memory halfway through loading gigabytes of weights or mid-conversation. Zigferencer computes a complete memory plan before allocating any runner buffers and refuses invalid configurations upfront with actionable diagnostics.
+
+### The Planning Pipeline
+
+Boot resolution (`src/resolve/` + `src/core/kv_budget.zig` and its files under `src/core/kv_budget/`) runs as a pure calculation over the parsed `ModelCard`, user flags, and host-measured free RAM/VRAM:
+
+```text
+  ModelCard (KV layers, heads, head_dim) + --kv-dtype ──> KV bytes per token
+                                                                 │
+  Default session budget (2 GiB run / 128 MiB serve)             │
+     / KV bytes per token (rounded down to 256,                  v
+       min 128, capped at model ceiling) ──> window  <── --max-seq (exact request, never silently shrunk)
+                                                │
+                 slot_bytes = window x kv_bytes_per_token + gdn_state_bytes
+                                                │
+           ┌────────────────────────────────────┴────────────────────────────────────┐
+           v                                                                         v
+  GPU Region Check (per-layer K/V buffer                                   VRAM & Host RAM Preflight
+  <= maxStorageBufferRange, maxAlloc, 2^31 elems)                          (weights + KV + scratch + logits
+                                                                           <= driver share of free VRAM;
+                                                                            host KV + stages + blobs + prefix
+                                                                           <= 7/8 of available RAM)
+```
+
+Two rules govern window sizing:
+
+- **Default windows adapt:** When `--max-seq` is omitted, the planner derives a window from `limits.run_session_kv_bytes` (2 GiB) or `limits.serve_session_kv_bytes` (128 MiB). If a GPU buffer limit is tighter than the default, the planner shrinks the default window automatically to the widest multiple of 256 that fits. On the whole-model fused placement, a tighter VRAM budget also shrinks it to the widest window that fits.
+- **Explicit `--max-seq` is a request:** If the user names `--max-seq`, the engine either honors it or refuses at boot and prints the largest window that would fit. Silently clamping a requested window would break clients sizing prompts against it. (When `--vram-slots` is also set, `--max-seq` acts as a cap on the VRAM-derived window, logging a warning if VRAM holds less.)
+
+VRAM preflight reserves headroom for driver overhead, fragmentation, and staging buffers using `limits.vram_shares`: **7/8** of free VRAM (`VK_EXT_memory_budget`) on every driver but one, and **3/4**, a heuristic from one measured setup, on the WSL2 Vulkan-on-D3D12 (Mesa Dozen) translation layer. Host RAM preflight (`kv_budget.planRam`) checks against **7/8** of available host RAM.
+
+### The 6-Axis KV Cache Layout
+
+On the GPU, the KV cache is organized across six axes (`core/kv_index.zig`):
+
+```text
+  KV [K or V] [layer] [slot] [position] [KV head] [dimension]
+     └──────┬───────┘ └──────────────────┬──────────────────┘
+     One binding range             Indexed inside a shader as:
+     ("region") per K/V      ((slot x window + pos) x n_kv_heads + kv_head) x head_dim + d
+     of each attn layer
+```
+
+Visualized across layers and sessions:
+
+```text
+              K (layer 3)       K (layer 7)             V (layer 23)
+            ┌─────────────┐   ┌─────────────┐         ┌─────────────┐
+   slot 0   │             │   │             │         │             │
+   slot 1   │             │   │             │   ...   │             │
+   slot 2   │#############│   │#############│         │#############│  <── One session = one contiguous
+   slot 3   │             │   │             │         │             │      stripe per attention layer
+            └─────────────┘   └─────────────┘         └─────────────┘
+             pos 0 ──> window-1
+```
+
+Each axis placement serves a concrete hardware constraint:
+
+1. **K/V and layer outermost (regions):** A full KV cache can easily exceed a single Vulkan buffer limit (for example, Llama-3.1-8B at 131,072 positions holds 16 GiB of f16 KV). Splitting by `(K/V, layer)` means device buffer limits apply to one layer's K or V buffer rather than the entire cache.
+2. **Slot before position:** Keeping one session's positions contiguous allows evicting a session to RAM or snapshotting a prefix cache entry with one range copy per region.
+3. **Position before KV head:** Each token appends one contiguous KV row per layer, and attention scans positions sequentially.
+4. **KV head before dimension:** Grouped-query attention reads one KV head at a time, walking contiguous dimensions in cache-line order.
+
+On the CPU, Vulkan buffer limits do not apply, so `CpuRunner` places `slot` outermost (`KvCache` per slot) while preserving the same inner layout.
+
+### Why Fixed Slots (No Paged Attention Yet)
+
+Each slot reserves its full `window` upfront, even for short conversations. Production engines like vLLM use **PagedAttention** (fixed-size memory blocks mapped through a per-session block table) to eliminate internal fragmentation and share prefix blocks across sessions without copying.
+
+Zigferencer keeps contiguous fixed slots for now for three reasons:
+1. Every CPU and GPU attention kernel assumes contiguous KV rows with no block-table indirection.
+2. Deterministic split-and-merge reduction orders depend solely on sequence length, independent of block placement.
+3. Whole-slot VRAM<->RAM eviction (`serve/residency.zig`) and prefix cache snapshots (`runtime/prompt_cache.zig`) provide multi-session scaling and prefix reuse with zero changes to attention kernels.
+
+The cost is real: short sessions reserve a full slot's memory, and two sessions sharing a prefix hold separate copies in VRAM. Paged attention remains future work if whole-slot tiering proves insufficient.
+
+### Concrete Worked Example: Qwen3.5-2B (`Q8_0`, `f16` KV)
+
 The host has an AMD Ryzen 9 5950X with 32 GB of DDR4 and an AMD Radeon RX 6800 XT.
 The GPU runs through Vulkan on D3D12 under WSL2.
-Only the GPU `run` window depends on that driver. The model has 24 layers. 6 layers are full attention, with 2
-KV heads of 256 dimensions. The other 18 layers are Gated-DeltaNet, with 16 heads and
-a state of 128 x 128. The lm_head shares its weights with the embedding table. MiB
-values round down, as the boot log prints them.
+Only the GPU `run` window depends on that driver. Totals round down, as the boot log prints them. Parts round to the nearest MiB.
 
-| Quantity | Value | Rationale |
+Model geometry: 24 layers = 6 full-attention layers (2 KV heads x 256 dim) + 18 GDN layers (16 heads x 128x128 state + 3x6,144 conv ring). Tied embeddings/`lm_head` (515 MiB). Model ceiling: 262,144 tokens.
+
+| Quantity | Value | How It Is Derived |
 | --- | --- | --- |
-| Weights | 1908 MiB | The tensors of the file: 1393 MiB of layers and 515 MiB of embedding table. The file is 1919 MiB, and the rest is metadata, mostly the tokenizer. |
-| KV bytes of one position | 12,288 B | 6 layers x 2 heads x 256 dimensions x 2 (K and V) x 2 bytes. The GDN layers store no KV. |
-| GDN state of one slot | 19.27 MiB | 18 layers x (16 heads x 128 x 128 + a convolution ring of 3 x 6144) x 4 bytes. It is f32 at every KV type, and it does not grow with the window. |
-| Model ceiling | 262,144 | The declared context, which is also `limits.max_model_ctx`. |
-| `run` window from the budget | 174,592 | The 2 GiB budget / 12,288 B = 174,762, rounded down to a multiple of 256. The budget holds KV rows only. |
-| `run` slot on the CPU | 2065 MiB of host RAM | 174,592 x 12,288 B = 2046 MiB of KV, plus the GDN state. The weights stay in the memory map, which the RAM plan does not count. |
-| `run` window on the GPU | 131,072 | The region check cuts the window. One region holds the K or the V of one layer: 174,592 x 2 heads x 256 x 2 bytes = 178,782,208 B. The driver reports a storage-buffer range of 128 MiB, so the window shrinks to 134,217,728 B / 1024 B = 131,072. With a larger range, set by `$ZIGFERENCER_VK_STORAGE_RANGE`, the GPU window stays at 174,592. |
-| `run` VRAM plan | 3519 MiB | The weights (1908 MiB), the KV (131,072 x 12,288 B = 1536 MiB), the GDN state (19 MiB), the scratch (55 MiB), and the logits (1 MiB). The embedding table goes to VRAM once, as the lm_head. The embedding lookup reads the same tensor from the memory map. |
-| `serve` window | 10,752 | The 128 MiB budget / 12,288 B = 10,922, rounded down to a multiple of 256. One region is 4 x 10,752 x 1024 B = 42 MiB, inside the range. |
-| `serve` KV and GDN state, 4 sessions | 581 MiB of VRAM | 4 slots x (10,752 x 12,288 B + 19.27 MiB). The boot log calls it `vram kv`. |
-| `serve` host RAM plan | 1314 MiB | Two copy stages of one slot each (2 x 145 MiB) and the default prefix budget (1024 MiB). The prefix cache allocates each entry when it stores one. An entry holds its KV rows and the whole GDN state. |
+| **Weights** | 1,908 MiB | 1,393 MiB layers + 515 MiB shared embedding/`lm_head` (file is 1,919 MiB with tokenizer metadata). |
+| **KV bytes / token** | 12,288 B | 6 full-attn layers x 2 (K,V) x 2 KV heads x 256 dim x 2 B (`f16`). GDN layers store no KV. |
+| **GDN state / slot** | 19.27 MiB | 18 GDN layers x (16 x 128 x 128 + 3 x 6,144) x 4 B (`f32`). Constant regardless of window length. |
+| **`run` window (CPU)** | 174,592 | 2 GiB / 12,288 B = 174,762 -> rounded down to multiple of 256. Host RAM slot = 2,065 MiB (KV + GDN). |
+| **`run` window (WSL2 GPU)** | 131,072 | Mesa Dozen reports `maxStorageBufferRange` = 128 MiB. One KV row is 2 x 256 x 2 B = 1,024 B, capping a region at 128 MiB / 1,024 B = 131,072 positions. Setting `$ZIGFERENCER_VK_STORAGE_RANGE` (or running on a native driver reporting 4 GiB) restores 174,592. |
+| **`run` VRAM plan (GPU)** | 3,519 MiB | 1,908 MiB weights + 1,536 MiB KV (at 131,072) + 19 MiB GDN + 55 MiB scratch (23 MiB work buffers for 128 rows + 32 MiB split-attention scratch) + 1 MiB logits. |
+| **`serve` default (4 slots)** | 10,752 window | 128 MiB / 12,288 B -> 10,752. 4 VRAM slots = 581 MiB; host RAM plan = 1,314 MiB (2 x 145 MiB swap stages + 1,024 MiB default prefix cache). |
 
-**Why the GPU `run` window is smaller.** VRAM is not the limit here, because the
-plan fits. The limit is the size of one binding. A shader reads a KV region through
-one storage-buffer binding, and the driver reports the largest binding it accepts,
-`maxStorageBufferRange`. In this example it is 128 MiB, or 134,217,728 B. Each
-position adds one row to a region: 2 KV heads x 256 dimensions x 2 bytes = 1024 B.
-One region can therefore hold 134,217,728 B / 1024 B = 131,072 positions. At the
-budget window of 174,592 positions, one region needs 178,782,208 B, so the window
-shrinks to 131,072. The 12 regions together hold 1536 MiB, because each region has
-its own binding.
+By contrast, **Llama-3.1-8B** with `f32` KV has 32 full-attention layers (32 x 8 KV heads x 128 dim x 2 x 4 B = **262,144 B/token**, 21x more than Qwen3.5-2B `f16`), so the exact same budgets yield a `run` window of 8,192 and a `serve` window of 512.
 
-**How the scratch is sized.** The scratch holds what one step computes and then
-drops. `scratchVramBytes` adds two parts, and neither depends on the window or on
-the session count:
+When serving more conversations than fit in VRAM (`--max-sessions` > `--vram-slots`, or sized via `--kv-vram`), inactive sessions evict their written KV rows and GDN state to host RAM blobs via chunked staging buffers (`limits.swap_stage_chunk_bytes`). Host RAM is bounded by `--kv-ram`, and because an evicted blob is the sole copy of its conversation, the server never silently discards one. (See `docs/gpu-rdna2.md` for native Windows vs. WSL2 Dozen driver limits.)
 
-- **Work buffers, 23 MiB.** Each op writes a result that the next op reads: the
-  hidden state, the K and V projections, the GDN key and value, the FFN output. The
-  sum of these widths is 46,112 values for one row, and they come from the model shape.
-  The runner multiplies that sum by 4 bytes and by 128 rows, `prefill_rows_max`, the
-  widest step it accepts. At f16 it adds one K row and one V row for each of the 128 rows.
-- **Split attention records, 32 MiB.** Each part of a split attention row leaves
-  one summary record for each query head. The store holds 4 rows
-  (`limits.attn_split_rows`) x 8 heads x 1024 parts x 258 values x 4 bytes. The 1024
-  parts cover the declared context, not the window, because the planner subtracts
-  the scratch before it derives the window.
+---
 
-For comparison, Llama-3.1-8B at f32 stores 2 x 32 layers x 8 heads x 128 x 4 bytes
-for each position. That is 262,144 bytes, 21 times more. The same budgets give it a `run`
-window of 8192 positions and a `serve` window of 512.
+## 7. Multi-Session Serving
 
-### How `run` and `serve` reserve memory
+`serve` and `serve-openai` wrap the runner in a single-owner, non-blocking serving engine (`src/serve/engine.zig`).
 
-`run` reserves one slot. That slot gets one budget, `limits.run_session_kv_bytes`,
-on every placement. The budget is a fixed number. It does not measure the free RAM
-or the free VRAM. The CPU and the GPU therefore start from the same window, 174,592
-positions. The GPU window differs only when a device check cuts it, as the region
-check does in the example.
+### Threading Model and Backpressure
 
-`serve` reserves one slot for each session. With no budget flag, `--max-sessions`
-(default 4) is also the slot count. Each slot gets the smaller budget
-`limits.serve_session_kv_bytes`. The runner allocates every slot at boot, so a slot
-with no client costs the same VRAM as a busy slot. An open session takes a free
-slot and keeps it between its turns.
-
-### The KV cache as a tensor
-
-The KV cache is one array with six axes. These are the axes for `serve` with 4
-sessions:
-
-```
-KV [K or V] [layer] [slot] [position] [KV head] [dimension]
-      2         6       4     10,752       2         256     = 264,241,152 f16 elements = 504 MiB
-                the full-attention layers
+```text
+  Client                   Frontend Adapter                Engine Thread (single owner)
+  ──────                   ────────────────                ────────────────────────────
+  ZMTP / HTTP  ──>  Reader task(s) ──Request──>  request_queue  ──>  scheduler.handle()
+                                                   (cap: 64)         scheduler.tick()
+                                                                           │
+                                                                           v  runner.stepBatch()
+  ZMTP / SSE   <──  Writer task(s) <─OutEvent──  out_queue[conn] <─── non-blocking emit
+                                                   (cap: 256)        (parks in pending_event
+                                                                      cell if full)
 ```
 
-From the reservation down to one element:
+- One engine thread owns the scheduler, session table, residency manager, and runner. Frontend tasks never touch the runner; they only translate wire bytes into `Request` values and `OutEvent` values back into wire bytes.
+- Non-blocking emission: The engine thread never blocks waiting for a slow client. If a connection's `out_queue` is full, the event parks in that session's single `pending_event` slot, and that session pauses until its writer drains and wakes the engine. All other active sessions keep decoding at full speed.
+- Two comptime `Adapter` frontends share the same `ServeEngine`:
+  - **Binary (`serve`, `serve/server.zig`):** ZMTP 3.1 (`ROUTER`/`DEALER` framing in `serve/zmtp.zig`) carrying versioned binary frames (`serve/protocol.zig`, 20-byte header + up to 64 KiB payload). Uses two tasks per connection (reader + writer) and allows one client connection to multiplex multiple long-lived sessions.
+  - **OpenAI HTTP (`serve-openai`, `serve/openai/http_server.zig`):** Exposes `POST /v1/chat/completions` (buffered JSON or SSE streaming with UTF-8 split-codepoint holding and stop-string prefix buffering), `GET /v1/models`, and `GET /healthz`. Uses one task per connection; each request opens an ephemeral session, runs one turn, and closes it.
 
-```
-KV and GDN state: 581 MiB of VRAM
-|
-+-- KV cache: 504 MiB = 12 regions, the K and the V of 6 layers
-|   |
-|   +-- one region, for example the K of layer 3: 42 MiB = 4 slots
-|       |
-|       +-- one slot in that region: 10.5 MiB = 10,752 positions
-|           |
-|           +-- one position: one KV row, 1024 B = 2 KV heads
-|               |
-|               +-- one KV head: 512 B = 256 elements of 2 bytes
-|
-+-- GDN state: 77 MiB = 4 slots
-    |
-    +-- one slot: 19.27 MiB = 18 GDN layers of 1.07 MiB
-```
+When ready, both servers print a machine-readable line to `stdout`: `READY tcp <address>` or `READY unix <path>`.
 
-A region cuts the array by the first two axes. A shader binds one K region and one
-V region for each attention layer. A session cuts the array the other way. Its
-slot is one stripe in each of the 12 regions:
+### Session Lifecycle and Continuous Batching
 
-```
-            K of layer 3    K of layer 7           V of layer 23
-           +------------+  +------------+         +------------+
-  slot 0   |            |  |            |         |            |
-  slot 1   |            |  |            |   ...   |            |
-  slot 2   |############|  |############|         |############|  one session: 12 stripes
-  slot 3   |            |  |            |         |            |  of 10.5 MiB = 126 MiB
-           +------------+  +------------+         +------------+
-            position 0 .. 10,751, left to right
+Each logical session in `serve/scheduler.zig` moves through four phases:
+
+```text
+                   open / clone                     generate / opening / append
+       free  ───────────────────────>  idle  ────────────────────────────────────>  prefill
+         ^                             ^  ^                                            │
+         │                             │  └─────── opening / append finished ──────────┤
+         │                             │                                               │ last chunk
+         │                             │                                               v of turn
+         │                             └────────── stop (EOS / max / window / cancel) ─ decode
+         │
+         └──── close, drop without lease, lease expiry, or lease yield (from any phase)
 ```
 
-A token at one position of one slot adds one KV row to each of the 12 regions. That
-is 12 x 1024 B = 12,288 B, the KV bytes of one position. Attention then reads the
-rows from position 0 to the current position. The 8 query heads share the 2 KV heads.
-Query heads 0 to 3 read KV head 0, and query heads 4 to 7 read KV head 1.
+On every tick of the engine loop, `scheduler.tick`:
 
-The index of one element inside its region (`core/kv_index.zig`) is:
+1. Expires any detached session leases past their deadline and retries parked events.
+2. Finalizes stopped turns (emitting `done`).
+3. Selects up to `--max-batch` (ceiling `limits.max_batch = 8`) ready `decode` sessions in round-robin order so no session starves when active sessions exceed batch width.
+4. Selects at most one waiting `prefill` turn (oldest first) and sizes its chunk via `serve/prefill_chunk.zig`:
+   - Default (unset `--prefill-chunk`): uses the runner's full prefill capacity when no session is decoding, or the spare decode slots (`--max-batch - n_decode`) when sessions are decoding, always granting at least 1 prompt row so continuous decode never starves a waiting prompt.
+   - `0`: always spare rows. `N`: fixed `N` rows capped at runner capacity.
+5. Calls `Residency.advance` -> `Sessions.advance` -> `runner.stepBatch([prompt chunk | decode rows])`. If a scheduled session is currently evicted to host RAM, `Residency` swaps an LRU resident slot out and restores it before the step (parking the row cleanly if RAM budget refuses eviction).
+6. Samples each row with `want_logits` using its session's sampler state (penalties -> top-k -> temperature -> min-p -> top-p -> seeded draw, with exact radix-histogram full-vocab `top_p` when `top_k == 0` in `runtime/sampler.zig`).
+7. Accepts tokens, enforces thinking budgets (`--thinking`, `--thinking-budget`: forces closing think tags into the session when budget expires), and emits events.
 
-```
-(slot x window + position) x (KV heads x dimensions) + KV head x dimensions + dimension
-```
+If a tick has no runnable rows, the engine thread sleeps on the request queue until a new request or wake-up arrives.
 
-For example, take dimension 7 of KV head 1, at position 100 of slot 2. Its element
-index is (2 x 10,752 + 100) x 512 + 1 x 256 + 7 = 11,061,511. At 2 bytes for each
-element, it sits at byte 22,123,022 of its region.
+### State That Outlives a Turn
 
-### Why the axes have this order
+- **Prefix Cache (`serve/prefix_manager.zig` + `runtime/prompt_cache.zig`):** Turns starting at position 0 look up the longest cached token prefix. A hit restores KV and GDN state (and stored logits on an exact match, skipping prefill completely). Cold prefills at position 0 insert into an LRU RAM tier when prefill took more than 2x the restore time; `--prefix-disk` adds persistent disk backing (`$ZIGFERENCER_CACHE_DIR`), and `--preload FILE` warms the cache at boot.
+- **KV Tiers (`serve/residency.zig`):** Decouples logical sessions (up to `limits.max_logical_sessions = 128`) from physical VRAM slots (up to `limits.max_vram_slots = 128`) by swapping whole-slot blobs to and from host RAM.
+- **Session Leases:** With `--resume-ttl > 0` (up to 1 hour), a binary client can attach a bearer lease (`session_keep`) so a session survives connection drops and can be reclaimed with `session_resume` (rotating the token). Under pressure, a new `open` with no free entry reclaims the detached lease with the earliest deadline.
 
-The order follows what the engine does with the cache, from the outer axis to the
-inner axis:
+### End-to-End Request Flows
 
-- **K or V, then layer: the regions.** One long session does not fit one Vulkan
-  buffer. Llama-3.1-8B at 131,072 positions holds 16 GiB of KV at f16. Attention needs only
-  the K and the V of one layer at a time (the device limits then apply to one region, not to the whole cache).
-- **Slot before position: one block for each session.** The rows of one session stay
-  together. A shader reaches a session with one stride, `window x KV heads x
-  dimensions`. A move to RAM or a prefix snapshot copies one range from each region,
-  plus the GDN state on Qwen3.5.
-- **Position before KV head: one write for each token.** The K and V projections of
-  a token give one whole row. A write then copies one row to each region of
-  the session, after its last row. Attention then reads the positions in ascending order.
-- **KV head before dimension: a head is contiguous.** Grouped-query attention reads
-  one KV head at a time. Each lane walks one row of that head in order, so it uses
-  every cache line that it reads.
+```mermaid
+sequenceDiagram
+    participant C as Client (ZMTP / HTTP)
+    participant A as Frontend Adapter
+    participant E as ServeEngine + Scheduler
+    participant R as Residency / Runner
 
-> Note: Better orders can exist. This topic is ongoing work.
-
-The CPU keeps the same inner axes in one `KvCache` for each slot, so the slot is its
-outer axis: `[slot][K or V][layer][position][KV head][dimension]`. It has no regions,
-because the device limits do not apply to it.
-
-### Why slots are fixed (no paged attention)
-
-A slot reserves a full window at boot, also for a session that stays short. Other
-engines use paged attention instead. The KV cache is a pool of small blocks, a
-session gets blocks as it grows, and a block table maps its positions to blocks.
-zigferencer does not do this yet, for three reasons:
-
-- **Every attention kernel depends on contiguous rows.** A block table adds one
-  indirection to each attention kernel, on the CPU and in the shaders.
-- **The bit-reproducibility check depends on the row layout.** Today the row length
-  alone sets the parts, the splits, and the merge order. A block layout reopens that
-  rule for every kernel.
-- **Whole-slot moves give most of the value.** The KV tiers move a whole session to
-  RAM. The prefix cache restores a stored prefix into a slot. Neither needs a change
-  to a kernel.
-
-The cost is real. A short session holds a full window of memory, and two sessions
-with one prefix hold two copies of its rows. A session cannot outgrow its window, so
-`client` compacts its transcript instead. Paged attention stays future work, for the
-case where whole-slot moves measure as not enough.
-
-### Where the bytes live
-
-```
-  disk                 host RAM                                    VRAM (GPU build)
-  ----                 --------                                    ----------------
-  GGUF file  --mmap--> weights of the CPU layers                   weights of the GPU layers
-                       KV slots of the CPU layers                  KV slots of the GPU layers
-                       blobs of sessions out of VRAM  <--evict--   (one region for each
-                                                      --restore->   layer and K or V)
-                       swap stages                                 scratch, logits
-  prefix files <-----> prefix cache (RAM tier)
+    C->>A: generate frame / POST /v1/chat/completions
+    A->>E: enqueue Request (bounded queue, cap 64)
+    E->>E: tokenize (plain-text ranges protect special tokens)
+    E->>E: prefix cache lookup (RAM / disk)
+    loop Each Scheduler Tick (until EOS / max_tokens / cancel)
+        E->>R: stepBatch([prompt chunk | active decode rows])
+        Note over R: Evict/restore VRAM slots if needed
+        R-->>E: compacted logits for want_logits rows
+        E->>E: sample token + check think budget / stop rules
+        E-->>A: non-blocking emit OutEvent (or park in cell)
+        A-->>C: ZMTP token frame / SSE delta chunk
+    end
+    E-->>A: done event
+    A-->>C: done frame / [DONE] SSE
 ```
 
-The runtime sizes the weights, the KV slots, and the scratch once, from a plan,
-before the first step. The swap stages grow on the first swap, up to one chunk. The
-blobs and the prefix entries allocate when the server stores one. The plan sizes
-these too. No buffer grows during a step.
+---
 
-### The window
+## 8. Correctness, Determinism, and Verification
 
-`--max-seq` names the window. Without it, the default comes from a byte budget for
-one session: `limits.run_session_kv_bytes` for `run` and `bench-model`, and
-`limits.serve_session_kv_bytes` for each serve session. The default window is that
-budget over the KV bytes of one position. It rounds down to a multiple of 256
-positions, stays at least 128, and stops at the model ceiling. Qwen3.5 keeps KV only
-in its full-attention layers. The same budget therefore gives it a much deeper
-window than a Llama model of the same size.
+Every optimization in Zigferencer is gated by a layered verification suite:
 
-A `--max-seq` past the model ceiling is a usage error. The loader refuses a file
-that declares a RoPE scaling that the engine does not apply.
+- **Scalar reference (`naive`):** The SIMD backends and each GPU kernel struct declare their numerical tolerance relative to `naive` in `OpRequires`. `zig build bench` checks relative error on every kernel and flags failures.
+- **Per-kernel GPU checks (`zigferencer-dev gpu-selftest`):** Validates individual Vulkan shaders against CPU reference implementations on randomized shapes and inputs.
+- **Cross-backend and thread-count token hashes (`tools/gate.py`):** `bench-model` computes an FNV-1a hash of the generated greedy token IDs. `gate.py` verifies matching hashes across:
+  - `backends`: `naive`, `simd`, and `simd_pf`;
+  - `threads`: `--threads` 1, 2, 4, and 8;
+  - `hybrid`: CPU, fused GPU, and multiple hybrid `--gpu-layers` splits;
+  - `deep`: long-context prompts exercising split attention.
+- **Real-model snapshot and equivalence tests (`tests/`):** `snapshot_smollm2_test.zig` pins exact greedy output on a real GGUF file. The `*_equivalence_test.zig`, `serve_integration_test.zig`, and `openai_integration_test.zig` suites assert that a session decoded inside a multi-session batch produces the exact same tokens as when run alone.
+- **Assertions vs. untrusted-input boundaries:** Internal invariants use `std.debug.assert` (checked in `Debug` and `ReleaseSafe`, stripped in `ReleaseFast`). External inputs (CLI flags, GGUF files, wire frames, HTTP/JSON bodies) always return typed errors in every build mode. Weight tensor shapes and vector dtypes are validated upfront (`runtime/weight_check.zig`), but no check scans weight values. A NaN or infinite weight that a CPU kernel reads stops a `ReleaseSafe` build at an assertion. In every other case the value reaches the logits, and the sampler returns `error.NonFiniteLogits`, as it does for a row that is all `-inf`.
+- **Repo-wide structural tests (`tests/tidy_test.zig` & `tools/shader_lint.zig`):** Mechanically enforce layer import rules, OS/socket isolation, deterministic clock-pinned tests (no `sleep` calls in tests), and GLSL shader conventions. A separate build step checks the formatting (`zig fmt --check`), and `zig build test` runs it.
 
-A window that you name with `--max-seq` is a request that the engine meets or
-refuses with a message. A silent smaller window breaks a client that sized its
-prompts for the named window. A default window is the choice of the engine, so
-the GPU checks below shrink it to fit. A refusal of a default punishes a user who
-asked for nothing. With `--vram-slots`, the slot count is the request, and the
-VRAM budget holds the window. A named window then caps that window, and the boot
-log warns when the budget holds less.
+---
 
-### The GPU checks
-
-A GPU build checks its plan before the first device allocation. Two checks can
-shrink a default window. A GDN slab or an activation buffer past a device buffer
-limit stops the runner with `error.StepBufferPastDeviceLimit`. A named window
-that fails a check stops the runner, and the message names the largest window
-that fits. With `--vram-slots`, a named window is a cap instead: the plan takes
-the smaller of `--max-seq` and the window that the VRAM budget can hold.
-
-1. **The region check.** `vulkan_ctx.Context` reads three device limits at start:
-   the storage-buffer range, the largest allocation, and the binding offset
-   alignment. A shader also indexes KV with a signed 32-bit value, so one region
-   holds at most 2^31 elements. When one region breaks a limit, the default window
-   shrinks to the widest multiple of 256 positions that passes. The `run` window of
-   the example shrinks this way, from 174,592 to 131,072 positions.
-2. **The VRAM preflight.** A fused or hybrid runner adds up its plan: the weights,
-   the KV, the recurrent state, the logits, and the scratch. The plan must fit the
-   usable share of the free VRAM. `limits.vram_shares` holds one entry for each
-   driver: 3/4 on the translation-layer driver of the reference setup, the one
-   driver id that `vulkan_ctx.driverEntry` names, and 7/8 on every other driver. The
-   3/4 entry is a heuristic of that setup. On the whole-model fused path, a default
-   window first shrinks to the widest window that fits. A plan that still does not
-   fit stops with `error.VramBudgetExceeded`. The message names the needed, free,
-   and usable bytes, the largest window that fits, and the flags that lower the
-   plan.
-
-The free VRAM comes from `VK_EXT_memory_budget`, because a desktop shares the card
-with other programs. Without that extension it is the heap size. The reserve holds
-the upload stage, the fragmentation of the allocator, and the overhead of the
-driver. The preflight refuses a plan that cannot fit. A plan under the line can
-still fail on a driver whose budget does not show its host-visible staging or its
-residency.
-
-Some drivers report the minimum storage-buffer range of the Vulkan specification,
-128 MiB, and still read past it correctly. `$ZIGFERENCER_VK_STORAGE_RANGE` then
-states the range that you checked, and `info` prints both values.
-
-**The reference setup.** A little history on this topic.
-The GPU path grew on one desktop card, through WSL2 (experimental reasons). 
-Its Vulkan driver translates every call to the graphics API of Windows. 
-That driver reports the 128 MiB range, which shrinks the
-window of the example. It also allows only 32 KiB of shared memory for each
-workgroup, and its allocation overhead runs out of memory before the card is full.
-Under memory pressure it can lose the device. More info on [gpu-rdna2.md](gpu-rdna2.md).
-
-**Budgets for serve.** `--kv-vram MiB` gives the KV a VRAM budget, and the budget
-holds as many slots as it can at the window. `--vram-slots N` pins the slot count
-instead, and the window then follows from the budget. A `LayerSplit` sizes a
-hybrid: the CPU layers on one side and the GPU layers on the other. Each layer has
-its own size.
-
-### Host RAM
-
-Every placement of `run`, `bench-model`, `serve`, and `serve-openai` plans its host
-RAM through one function, `kv_budget.planRam`, before it allocates a runner. The
-RAM plan holds the host KV, the swap stages, the blobs, and the prefix cache. A
-RAM plan above 7/8 of the available RAM stops the boot, and the message names the
-numbers and a window that fits. The printed fit keeps a margin, because free RAM
-moves between two boots. A host that reports no available RAM gets no check, and
-the log says so.
-
-A session that moves between VRAM and RAM passes through a swap stage, in chunks of
-`limits.swap_stage_chunk_bytes`. When `--vram-slots` is below `--max-sessions`, the
-blobs need room for one blob more than the sessions that the slots cannot hold. A
-swap holds the leaving blob and the arriving blob at the same time. With
-no `--kv-ram`, the plan holds that whole need or refuses the boot. A named
-`--kv-ram` stays as named, and a value below the need logs a warning. The prefix
-cache gets the rest of the RAM budget. Section 10 tells what the scheduler does when
-the ledger is full.
-
-### Example: use 14 GiB of VRAM and 28 GiB of RAM on `serve`
-
-This example asks how many Qwen3.5-2B sessions fit when 16 GiB of VRAM and 32 GiB
-of RAM are free, on a driver of the default entry. The 7/8 rules leave 14 GiB of VRAM
-and 28 GiB of RAM. The planner
-computed every number below.
-
-Three limits decide the answer:
-
-1. **VRAM holds slots.** The weights, the scratch, and the logits take about 1970 MiB.
-   That leaves about 12,364 MiB for slots. One slot at the `serve` window costs 145.3
-   MiB, so the VRAM holds 85 slots.
-2. **One region limits slots x window.** One region holds every slot, at 1024 B for
-   each position. A range of 128 MiB therefore holds slots x window up to 131,072,
-   which is 12 slots at 10,752 positions. `$ZIGFERENCER_VK_STORAGE_RANGE` lifts this
-   limit. The entries with a 1 GiB range set it to 1073741824.
-3. **RAM holds the sessions that have no slot.** Each one needs a blob of up to
-   145.3 MiB. `--max-sessions` stops at `limits.max_logical_sessions`, which is 128.
-
-| Goal | Range | Flags | Slots | Window | Sessions | VRAM plan | RAM plan |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Many short sessions | 128 MiB | `--max-sessions 128 --vram-slots 12 --max-seq 10752` | 12 | 10,752 | 128 | 3715 MiB | 18,310 MiB |
-| Many short sessions | 1 GiB | `--max-sessions 128 --kv-vram 12492` | 85 | 10,752 | 128 | 14,319 MiB | 7706 MiB |
-| Longer sessions | 1 GiB | `--max-sessions 15 --vram-slots 15 --max-seq 65536` | 15 | 65,536 | 15 | 13,780 MiB | 1536 MiB |
-| Long sessions | 1 GiB | `--max-sessions 7 --vram-slots 7 --max-seq 131072` | 7 | 131,072 | 7 | 12,857 MiB | 1536 MiB |
-| The longest sessions | 1 GiB | `--max-sessions 4 --vram-slots 4 --max-seq 262144` | 4 | 262,144 | 4 | 14,333 MiB | 1536 MiB |
-
-With the 128 MiB range, the long entries hold 2 slots at 65,536 positions and 1 slot at
-131,072. No slot fits at 262,144. RAM also limits the blobs of long sessions: 28 GiB
-holds 35 sessions at 65,536 positions and 17 at 131,072.
-
-The flags to set:
-
-- `--max-sessions` sets the sessions. Above `limits.max_batch`, it needs `--vram-slots`
-  or `--kv-vram`.
-- `--vram-slots` pins the slots. Name `--max-seq` next to it. Without `--max-seq`, the
-  slots share all the usable VRAM, and the window grows: 12 slots get 86,278
-  positions at a 1 GiB range. The blobs grow with the window, so `--max-sessions 128`
-  then stops at the RAM check.
-- `--kv-vram` sets a VRAM budget instead, and the budget holds slots at the window.
-- `--kv-ram` sizes the RAM tier. With no flag, the plan holds every blob and a prefix
-  cache of 1024 MiB. A larger value gives the rest to the prefix cache. On the first
-  entry, `--kv-ram 21093` leaves 4 GiB for it.
-- `--max-connections` limits the clients (default 8). One connection can hold many
-  sessions.
-
-More slots do not make more sessions decode in one step. At most `limits.max_batch`
-rows decode together, and the scheduler rotates the others. A slot keeps a session
-ready, because a session with no slot must move back to VRAM before its next row.
-
-## 10. Serving
-
-`serve` and `serve-openai` turn the engine into a server that a host process
-starts and keeps. This section describes the threads and queues first, then the
-scheduler, which decides what each step computes.
-
-### Threads and queues
-
-```
-  client                frontend              engine thread
-  ------                ---------              -------------
-  frames or HTTP  --->  reader task  --Request-->  request queue  --->  scheduler.tick
-                                                    (bounded)              |
-                                                                           v  one runner step
-  frames or SSE   <---  writer task  <--OutEvent--  event queue of   <-----+
-                                                    the connection
-                                                    (bounded)
-```
-
-One engine thread owns the scheduler and the runner. A frontend task never
-touches the runner: it turns wire bytes into `Request` values and `OutEvent` values
-back into wire bytes. The engine loop reads a few requests without a wait, handles
-each one, then runs one tick. It sleeps on the request queue only when the tick did
-no work and no request came in.
-
-A failed `accept` does not end the server. A failure that comes from a client, such as an
-aborted connection, retries at once. A failure from a lack of resources, such as file
-descriptors or memory, retries after a wait (`accept_backoff_ms`). Each retry logs one line.
-Only a cancel at shutdown, a closed listener, or `error.WouldBlock` stops the acceptor task
-(`acceptAction` in `serve/engine.zig`).
-
-The engine thread never waits for a client. When the event queue of a connection is
-full, the scheduler puts the event in the pending cell of that session. That session
-gets no row until the event goes out, and every other session keeps its rows.
-
-### The two frontends
-
-| | Binary frontend (`serve`) | OpenAI frontend (`serve-openai`) |
-| --- | --- | --- |
-| Wire | Framed binary messages over ZMTP. `serve/protocol.zig` defines the frames and refuses every other protocol version. | HTTP: `POST /v1/chat/completions`, with one JSON reply or with server-sent events when the request sets `stream`, `GET /v1/models`, `GET /healthz`. |
-| Client | Any ZMQ DEALER socket. `serve/client.zig` is the reference client. | Any OpenAI client or SDK. |
-| Tasks | Two for each connection: a reader and a writer. | One for each connection. |
-| Sessions | A client opens, uses, and closes sessions, many on one connection. | Each request opens a session, runs one turn, and closes it. |
-
-Both frontends implement one comptime `Adapter` interface over the same engine
-(`serve/engine.zig`).
-
-When the server is ready, it prints one line to stdout: `READY tcp <address>` or
-`READY unix <path>`. A process that starts the server reads that line for the port.
-
-### Session states
-
-```
-                  open                     turn, opening, append
-      free  --------------------> idle  --------------------------> prefill
-        ^                          ^  ^                                |
-        |                          |  +---- opening or append done ----+
-        |                          |        (session_opened, appended) |  last chunk
-        |                          |                                   v  of a turn
-        |                          +-------- stop, send done --------- decode
-        |                                    (end token, max tokens,   (one token
-        |                                     window full, cancel)      each tick)
-        +---- close, a drop with no lease, a lease that expires, or a lease that
-              yields to a new open (from any state)
-```
-
-- **open** gives a session a free entry of the session table. **clone** copies an
-  idle session into a new one.
-- A **turn** (`generate`) tokenizes the prompt and moves to prefill. An **opening**
-  prefills a system prompt. An **append** prefills earlier turns that a client sends
-  back. An opening and an append produce no tokens. They end with a
-  `session_opened` or an `appended` reply and return to idle.
-- The last chunk of a turn produces logits. The scheduler samples the first token
-  from them, and the session moves to decode.
-- Decode adds one token on each tick until a stop. A stop is the end token of the
-  model, the `max_tokens` of the turn, a full window, or a cancel. The scheduler then sends
-  `done`, and the session is idle again.
-- A turn whose prompt does not fit the window is refused before it starts.
-
-### One tick
-
-1. Release the sessions whose lease expired.
-2. Send the events that wait in pending cells.
-3. Send `done` for each turn that stopped.
-4. Pick the decode rows. The scheduler walks the sessions from a start point, takes
-   each session in decode that has no pending event, and stops at `--max-batch`
-   rows. The start point moves one session on each tick, so every session gets rows
-   when more sessions decode than `--max-batch` allows.
-5. Pick one turn to prefill: the turn that waits longest.
-6. Size its prompt chunk by the prefill chunk rule (below).
-7. Run one step with the rows `[prompt chunk | decode rows]`. Only the last row of
-   a finished prompt and the decode rows produce logits.
-8. Sample each session with its own sampler state and seed.
-9. Accept each token: send the token event, then check the stops and the think
-   budget.
-
-If no row is ready, the tick reports no work, and the engine thread sleeps until a
-request comes in.
-
-### The prefill chunk rule
-
-Decode is memory-bound: a step reads every weight once, for one row or for many
-rows. A prompt chunk in the spare rows of a decode step therefore costs little, and
-the sessions that decode never wait for a long prompt. This is continuous batching.
-`serve/prefill_chunk.zig` sizes the chunk:
-
-| `--prefill-chunk` | Prompt rows in one step |
-| --- | --- |
-| unset (the default) | With no session in decode: the full row width of the runner. With sessions in decode: the spare rows, `--max-batch` minus the decode rows. |
-| `0` | Always the spare rows. |
-| `N` | `N` rows, also next to decode rows. The row capacity of the runner caps it. |
-
-A waiting prompt always gets at least one row, so a step can hold one row more than
-`--max-batch`. Example: with `--max-batch 8`, three sessions in decode, and a
-prompt of 1000 tokens in wait, each step holds three decode rows and five prompt
-rows. When the three sessions stop, the prompt takes the full row width.
-
-### Sampling and thinking
-
-Each session has its own sampler: a seed, a temperature, top-k, top-p, min-p, a
-presence penalty, and a repetition penalty. A turn can change them. The chain
-applies the penalties, then top-k, the temperature, min-p, top-p, and the draw. With
-top-k 0, every cut is exact over the full vocabulary. The wire also has a frequency
-penalty field, and the server refuses a value other than zero. `run` and
-`bench-model` always sample greedily.
-
-A model with a think block (Qwen3.5) can think before it answers. `--thinking
-auto|on|off` sets the default for each turn, and `auto` takes the thinking mode of
-the registry entry of the model. `--thinking-budget N` limits the think tokens of a
-turn, and `0` means no limit. When a turn reaches the budget, the scheduler forces
-the close tag, and the model continues with the answer. A turn can set both values
-for itself. The OpenAI frontend takes them as `chat_template_kwargs.enable_thinking`
-and `thinking_token_budget`. There, a budget of 0 turns
-thinking off, and -1 or no field keeps the value of the server.
-
-### State that outlives a turn
-
-- **The prefix cache** (`serve/prefix_manager.zig` over `runtime/prompt_cache.zig`).
-  A turn at position 0 looks up the longest stored prefix of its tokens. On a hit,
-  the runner restores that prefix and prefills only the rest. When the whole prompt
-  is stored with its logits, the turn needs no prompt row at all. After a prefill at
-  position 0, the scheduler stores the state when the prefill took more than twice
-  the time of a restore. The RAM tier is an LRU list sized by the boot plan.
-  `--prefix-disk` adds a disk tier, and `--preload FILE` fills the cache at boot. A
-  restore gives the same tokens as a full prefill.
-- **The KV tiers** (`serve/residency.zig`). With `--vram-slots` or `--kv-vram`, the
-  server can keep more sessions than it has VRAM slots. When a session needs a slot,
-  the least recently used resident session moves its written KV rows to a RAM blob.
-  When the RAM budget cannot hold one more blob, the move is refused and the turn
-  waits until a slot or RAM frees. A blob is the only copy of its session, so the
-  server never drops one. With neither flag, every session has its own slot and
-  nothing moves.
-- **Leases.** A client can ask the server to keep a session after its connection
-  drops (`session_keep`), for at most `--resume-ttl` milliseconds. A new connection
-  takes the session back with `session_resume`. The default is `0`, no leases.
-
-### Bounds
-
-| Bound | Where it is set |
-| --- | --- |
-| Requests in the queue of the engine | `serve/engine.zig` |
-| Events in the queue of one connection | `serve/engine.zig` |
-| Live connections | `--max-connections`, at most `limits.max_connections` |
-| Wait of one socket read or write | `--io-timeout`, at most `limits.max_io_timeout_s` (Linux and Windows) |
-| Size of one binary frame | a 20-byte header and at most 64 KiB of payload (`serve/protocol.zig`) |
-| Sessions | `--max-sessions`, at most `limits.max_batch` on a CPU build. A fused GPU build allows up to `limits.max_logical_sessions` when `--vram-slots` or `--kv-vram` enables the KV tiers |
-| Decode rows in one step | `--max-batch`, at most `limits.max_batch` |
-| VRAM slots | `--vram-slots`, at most `limits.max_vram_slots` |
-| Lease time | `--resume-ttl`, at most `limits.max_resume_ttl_ms` |
-
-### The commands of this layer
-
-| Command | Binary | What it does |
-| --- | --- | --- |
-| `serve` | release | The binary frontend. |
-| `serve-openai` | release | The OpenAI frontend. |
-| `client` | release | A terminal chat over the binary frontend, with slash commands for cancel, clone, compact, and the others. |
-| `serve-demo` | dev | Starts a server and runs four acts: a streamed turn, follow-up turns, one session cloned and three sessions batched, and a warm open from the prefix cache. |
-| `bench-serve` | dev | Aggregate tokens per second with prefill, and latency tails, for each session count up to the most the model holds. |
-| `bench-swap` | dev | The time to move one session between VRAM and RAM (fused GPU build). |
-| `bench-decode-host` | dev | The host steps of one GPU decode step: record, submit, wait, and the GPU idle gap (fused GPU build). |
-
-One invariant holds under all of this: a session in a batch generates exactly the
-tokens that it generates alone. On the CPU the logits are equal bit for bit. Across
-backends the greedy tokens are equal. Section 11 names the tests that check it.
-
-## 11. Correctness
-
-- **The reference.** `naive` is scalar code that every other backend must match.
-  Each backend declares its tolerance in its `OpRequires`: bit-exact where the
-  kernel keeps the reduction order of `naive`, otherwise a measured relative error.
-  `tools/bench.zig` prints the relative error of each kernel and marks a line `FAIL`
-  when the error passes the tolerance.
-- **`gpu-selftest`** checks one GPU kernel against its CPU reference on random
-  inputs.
-- **The token hash.** `bench-model` prints an FNV-1a hash of the generated token
-  ids. Equal hashes across thread counts check determinism. Equal hashes across
-  backends and placements check that the paths agree. `tools/gate.py` holds the gates as
-  tables. `backends` covers the CPU backends. `threads`
-  covers the thread counts, `hybrid` the CPU runner, the fused runner, and three hybrid
-  splits, and `deep` a deep prompt.
-- **The snapshot test** (`tests/snapshot_smollm2_test.zig`) pins the first greedy
-  tokens of a fixed prompt on a real model file. A fault anywhere in the stack fails
-  it.
-- **The equivalence tests** check that a session in a batch generates the tokens
-  of the same session alone. They cover every runner (`tests/*_equivalence_test.zig`
-  and the hybrid tests), the wire, and HTTP (the serve and OpenAI integration
-  tests).
-- **Assertions.** The core asserts its preconditions. `ReleaseSafe` keeps every
-  assertion, and `make test` builds `ReleaseSafe`. `ReleaseFast` removes them, so a
-  measured binary runs without them. Input from outside the process (a model file,
-  a wire frame, a flag) returns a typed error in every build mode, with one stated
-  limit: weight values. For a model file, `checkWeights`
-  (`runtime/weight_check.zig`) checks the shape of every weight that a runner reads
-  and the f32 dtype of each vector, and `linear_dispatch.requireWeights` refuses a
-  matrix dtype that no kernel reads. Both run before a runner reads a weight. No
-  check scans weight values. A NaN or an infinite weight that a CPU kernel reads
-  stops a `ReleaseSafe` build at an assertion. In every other case the value
-  reaches the logits, and the sampler returns the error `NonFiniteLogits`.
-- **The external reference** is the f32 path of llama.cpp on the same model file and
-  prompt. Bit parity with other engines is not a goal, but helps.
-
-## 12. What calls what
+## 9. What calls what
 
 This section follows one prompt through `run` and many prompts through `serve`.
 
@@ -1332,7 +601,7 @@ This section follows one prompt through `run` and many prompts through `serve`.
 | Plan the run | `resolve` picks the window, the KV type, the threads, and where the layers run | `resolve/` |
 | Run the model | a runner: `CpuRunner`, `FusedRunner`, or `HybridRunner` | `runtime/`, `runtime/gpu/` |
 | Compute one op | the kernels | `ops/` (CPU), `ops_vulkan/` (GPU) |
-| Hold the KV cache | the runner. Each session gets one fixed slot (section 9). A Qwen3.5 GDN layer keeps a fixed state matrix in place of KV rows. | `runtime/` |
+| Hold the KV cache | the runner. Each session gets one fixed slot (section 6). A Qwen3.5 GDN layer keeps a fixed state matrix in place of KV rows. | `runtime/` |
 | Pick the next token | the sampler | `runtime/sampler.zig` |
 | Batch many sessions | `Sessions` over the runner, and the scheduler over `Sessions` | `runtime/session.zig`, `serve/` |
 | Talk to clients | `ServeEngine`, with a binary frontend or an OpenAI HTTP frontend | `serve/` |
@@ -1343,12 +612,12 @@ The build option `-Dops-backend` and the flag `--gpu-layers` select the runner.
 
 | Build and flag | Runner | One step |
 | --- | --- | --- |
-| `naive`, `simd`, `simd_pf` | `CpuRunner` | The CPU runs each op of each layer. A thread pool splits each large matmul by output (section 8). The KV cache is in RAM. |
+| `naive`, `simd`, `simd_pf` | `CpuRunner` | The CPU runs each op of each layer. A thread pool splits each large matmul by output (section 5). The KV cache is in RAM. |
 | `vulkan_fused` | `FusedRunner` | The runner records all the layers of the step into one Vulkan command buffer and submits it once. The weights and the KV cache stay in VRAM. The token ids go in, and the logits come back. |
 | `vulkan_fused` and `--gpu-layers N` | `HybridRunner` | The CPU runs the first layers, and the GPU runs the last `N`. The hidden values of each row cross to the GPU once in each step. |
 
 The model family (Llama or Qwen3.5) sets the layer code. One layer file runs on the CPU kernels and
-on the GPU kernels (section 7).
+on the GPU kernels (section 4).
 
 ### The boot
 
@@ -1380,7 +649,7 @@ prompt text
 - CPU: each step runs the layers on the thread pool. A prefill chunk is a batch of rows, so the
   weights stream once for the whole chunk.
 - Fused GPU: a decode step uses two command buffers in turn. While the GPU runs one step, the CPU
-  records the next one, so the record adds almost no time to a token. A Qwen3.5 prefill chunk of
+  records the next one, so the record adds almost no time to a token. A Q8_0 prefill chunk of
   64 rows or more uses a tiled GEMM, and a shorter chunk uses the batch matvec. On the fused Qwen3.5
   path, `--prompt-cache` restores the saved state of a known prompt prefix and skips its prefill.
 - Hybrid: each step runs the host layers on the CPU, then the GPU layers.
@@ -1388,15 +657,15 @@ prompt text
 ### `serve`: many sessions
 
 ```
-client --request--> frontend task (one for each connection) --> request queue
-                                                                   |
+client --request--> frontend tasks (one or two for each connection) --> request queue
+                                                                        |
                                      engine thread: one scheduler tick
                                        take the new requests
                                        build one step: one decode row for each active session,
                                          and one prefill chunk of a waiting turn
                                        put each session of the step into a KV slot
                                        one runner step for all rows, then sample per session
-                                                                   |
+                                                                        |
 client <--tokens--- frontend task <------------ queue of the connection
 ```
 
@@ -1410,8 +679,8 @@ client <--tokens--- frontend task <------------ queue of the connection
 - `serve` uses a binary protocol, and `serve-openai` uses the OpenAI chat API over HTTP. Both run
   the same engine. Only the frontend tasks differ.
 - On the fused GPU path, each step records and submits its own command buffer. Two to
-  `limits.max_batch` decode rows use the batch matvec, and a chunk of 64 rows or more uses the GEMM
-  (Qwen3.5).
+  `limits.max_batch` decode rows take the one-row kernel once per row, so each row keeps the bits of
+  a one-row step. A Q8_0 chunk of 64 rows or more uses the GEMM.
 
 The engine is a stack of generic types: `ServeEngine` over a `Scheduler`, over `Residency`, over
 `Sessions`, over the runner. Each type uses the members of the type below it by name, and the
@@ -1430,11 +699,13 @@ turn on one runner.
 - A new model family: an `Arch` tag in `io/gguf/loader.zig`, a layer file in `runtime/` such as
   `llama_layer.zig`, and one entry in `family.Of` of `resolve/family.zig`.
 - A new op in a layer: its name in `LayerOp` of `core/layer_op.zig`, and its call in
-  `runtime/cpu_layer_kernels.zig` and `runtime/gpu/fused_layer_kernels.zig`.
+  `runtime/cpu_layer_kernels.zig` and `runtime/gpu/fused_layer_kernels.zig`, and its bind method in
+  `runtime/gpu/fused_layer_bind.zig`.
 - A new CPU kernel: the scalar reference in `ops/naive.zig`. A SIMD form of the same name goes in
   `ops/simd.zig` and `ops/simd_pf.zig`.
 - A new GPU kernel: the shader in `ops_vulkan/shaders/`, one entry in `vulkan_shaders` of
-  `build.zig`, and a kernel struct in `ops_vulkan/kernels/`.
+  `build.zig`, a kernel struct in `ops_vulkan/kernels/`, and its pipeline in
+  `runtime/gpu/fused_pipelines.zig`.
 - A new boot decision or refusal: a function in `resolve/`, and its message in
   `cli/boot/boot_lines.zig`.
 - A new flag: a field in the flag struct of the command. A flag of every boot goes in
@@ -1444,33 +715,47 @@ turn on one runner.
 - A new serve request: a message in `serve/protocol.zig`, a case in `serve/event.zig`, and its
   case in `Scheduler.handle`. The OpenAI frontend maps its HTTP fields in `serve/openai/map.zig`.
 
-## 13. Operating notes
 
-- **Measure ReleaseFast binaries only.** A plain `zig build` makes a Debug binary,
-  which runs the host code much slower. With the default variables, every `make`
-  target that measures a model builds `ReleaseFast`. `make test` builds `ReleaseSafe`,
-  and `FLAVOR=structure` of `make profile` builds Debug. Check the optimize mode before
-  you look for the cause of a slowdown.
-- **Run GPU tests one at a time.** `-Dtest-filter="<text>"` runs only the tests
-  whose name holds the text. A test that the filter skips touches no device.
-  Read the `Build Summary` line of `zig build test -Druntime=vulkan --summary all`.
-  On some drivers a test process exits abnormally after its tests report, and the
-  summary line still carries the result.
-- **Use the compile-only steps on a host with no GPU.** `zig build check`,
-  `test-build`, and `bench-build`, each with `-Druntime=vulkan -Dops-backend=vulkan_fused`,
-  compile the fused GPU code and run no kernel. `make ci-gpu` compiles every GPU backend.
-- **Stay under the preflight.** The preflight refuses a plan that cannot fit. A plan
-  under the line can still fail on a driver whose budget does not show its
-  host-visible staging or its residency. After a device loss,
-  end the process. `pkill -x 'zigferencer|zigferencer-dev'` ends a process that stays.
-- **Output.** stdout carries the program output. A reader that closes the pipe, as `head`
-  does, ends the command with exit 1 and no message. A write that fails for another cause,
-  such as `/dev/full`, ends the command with exit 1 and one line that names the cause.
-- **Logs.** `$ZIGFERENCER_LOG` sets the log level with no rebuild: `off`, `err`,
-  `warn`, `info` (the default), `debug`, or a level for each scope, such as
-  `info,runner=debug`. `src/core/utils/log.zig` holds the grammar.
-- **Files.** `$ZIGFERENCER_MODELS_DIR` moves the model store, and `fetch`
-  downloads into it. The default is `models/`. `$ZIGFERENCER_CACHE_DIR` moves the
-  disk tier of the prefix cache. The default is `.prompt_cache`.
-- **Debugging.** `make debug` and `make debug-test` build for lldb and gdb.
-  [debugging.md](debugging.md) has the steps.
+---
+
+## 10. Operating Notes
+
+- **Always benchmark `ReleaseFast`:** A bare `zig build` produces a `Debug` build, which is much slower on the CPU. `make build`, `make run`, and `make bench` default to `ReleaseFast`; `make test` uses `ReleaseSafe`.
+- **Compile-checking GPU code without a GPU:** Run `zig build check test-build bench-build -Druntime=vulkan -Dops-backend=vulkan_fused` (or `make ci-gpu`) to compile all shaders and GPU tests without executing them.
+- **Filtering GPU tests:** Use `-Dtest-filter="<substring>"` to run one GPU test at a time; filtered tests never open a Vulkan device.
+- **Environment variables:**
+  - `$ZIGFERENCER_LOG`: runtime log filter without rebuilding (e.g., `info,runner=debug`, `warn`, `off`; grammar in `src/core/utils/log.zig`).
+  - `$ZIGFERENCER_MODELS_DIR`: secondary model store (commands check local `models/` first, then this directory; `fetch` writes here when set).
+  - `$ZIGFERENCER_CACHE_DIR`: disk directory for `--prefix-disk` (default `.prompt_cache`).
+  - `$ZIGFERENCER_VK_STORAGE_RANGE`: overrides a driver's conservative 128 MiB `maxStorageBufferRange` when you have verified larger bindings work on that driver.
+  - `$ZIGFERENCER_TRACE_OUT` / `$ZIGFERENCER_TRACE_SPANS`: Perfetto trace output when built with `-Dtrace=true` (see `docs/profiling.md`).
+- **Debugging:** `make debug` and `make debug-test` build with `-Dllvm=true` for `lldb` and `gdb` (see `docs/debugging.md`).
+
+---
+
+## Appendix: Glossary
+
+| Term | Definition |
+| --- | --- |
+| **Adapter** | Comptime transport interface in `serve/engine.zig` implemented by the ZMTP binary server (`serve/server.zig`) and OpenAI HTTP server (`serve/openai/http_server.zig`). |
+| **Backend** | Compile-time kernel implementation selected by `-Dops-backend` (`naive`, `simd`, `simd_pf`, `vulkan_fused`). |
+| **Blob** | Serialized host-RAM copy of one evicted session's KV rows (and GDN state on Qwen3.5). |
+| **Continuous batching** | Combining decode rows of active sessions with a prompt chunk of a waiting session into a single forward pass (`stepBatch`). |
+| **Decode** | Autoregressive generation phase: produces one new token per active session per step (memory-bandwidth bound). |
+| **Decode ring** | Two alternating Vulkan command buffers in `FusedRunner` (`runtime/gpu/decode_ring.zig`) that overlap recording step `p + 1` with executing step `p`. |
+| **Forward pass** | Running a batch of input rows through all decoder layers, final norm, and `lm_head` to produce logits. |
+| **Gated DeltaNet (GDN)** | Linear-attention mixer used in most layers of Qwen3.5; maintains a fixed-size `D x D` recurrent state per value head and a short convolution ring instead of a growing KV cache. |
+| **GGUF** | Binary model format bundling metadata, tokenizer vocabulary, and quantized weight tensors in one file. |
+| **KV cache** | Stored key and value vectors from earlier positions so attention layers avoid recomputing them during decode. |
+| **Layer kernel set** | The 10-method interface (`norm`, `project`, `qkNorm`, `rope`, `kvCommit`, `attention`, `gate`, `residual`, `swiglu`, `gdn`) called by `llama_layer` and `qwen_layer`. |
+| **Logits** | Raw unnormalized vocabulary scores emitted by `lm_head` before sampling. |
+| **Model ceiling** | Maximum sequence length allowed for a model: its GGUF context length capped by `limits.max_model_ctx` (262,144) and any registry `context_limit`. |
+| **Placement** | Where a model's layers execute: `cpu`, `fused` (all GPU), or `hybrid` (CPU prefix + GPU suffix). |
+| **Prefill** | Initial prompt-processing phase, executed in chunks of tokens (compute/throughput bound). |
+| **Prefix cache** | LRU cache storing KV/GDN state after a prompt prefix so repeated system prompts skip cold prefill. |
+| **Region** | One storage-buffer binding range holding either K or V of one full-attention layer for all slots. Regions pack into a few buffers. |
+| **Row (`StepRow`)** | One `(slot, token, position, want_logits)` item inside a forward-pass batch. |
+| **Runner** | Stateful controller (`CpuRunner`, `FusedRunner`, or `HybridRunner`) that executes `stepBatch` for one model family on one placement. |
+| **Slot** | Pre-allocated KV storage (plus GDN state on Qwen3.5) for one resident session up to `window` positions. |
+| **Token hash** | FNV-1a hash of generated greedy token IDs used by `tools/gate.py` to verify cross-backend and cross-thread parity. |
+| **Window** | Maximum sequence length allocated per slot (`--max-seq` or derived from the session KV byte budget). |
