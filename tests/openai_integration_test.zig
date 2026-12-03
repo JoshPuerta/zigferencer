@@ -129,8 +129,6 @@ const Fixture = struct {
     run_future: std.Io.Future(void),
     uri_buf: [128]u8,
     uri: std.Uri,
-    /// True after `stopServer`, so a test can read the engine state and still tear down.
-    stopped: bool,
 
     fn setUp(fx: *Fixture) !void {
         return fx.setUpWith(.{});
@@ -193,7 +191,6 @@ const Fixture = struct {
             .cache = setup.cache,
         }, .{ .tcp = .{} }) catch return error.SkipZigTest;
 
-        fx.stopped = false;
         fx.run_future = try io.concurrent(runServerTask, .{&fx.server});
         errdefer fx.stopServer();
 
@@ -206,10 +203,7 @@ const Fixture = struct {
     }
 
     fn tearDown(fx: *Fixture) void {
-        if (!fx.stopped) {
-            fx.stopServer();
-        }
-
+        fx.stopServer();
         fx.cpu_pool.deinit();
         fx.loaded.close();
         fx.arena_state.deinit();
@@ -218,11 +212,7 @@ const Fixture = struct {
     /// A failed assertion must not leave the test blocked on the server task.
     /// A shutdown request breaks the engine loop and closes every connection.
     fn stopServer(fx: *Fixture) void {
-        fx.server.submit(
-            .{ .conn = 0, .request_id = 0, .session_id = 0, .body = .shutdown },
-        ) catch {};
-        fx.run_future.await(fx.io);
-        fx.stopped = true;
+        fx.server.stopFromOwner(&fx.run_future);
     }
 };
 
@@ -978,10 +968,7 @@ test "openai loopback: a control token sends no text and still counts" {
         .eos_id = vocab.eos_id,
     }, .{ .tcp = .{} });
     var run_future = try io.concurrent(runFakeServer, .{&server});
-    defer {
-        server.submit(.{ .conn = 0, .request_id = 0, .session_id = 0, .body = .shutdown }) catch {};
-        run_future.await(io);
-    }
+    defer server.stopFromOwner(&run_future);
 
     var uri_buf: [128]u8 = undefined;
     const uri = try std.Uri.parse(try std.fmt.bufPrint(

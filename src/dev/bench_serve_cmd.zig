@@ -173,25 +173,6 @@ fn ServerTask(comptime ServerT: type) type {
         fn run(server: *ServerT) void {
             server.run() catch |err| log.err("the bench server stopped: {t}", .{err});
         }
-
-        /// Stop the server and wait for its task. Connection 0 is the process owner, so its
-        /// shutdown always ends the engine loop. A closed queue means that teardown already runs.
-        fn stop(server: *ServerT, future: *Io.Future(void), io: Io) void {
-            const owner_stop: event.Request = .{
-                .conn = 0,
-                .request_id = 0,
-                .session_id = 0,
-                .body = .shutdown,
-            };
-            // A lost stop leaves the await below without an end, so no cancel can take it.
-            const protect = io.swapCancelProtection(.blocked);
-            server.submit(owner_stop) catch |err| switch (err) {
-                error.Closed => {},
-                error.Canceled => unreachable,
-            };
-            _ = io.swapCancelProtection(protect);
-            future.await(io);
-        }
     };
 }
 
@@ -589,7 +570,7 @@ fn benchOne(
         .eos_id = c.codec.eos_id,
     }, .{ .tcp = .{} });
     var server_future = try ctx.io.concurrent(ServerTask(ServerT).run, .{&server});
-    defer ServerTask(ServerT).stop(&server, &server_future, ctx.io);
+    defer server.stopFromOwner(&server_future);
 
     const addr = server.boundAddress();
 

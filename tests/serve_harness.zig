@@ -291,21 +291,19 @@ pub fn HarnessFor(comptime Runner: type) type {
             return self.address.connect(self.io, .{ .mode = .stream });
         }
 
-        /// Stop the server over the wire, then wait for the engine loop to return.
-        /// A failed handshake on `client` falls back to a fresh connection, then to the owner's
-        /// request, so a failing assertion never leaves the process blocked on the server task.
+        /// Stop the server over the wire, then through the owner. The owner stop also ends the
+        /// engine loop after a refused or failed wire stop, so no server task outlives a test.
         pub fn stop(self: *Self, client: *Client) void {
             if (!self.running) return;
-            client.shutdown() catch self.stopOverFallback();
-            self.awaitRun();
+            client.shutdown() catch {};
+            self.stopFromOwner();
         }
 
         /// Stop the server through a `shutdown` on connection 0, which the server
         /// obeys whatever `allow_shutdown` says, then wait for the engine loop.
         pub fn stopFromOwner(self: *Self) void {
-            if (!self.running) return;
-            self.submitOwnerShutdown();
-            self.awaitRun();
+            self.server.stopFromOwner(&self.run_future);
+            self.running = false;
         }
 
         pub fn deinit(self: *Self) void {
@@ -321,25 +319,6 @@ pub fn HarnessFor(comptime Runner: type) type {
             }
 
             self.* = undefined;
-        }
-
-        fn stopOverFallback(self: *Self) void {
-            var fallback = self.connect() catch return self.submitOwnerShutdown();
-            defer fallback.deinit();
-
-            fallback.shutdown() catch self.submitOwnerShutdown();
-        }
-
-        fn submitOwnerShutdown(self: *Self) void {
-            // A closed request queue means the engine loop already tears down.
-            self.server.submit(
-                .{ .conn = 0, .request_id = 0, .session_id = 0, .body = .shutdown },
-            ) catch {};
-        }
-
-        fn awaitRun(self: *Self) void {
-            self.run_future.await(self.io);
-            self.running = false;
         }
 
         fn runServerTask(server: *ServeServer) void {

@@ -1378,10 +1378,7 @@ test "a control token frame carries its id and no text, and the kept reply holds
     }, .{ .tcp = .{} });
     var run_future = try io.concurrent(runFakeServer, .{&server});
     // A failed check must not leave the test blocked on the server task.
-    defer {
-        server.submit(.{ .conn = 0, .request_id = 0, .session_id = 0, .body = .shutdown }) catch {};
-        run_future.await(io);
-    }
+    defer server.stopFromOwner(&run_future);
 
     var client = try Client.connectTcp(gpa, io, server.boundAddress());
     defer client.deinit();

@@ -154,15 +154,6 @@ fn runServerTask(server: *HybridServer) void {
     server.run() catch {};
 }
 
-/// The last stop of a test. Connection 0 is the process owner, so its shutdown always ends the
-/// engine loop, and the await of the server task returns.
-fn submitOwnerShutdown(server: *HybridServer) void {
-    // A closed request queue means the engine loop already tears down.
-    server.submit(
-        .{ .conn = 0, .request_id = 0, .session_id = 0, .body = .shutdown },
-    ) catch {};
-}
-
 const Stream = struct {
     ids: [turn_tokens_max]u32 = undefined,
     n: usize = 0,
@@ -291,27 +282,16 @@ fn overSubscribedRoundTrip(kv_dtype: dtype.KvDtype) !void {
         .max_batch = @intCast(n_slots),
         .max_seq = hybrid.max_seq,
         .max_step_rows = @min(n_slots + 1, hybrid.maxStepRows()),
-        .allow_shutdown = true,
         .model_name = "fixture",
         .vocab_size = loaded.card.vocab_size,
         .eos_id = v.eos_id,
     }, .{ .tcp = .{} }) catch return error.SkipZigTest;
 
     var run_future = try io.concurrent(runServerTask, .{&server});
+    // The stop comes before any later step that can fail, so no exit leaves the server running.
+    defer server.stopFromOwner(&run_future);
     var client = try Client.connectTcp(gpa, io, server.boundAddress());
     defer client.deinit();
-    defer {
-        client.shutdown() catch blk: {
-            var fallback = Client.connectTcp(gpa, io, server.boundAddress()) catch {
-                submitOwnerShutdown(&server);
-                break :blk;
-            };
-            defer fallback.deinit();
-
-            fallback.shutdown() catch submitOwnerShutdown(&server);
-        };
-        run_future.await(io);
-    }
 
     _ = try client.hello();
 
@@ -384,29 +364,16 @@ test "llama hybrid serve: an interleaved turn matches its solo stream" {
         .max_batch = @intCast(n_slots),
         .max_seq = hybrid.max_seq,
         .max_step_rows = @min(n_slots + 1, hybrid.maxStepRows()),
-        .allow_shutdown = true,
         .model_name = "fixture",
         .vocab_size = loaded.card.vocab_size,
         .eos_id = v.eos_id,
     }, .{ .tcp = .{} }) catch return error.SkipZigTest;
 
     var run_future = try io.concurrent(runServerTask, .{&server});
+    // The stop comes before any later step that can fail, so no exit leaves the server running.
+    defer server.stopFromOwner(&run_future);
     var client = try Client.connectTcp(gpa, io, server.boundAddress());
     defer client.deinit();
-    // Shut the server down on every exit path, so a failed assertion cannot block the process.
-    // Use a fresh connection if the main one is the casualty.
-    defer {
-        client.shutdown() catch blk: {
-            var fallback = Client.connectTcp(gpa, io, server.boundAddress()) catch {
-                submitOwnerShutdown(&server);
-                break :blk;
-            };
-            defer fallback.deinit();
-
-            fallback.shutdown() catch submitOwnerShutdown(&server);
-        };
-        run_future.await(io);
-    }
 
     _ = try client.hello();
 

@@ -496,6 +496,8 @@ const CannedLogitsRunner = test_fakes.CannedLogitsRunner;
 const FakeCodec = test_fakes_serve.FakeCodec;
 
 const TestServer = Server(Sessions(CannedLogitsRunner), FakeCodec);
+const HeldServer = Server(Sessions(HeldRunner), FakeCodec);
+const StepRow = @import("../runtime/step_row.zig").StepRow;
 
 fn runServerTask(server: *TestServer) void {
     server.run() catch {};
@@ -682,4 +684,327 @@ test "loopback: keep, hang up, resume, and the next turn equals an undropped twi
     try second.closeSession(resumed.id);
     try twin.shutdown();
     run_future.await(io);
+}
+
+// Each case fixes the state at the call of `stopFromOwner` with queues that the test owns.
+// A task posts a mark when it reaches a point, and waits on a gate that another task opens.
+// The method itself has no point that a test can see, so no case orders events inside it.
+
+/// The points of an owner-stop case that a task posts.
+const Mark = enum(u8) { entered, calling, stopped, ran };
+
+/// The window of a stop case, and the token limit of its turn. A turn ends by itself only at
+/// the limit, and the test reads fewer steps than that.
+const stop_window: u32 = 1024;
+const stop_turn_tokens: u32 = 512;
+
+/// A runner whose step, once armed, waits until the test releases it. Every step samples token
+/// 0, so a turn never meets the end-of-sequence id. `Sessions` reads the fields of the canned
+/// runner on the runner itself, so this type repeats them and does not wrap that runner.
+const HeldRunner = struct {
+    n_slots: u32,
+    max_seq: u32,
+    logits: []f32,
+    io: Io,
+    armed: std.atomic.Value(bool) = .init(false),
+    marks: *Io.Queue(Mark),
+    release: *Io.Queue(u8),
+
+    pub fn maxStepRows(self: *const HeldRunner) u32 {
+        return self.n_slots;
+    }
+
+    pub fn stepBatch(self: *HeldRunner, rows: []const StepRow) !void {
+        std.debug.assert(rows.len <= self.n_slots);
+        std.debug.assert(self.logits.len == test_vocab);
+
+        if (self.armed.load(.acquire)) {
+            self.marks.putOneUncancelable(self.io, .entered) catch unreachable;
+            _ = self.release.getOneUncancelable(self.io) catch unreachable;
+        }
+
+        @memset(self.logits, 0);
+        self.logits[0] = 1;
+    }
+};
+
+/// One server on the held runner, its run task, and the queues of one case. A value must not
+/// move after `init`, because the runner, the server, and the tasks hold pointers into it.
+const StopCase = struct {
+    arena_state: std.heap.ArenaAllocator,
+    io: Io,
+    runner: HeldRunner,
+    sessions: Sessions(HeldRunner),
+    codec: FakeCodec,
+    server: HeldServer,
+    run_future: Io.Future(void),
+    run_saw_cancel: bool,
+    /// Marks for the test thread, and marks for the helper task.
+    to_test: Io.Queue(Mark),
+    to_helper: Io.Queue(Mark),
+    /// The gate of the run task, and the release of a held step.
+    gate: Io.Queue(u8),
+    release: Io.Queue(u8),
+    /// The queue that nothing puts into.
+    idle: Io.Queue(u8),
+    to_test_buf: [4]Mark,
+    to_helper_buf: [4]Mark,
+    gate_buf: [1]u8,
+    release_buf: [1]u8,
+    idle_buf: [1]u8,
+
+    fn init(case: *StopCase, gpa: Allocator, io: Io) !void {
+        case.arena_state = .init(gpa);
+        errdefer case.arena_state.deinit();
+
+        const arena = case.arena_state.allocator();
+        case.io = io;
+        case.run_saw_cancel = false;
+        case.to_test = .init(&case.to_test_buf);
+        case.to_helper = .init(&case.to_helper_buf);
+        case.gate = .init(&case.gate_buf);
+        case.release = .init(&case.release_buf);
+        case.idle = .init(&case.idle_buf);
+        case.runner = .{
+            .n_slots = 1,
+            .max_seq = stop_window,
+            .logits = try arena.alloc(f32, test_vocab),
+            .io = io,
+            .marks = &case.to_test,
+            .release = &case.release,
+        };
+        @memset(case.runner.logits, 0);
+        case.sessions = try Sessions(HeldRunner).init(arena, &case.runner);
+        case.codec = FakeCodec.initFake();
+        case.server = HeldServer.init(arena, gpa, io, &case.sessions, &case.codec, .{
+            .max_sessions = 1,
+            .max_batch = 1,
+            .max_seq = stop_window,
+            .max_step_rows = 1,
+            .model_name = "fake",
+            .vocab_size = test_vocab,
+            .eos_id = 7,
+        }, .{ .tcp = .{} }) catch return error.SkipZigTest;
+    }
+
+    fn deinit(case: *StopCase) void {
+        case.arena_state.deinit();
+    }
+
+    fn runTask(case: *StopCase) void {
+        case.server.run() catch {};
+    }
+
+    /// The run task holds after `run` until the helper opens the gate, so a stop still awaits
+    /// it. A cancel that reaches it shows in `run_saw_cancel`.
+    fn runThenHold(case: *StopCase) void {
+        case.server.run() catch {};
+        case.to_helper.putOneUncancelable(case.io, .ran) catch unreachable;
+        _ = case.gate.getOne(case.io) catch |err| switch (err) {
+            error.Canceled => {
+                case.run_saw_cancel = true;
+                return;
+            },
+            error.Closed => unreachable,
+        };
+    }
+
+    /// The run task starts only when the helper opens the gate, so nothing takes from the
+    /// request queue before that.
+    fn startThenRun(case: *StopCase) void {
+        _ = case.gate.getOneUncancelable(case.io) catch unreachable;
+        case.server.run() catch {};
+    }
+
+    /// The helper opens the gate at the mark `at`. It reads at most two marks.
+    fn openGateAt(case: *StopCase, at: Mark) void {
+        while (case.to_helper.getOneUncancelable(case.io) catch unreachable != at) {}
+        case.gate.putOneUncancelable(case.io, 1) catch unreachable;
+    }
+
+    /// The stop starts with the cancel of the test pending. The first wait takes the cancel,
+    /// and `recancel` sets it again. A cancel that the stop lost gives `error.CancelLost`.
+    fn stopAfterCancel(case: *StopCase) error{ Canceled, CancelLost }!void {
+        case.waitCancel() catch case.io.recancel();
+        case.to_helper.putOneUncancelable(case.io, .calling) catch unreachable;
+        case.server.stopFromOwner(&case.run_future);
+        try case.io.checkCancel();
+        return error.CancelLost;
+    }
+
+    fn stopThenWait(case: *StopCase) Io.Cancelable!void {
+        case.to_test.putOneUncancelable(case.io, .calling) catch unreachable;
+        case.server.stopFromOwner(&case.run_future);
+        case.to_test.putOneUncancelable(case.io, .stopped) catch unreachable;
+        return case.waitCancel();
+    }
+
+    /// Only a cancel ends this wait. A cancel that the stop held back ends it at once.
+    fn waitCancel(case: *StopCase) Io.Cancelable!void {
+        _ = case.idle.getOne(case.io) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Closed => unreachable,
+        };
+        unreachable;
+    }
+};
+
+/// An `Io` whose `concurrent` always fails, so `run` cannot start its acceptor.
+const NoConcurrency = struct {
+    var vtable: Io.VTable = undefined;
+
+    fn io() Io {
+        vtable = std.testing.io.vtable.*;
+        vtable.concurrent = refuse;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    }
+
+    fn refuse(
+        userdata: ?*anyopaque,
+        result_len: usize,
+        result_alignment: std.mem.Alignment,
+        context: []const u8,
+        context_alignment: std.mem.Alignment,
+        start: *const fn (context: *const anyopaque, result: *anyopaque) void,
+    ) Io.ConcurrentError!*Io.AnyFuture {
+        _ = userdata;
+        _ = result_len;
+        _ = result_alignment;
+        _ = context;
+        _ = context_alignment;
+        _ = start;
+        return error.ConcurrencyUnavailable;
+    }
+};
+
+const owner_ping: Request = .{ .conn = 0, .request_id = 0, .session_id = 0, .body = .ping };
+
+test "owner stop: run ends from idle, and a second stop returns" {
+    var case: StopCase = undefined;
+    try case.init(std.testing.allocator, std.testing.io);
+    defer case.deinit();
+
+    case.run_future = try case.io.concurrent(StopCase.runTask, .{&case});
+    case.server.stopFromOwner(&case.run_future);
+    case.server.stopFromOwner(&case.run_future);
+    try std.testing.expectEqual(null, case.run_future.any_future);
+}
+
+test "owner stop: a stop that meets a closed request queue still awaits the run task" {
+    var case: StopCase = undefined;
+    try case.init(std.testing.allocator, std.testing.io);
+    defer case.deinit();
+
+    const io = case.io;
+    var waiting = owner_ping;
+    waiting.body = .shutdown;
+    try case.server.request_q.putOne(io, waiting);
+    case.run_future = try io.concurrent(StopCase.runThenHold, .{&case});
+    // The run task posts `ran` after `run` returns, so teardown has closed the queue.
+    try std.testing.expectEqual(Mark.ran, try case.to_helper.getOneUncancelable(io));
+    try case.gate.putOneUncancelable(io, 1);
+    case.server.stopFromOwner(&case.run_future);
+    const consumed = case.run_future.any_future == null;
+    // A failed check must not free the case under a live run task.
+    case.run_future.await(io);
+    try std.testing.expect(consumed);
+}
+
+test "owner stop: run ends with a turn in flight, and the read of the client ends" {
+    const gpa = std.testing.allocator;
+    var case: StopCase = undefined;
+    try case.init(gpa, std.testing.io);
+    defer case.deinit();
+
+    const io = case.io;
+    case.run_future = try io.concurrent(StopCase.runTask, .{&case});
+    var client = try Client.connectTcp(gpa, io, case.server.boundAddress());
+    defer client.deinit();
+
+    _ = try client.hello();
+    const sid = try client.openSession("", protocol.Sampling.greedy);
+    case.runner.armed.store(true, .release);
+    _ = try client.generate(sid, "x", stop_turn_tokens, null);
+    try std.testing.expectEqual(Mark.entered, try case.to_test.getOneUncancelable(io));
+
+    // The turn cannot end by itself before its token limit, so the stop meets it in flight.
+    var stopper = try io.concurrent(StopCase.stopThenWait, .{&case});
+    try std.testing.expectEqual(Mark.calling, try case.to_test.getOneUncancelable(io));
+    var steps: u32 = 0;
+    while (true) : (steps += 1) {
+        try std.testing.expect(steps < stop_turn_tokens);
+        try case.release.putOneUncancelable(io, 1);
+        const mark = try case.to_test.getOneUncancelable(io);
+        if (mark == .stopped) break;
+        try std.testing.expectEqual(Mark.entered, mark);
+    }
+    try std.testing.expectError(error.Canceled, stopper.cancel(io));
+    try std.testing.expectEqual(null, case.run_future.any_future);
+
+    // Teardown closes a connection with no wait for its writer, so a slow client cannot hold the
+    // stop. The client reads the cut turn, or the end of the stream when the close came first.
+    var ids: [32]u32 = undefined;
+    var text: [64]u8 = undefined;
+    if (client.collectTurn(&ids, &text)) |turn| {
+        try std.testing.expectEqual(protocol.FinishReason.cancelled, turn.finish_reason);
+    } else |err| {
+        switch (err) {
+            error.EndOfStream, error.ReadFailed => {},
+            else => return err,
+        }
+    }
+}
+
+test "owner stop: a cancel before the stop stays pending, and the run task sees none" {
+    var case: StopCase = undefined;
+    try case.init(std.testing.allocator, std.testing.io);
+    defer case.deinit();
+
+    const io = case.io;
+    case.run_future = try io.concurrent(StopCase.runThenHold, .{&case});
+    var helper = try io.concurrent(StopCase.openGateAt, .{ &case, Mark.ran });
+    var stopper = try io.concurrent(StopCase.stopAfterCancel, .{&case});
+    try std.testing.expectError(error.Canceled, stopper.cancel(io));
+    helper.await(io);
+    try std.testing.expect(!case.run_saw_cancel);
+    try std.testing.expectEqual(null, case.run_future.any_future);
+}
+
+test "owner stop: run ends when a cancel is pending and the request queue is full" {
+    var case: StopCase = undefined;
+    try case.init(std.testing.allocator, std.testing.io);
+    defer case.deinit();
+
+    const io = case.io;
+    for (0..engine_mod.request_queue_capacity) |_| {
+        try case.server.request_q.putOne(io, owner_ping);
+    }
+    // The queue is full until the stopper posts `calling`, because the run task starts there.
+    case.run_future = try io.concurrent(StopCase.startThenRun, .{&case});
+    var helper = try io.concurrent(StopCase.openGateAt, .{ &case, Mark.calling });
+    var stopper = try io.concurrent(StopCase.stopAfterCancel, .{&case});
+    try std.testing.expectError(error.Canceled, stopper.cancel(io));
+    helper.await(io);
+    try std.testing.expectEqual(null, case.run_future.any_future);
+}
+
+test "owner stop: a failed acceptor spawn still tears down, so the queue closes and frees text" {
+    const gpa = std.testing.allocator;
+    var case: StopCase = undefined;
+    try case.init(gpa, NoConcurrency.io());
+    defer case.deinit();
+
+    const text = try gpa.dupe(u8, "x");
+    try case.server.request_q.putOne(case.io, .{
+        .conn = 0,
+        .request_id = 0,
+        .session_id = 0,
+        .body = .{ .session_append = .{ .n = 0, .bytes = text } },
+    });
+    try std.testing.expectError(error.ConcurrencyUnavailable, case.server.run());
+    try std.testing.expect(case.server.request_q.type_erased.closed);
+
+    // No task ran `run`, so the stop awaits a future that holds its result already.
+    var run_future: Io.Future(void) = .{ .any_future = null, .result = {} };
+    case.server.stopFromOwner(&run_future);
 }

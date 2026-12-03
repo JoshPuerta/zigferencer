@@ -218,10 +218,14 @@ pub fn ServeEngine(comptime SessionPool: type, comptime CodecT: type, comptime A
         }
 
         /// The engine loop. Returns after a clean `shutdown` handshake. A cancel of this task is
-        /// not a stop, and the owner stops it with a `shutdown` request on connection 0.
+        /// not a stop, and the owner stops it with `stopFromOwner`.
         pub fn run(self: *Self) !void {
             span.nameThread("zf-engine");
-            self.acceptor_future = try self.io.concurrent(acceptorTask, .{self});
+            // Each exit of `run` tears down, so the owner stop always meets a closed queue.
+            self.acceptor_future = self.io.concurrent(acceptorTask, .{self}) catch |err| {
+                self.teardown();
+                return err;
+            };
             var sink: Sink = .{ .engine = self };
 
             main: while (true) {
@@ -405,11 +409,28 @@ pub fn ServeEngine(comptime SessionPool: type, comptime CodecT: type, comptime A
             return conn.fin.cmpxchgStrong(fin_live, fin_teardown, .acq_rel, .acquire) == null;
         }
 
-        /// The owner of the process submits a `Request` to the engine. The call blocks.
-        /// A closed queue means teardown is underway.
-        pub fn submit(self: *Self, req: Request) !void {
-            std.debug.assert(req.conn == 0);
-            try self.request_q.putOne(self.io, req);
+        /// The process owner stops the engine and waits for `run` to return. One task calls this at
+        /// a time, and a later call returns at once. A cancel waits for the end of the stop,
+        /// because a lost stop leaves the await with no end.
+        pub fn stopFromOwner(self: *Self, run_future: *Io.Future(void)) void {
+            // A cancel that reaches the await goes on into the run task, and that is not a stop.
+            const protect = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(protect);
+
+            // Connection 0 is the process owner, so the scheduler always obeys its shutdown.
+            self.request_q.putOneUncancelable(self.io, .{
+                .conn = 0,
+                .request_id = 0,
+                .session_id = 0,
+                .body = .shutdown,
+            }) catch |err| switch (err) {
+                // Teardown closed the queue, so `run` returns without this request.
+                error.Closed => {},
+            };
+            run_future.await(self.io);
+            // The await orders these reads after the last write of `teardown`.
+            std.debug.assert(self.request_q.type_erased.closed);
+            if (self.acceptor_future) |acceptor| std.debug.assert(acceptor.any_future == null);
         }
 
         /// The reader task of `conn` submits a `Request`. The call blocks. A closed queue means
