@@ -16,12 +16,11 @@
 //! Decode. It concatenates the bytes of each token, walking codepoint by codepoint to undo the
 //! GPT-2 byte-level mapping.
 //!
-//! Pre-split path. A non-default tokenizer (llama3, qwen, smollm) splits the text on a GPT-2-family
-//! regex before BPE, as llama.cpp does, so merges never cross a pre-token boundary. For example,
-//! llama3 splits "2147" into "214" and "7" (digit runs of 1-3). The default path BPE-merges the
-//! whole inter-special span, and it stays byte-identical because `encodePromptAlloc` branches
-//! first.
-//! `preTokenLen` dispatches the per-family regex: `preSplitLlama` for llama3 and qwen,
+//! Pre-split path. A non-default tokenizer (llama3, smaug, qwen, smollm) splits the text on a
+//! GPT-2-family regex before BPE, so merges never cross a pre-token boundary. For example, llama3
+//! splits "2147" into "214" and "7" (digit runs of 1-3). The default path BPE-merges the whole
+//! inter-special span, and it stays byte-identical because `encodePromptAlloc` branches first.
+//! `preTokenLen` dispatches the per-family regex: `preSplitLlama` for llama3, smaug, and qwen,
 //! `preSplitGpt2` for smollm. `ignore_merges` (llama3 only) emits a whole pre-token directly when
 //! it is a vocab token. A special token is extracted before the regex runs, and `capAtSpecial`
 //! keeps a pre-token from swallowing the start of a special.
@@ -377,7 +376,7 @@ fn lowerAscii(c: u8) u8 {
 /// Byte length of the next pre-token for `vocab.pre` at `from`. `.default` never reaches here.
 fn preTokenLen(vocab: *const Vocab, text: []const u8, from: usize) usize {
     return switch (vocab.pre) {
-        .llama3 => preSplitLlama(text, from, 3),
+        .llama3, .smaug => preSplitLlama(text, from, 3),
         .qwen => preSplitLlama(text, from, 1),
         .smollm => preSplitGpt2(text, from),
         .default => unreachable,
@@ -641,12 +640,12 @@ fn testVocab(arena: Allocator, pre: []const u8) !Vocab {
     );
 }
 
-const TestVocabs = [4]Vocab;
+const TestVocabs = [5]Vocab;
 
 /// The synthetic vocab under each pre-split family, in the order of `PreType`.
 fn testVocabs(arena: Allocator) !TestVocabs {
     var vocabs: TestVocabs = undefined;
-    for (&vocabs, [_][]const u8{ "", "llama-bpe", "qwen2", "smollm" }) |*vocab, pre| {
+    for (&vocabs, [_][]const u8{ "", "llama-bpe", "smaug-bpe", "qwen2", "smollm" }) |*vocab, pre| {
         vocab.* = try testVocab(arena, pre);
     }
 
@@ -722,7 +721,7 @@ test "property: decode(encode(s)) == s over random byte strings for every pre-sp
 
     const vocabs = try testVocabs(arena_state.allocator());
 
-    for (vocabs, [_]vocab_mod.PreType{ .default, .llama3, .qwen, .smollm }) |vocab, pre| {
+    for (vocabs, [_]vocab_mod.PreType{ .default, .llama3, .smaug, .qwen, .smollm }) |vocab, pre| {
         try std.testing.expectEqual(pre, vocab.pre);
         try std.testing.expectEqual(test_specials.len, vocab.specials_sorted.len);
         for (vocab.byte_to_id) |id| {
@@ -889,7 +888,7 @@ test "each special piece encodes to its single id under every pre-split family" 
 
     const arena = arena_state.allocator();
     const gpa = std.testing.allocator;
-    for ([_][]const u8{ "", "llama-bpe", "qwen2", "smollm" }) |pre| {
+    for ([_][]const u8{ "", "llama-bpe", "smaug-bpe", "qwen2", "smollm" }) |pre| {
         const vocab = try testVocab(arena, pre);
         for (test_specials, 0..) |special, i| {
             const id = testSpecialId(i);
@@ -940,7 +939,7 @@ test "a special token that touches a plain range encodes as bytes" {
         .{ .plain = &.{.{ .start = 14, .end = 18 }}, .want = .{ 1, 1, 0, 1 } },
         .{ .plain = &.{.{ .start = 18, .end = 20 }}, .want = .{ 1, 1, 0, 1 } },
     };
-    for ([_][]const u8{ "", "llama-bpe", "qwen2", "smollm" }) |pre| {
+    for ([_][]const u8{ "", "llama-bpe", "smaug-bpe", "qwen2", "smollm" }) |pre| {
         const vocab = try testVocab(arena, pre);
         for (cases) |c| {
             const ids = try encodePromptAlloc(&vocab, gpa, text, c.plain, false);

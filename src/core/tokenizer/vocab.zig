@@ -16,9 +16,11 @@
 //! correct only for a tokenizer that does no pre-split. The other types split the text into
 //! pre-tokens first, so merges never cross a boundary. `.llama3` (`llama-bpe`) uses the GPT-2 and
 //! llama3 regex with digit runs of 1-3, plus `ignore_merges`: a whole pre-token that is a token
-//! is emitted directly. `.qwen` (`qwen35`, `qwen2`) uses the same regex with single-digit runs and
-//! no `ignore_merges`. `.smollm` uses the classic GPT-2 regex with a space-only leading char,
-//! lowercase contractions, single-digit runs, and simpler whitespace.
+//! is emitted directly. `.smaug` (`smaug-bpe`) uses the llama3 regex with no `ignore_merges`.
+//! `.qwen` (`qwen35`, `qwen2`) uses the same regex with single-digit runs and no `ignore_merges`.
+//! `.smollm` uses the classic GPT-2 regex with a space-only leading char, lowercase contractions,
+//! single-digit runs, and simpler whitespace. The build refuses any other name, because a wrong
+//! split gives wrong tokens with no other signal.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -75,6 +77,8 @@ pub const Error = error{
     TokenStringTooLong,
     /// A tokenizer value disagrees with the token list: a count or a special id.
     BadTokenizerValue,
+    /// `tokenizer.ggml.pre` names a pre-tokenizer that the encoder does not implement.
+    UnknownPreTokenizer,
 } || Allocator.Error;
 
 pub const Special = struct {
@@ -83,7 +87,7 @@ pub const Special = struct {
 };
 
 /// Pre-tokenization regime, from `tokenizer.ggml.pre`.
-pub const PreType = enum { default, llama3, qwen, smollm };
+pub const PreType = enum { default, llama3, smaug, qwen, smollm };
 
 pub const Vocab = struct {
     /// id to token bytes: byte-level for normal tokens, raw UTF-8 for specials. Backed by the mmap.
@@ -145,14 +149,8 @@ pub fn buildFromParsed(arena: Allocator, p: parser.Parsed) Error!Vocab {
     // The BOS id is optional, because ChatML models such as Qwen3.5 can omit it.
     const bos = try lookupU32Or(p, "tokenizer.ggml.bos_token_id", 0);
     const eos = try lookupU32(p, "tokenizer.ggml.eos_token_id");
-    const add_bos = addBos(p);
-    const pre = preType(p);
-    if (pre == .default) {
-        if (lookupString(p, "tokenizer.ggml.pre")) |name| {
-            log.info("the tokenizer pre-type {s} is not known, so the encoder splits no " ++
-                "pre-tokens and merges each span between specials whole", .{name});
-        }
-    }
+    const pre = try preType(p);
+    const add_bos = addBos(p, pre);
     // llama.cpp enables ignore_merges for the llama3 pre-tokenizer.
     const ignore_merges = (pre == .llama3);
 
@@ -280,19 +278,22 @@ pub fn buildFromParsed(arena: Allocator, p: parser.Parsed) Error!Vocab {
 /// Whether the encoder prepends BOS, as in llama.cpp. The pre type sets the default, true for
 /// llama3. An explicit `tokenizer.ggml.add_bos_token` wins. Llama-3 GGUFs carry no explicit key,
 /// and without their BOS anchor short raw prompts decode to garbage.
-fn addBos(p: parser.Parsed) bool {
+fn addBos(p: parser.Parsed, pre: PreType) bool {
     if (lookupBool(p, "tokenizer.ggml.add_bos_token")) |explicit| return explicit;
-    return preType(p) == .llama3;
+    return pre == .llama3;
 }
 
-/// Map `tokenizer.ggml.pre` to a `PreType`, as the llama.cpp table does for the supported
-/// families. An unrecognized name maps to `.default` rather than guessing a regex.
-fn preType(p: parser.Parsed) PreType {
+/// Map `tokenizer.ggml.pre` to a `PreType`. An absent or empty key and the name `default` select
+/// `.default`. Any other name refuses the file.
+fn preType(p: parser.Parsed) Error!PreType {
     const pre = lookupString(p, "tokenizer.ggml.pre") orelse return .default;
     const table = [_]struct { name: []const u8, t: PreType }{
+        .{ .name = "", .t = .default },
+        .{ .name = "default", .t = .default },
         .{ .name = "llama3", .t = .llama3 },
         .{ .name = "llama-v3", .t = .llama3 },
         .{ .name = "llama-bpe", .t = .llama3 },
+        .{ .name = "smaug-bpe", .t = .smaug },
         .{ .name = "qwen35", .t = .qwen },
         .{ .name = "qwen2", .t = .qwen },
         .{ .name = "smollm", .t = .smollm },
@@ -301,7 +302,10 @@ fn preType(p: parser.Parsed) PreType {
         if (std.mem.eql(u8, pre, e.name)) return e.t;
     }
 
-    return .default;
+    refuse("the tokenizer pre-type '{s}' is not known, so the encoder cannot split its text", .{
+        pre,
+    });
+    return error.UnknownPreTokenizer;
 }
 
 fn refuse(comptime format: []const u8, args: anytype) void {
@@ -504,8 +508,35 @@ test "addBos: llama3-family pre defaults true, an explicit key wins, else false"
     const smollm = [_]parser.MetadataPair{
         .{ .key = "tokenizer.ggml.pre", .value = .{ .string = "smollm" } },
     };
-    try std.testing.expect(addBos(parsedWithMetadata(&llama)));
-    try std.testing.expect(!addBos(parsedWithMetadata(&llama_explicit_off)));
-    try std.testing.expect(!addBos(parsedWithMetadata(&smollm)));
-    try std.testing.expect(!addBos(parsedWithMetadata(&.{})));
+    try std.testing.expect(addBos(parsedWithMetadata(&llama), .llama3));
+    try std.testing.expect(!addBos(parsedWithMetadata(&llama_explicit_off), .llama3));
+    try std.testing.expect(!addBos(parsedWithMetadata(&smollm), .smollm));
+    try std.testing.expect(!addBos(parsedWithMetadata(&.{}), .default));
+}
+
+test "preType: every known name maps to its type, and an unknown name refuses the file" {
+    const cases = [_]struct { pre: ?[]const u8, want: Error!PreType }{
+        .{ .pre = null, .want = .default },
+        .{ .pre = "", .want = .default },
+        .{ .pre = "default", .want = .default },
+        .{ .pre = "llama-bpe", .want = .llama3 },
+        .{ .pre = "smaug-bpe", .want = .smaug },
+        .{ .pre = "qwen35", .want = .qwen },
+        .{ .pre = "smollm", .want = .smollm },
+        .{ .pre = "inkling2", .want = error.UnknownPreTokenizer },
+        .{ .pre = "Qwen35", .want = error.UnknownPreTokenizer },
+    };
+    for (cases, 0..) |c, i| {
+        errdefer std.debug.print("preType case {d} failed\n", .{i});
+        const with_pre = [_]parser.MetadataPair{
+            .{ .key = "tokenizer.ggml.pre", .value = .{ .string = c.pre orelse "" } },
+        };
+        const metadata: []const parser.MetadataPair = if (c.pre == null) &.{} else &with_pre;
+        const got = preType(parsedWithMetadata(metadata));
+        if (c.want) |want| {
+            try std.testing.expectEqual(want, try got);
+        } else |err| {
+            try std.testing.expectError(err, got);
+        }
+    }
 }

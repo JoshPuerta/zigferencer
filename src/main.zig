@@ -281,12 +281,13 @@ fn isUserError(err: anyerror) bool {
         error.MissingTensor,
         // The decode loop logged the non-finite logits of a step.
         error.NonFiniteLogits,
-        // The tokenizer build logged the key, the merge, the count, or the special id.
+        // The tokenizer build logged the key, the merge, a count, a special id, or the pre-type.
         error.MissingTokenizerKey,
         error.WrongTokenizerKeyType,
         error.InvalidMerge,
         error.TokenStringTooLong,
         error.BadTokenizerValue,
+        error.UnknownPreTokenizer,
         // Backend and architecture refusals.
         error.UnsupportedServeBackend,
         error.UnsupportedArchForBackend,

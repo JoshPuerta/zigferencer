@@ -701,6 +701,8 @@ turn on one runner.
 - A new op in a layer: its name in `LayerOp` of `core/layer_op.zig`, and its call in
   `runtime/cpu_layer_kernels.zig` and `runtime/gpu/fused_layer_kernels.zig`, and its bind method in
   `runtime/gpu/fused_layer_bind.zig`.
+- A new tokenizer pre-split: a `PreType` tag and its table row in `core/tokenizer/vocab.zig`, and
+  its split in `core/tokenizer/bpe.zig`. A name that the table does not hold refuses the file.
 - A new CPU kernel: the scalar reference in `ops/naive.zig`. A SIMD form of the same name goes in
   `ops/simd.zig` and `ops/simd_pf.zig`.
 - A new GPU kernel: the shader in `ops_vulkan/shaders/`, one entry in `vulkan_shaders` of
