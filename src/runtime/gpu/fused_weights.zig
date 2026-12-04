@@ -15,6 +15,9 @@
 //! after the upload. A device loss during the upload then has the heap state of its run beside it.
 //!
 //! Head. A Q6_K lm_head of a Q4_0 model converts to Q4_0, because no Q6_K kernel exists.
+//!
+//! Q2_0. No fused kernel reads Q2_0, so `requireGpuDtypes` refuses a Q2_0 tensor before the first
+//! upload.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -25,6 +28,7 @@ const kernels = @import("../../ops_vulkan/kernels.zig");
 const naive = @import("../../ops/naive.zig");
 const Tensor = @import("../../core/tensor.zig").Tensor;
 const dtype = @import("../../core/dtype.zig");
+const loader = @import("../../io/gguf/loader.zig");
 const layer_kernels = @import("../layer_kernels.zig");
 const linear_dispatch = @import("../linear_dispatch.zig");
 
@@ -286,6 +290,18 @@ pub fn stageBytes(largest: ArenaBytes, chunk_bytes: u64) ArenaBytes {
     assert(out.small <= chunk_bytes);
     assert(out.quants <= chunk_bytes);
     return out;
+}
+
+/// Refuse a model with a Q2_0 tensor at boot, before the first upload. No fused kernel reads Q2_0,
+/// and `matrix` refuses a weight only when the upload reaches it.
+pub fn requireGpuDtypes(tensors: []const loader.TensorRef) error{UnsupportedWeightDtype}!void {
+    for (tensors) |r| {
+        if (r.tensor.dtype != .q2_0) continue;
+
+        const args = .{ r.name, r.tensor.dtype };
+        log.err("tensor {s}: no GPU kernel reads dtype {t}. Run this model on a CPU build", args);
+        return error.UnsupportedWeightDtype;
+    }
 }
 
 /// Log the refusal of a weight that no fused kernel reads, in the line of the CPU dispatch.

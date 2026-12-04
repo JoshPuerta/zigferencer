@@ -16,7 +16,7 @@
 //! Requirements. Every AVX2 target also carries F16C. Without F16C the f16 widening stays
 //! correct and runs scalar, so `requires` does not list it.
 //!
-//! Q4 and Q6_K. No vector kernel exists for these weight types, so they run the scalar
+//! Q4, Q6_K, and Q2_0. No vector kernel exists for these weight types, so they run the scalar
 //! dequant-and-dot of naive. The runner still parallelizes it across outputs. A Q4_0 model is
 //! much slower on the CPU than its Q8_0 form.
 //!
@@ -68,6 +68,8 @@ pub const linearF32Q41 = naive.linearF32Q41;
 pub const linearF32Q41Batch = naive.linearF32Q41Batch;
 pub const linearF32Q6K = naive.linearF32Q6K;
 pub const linearF32Q6KBatch = naive.linearF32Q6KBatch;
+pub const linearF32Q20 = naive.linearF32Q20;
+pub const linearF32Q20Batch = naive.linearF32Q20Batch;
 pub const linearF32Q80 = linear_simd.plain.linearF32Q80;
 pub const linearF32Q80Batch = linear_simd.plain.linearF32Q80Batch;
 pub const linearF32 = linear_simd.linearF32;

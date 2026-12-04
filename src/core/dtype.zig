@@ -1,15 +1,15 @@
 //! GGUF `ggml_type` enum plus per-type block geometry: how many bytes a tensor of N elements
 //! occupies on disk and in memory.
 //!
-//! Kernel coverage. The CPU kernels read F32, Q8_0, Q4_0, Q4_1, and Q6_K directly. The GPU kernels
-//! read Q8_0 and Q4_0. The enum lists the other types so the parser can recognize a mixed GGUF.
-//! `blockSize` and `bytesPerBlock` panic on a type no kernel handles, because a loud failure beats
-//! a silently wrong one. The k-quant sizes exist so the loader can map a mixed GGUF. Of the
+//! Kernel coverage. The CPU kernels read F32, Q8_0, Q4_0, Q4_1, Q6_K, and Q2_0 directly. The GPU
+//! kernels read Q8_0 and Q4_0. The enum lists the other types so the parser can recognize a mixed
+//! GGUF. `blockSize` and `bytesPerBlock` panic on a type no kernel handles, because a loud failure
+//! beats a silently wrong one. The k-quant sizes exist so the loader can map a mixed GGUF. Of the
 //! k-quants, only q6_k has kernels: a CPU dequant-and-dot linear for the Q6_K logit head of a Q4_0
 //! file, and a load-time requantize to q4_0 for the GPU path.
 //!
 //! Block geometry. It is the unit every kernel iterates over. The N elements of one run of the
-//! first axis are N/32 contiguous blocks. An f16 scale `d` leads each block:
+//! first axis are N/32 contiguous blocks, or N/64 for Q2_0. An f16 scale `d` leads each block:
 //!
 //!   Q8_0   32 weights -> 34 bytes          value[i] = d * q[i]
 //!     +--------+-----------------------------------+
@@ -21,6 +21,12 @@
 //!     +--------+--------------------+       value[i+16] = (hi(b_i) - 8) * d
 //!     | f16 d  | u4x2 b[0] .. b[15] |       byte b_i packs element i in its
 //!     +--------+--------------------+       low nibble, i+16 in its high one
+//!       2 B          16 B
+//!
+//!   Q2_0   64 weights -> 18 bytes          value[j] = (code_j - 1) * d
+//!     +--------+--------------------+       code_j = (qs[j / 4] >> 2 * (j % 4)) & 3
+//!     | f16 d  | u2x4 qs[0] .. [15] |       codes 0, 1, 2, 3 give -1, 0, +1, +2
+//!     +--------+--------------------+
 //!       2 B          16 B
 
 const std = @import("std");
@@ -74,6 +80,7 @@ pub const GgmlType = enum(u32) {
     tq1_0 = 34,
     tq2_0 = 35,
     mxfp4 = 39,
+    q2_0 = 42,
     _,
 };
 
@@ -141,17 +148,19 @@ pub fn hasBlockGeometry(t: GgmlType) bool {
         .q5_k,
         .q6_k,
         .q8_k,
+        .q2_0,
         => true,
         else => false,
     };
 }
 
-/// Elements per quant block (1 for scalars, 32 for q*_0/_1, 256 for k-quants).
+/// Elements per quant block (1 for scalars, 32 for q*_0/_1, 64 for q2_0, 256 for k-quants).
 /// The caller must gate on `hasBlockGeometry` first.
 pub fn blockSize(t: GgmlType) usize {
     return switch (t) {
         .f32, .f16, .bf16, .f64, .i8, .i16, .i32, .i64 => 1,
         .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q8_1 => 32,
+        .q2_0 => 64,
         .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .q8_k => 256,
         else => @panic("blockSize: unsupported dtype"),
     };
@@ -170,6 +179,7 @@ pub fn bytesPerBlock(t: GgmlType) usize {
         .q5_1 => 24,
         .q8_0 => 34,
         .q8_1 => 36,
+        .q2_0 => 18,
         // k-quant superblocks of 256 elements.
         .q2_k => 84,
         .q3_k => 110,
@@ -242,6 +252,7 @@ const geometry_entries = [_]struct {
     .{ .t = .tq1_0, .geometry = null },
     .{ .t = .tq2_0, .geometry = null },
     .{ .t = .mxfp4, .geometry = null },
+    .{ .t = .q2_0, .geometry = .{ .block = 64, .bytes = 18 } },
 };
 
 test "geometry: each wire tag has its literal block and block bytes, or no geometry" {

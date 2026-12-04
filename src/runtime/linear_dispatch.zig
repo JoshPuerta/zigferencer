@@ -65,7 +65,7 @@ const refusal_level: std.log.Level = if (builtin.is_test) .debug else .err;
 /// True when `linearBatchDispatch` holds a kernel for `d` in this build.
 pub fn linearHasKernel(d: dtype.GgmlType) bool {
     return switch (d) {
-        .f32, .q8_0, .q4_0, .q4_1, .q6_k => true,
+        .f32, .q8_0, .q4_0, .q4_1, .q6_k, .q2_0 => true,
         else => false,
     };
 }
@@ -73,7 +73,7 @@ pub fn linearHasKernel(d: dtype.GgmlType) bool {
 /// True when `embedLookup` reads `d`.
 pub fn embedHasKernel(d: dtype.GgmlType) bool {
     return switch (d) {
-        .f32, .q8_0, .q4_0, .q4_1 => true,
+        .f32, .q8_0, .q4_0, .q4_1, .q2_0 => true,
         else => false,
     };
 }
@@ -129,6 +129,7 @@ pub fn linearBatchDispatch(
         .q4_0 => parallel.linearBatch(pool, policy, ops.linearF32Q40Batch, inputs, w, outs, batch),
         .q4_1 => parallel.linearBatch(pool, policy, ops.linearF32Q41Batch, inputs, w, outs, batch),
         .q6_k => parallel.linearBatch(pool, policy, ops.linearF32Q6KBatch, inputs, w, outs, batch),
+        .q2_0 => parallel.linearBatch(pool, policy, ops.linearF32Q20Batch, inputs, w, outs, batch),
         else => unreachable,
     }
 }
@@ -178,6 +179,7 @@ test "refusedWeight: the embedding, the lm_head, and a block weight in range" {
     const Case = struct { refs: []const loader.TensorRef, want: ?[]const u8 };
     const cases = [_]Case{
         .{ .refs = &.{ refFor(embed_name, .q8_0), refFor(q0, .q8_0) }, .want = null },
+        .{ .refs = &.{ refFor(embed_name, .q2_0), refFor(q0, .q2_0) }, .want = null },
         .{ .refs = &.{ refFor(embed_name, .q5_0), refFor(q0, .q8_0) }, .want = embed_name },
         .{ .refs = &.{ refFor(embed_name, .q8_0), refFor(q0, .q5_0) }, .want = q0 },
         .{ .refs = &.{ refFor(embed_name, .q8_0), refFor(head_name, .i8) }, .want = head_name },

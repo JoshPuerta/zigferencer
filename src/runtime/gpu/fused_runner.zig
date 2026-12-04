@@ -1168,6 +1168,7 @@ pub fn FusedRunner(comptime Family: type) type {
             const card = &loaded.card;
             try weight_check.requireFamily(Family, card);
             try linear_dispatch.requireWeights(loaded.tensors, card.n_layers);
+            try fused_weights.requireGpuDtypes(loaded.tensors);
             try weight_check.checkWeights(Family, card, loaded.tensors);
             try kernels.AttentionSplit.guardHeadDim(card.head_dim);
             try Family.fusedGuard(card);

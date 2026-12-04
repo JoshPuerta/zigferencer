@@ -14,7 +14,7 @@
 //! GGUF stores. GGUF's `weight.shape = [in, out]` is the reversed shape. The embed table is
 //! PyTorch `[vocab, embed_dim]`, so GGUF `shape[0]` is `embed_dim` and `shape[1]` is the vocab.
 //!
-//! Quant blocks. The weights of one output take `in / 32` blocks, except Q6_K.
+//! Quant blocks. The weights of one output take `in / 32` blocks, except Q6_K and Q2_0.
 //! - Q8_0: 34 bytes, an f16 scale and 32 i8 values.
 //! - Q4_0: 18 bytes, an f16 scale and 16 packed bytes. Weight `i` (i < 16) is the LOW nibble of
 //!   byte `i`, and weight `i + 16` is the HIGH nibble. A nibble in [0, 15] dequantizes as
@@ -26,6 +26,9 @@
 //!   6-bit `q6` comes from one ql nibble plus two qh bits. This mirrors ggml `block_q6_K`. The
 //!   linear op dequantizes one superblock at a time into a 256-element stack buffer, so the
 //!   caller needs no scratch. ggml emits Q6_K for the logit head of Q4_0 ftypes.
+//! - Q2_0: a block of 64 values in 18 bytes, an f16 scale `d` and `qs[16]`. Weight `j` is the
+//!   2-bit code `(qs[j / 4] >> 2 * (j % 4)) & 3`, and it dequantizes as `(code - 1) * d`. Code 3
+//!   gives +2. The format allows it, so a kernel must decode it.
 //!
 //! Batch. A batched linear runs `batch` input rows against one weight. Row b reads
 //! `inputs[b * in ..][0..in]` and writes `outs[b * out_stride ..][0..out]`. `out_stride` lets a
@@ -452,6 +455,74 @@ pub fn linearF32Q6KBatch(
     linearBatchPerRow(linearF32Q6K, inputs, weight, outs, batch, out_stride);
 }
 
+/// Linear layer with Q2_0 weights, with `in / 64` blocks per output.
+/// The float order is `sum += input[k] * value[k]` for k ascending, `value` as `dequantQ20`.
+pub fn linearF32Q20(input: []const f32, weight: Tensor, out: []f32) void {
+    std.debug.assert(weight.dtype == .q2_0);
+    std.debug.assert(weight.n_dims == 2);
+
+    const in_features: usize = @intCast(weight.shape[0]);
+    const out_features: usize = @intCast(weight.shape[1]);
+    std.debug.assert(input.len == in_features);
+    std.debug.assert(out.len >= out_features);
+    std.debug.assert(in_features % 64 == 0);
+
+    const output_bytes = (in_features / 64) * 18;
+    std.debug.assert(weight.data.len >= out_features * output_bytes);
+    var j: usize = 0;
+    while (j < out_features) : (j += 1) {
+        out[j] = dotQ20(input, weight.data[j * output_bytes ..][0..output_bytes]);
+    }
+
+    if (std.debug.runtime_safety) {
+        for (out[0..out_features]) |x| {
+            std.debug.assert(std.math.isFinite(x));
+        }
+    }
+}
+
+/// Batched linear with Q2_0 weights. It walks the outputs of the weight once, and every batch row
+/// against each, so each row is bit-identical to a `linearF32Q20` call.
+pub fn linearF32Q20Batch(
+    inputs: []const f32,
+    weight: Tensor,
+    outs: []f32,
+    batch: usize,
+    out_stride: usize,
+) void {
+    std.debug.assert(weight.dtype == .q2_0);
+    std.debug.assert(weight.n_dims == 2);
+    std.debug.assert(batch > 0);
+
+    const in_features: usize = @intCast(weight.shape[0]);
+    const out_features: usize = @intCast(weight.shape[1]);
+    std.debug.assert(inputs.len == batch * in_features);
+    std.debug.assert(out_stride >= out_features);
+    std.debug.assert(outs.len >= (batch - 1) * out_stride + out_features);
+    std.debug.assert(in_features % 64 == 0);
+
+    const output_bytes = (in_features / 64) * 18;
+    std.debug.assert(weight.data.len >= out_features * output_bytes);
+    var j: usize = 0;
+    while (j < out_features) : (j += 1) {
+        const output = weight.data[j * output_bytes ..][0..output_bytes];
+        var b: usize = 0;
+        while (b < batch) : (b += 1) {
+            const input = inputs[b * in_features ..][0..in_features];
+            outs[b * out_stride + j] = dotQ20(input, output);
+        }
+    }
+
+    if (std.debug.runtime_safety) {
+        var b: usize = 0;
+        while (b < batch) : (b += 1) {
+            for (outs[b * out_stride ..][0..out_features]) |x| {
+                std.debug.assert(std.math.isFinite(x));
+            }
+        }
+    }
+}
+
 // -- api: dequant and quant ---------------------------------------------------
 
 /// Dequantize a Q8_0 buffer (`src.len % 34 == 0`) into f32 (`dst.len == (src.len/34)*32`).
@@ -529,6 +600,29 @@ pub fn dequantQ41(src: []const u8, dst: []f32) void {
             const byte = src[off + 4 + i];
             dst[b * 32 + i] = @as(f32, @floatFromInt(byte & 0x0F)) * d + m;
             dst[b * 32 + 16 + i] = @as(f32, @floatFromInt(byte >> 4)) * d + m;
+        }
+    }
+
+    if (std.debug.runtime_safety) {
+        for (dst) |v| {
+            std.debug.assert(std.math.isFinite(v));
+        }
+    }
+}
+
+/// Dequantize a Q2_0 buffer (`src.len % 18 == 0`) into f32 (`dst.len == (src.len/18)*64`).
+pub fn dequantQ20(src: []const u8, dst: []f32) void {
+    std.debug.assert(src.len % 18 == 0);
+
+    const n_blocks = src.len / 18;
+    std.debug.assert(dst.len == n_blocks * 64);
+    var b: usize = 0;
+    while (b < n_blocks) : (b += 1) {
+        const block = src[b * 18 ..][0..18];
+        const d = f16BitsToF32(std.mem.readInt(u16, block[0..2], .little));
+        var j: usize = 0;
+        while (j < 64) : (j += 1) {
+            dst[b * 64 + j] = q20Value(block, d, j);
         }
     }
 
@@ -667,6 +761,13 @@ pub fn embedLookup(weight: Tensor, token_id: u32, dim: usize, dst: []f32) void {
             const embedding_bytes = (dim / 32) * 20;
             const embedding_start = @as(usize, token_id) * embedding_bytes;
             dequantQ41(weight.data[embedding_start..][0..embedding_bytes], dst[0..dim]);
+        },
+        .q2_0 => {
+            std.debug.assert(dim % 64 == 0);
+
+            const embedding_bytes = (dim / 64) * 18;
+            const embedding_start = @as(usize, token_id) * embedding_bytes;
+            dequantQ20(weight.data[embedding_start..][0..embedding_bytes], dst[0..dim]);
         },
         else => unreachable, // `requireWeights` refuses any other dtype at runner init
     }
@@ -879,6 +980,40 @@ pub const attentionPartTyped = attention_naive.attentionPartTyped;
 pub const attentionMerge = attention_naive.attentionMerge;
 pub const attentionRowTyped = attention_naive.attentionRowTyped;
 pub const attentionRowWith = attention_naive.attentionRowWith;
+
+// -- helpers ----------------------------------------------------------------
+
+/// The value of weight `j` of one Q2_0 block with scale `d`. An f16 scale times an integer in
+/// [-1, 2] is exact in f32, so the matvec and the dequant read the same bits.
+fn q20Value(block: *const [18]u8, d: f32, j: usize) f32 {
+    std.debug.assert(j < 64);
+
+    const shift: u3 = @intCast(2 * (j % 4));
+    const code: u2 = @truncate(block[2 + j / 4] >> shift);
+    const level: i32 = @as(i32, code) - 1;
+    std.debug.assert(level >= -1 and level <= 2);
+    return d * @as(f32, @floatFromInt(level));
+}
+
+/// The dot of `input` with the Q2_0 weights of one output, `sum += input[k] * value[k]` for k
+/// ascending.
+fn dotQ20(input: []const f32, output: []const u8) f32 {
+    std.debug.assert(output.len % 18 == 0);
+    std.debug.assert(input.len == (output.len / 18) * 64);
+
+    var sum: f32 = 0;
+    var blk: usize = 0;
+    while (blk < output.len / 18) : (blk += 1) {
+        const block = output[blk * 18 ..][0..18];
+        const d = f16BitsToF32(std.mem.readInt(u16, block[0..2], .little));
+        var j: usize = 0;
+        while (j < 64) : (j += 1) {
+            sum += input[blk * 64 + j] * q20Value(block, d, j);
+        }
+    }
+
+    return sum;
+}
 
 // -- tests ------------------------------------------------------------------
 
@@ -1312,6 +1447,166 @@ test "linearF32Q80Batch is bit-identical to per-row linearF32Q80 (strided outs)"
         for (out_single, outs_batch[b * out_stride ..][0..out_features]) |s, g| {
             try std.testing.expectEqual(@as(u32, @bitCast(s)), @as(u32, @bitCast(g)));
         }
+    }
+}
+
+/// Four blocks of `output.weight` of a ternary Q2_0 file: the first 72 bytes of its data, at
+/// offset 0 of the tensor table. The pairs (0, 1) and (2, 3) share a scale, as the g128 groups of
+/// that file do.
+const q20_fixture = [72]u8{
+    0x5c, 0x24, 0xa0, 0x80, 0x25, 0xaa, 0x06, 0x0a, 0x94, 0x16, 0x49, 0x65, 0xa8, 0x51, 0xaa, 0x20,
+    0x40, 0x50, 0x5c, 0x24, 0x4a, 0x60, 0x59, 0x24, 0x12, 0x80, 0x86, 0xa9, 0x50, 0x41, 0x99, 0x46,
+    0x64, 0x49, 0x62, 0x49, 0x4b, 0x24, 0x11, 0xa2, 0x00, 0x10, 0x65, 0xa0, 0x82, 0x42, 0x66, 0x00,
+    0x09, 0x96, 0x68, 0x55, 0x60, 0x84, 0x4b, 0x24, 0x84, 0x64, 0x24, 0x94, 0x10, 0x25, 0x51, 0x08,
+    0x54, 0x98, 0x4a, 0x0a, 0x62, 0x86, 0x09, 0x05,
+};
+
+test "Q2_0 dequant of real blocks matches the reference decode" {
+    // The reference decode loop gave these codes and scales from the same bytes, outside this
+    // test: code `(qs[j / 4] >> 2 * (j % 4)) & 3`, value `(code - 1) * d`. The f16 scale 0x245c is
+    // 0.01702880859375, and 0x244b is 0.0167694091796875. Each value is exact in f32, so the check
+    // is bitwise.
+    const scale_a: f32 = 0.01702880859375;
+    const scale_b: f32 = 0.0167694091796875;
+    const scales = [4]f32{ scale_a, scale_a, scale_b, scale_b };
+    const codes = [4]*const [64]u8{
+        "0022000211202222210022000112211012011121022210112222002000010011",
+        "2201002112110120201000022102122200111001121221010121120120211201",
+        "1010202200000010112100222002200121210000120021120221111100210102",
+        "0102012101200112001011201011020001110212220122002021210212001100",
+    };
+    var want: [256]f32 = undefined;
+    for (0..4) |b| {
+        for (0..64) |j| {
+            const level: f32 = @floatFromInt(@as(i32, codes[b][j] - '0') - 1);
+            want[b * 64 + j] = level * scales[b];
+        }
+    }
+
+    var got: [256]f32 = undefined;
+    dequantQ20(&q20_fixture, &got);
+    for (want, got) |w, g| {
+        try std.testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+    }
+
+    // The embedding lookup of a 128-wide table of two tokens reads the same values.
+    const table: Tensor = .{
+        .dtype = .q2_0,
+        .n_dims = 2,
+        .shape = .{ 128, 2, 0, 0 },
+        .byte_stride = .{ 36, 0, 0, 0 },
+        .data = &q20_fixture,
+    };
+    var embedding: [128]f32 = undefined;
+    embedLookup(table, 1, 128, &embedding);
+    try std.testing.expectEqualSlices(f32, want[128..256], &embedding);
+}
+
+test "Q2_0 decodes the codes 0, 1, 2, 3 as -1, 0, +1, +2 times the scale" {
+    // The scale 0.5 is f16 0x3800. The first byte holds the codes 0, 1, 2, 3 from the low bits up,
+    // the second byte holds them in reverse, and the zero bytes hold code 0.
+    var block = [_]u8{0} ** 18;
+    std.mem.writeInt(u16, block[0..2], 0x3800, .little);
+    block[2] = 0b11_10_01_00;
+    block[3] = 0b00_01_10_11;
+
+    var got: [64]f32 = undefined;
+    dequantQ20(&block, &got);
+    const head = [8]f32{ -0.5, 0.0, 0.5, 1.0, 1.0, 0.5, 0.0, -0.5 };
+    try std.testing.expectEqualSlices(f32, &head, got[0..8]);
+    for (got[8..]) |v| {
+        try std.testing.expectEqual(@as(f32, -0.5), v);
+    }
+
+    // The input weights the first four values by 1, 2, 4, 8: -0.5 + 0 + 2 + 8 = 9.5.
+    var input = [_]f32{0} ** 64;
+    input[0..4].* = .{ 1, 2, 4, 8 };
+    const w: Tensor = .{
+        .dtype = .q2_0,
+        .n_dims = 2,
+        .shape = .{ 64, 1, 0, 0 },
+        .byte_stride = .{ 18, 0, 0, 0 },
+        .data = &block,
+    };
+    var out: [1]f32 = undefined;
+    linearF32Q20(&input, w, &out);
+    try std.testing.expectEqual(@as(f32, 9.5), out[0]);
+}
+
+test "Q2_0 linear equals dequant then dot, and the batch equals per-row calls bitwise" {
+    // The kernel and this oracle form each value with the same exact product and add the terms
+    // in the same order, so the stated bound is zero: the results are bit-identical.
+    const gpa = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x5eed_0020);
+    const rng = prng.random();
+    var codes_seen = [_]bool{false} ** 4;
+    for (0..24) |_| {
+        const in_features = 64 * rng.intRangeAtMost(usize, 1, 6);
+        const out_features = rng.intRangeAtMost(usize, 1, 9);
+        const batch = rng.intRangeAtMost(usize, 1, 5);
+        const out_stride = out_features + rng.intRangeAtMost(usize, 0, 3);
+        const output_bytes = (in_features / 64) * 18;
+
+        const w_data = try gpa.alloc(u8, out_features * output_bytes);
+        defer gpa.free(w_data);
+
+        const inputs = try gpa.alloc(f32, batch * in_features);
+        defer gpa.free(inputs);
+
+        const outs = try gpa.alloc(f32, (batch - 1) * out_stride + out_features);
+        defer gpa.free(outs);
+
+        const single = try gpa.alloc(f32, out_features);
+        defer gpa.free(single);
+
+        const values = try gpa.alloc(f32, in_features);
+        defer gpa.free(values);
+
+        // Random codes in every byte, and a random signed scale per block.
+        rng.bytes(w_data);
+        for (0..out_features * in_features / 64) |blk| {
+            const d: f16 = @floatCast((rng.float(f32) * 2 - 1) * 4);
+            std.mem.writeInt(u16, w_data[blk * 18 ..][0..2], @bitCast(d), .little);
+            for (w_data[blk * 18 + 2 ..][0..16]) |byte| {
+                for (0..4) |q| {
+                    codes_seen[(byte >> @intCast(2 * q)) & 3] = true;
+                }
+            }
+        }
+
+        for (inputs) |*x| {
+            x.* = rng.float(f32) * 2 - 1;
+        }
+
+        const w: Tensor = .{
+            .dtype = .q2_0,
+            .n_dims = 2,
+            .shape = .{ @intCast(in_features), @intCast(out_features), 0, 0 },
+            .byte_stride = .{ @intCast(output_bytes), 0, 0, 0 },
+            .data = w_data,
+        };
+
+        linearF32Q20Batch(inputs, w, outs, batch, out_stride);
+        for (0..batch) |b| {
+            const input = inputs[b * in_features ..][0..in_features];
+            linearF32Q20(input, w, single);
+            for (0..out_features) |j| {
+                dequantQ20(w_data[j * output_bytes ..][0..output_bytes], values);
+                var sum: f32 = 0;
+                for (input, values) |x, v| {
+                    sum += x * v;
+                }
+
+                try std.testing.expectEqual(@as(u32, @bitCast(sum)), @as(u32, @bitCast(single[j])));
+                const got = outs[b * out_stride + j];
+                try std.testing.expectEqual(@as(u32, @bitCast(single[j])), @as(u32, @bitCast(got)));
+            }
+        }
+    }
+
+    // The random bytes reach every code, so the kernel and the dequant agree on each code.
+    for (codes_seen) |seen| {
+        try std.testing.expect(seen);
     }
 }
 

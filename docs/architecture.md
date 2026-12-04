@@ -333,8 +333,8 @@ Recording every command of a step on the CPU still leaves the GPU idle if record
 
 | Execution Path | Families | Supported Weight Quantizations | KV Cache Dtypes |
 | --- | --- | --- | --- |
-| CPU (`naive`, `simd`, `simd_pf`) | Llama 3, Qwen3.5 | `Q8_0`, `Q4_0`, `Q4_1`, `Q6_K` *(note: `simd`/`simd_pf` accelerate `Q8_0` and `f32`; `Q4_*` and `Q6_K` fall back to `naive` kernels parallelized across outputs)* | `f32`, `f16` |
-| Fused GPU & Hybrid (`vulkan_fused`) | Llama 3, Qwen3.5 | Llama: `Q8_0`, `Q4_0`, Qwen3.5: `Q8_0` | `f32`, `f16` |
+| CPU (`naive`, `simd`, `simd_pf`) | Llama 3, Qwen3.5 | `Q8_0`, `Q4_0`, `Q4_1`, `Q6_K`, `Q2_0` *(note: `simd`/`simd_pf` accelerate `Q8_0` and `f32`; `Q4_*`, `Q6_K`, and `Q2_0` fall back to `naive` kernels parallelized across outputs)* | `f32`, `f16` |
+| Fused GPU & Hybrid (`vulkan_fused`) | Llama 3, Qwen3.5 | Llama: `Q8_0`, `Q4_0`, Qwen3.5: `Q8_0`. Boot refuses `Q2_0` | `f32`, `f16` |
 
 Activations are `f32` across all paths, and GDN recurrent states remain `f32` regardless of `--kv-dtype`.
 
@@ -701,6 +701,9 @@ turn on one runner.
 - A new op in a layer: its name in `LayerOp` of `core/layer_op.zig`, and its call in
   `runtime/cpu_layer_kernels.zig` and `runtime/gpu/fused_layer_kernels.zig`, and its bind method in
   `runtime/gpu/fused_layer_bind.zig`.
+- A new weight type: its tag and block geometry in `core/dtype.zig`, and its naive dequant, matvec,
+  batch, and embedding case in `ops/naive.zig`. Its cases go in `runtime/linear_dispatch.zig`, and
+  a kernel or a boot refusal in `runtime/gpu/fused_weights.zig`.
 - A new tokenizer pre-split: a `PreType` tag and its table row in `core/tokenizer/vocab.zig`, and
   its split in `core/tokenizer/bpe.zig`. A name that the table does not hold refuses the file.
 - A new CPU kernel: the scalar reference in `ops/naive.zig`. A SIMD form of the same name goes in
