@@ -124,6 +124,63 @@ const models = [_]Model{
             },
         },
     },
+    // Ternary weights in Q2_0, with Hadamard-rotated inputs. The URLs pin one repo commit, so a
+    // fetch gets the files that the engine knows. The `-mtp` file adds one next-token block, and
+    // the engine runs it as the plain model.
+    .{
+        .pub_name = "Ternary-Bonsai-2.5-27B-Q2_0",
+        .local_path = "prism-ml_Ternary-Bonsai-2.5-27B-GGUF",
+        .file_name = "Ternary-Bonsai-2.5-27B-Q2_0.gguf",
+        .download_url = "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/28a7093cc25bc151cc2b284c5570f12ce343fdcf/Ternary-Bonsai-2.5-27B-Q2_0.gguf",
+        // The model file's template thinks unless enable_thinking is false. This kind renders it
+        // at the reasoning effort medium, which adds no system line.
+        .chat_template_kind = .{ .chatml_qwen = .on },
+        // The card values, from
+        // https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/raw/28a7093cc25bc151cc2b284c5570f12ce343fdcf/README.md.
+        .sampling = .{
+            .thinking = .{
+                .temperature = 1.0,
+                .top_k = 20,
+                .top_p = 0.95,
+                .presence_penalty = 0,
+                .min_p = 0,
+                .repetition_penalty = 1,
+            },
+            .non_thinking = .{
+                .temperature = 0.7,
+                .top_k = 20,
+                .top_p = 0.8,
+                .presence_penalty = 1.5,
+                .min_p = 0,
+                .repetition_penalty = 1,
+            },
+        },
+    },
+    .{
+        .pub_name = "Ternary-Bonsai-2.5-27B-Q2_0-mtp",
+        .local_path = "prism-ml_Ternary-Bonsai-2.5-27B-GGUF",
+        .file_name = "Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",
+        .download_url = "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/28a7093cc25bc151cc2b284c5570f12ce343fdcf/Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",
+        .chat_template_kind = .{ .chatml_qwen = .on },
+        .sampling = .{
+            .thinking = .{
+                .temperature = 1.0,
+                .top_k = 20,
+                .top_p = 0.95,
+                .presence_penalty = 0,
+                .min_p = 0,
+                .repetition_penalty = 1,
+            },
+            .non_thinking = .{
+                .temperature = 0.7,
+                .top_k = 20,
+                .top_p = 0.8,
+                .presence_penalty = 1.5,
+                .min_p = 0,
+                .repetition_penalty = 1,
+            },
+        },
+    },
 };
 
 // The card values cross the wire in every `hello_ack`, and the client
@@ -348,9 +405,10 @@ test "lookup finds first model by exact name" {
     try std.testing.expectEqual(@intFromPtr(&models[0]), @intFromPtr(m));
 }
 
-test "the qwen entries carry the card sampling of each mode, and the rest none" {
+test "the qwen35 entries carry the card sampling of each mode, and the rest none" {
     for (all()) |m| {
-        const qwen = std.mem.startsWith(u8, m.pub_name, "Qwen3.5-");
+        const qwen = std.mem.startsWith(u8, m.pub_name, "Qwen3.5-") or
+            std.mem.startsWith(u8, m.pub_name, "Ternary-Bonsai-");
         try std.testing.expectEqual(qwen, m.sampling != null);
     }
 
@@ -391,6 +449,12 @@ test "the qwen entries carry the card sampling of each mode, and the rest none" 
         big,
     );
     try std.testing.expectEqual(think, recommendedSampling("Qwen3.5-9B-Q8_0", true).?);
+    // The two Bonsai files hold the same trunk, so they share one card.
+    const bonsai = recommendedSampling("Ternary-Bonsai-2.5-27B-Q2_0", true).?;
+    try std.testing.expectEqual(0, bonsai.presence_penalty);
+    try std.testing.expectEqual(0, bonsai.min_p);
+    const bonsai_mtp = recommendedSampling("Ternary-Bonsai-2.5-27B-Q2_0-mtp", true).?;
+    try std.testing.expectEqual(bonsai, bonsai_mtp);
     try std.testing.expect(recommendedSampling("SmolLM2-135M-Instruct-Q8_0", false) == null);
     try std.testing.expect(recommendedSampling("does-not-exist", true) == null);
 }

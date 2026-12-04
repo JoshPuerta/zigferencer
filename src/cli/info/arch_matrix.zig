@@ -30,9 +30,15 @@ const arch_entries = [_]ArchEntry{
     .{
         .title = "qwen35: Qwen3.5 hybrid (Gated-DeltaNet + full attention)",
         .entries = .{
-            cpu("naive", "GDN recurrence + attention on CPU. q8_0"),
-            cpu("simd", "the simd kernels of llama, and the GDN key-head unit. q8_0"),
-            cpu("simd_pf", "simd with prefetch (the auto pick), and the GDN key-head unit. q8_0"),
+            cpu(
+                "naive",
+                "GDN recurrence + attention on CPU. q8_0, or q2_0 with a Hadamard rotation",
+            ),
+            cpu("simd", "simd kernels of llama, the GDN key-head unit. q8_0 (q2_0 naive)"),
+            cpu(
+                "simd_pf",
+                "simd with prefetch (the auto pick), the GDN key-head unit. q8_0 (q2_0 naive)",
+            ),
             vulkan(
                 "vulkan_fused",
                 "one command buffer per token, GDN + attention on GPU. q8_0 only",

@@ -59,7 +59,7 @@ pub const attn_head_dim_granule: u32 = 8;
 
 /// The widest GQA group (`n_heads / n_kv_heads`) that a CPU attention part kernel holds at once.
 /// The kernel keeps one stack score row per head of a block. A wider group walks in blocks of this
-/// many heads. Every registered model states a group of 3 or 4.
+/// many heads. Every registered model states a group of 3, 4, or 6.
 pub const attn_max_group: u32 = 8;
 
 /// The widest head that the CPU attention part kernels hold in one stack row. The scalar kernel

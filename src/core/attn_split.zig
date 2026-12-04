@@ -693,6 +693,13 @@ test "fits: every registry model at its declared context fits the spec-minimum l
         },
         .{ .name = "Qwen3.5-2B-Q8_0", .n_heads = 8, .head_dim = 256, .ctx = 262_144 },
         .{ .name = "Qwen3.5-9B-Q8_0", .n_heads = 16, .head_dim = 256, .ctx = 262_144 },
+        .{ .name = "Ternary-Bonsai-2.5-27B-Q2_0", .n_heads = 24, .head_dim = 256, .ctx = 262_144 },
+        .{
+            .name = "Ternary-Bonsai-2.5-27B-Q2_0-mtp",
+            .n_heads = 24,
+            .head_dim = 256,
+            .ctx = 262_144,
+        },
     };
     try testing.expectEqual(registry.all().len, pinned.len);
     for (registry.all()) |m| {
