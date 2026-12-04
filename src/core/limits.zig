@@ -144,7 +144,8 @@ pub const reduce_grid_x: u32 = 32768;
 pub const reduce_workgroup_outputs: u32 = 1;
 
 /// Largest decoder stack the engine allocates scratch for. SmolLM2-135M has 30, Llama-3.1-8B has
-/// 32, and Llama-3.1-70B has 80. 64 covers the 8B with headroom.
+/// 32, Ternary-Bonsai-2.5-27B has 64, and Llama-3.1-70B has 80. The loader checks the trunk count,
+/// so a next-token block past the trunk does not count.
 pub const max_layers: u32 = 64;
 
 /// Largest vocab the engine allocates token tables for. Llama-3.1 uses 128k, SmolLM2 uses 49k, and

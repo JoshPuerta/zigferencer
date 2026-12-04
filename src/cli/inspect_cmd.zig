@@ -107,6 +107,12 @@ fn printCard(
     // Print the dimensions.
     try w.print("architecture:    {s}\n", .{c.architecture});
     try w.print("layers:          {d}\n", .{c.n_layers});
+    const nextn = c.nextn_layers;
+    if (nextn > 0) {
+        const noun = if (nextn == 1) "layer" else "layers";
+        try w.print("next-token:      {d} {s}  (blk {d} and up)\n", .{ nextn, noun, c.n_layers });
+    }
+
     try w.print("heads:           {d}  (kv heads: {d})\n", .{ c.n_heads, c.n_kv_heads });
     try w.print("head dim:        {d}\n", .{c.head_dim});
     try w.print("embedding dim:   {d}\n", .{c.embedding_length});
@@ -340,6 +346,28 @@ fn printTensorStructure(w: *std.Io.Writer, arena: Allocator, loaded: *const load
         for (roles) |rr| {
             try printTensorLine(w, rr.role, rr.tensor);
         }
+    }
+
+    try printNextTokenBlocks(w, tensors, n_layers);
+}
+
+/// Print the tensors of the blocks past the trunk, which no trunk layer type lists.
+fn printNextTokenBlocks(
+    w: *std.Io.Writer,
+    tensors: []const loader.TensorRef,
+    n_layers: usize,
+) !void {
+    var n: usize = 0;
+    for (tensors) |ref| {
+        const b = parseBlock(ref.name) orelse continue;
+        if (b.layer < n_layers) continue;
+
+        if (n == 0) {
+            try w.writeAll("\nnext-token weights (blocks past the trunk):\n");
+        }
+
+        try printTensorLine(w, ref.name, ref.tensor);
+        n += 1;
     }
 }
 

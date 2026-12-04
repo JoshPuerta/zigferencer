@@ -13,6 +13,9 @@
 //! value, or the tensor that it refuses, and returns a typed `Error`. A test of a refusal logs at
 //! `debug`, because the test runner fails a test that logs an error.
 //!
+//! Next-token blocks. A file can hold next-token prediction blocks after the trunk. The card counts
+//! the trunk alone. The loader binds the tensors of the blocks, and no runner reads them.
+//!
 //! Alignment. The kernels view tensor data in place. A scalar dtype needs its element width as the
 //! address alignment, and a quant block type needs none. The parser proves only the offset a
 //! multiple of `general.alignment`, so `bindTensors` checks the address.
@@ -91,7 +94,8 @@ pub const GdnParams = struct {
     /// rest are GDN. Layer i is full iff (i+1) % interval == 0 (interval = 4).
     full_attention_interval: u32,
 
-    /// True for the full-attention (softmax) layers, false for GDN layers.
+    /// True for the full-attention (softmax) layers, false for GDN layers. The rule holds for the
+    /// trunk layers only, and the card counts no next-token block in `n_layers`.
     pub fn isFullAttention(self: GdnParams, layer: u32) bool {
         return (layer + 1) % self.full_attention_interval == 0;
     }
@@ -102,7 +106,12 @@ pub const ModelCard = struct {
     architecture: []const u8,
     name: ?[]const u8 = null,
 
+    /// The trunk layers: `block_count` minus `nextn_layers`. Every runner, budget, and check
+    /// reads this count.
     n_layers: u32,
+    /// The next-token prediction blocks after the trunk, from `nextn_predict_layers`. The loader
+    /// binds their tensors, and no runner reads them.
+    nextn_layers: u32 = 0,
     n_heads: u32,
     n_kv_heads: u32,
     head_dim: u32,
@@ -364,7 +373,17 @@ pub fn cardFromParsed(
 
     // One key buffer is safe because each lookup consumes its key before the next write.
     var kb: [96]u8 = undefined;
-    const n_layers = try meta.int(pk(&kb, arch_str, ".block_count"));
+    const block_count = try meta.int(pk(&kb, arch_str, ".block_count"));
+    const nextn_layers = try meta.intOr(pk(&kb, arch_str, ".nextn_predict_layers"), 0);
+    // The next-token blocks follow the trunk, so the trunk keeps at least one layer.
+    if (nextn_layers > 0 and nextn_layers >= block_count) {
+        meta.fail("the card value nextn_predict_layers {d} is not below block_count {d}", .{
+            nextn_layers, block_count,
+        });
+        return error.BadKeyValue;
+    }
+
+    const n_layers = block_count - nextn_layers;
     const n_heads = try meta.int(pk(&kb, arch_str, ".attention.head_count"));
     // The head count divides the embedding width below.
     if (n_heads == 0) {
@@ -409,7 +428,7 @@ pub fn cardFromParsed(
 
     // Check the bounds. A typed error here keeps a file from sizing past `core/limits.zig`.
     if (n_layers > limits.max_layers) {
-        meta.fail("{d} layers pass the limit of {d}", .{ n_layers, limits.max_layers });
+        meta.fail("{d} trunk layers pass the limit of {d}", .{ n_layers, limits.max_layers });
         return error.TooManyLayers;
     }
     if (tokens.len > limits.max_vocab) {
@@ -491,6 +510,7 @@ pub fn cardFromParsed(
         .architecture = arch_str,
         .name = name,
         .n_layers = n_layers,
+        .nextn_layers = nextn_layers,
         .n_heads = n_heads,
         .n_kv_heads = n_kv_heads,
         .head_dim = head_dim_explicit,
@@ -1050,7 +1070,8 @@ fn smallCard(comptime arch: Arch) ModelCard {
 
 const card_tokens = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h" };
 
-/// The metadata pairs of `card` as a file holds them. The token list sets the vocab size.
+/// The metadata pairs of `card` as a file holds them. The token list sets the vocab size. The
+/// block count holds the next-token blocks, and their key is written only when the card has one.
 fn cardMetadata(
     comptime arch: Arch,
     card: ModelCard,
@@ -1067,7 +1088,7 @@ fn cardMetadata(
     }.of;
     const common = [_]parser.MetadataPair{
         .{ .key = "general.architecture", .value = .{ .string = p } },
-        .{ .key = p ++ ".block_count", .value = u(card.n_layers) },
+        .{ .key = p ++ ".block_count", .value = u(card.n_layers + card.nextn_layers) },
         .{ .key = p ++ ".attention.head_count", .value = u(card.n_heads) },
         .{ .key = p ++ ".attention.head_count_kv", .value = u(card.n_kv_heads) },
         .{ .key = p ++ ".embedding_length", .value = u(card.embedding_length) },
@@ -1088,8 +1109,13 @@ fn cardMetadata(
         .{ .key = "tokenizer.ggml.eos_token_id", .value = u(card.eos_token_id) },
     };
     @memcpy(out[0..common.len], &common);
-    const g = card.gdn orelse return out[0..common.len];
+    var n: usize = common.len;
+    if (card.nextn_layers > 0) {
+        out[n] = .{ .key = p ++ ".nextn_predict_layers", .value = u(card.nextn_layers) };
+        n += 1;
+    }
 
+    const g = card.gdn orelse return out[0..n];
     const ssm = [_]parser.MetadataPair{
         .{ .key = p ++ ".ssm.conv_kernel", .value = u(g.conv_kernel) },
         .{ .key = p ++ ".ssm.state_size", .value = u(g.state_size) },
@@ -1098,8 +1124,8 @@ fn cardMetadata(
         .{ .key = p ++ ".ssm.time_step_rank", .value = u(g.time_step_rank) },
         .{ .key = p ++ ".full_attention_interval", .value = u(g.full_attention_interval) },
     };
-    @memcpy(out[common.len..][0..ssm.len], &ssm);
-    return out[0 .. common.len + ssm.len];
+    @memcpy(out[n..][0..ssm.len], &ssm);
+    return out[0 .. n + ssm.len];
 }
 
 /// Keep the GDN inner size equal to the value width after a change of its factors.
@@ -1138,6 +1164,8 @@ fn expectCardCase(c: CardCase) !void {
     const loaded = try got;
     try std.testing.expectEqual(card.head_dim, loaded.head_dim);
     try std.testing.expectEqual(card.vocab_size, loaded.vocab_size);
+    try std.testing.expectEqual(card.n_layers, loaded.n_layers);
+    try std.testing.expectEqual(card.nextn_layers, loaded.nextn_layers);
 }
 
 test "cardFromParsed: each card rule refuses a file value that breaks it" {
@@ -1238,6 +1266,20 @@ test "cardFromParsed: each card rule refuses a file value that breaks it" {
             c.gdn.?.time_step_rank = 6;
             matchInnerSize(c);
         }
+        fn nextnOne(c: *ModelCard) void {
+            c.nextn_layers = 1;
+        }
+        fn trunkAtLimitNextnPast(c: *ModelCard) void {
+            c.n_layers = limits.max_layers;
+            c.nextn_layers = 1;
+        }
+        fn trunkPastLimit(c: *ModelCard) void {
+            c.n_layers = limits.max_layers + 1;
+        }
+        fn nextnPastTrunk(c: *ModelCard) void {
+            c.nextn_layers = c.n_layers;
+            c.n_layers = 0;
+        }
         fn stateBytesPastModelLimit(c: *ModelCard) void {
             c.n_layers = 64;
             c.gdn.?.time_step_rank = 1 << 13;
@@ -1277,6 +1319,10 @@ test "cardFromParsed: each card rule refuses a file value that breaks it" {
         .{ .arch = .llama, .edit = &E.freqBaseInf, .want = bad },
         .{ .arch = .qwen35, .edit = &E.valueHeadsNotWholeTiles, .want = bad },
         .{ .arch = .qwen35, .edit = &E.valueHeadsThreeTiles, .want = null },
+        .{ .arch = .qwen35, .edit = &E.nextnOne, .want = null },
+        .{ .arch = .qwen35, .edit = &E.trunkAtLimitNextnPast, .want = null },
+        .{ .arch = .qwen35, .edit = &E.trunkPastLimit, .want = error.TooManyLayers },
+        .{ .arch = .qwen35, .edit = &E.nextnPastTrunk, .want = bad },
     };
     // Every case runs, so one failure does not hide the next.
     var failed: u32 = 0;

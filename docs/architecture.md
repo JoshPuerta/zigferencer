@@ -183,7 +183,7 @@ Understanding a handful of central types makes most of the codebase immediately 
 | Type | Location | Role |
 | --- | --- | --- |
 | `Tensor` | `core/tensor.zig` | Non-owning view over a tensor: dtype, rank, shape, byte strides, and a byte slice pointing directly into the memory-mapped GGUF file. |
-| `ModelCard` | `io/gguf/loader.zig` | Architectural metadata parsed from GGUF: model family, layer/head dimensions, context length, RoPE settings, EOS token, and optional GDN parameters. |
+| `ModelCard` | `io/gguf/loader.zig` | Architectural metadata parsed from GGUF: model family, layer/head dimensions, context length, RoPE settings, EOS token, optional GDN parameters, and the count of next-token blocks after the trunk. |
 | `Vocab` | `core/tokenizer/vocab.zig` | Immutable token strings, BPE merge ranks, special tokens, and byte tables built once at load time. |
 | `EngineFlags` | `resolve/flags.zig` | Shared runtime flags (`--kv-dtype`, `--max-seq`, `--gpu-layers`, `--threads`, `--thinking`). |
 | `Resources`, `BootPlan`, `Refusal` | `resolve/resolve.zig` | Host measurements collected once at boot (`Resources`), and the pure decision result: either a validated boot plan (`BootPlan`) or a structured refusal before large allocations occur. |

@@ -306,8 +306,9 @@ fn stageFile(comptime Family: type, arena: std.mem.Allocator, bytes: []const u8)
     return .{ .parsed = parsed, .card = card, .refs = refs, .vocab = v, .plan = plan };
 }
 
-/// Build a CPU runner on a staged file, run one step with the BOS token, and sample one token.
-fn stepFile(comptime Family: type, arena: std.mem.Allocator, staged: *const Staged) !u32 {
+/// Build a CPU runner on a staged file, run one step with the BOS token, and return a copy of the
+/// logits.
+fn stepLogits(comptime Family: type, arena: std.mem.Allocator, staged: *const Staged) ![]f32 {
     var pool: Pool = undefined;
     try pool.init(std.testing.io, 1, 0);
     defer pool.deinit();
@@ -326,7 +327,12 @@ fn stepFile(comptime Family: type, arena: std.mem.Allocator, staged: *const Stag
         .policy = .{ .n_threads = 1 },
         .kv_dtype = .f32,
     });
-    const logits = try runner.step(staged.vocab.bos_id, 0);
+    return arena.dupe(f32, try runner.step(staged.vocab.bos_id, 0));
+}
+
+/// Build a CPU runner on a staged file, run one step with the BOS token, and sample one token.
+fn stepFile(comptime Family: type, arena: std.mem.Allocator, staged: *const Staged) !u32 {
+    const logits = try stepLogits(Family, arena, staged);
     const scratch = try arena.alloc(f32, sampler.scratchLen(logits.len));
     var prng = std.Random.DefaultPrng.init(1);
     return sampler.sample(logits, .{ .temperature = 1, .top_p = 0.9 }, prng.random(), scratch);
@@ -344,10 +350,34 @@ test "test_gguf: the file of each family loads, resolves, steps, and samples a t
         defer arena_state.deinit();
 
         const arena = arena_state.allocator();
-        const built = try test_gguf.build(arena, Family);
+        const built = try test_gguf.build(arena, Family, .{});
         const token = try runFile(Family, arena, built.bytes);
         try std.testing.expect(token < test_gguf.tokens.len);
     }
+}
+
+test "test_gguf: a next-token block loads as the plain trunk and steps to the same logits" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const plain_file = try test_gguf.build(arena, qwen_layer, .{});
+    const nextn_file = try test_gguf.build(arena, qwen_layer, .{ .nextn_layers = 1 });
+    const plain = try stageFile(qwen_layer, arena, plain_file.bytes);
+    const nextn = try stageFile(qwen_layer, arena, nextn_file.bytes);
+
+    // The block is bound, and the card counts the trunk alone.
+    try std.testing.expectEqual(plain.card.n_layers, nextn.card.n_layers);
+    try std.testing.expectEqual(@as(u32, 0), plain.card.nextn_layers);
+    try std.testing.expectEqual(@as(u32, 1), nextn.card.nextn_layers);
+    try std.testing.expect(nextn.refs.len > plain.refs.len);
+    try std.testing.expect(tensor_lookup.find(nextn.refs, "blk.2.nextn.eh_proj.weight") != null);
+    try std.testing.expect(tensor_lookup.find(nextn.refs, "blk.2.attn_q.weight") != null);
+    try std.testing.expectEqual(plain.plan, nextn.plan);
+
+    const want = try stepLogits(qwen_layer, arena, &plain);
+    const got = try stepLogits(qwen_layer, arena, &nextn);
+    try std.testing.expectEqualSlices(f32, want, got);
 }
 
 test "a NaN weight value ends the step with a typed error or a sampled token" {
@@ -363,7 +393,7 @@ test "a NaN weight value ends the step with a typed error or a sampled token" {
             defer arena_state.deinit();
 
             const arena = arena_state.allocator();
-            const built = try test_gguf.build(arena, Family);
+            const built = try test_gguf.build(arena, Family, .{});
             const staged = try stageFile(Family, arena, built.bytes);
             poisonFirst(staged.refs, name);
             if (stepFile(Family, arena, &staged)) |token| {
@@ -472,8 +502,8 @@ test "property: a file with one changed field fails typed at some stage, or samp
     defer arena_state.deinit();
 
     var run: MutationRun = .{
-        .llama = try test_gguf.build(arena_state.allocator(), llama_layer),
-        .qwen = try test_gguf.build(arena_state.allocator(), qwen_layer),
+        .llama = try test_gguf.build(arena_state.allocator(), llama_layer, .{}),
+        .qwen = try test_gguf.build(arena_state.allocator(), qwen_layer, .{}),
     };
     const cases = 400;
     const opts: prop.Options = .{ .site = 0x77C4_EC01, .cases = cases };

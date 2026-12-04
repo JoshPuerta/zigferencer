@@ -11,6 +11,10 @@
 //!
 //! Data. The Q8_0 matrices hold small quants under one scale, and the vectors hold values that
 //! keep the forward pass finite: unit norms, a negative GDN decay, and a small conv tap.
+//!
+//! Next-token blocks. A file can hold blocks after the trunk, as a multi-token prediction file
+//! does. Each such block holds the weights of the last trunk layer and four next-token tensors.
+//! No runner reads them.
 
 const std = @import("std");
 const dtype = @import("../../core/dtype.zig");
@@ -39,8 +43,17 @@ const type_array: u32 = 9;
 /// The f16 bits of 1/128, the scale of every Q8_0 block.
 const q8_scale_bits: u16 = 0x2000;
 
-/// The most tensors of a file: two layers of the 14 GDN weights, and the three model tensors.
-const tensors_max = 2 * 14 + 3;
+/// The most tensors of a file: two trunk layers and one next-token block of at most 14 weights
+/// each, the four next-token tensors, and the three model tensors.
+const tensors_max = 3 * 14 + nextn_tensors.len + 3;
+
+/// The tensors of a next-token block that no trunk layer holds, as `blk.{d}.` suffixes.
+const nextn_tensors = [_][]const u8{
+    "nextn.eh_proj.weight",
+    "nextn.enorm.weight",
+    "nextn.hnorm.weight",
+    "nextn.shared_head_norm.weight",
+};
 
 // -- types ------------------------------------------------------------------
 
@@ -56,6 +69,12 @@ pub const Field = struct {
 
     pub const Kind = enum { int, float, length, offset };
     pub const Group = enum { card, tokenizer, tensor };
+};
+
+/// The shape choices of one file.
+pub const Options = struct {
+    /// The next-token blocks after the trunk. The file then states `nextn_predict_layers`.
+    nextn_layers: u32 = 0,
 };
 
 /// The bytes of one file and its changeable fields. The arena owns both.
@@ -171,8 +190,11 @@ pub fn card(comptime arch: loader.Arch) loader.ModelCard {
 
 /// Write the file of the layer family `Family`. Llama ties its head and holds rope factors. Qwen
 /// holds its own head.
-pub fn build(arena: Allocator, comptime Family: type) !Built {
-    const c = card(Family.arch);
+pub fn build(arena: Allocator, comptime Family: type, options: Options) !Built {
+    std.debug.assert(options.nextn_layers <= 1);
+
+    var c = card(Family.arch);
+    c.nextn_layers = options.nextn_layers;
     var out: std.ArrayList(u8) = .empty;
     var fields: std.ArrayList(Field) = .empty;
     var group: Field.Group = .card;
@@ -184,14 +206,20 @@ pub fn build(arena: Allocator, comptime Family: type) !Built {
 
     // Write the header and the card.
     const p = @tagName(Family.arch);
-    // Eleven card keys and five tokenizer keys, then the six GDN keys of Qwen.
-    const n_kvs: u64 = 16 + @as(u64, if (c.gdn != null) 6 else 0);
+    // Eleven card keys and five tokenizer keys, then the six GDN keys of Qwen, then the next-token
+    // key.
+    const n_nextn_kvs: u64 = if (c.nextn_layers > 0) 1 else 0;
+    const n_kvs: u64 = 16 + @as(u64, if (c.gdn != null) 6 else 0) + n_nextn_kvs;
     try out.appendSlice(arena, "GGUF");
     try w.int(u32, 3);
     try w.int(u64, n_specs);
     try w.int(u64, n_kvs);
     try w.keyString("general.architecture", p);
-    try w.keyU32(p ++ ".block_count", c.n_layers);
+    try w.keyU32(p ++ ".block_count", c.n_layers + c.nextn_layers);
+    if (c.nextn_layers > 0) {
+        try w.keyU32(p ++ ".nextn_predict_layers", c.nextn_layers);
+    }
+
     try w.keyU32(p ++ ".attention.head_count", c.n_heads);
     try w.keyU32(p ++ ".attention.head_count_kv", c.n_kv_heads);
     try w.keyU32(p ++ ".embedding_length", c.embedding_length);
@@ -279,6 +307,30 @@ fn tensorSpecs(
                 .dtype = if (role.isMatrix()) .q8_0 else .f32,
                 .fill = vectorFill(role),
             };
+            n += 1;
+        }
+    }
+
+    // Write each next-token block as a copy of the last trunk layer, then its own tensors.
+    const last = c.n_layers - 1;
+    while (layer < c.n_layers + c.nextn_layers) : (layer += 1) {
+        for (Family.layerWeights(c, last)) |role| {
+            specs[n] = .{
+                .name = try layerName(arena, Family, role, layer),
+                .dims = Family.weightDims(c, role),
+                .dtype = if (role.isMatrix()) .q8_0 else .f32,
+                .fill = vectorFill(role),
+            };
+            n += 1;
+        }
+
+        for (nextn_tensors, 0..) |suffix, i| {
+            const width = c.embedding_length;
+            const name = try std.fmt.allocPrint(arena, "blk.{d}.{s}", .{ layer, suffix });
+            specs[n] = if (i == 0)
+                .{ .name = name, .dims = .{ 2 * width, width }, .dtype = .q8_0, .fill = 0 }
+            else
+                .{ .name = name, .dims = .{ width, 0 }, .dtype = .f32, .fill = 1 };
             n += 1;
         }
     }
