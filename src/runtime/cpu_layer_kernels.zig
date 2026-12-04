@@ -10,6 +10,11 @@
 //! stripe of each scratch buffer, and its attention reads only the KV of its slot up to its
 //! position. So the order of the ops across the rows changes no bit of a result.
 //!
+//! Rotation. A folded weight reads its input in the rotated basis of the file. `project` rotates
+//! the input rows once into `rotated` for every folded weight of the call, and an unfolded weight
+//! of the same call reads the primal rows. No `scratch` buffer ever holds a rotated row.
+//! `unrotateEmbeddings` turns the latent embedding rows of a runner into primal rows.
+//!
 //! Pool. `project` calls the matmul dispatch once per weight. `gdn`, `attention`, and `swiglu` call
 //! their pool function once per step. Every other op takes no pool.
 //!
@@ -20,9 +25,11 @@ const std = @import("std");
 const span = @import("../core/span.zig");
 const limits = @import("../core/limits.zig");
 const Tensor = @import("../core/tensor.zig").Tensor;
+const InputRotation = @import("../core/tensor.zig").InputRotation;
 const dtype = @import("../core/dtype.zig");
 const loader = @import("../io/gguf/loader.zig");
 const naive = @import("../ops/naive.zig");
+const hadamard = @import("../ops/hadamard.zig");
 const GdnDims = @import("../ops/gdn.zig").Dims;
 const KvCache = @import("kv_cache.zig").KvCache;
 const parallel = @import("parallel.zig");
@@ -69,6 +76,8 @@ pub const CpuLayerKernels = struct {
     widths: *const std.EnumArray(Activation, u32),
     /// The scratch of each activation, one stripe per step row at the width of the activation.
     scratch: std.EnumArray(Activation, []f32),
+    /// The rotated input rows of one `project` call. Empty: the card has no rotation.
+    rotated: []f32,
     /// The part records of the attention rows of a step, `attn_cpu.partialLen` f32s for each row.
     /// The rows of a step attend at the same time, so each row owns its records.
     attn_parts: []f32,
@@ -109,6 +118,7 @@ pub const CpuLayerKernels = struct {
 
         const n = self.rows.len;
         const inputs = self.scratch.get(in)[0 .. n * self.width(in)];
+        const rotated = self.rotateInputs(layer, op, inputs, self.width(in), outs);
         for (outs) |p| {
             const w = self.tensor(layer, p.weight);
             assert(w.shape[0] == self.width(in));
@@ -117,8 +127,9 @@ pub const CpuLayerKernels = struct {
             const sp = span.begin(.ofOps(.initOne(op)));
             defer sp.end();
 
+            const x = if (w.input_rotation == .none) inputs else rotated;
             const out = self.scratch.get(p.out);
-            linear_dispatch.linearBatchDispatch(self.pool, self.policy, inputs, w.*, out, n);
+            linear_dispatch.linearBatchDispatch(self.pool, self.policy, x, w.*, out, n);
         }
     }
 
@@ -320,6 +331,33 @@ pub const CpuLayerKernels = struct {
 
     // -- inner steps --------------------------------------------------------
 
+    /// The input rows of a `project` call in the rotated basis, or an empty slice when no weight
+    /// of the call is folded. The folded weights of one call share one rotation.
+    fn rotateInputs(
+        self: *CpuLayerKernels,
+        layer: u32,
+        op: LayerOp,
+        inputs: []const f32,
+        in_width: usize,
+        outs: []const Projection,
+    ) []const f32 {
+        var mark: InputRotation = .none;
+        for (outs) |p| {
+            const r = self.tensor(layer, p.weight).input_rotation;
+            if (r == .none) continue;
+            if (mark != .none) assert(mark == r);
+
+            mark = r;
+        }
+
+        if (mark == .none) return &.{};
+
+        const sp = span.begin(.ofOps(.initOne(op)));
+        defer sp.end();
+
+        return rotateRows(self.card.hadamard_rotation.?, mark, inputs, in_width, self.rotated);
+    }
+
     /// Attend every row at the KV element type `E`, in one call of `parallel.attentionRowsTyped`.
     /// `kvCommit` of the layer stored the K and V of every row before this call.
     fn attentionRows(self: *CpuLayerKernels, comptime E: type, index: u32) void {
@@ -399,3 +437,246 @@ pub const CpuLayerKernels = struct {
         };
     }
 };
+
+// -- api --------------------------------------------------------------------
+
+/// Rotate each row of `inputs`, `width` elements each, into `scratch`, and return the rotated
+/// rows. The loader proved a sign vector of `width` for every marked weight.
+pub fn rotateRows(
+    rot: loader.HadamardRotation,
+    mark: InputRotation,
+    inputs: []const f32,
+    width: usize,
+    scratch: []f32,
+) []const f32 {
+    assert(mark != .none);
+    assert(width >= 1);
+    assert(inputs.len % width == 0);
+    assert(scratch.len >= inputs.len);
+
+    const signs = rot.signs(width).?;
+    const regroup: ?hadamard.HeadRegroup = switch (mark) {
+        .none => unreachable,
+        .hadamard => null,
+        .hadamard_after_head_regroup => .{
+            .head_dim = rot.head_regroup.?.head_dim,
+            .key_heads = rot.head_regroup.?.key_heads,
+            .repeat = rot.head_regroup.?.repeat,
+        },
+    };
+    const out = scratch[0..inputs.len];
+    var i: usize = 0;
+    while (i < inputs.len) : (i += width) {
+        hadamard.rotateInput(inputs[i..][0..width], out[i..][0..width], signs, rot.block, regroup);
+    }
+
+    return out;
+}
+
+/// Turn each latent embedding row of `x`, `width` elements each, into the primal basis, in place.
+/// A card without a rotation holds primal rows.
+pub fn unrotateEmbeddings(card: *const loader.ModelCard, x: []f32, width: usize) void {
+    assert(width >= 1);
+    assert(x.len % width == 0);
+
+    const rot = card.hadamard_rotation orelse return;
+    const signs = rot.signs(width).?;
+    var i: usize = 0;
+    while (i < x.len) : (i += width) {
+        hadamard.unrotateEmbedding(x[i..][0..width], signs, rot.block);
+    }
+}
+
+// -- tests ------------------------------------------------------------------
+
+const testing = std.testing;
+const test_fakes = @import("testing/test_fakes.zig");
+
+/// The shape of the `project` test: two step rows, an input of two blocks of 16, and a GDN value
+/// vector of 4 key heads tiled 2 times, each head 4 wide.
+const test_rows = 2;
+const test_in = 32;
+const test_block = 16;
+const test_out = 8;
+const test_regroup: loader.HeadRegroup = .{ .head_dim = 4, .key_heads = 2, .repeat = 4 };
+
+/// The f32 weight of `out` outputs over `in` inputs in `values`, one output after the other.
+fn testWeight(values: []const f32, in: u32, out: u32) Tensor {
+    assert(values.len == @as(usize, in) * out);
+
+    return .{
+        .dtype = .f32,
+        .n_dims = 2,
+        .shape = .{ in, out, 1, 1 },
+        .byte_stride = .{ in * @sizeOf(f32), 0, 0, 0 },
+        .data = std.mem.sliceAsBytes(values),
+    };
+}
+
+/// Fold the primal weight `w` into `W * D * H`, densely in f64, with
+/// `H[r][c] = (-1)^popcount(r & c) / sqrt(block)` on each block.
+fn foldDense(w: []const f32, signs: []const i32, in: usize, folded: []f32) void {
+    const inv_sqrt: f64 = 1.0 / @sqrt(@as(f64, test_block));
+    for (0..w.len / in) |j| {
+        const output = w[j * in ..][0..in];
+        for (0..in) |c| {
+            const base = c - c % test_block;
+            var acc: f64 = 0;
+            for (base..base + test_block) |k| {
+                const odd = @popCount((k - base) & (c - base)) % 2 == 1;
+                const h: f64 = if (odd) -inv_sqrt else inv_sqrt;
+                acc += @as(f64, output[k]) * @as(f64, @floatFromInt(signs[k])) * h;
+            }
+
+            folded[j * in + c] = @floatCast(acc);
+        }
+    }
+}
+
+/// Each output of `got` equals the f64 product of the primal `w` and the input row of `x`. The dot
+/// adds `in u |w| |x|` of error, the fold and the rotation `(log2(block) + 4) u |w| |x|` each. The
+/// bound doubles the sum for the second-order terms.
+fn expectDense(w: []const f32, x: []const f32, in: usize, got: []const f32) !void {
+    const u: f64 = std.math.pow(f64, 2, -24);
+    const terms: f64 = 2 * (std.math.log2(test_block) + 4);
+    const out = w.len / in;
+    for (0..x.len / in) |i| {
+        const xi = x[i * in ..][0..in];
+        for (0..out) |j| {
+            const wj = w[j * in ..][0..in];
+            var want: f64 = 0;
+            var w_sq: f64 = 0;
+            var x_sq: f64 = 0;
+            for (wj, xi) |a, b| {
+                want += @as(f64, a) * b;
+                w_sq += @as(f64, a) * a;
+                x_sq += @as(f64, b) * b;
+            }
+
+            const bound = 2 * (@as(f64, @floatFromInt(in)) + terms) * u * @sqrt(w_sq * x_sq);
+            try testing.expect(@abs(got[i * out + j] - want) <= bound);
+        }
+    }
+}
+
+test "project: a folded weight on the rotated input equals the primal weight on the primal input" {
+    var prng = std.Random.DefaultPrng.init(0x407A_7E);
+    const r = prng.random();
+    var signs: [test_in]i32 = undefined;
+    for (&signs) |*s| {
+        s.* = if (r.boolean()) 1 else -1;
+    }
+
+    var card = test_fakes.testCard(.qwen35);
+    card.hadamard_rotation = .{
+        .block = test_block,
+        .sign_widths = &.{test_in},
+        .sign_values = &signs,
+        .weight_names = &.{},
+        .head_regroup = test_regroup,
+    };
+
+    // The primal weights: `ssm_z` and `ssm_out` fold, and `ssm_alpha` stays primal.
+    var w_z: [test_out * test_in]f32 = undefined;
+    var w_alpha: [4 * test_in]f32 = undefined;
+    var w_out: [test_out * test_in]f32 = undefined;
+    for ([_][]f32{ &w_z, &w_alpha, &w_out }) |w| {
+        for (w) |*v| {
+            v.* = r.float(f32) * 2 - 1;
+        }
+    }
+
+    var f_z: [w_z.len]f32 = undefined;
+    var f_out: [w_out.len]f32 = undefined;
+    foldDense(&w_z, &signs, test_in, &f_z);
+    foldDense(&w_out, &signs, test_in, &f_out);
+    var t_z = testWeight(&f_z, test_in, test_out);
+    t_z.input_rotation = .hadamard;
+    const t_alpha = testWeight(&w_alpha, test_in, 4);
+    var t_out = testWeight(&f_out, test_in, test_out);
+    t_out.input_rotation = .hadamard_after_head_regroup;
+    var layer: std.EnumArray(Weight, ?*const Tensor) = .initFill(null);
+    layer.set(.ssm_z, &t_z);
+    layer.set(.ssm_alpha, &t_alpha);
+    layer.set(.ssm_out, &t_out);
+
+    // The scratch of two rows.
+    var widths: std.EnumArray(Activation, u32) = .initFill(0);
+    widths.set(.x_norm, test_in);
+    widths.set(.mix_o, test_in);
+    widths.set(.z, test_out);
+    widths.set(.alpha, 4);
+    widths.set(.mix_out, test_out);
+    var x_norm: [test_rows * test_in]f32 = undefined;
+    var mix_o: [test_rows * test_in]f32 = undefined;
+    var z: [test_rows * test_out]f32 = undefined;
+    var alpha: [test_rows * 4]f32 = undefined;
+    var mix_out: [test_rows * test_out]f32 = undefined;
+    var rotated: [test_rows * test_in]f32 = undefined;
+    for ([_][]f32{ &x_norm, &mix_o }) |x| {
+        for (x) |*v| {
+            v.* = r.float(f32) * 2 - 1;
+        }
+    }
+
+    var scratch: std.EnumArray(Activation, []f32) = .initFill(&.{});
+    scratch.set(.x_norm, &x_norm);
+    scratch.set(.mix_o, &mix_o);
+    scratch.set(.z, &z);
+    scratch.set(.alpha, &alpha);
+    scratch.set(.mix_out, &mix_out);
+
+    var pool: Pool = undefined;
+    try pool.init(testing.io, 1, 0);
+    defer pool.deinit();
+
+    const rows = [_]StepRow{
+        .{ .slot = 0, .token = 0, .pos = 0, .want_logits = false },
+        .{ .slot = 0, .token = 0, .pos = 1, .want_logits = false },
+    };
+    var kernels: CpuLayerKernels = .{
+        .card = &card,
+        .pool = &pool,
+        .policy = .{ .n_threads = 1 },
+        .rows = &rows,
+        .layers = &.{layer},
+        .rope_factors = null,
+        .rope_thetas = &.{},
+        .kv_index = &.{null},
+        .widths = &widths,
+        .scratch = scratch,
+        .rotated = &rotated,
+        .attn_parts = &.{},
+        .kv_slots = &.{},
+        .kv_dtype = .f32,
+        .gdn_state = &.{},
+        .gdn_conv_state = &.{},
+    };
+    const x_primal = x_norm;
+    kernels.project(0, .gdn_proj, .x_norm, &.{
+        .{ .weight = .ssm_z, .out = .z },
+        .{ .weight = .ssm_alpha, .out = .alpha },
+    });
+    try testing.expectEqualSlices(f32, &x_primal, &x_norm);
+    try expectDense(&w_z, &x_norm, test_in, &z);
+    try expectDense(&w_alpha, &x_norm, test_in, &alpha);
+
+    // The folded `ssm_out` reads the grouped head order, so the primal product takes the regroup.
+    kernels.project(0, .gdn_out, .mix_o, &.{.{ .weight = .ssm_out, .out = .mix_out }});
+    var grouped: [test_rows * test_in]f32 = undefined;
+    for (0..test_rows) |i| {
+        const hd: usize = test_regroup.head_dim;
+        const nk: usize = test_regroup.key_heads;
+        const rep: usize = test_regroup.repeat;
+        for (0..hd) |d| {
+            for (0..nk) |k| {
+                for (0..rep) |q| {
+                    const tiled = mix_o[i * test_in ..][d + hd * (k + nk * q)];
+                    grouped[i * test_in ..][d + hd * (rep * k + q)] = tiled;
+                }
+            }
+        }
+    }
+
+    try expectDense(&w_out, &grouped, test_in, &mix_out);
+}

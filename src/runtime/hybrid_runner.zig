@@ -345,6 +345,9 @@ pub fn HybridRunner(comptime Family: type) type {
                 naive.embedLookup(self.prefix.embed.*, r.token, d, x[i * d ..][0..d]);
             }
 
+            // The boot refuses a rotation, because the device layers apply none.
+            std.debug.assert(self.card.hadamard_rotation == null);
+
             var l: u32 = 0;
             while (l < self.host_layers) : (l += 1) {
                 self.prefix.layerForward(l, rows);

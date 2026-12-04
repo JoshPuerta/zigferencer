@@ -278,6 +278,17 @@ fn stageFile(comptime Family: type, arena: std.mem.Allocator, bytes: []const u8)
     const parsed = try parser.parse(arena, bytes);
     const card = try loader.cardFromParsed(parsed, file, .debug);
     const refs = try loader.bindTensors(arena, parsed, bytes, file, .debug);
+    return stageBound(Family, arena, parsed, card, refs);
+}
+
+/// The steps of `stageFile` after the bind: the weight check, the vocabulary, and the placement.
+fn stageBound(
+    comptime Family: type,
+    arena: std.mem.Allocator,
+    parsed: parser.Parsed,
+    card: loader.ModelCard,
+    refs: []const loader.TensorRef,
+) !Staged {
     try checkWeights(Family, &card, refs);
     const v = try vocab.buildFromParsed(arena, parsed);
 
@@ -378,6 +389,75 @@ test "test_gguf: a next-token block loads as the plain trunk and steps to the sa
     const want = try stepLogits(qwen_layer, arena, &plain);
     const got = try stepLogits(qwen_layer, arena, &nextn);
     try std.testing.expectEqualSlices(f32, want, got);
+}
+
+/// Write the Qwen file of `options` into `tmp` as `name`, and load it as a `run` boot does.
+fn loadQwenFile(
+    arena: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    name: []const u8,
+    options: test_gguf.Options,
+) !loader.Loaded {
+    const io = std.testing.io;
+    const built = try test_gguf.build(arena, qwen_layer, options);
+    const file = try tmp.dir.createFile(io, name, .{});
+    defer file.close(io);
+
+    var buffer: [256]u8 = undefined;
+    var w = file.writer(io, &buffer);
+    try w.interface.writeAll(built.bytes);
+    try w.interface.flush();
+
+    const path = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, name });
+    return loader.loadWith(io, arena, path, .{ .prefault = false, .quiet = true });
+}
+
+test "test_gguf: a rotated twin loads from disk and steps to the logits of the plain file" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var plain_file = try loadQwenFile(arena, &tmp, "plain.gguf", .{});
+    defer plain_file.close();
+    var twin_file = try loadQwenFile(arena, &tmp, "twin.gguf", .{ .hadamard_block = 16 });
+    defer twin_file.close();
+    try std.testing.expect(plain_file.card.hadamard_rotation == null);
+    try std.testing.expect(twin_file.card.hadamard_rotation != null);
+
+    const plain = try stageBound(
+        qwen_layer,
+        arena,
+        plain_file.parsed,
+        plain_file.card,
+        plain_file.tensors,
+    );
+    const twin = try stageBound(
+        qwen_layer,
+        arena,
+        twin_file.parsed,
+        twin_file.card,
+        twin_file.tensors,
+    );
+    const want = try stepLogits(qwen_layer, arena, &plain);
+    const got = try stepLogits(qwen_layer, arena, &twin);
+
+    // Nine matmuls lie on the longest path: two in each mixer and each FFN, then the lm_head.
+    // Each one sums at most 96 products in another order, and the fold and the rotation add
+    // `2 log2(16) + 8` roundings, so each adds at most 112 u of relative error. The norms rescale,
+    // and the gates change a relative error by a factor near 1, so the sum stays under 1024 u.
+    const u: f32 = std.math.pow(f32, 2, -24);
+    var scale: f32 = 0;
+    for (want) |v| {
+        scale = @max(scale, @abs(v));
+    }
+
+    try std.testing.expect(scale > 0);
+    for (want, got) |a, b| {
+        try std.testing.expect(@abs(a - b) <= 1024 * u * scale);
+    }
 }
 
 test "a NaN weight value ends the step with a typed error or a sampled token" {

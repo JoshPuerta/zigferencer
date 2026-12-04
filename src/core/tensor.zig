@@ -24,6 +24,15 @@ const std = @import("std");
 const dtype = @import("dtype.zig");
 const limits = @import("limits.zig");
 
+/// How the input of a matrix is rotated before its matmul. The loader sets it from the file.
+pub const InputRotation = enum {
+    none,
+    /// The signs of the input width, then the block Hadamard transform.
+    hadamard,
+    /// The GDN value heads move from the tiled into the grouped order, then `hadamard`.
+    hadamard_after_head_regroup,
+};
+
 pub const Tensor = struct {
     dtype: dtype.GgmlType,
     n_dims: u8,
@@ -33,6 +42,7 @@ pub const Tensor = struct {
     byte_stride: [limits.max_n_dims]u32,
     /// Caller-owned. Tensor never frees.
     data: []const u8,
+    input_rotation: InputRotation = .none,
 
     /// Total element count (product of the active dims).
     pub fn numel(self: Tensor) usize {

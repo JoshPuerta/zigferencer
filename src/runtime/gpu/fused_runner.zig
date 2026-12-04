@@ -74,6 +74,7 @@ const step_stats = @import("../../core/step_stats.zig");
 const time = @import("../../core/utils/time.zig");
 const loader = @import("../../io/gguf/loader.zig");
 const attn_record = @import("attn_record.zig");
+const dispatch_guard = @import("dispatch_guard.zig");
 const fused_commands = @import("fused_commands.zig");
 const fused_weights = @import("fused_weights.zig");
 const fused_layer_kernels = @import("fused_layer_kernels.zig");
@@ -1172,6 +1173,7 @@ pub fn FusedRunner(comptime Family: type) type {
             try weight_check.checkWeights(Family, card, loaded.tensors);
             try kernels.AttentionSplit.guardHeadDim(card.head_dim);
             try Family.fusedGuard(card);
+            try dispatch_guard.requireNoRotation(card);
             return detectQuant(loaded);
         }
 
@@ -2279,6 +2281,8 @@ pub fn FusedRunner(comptime Family: type) type {
             const d = self.card.embedding_length;
             const x_host = self.commands.stage_in.sliceTyped(f32, (row + 1) * d);
             naive.embedLookup(self.embed.*, token, d, x_host[row * d ..][0..d]);
+            // The boot refuses a rotation, because the device layers apply none.
+            assert(self.card.hadamard_rotation == null);
         }
     };
 }

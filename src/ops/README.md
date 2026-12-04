@@ -22,6 +22,7 @@ on no backend.
 | `attention_naive.zig` | The scalar attention part, merge, and row that `naive.zig` re-exports. |
 | `gdn.zig` | The control flow of the Gated DeltaNet step of the Qwen layers, and its scalar reference. |
 | `gdn_simd.zig` | The lane arithmetic of the GDN step that both SIMD backends share. |
+| `hadamard.zig` | The Hadamard input rotation of a folded weight, its inverse for an embedding row, and the GDN head regroup. |
 
 ## How the pieces fit
 

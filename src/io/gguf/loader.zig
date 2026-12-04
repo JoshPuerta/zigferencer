@@ -16,6 +16,10 @@
 //! Next-token blocks. A file can hold next-token prediction blocks after the trunk. The card counts
 //! the trunk alone. The loader binds the tensors of the blocks, and no runner reads them.
 //!
+//! Rotation. A file with `prism.hadamard.*` keys gets a `HadamardRotation` on its card. The loader
+//! marks each folded matrix with its `input_rotation`, and it refuses a list that does not match
+//! the tensors.
+//!
 //! Alignment. The kernels view tensor data in place. A scalar dtype needs its element width as the
 //! address alignment, and a quant block type needs none. The parser proves only the offset a
 //! multiple of `general.alignment`, so `bindTensors` checks the address.
@@ -29,12 +33,14 @@ const file_map = @import("../../os/file_map.zig");
 const mmap = @import("../mmap.zig");
 const parser = @import("parser.zig");
 const prop = @import("../../core/utils/prop.zig");
-const Tensor = @import("../../core/tensor.zig").Tensor;
+const tensor_mod = @import("../../core/tensor.zig");
+const Tensor = tensor_mod.Tensor;
 const time = @import("../../core/utils/time.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const log = std.log.scoped(.gguf);
+const assert = std.debug.assert;
 
 // -- constants --------------------------------------------------------------
 
@@ -49,6 +55,19 @@ pub const head_tensor = "output.weight";
 
 /// The norm before the lm_head.
 pub const output_norm_tensor = "output_norm.weight";
+
+/// The prefix of the metadata keys of the Hadamard rotation.
+const hadamard_prefix = "prism.hadamard.";
+
+/// The most sign vectors of one file. A folded matrix reads one of a few input widths.
+const hadamard_sign_widths_max = 8;
+
+/// The matrices of a family whose input the file can rotate, as the `<kind>` of
+/// `blk.<layer>.<kind>.weight`. `output.weight` is foldable in every family.
+const llama_foldable = [_][]const u8{
+    "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down",
+};
+const qwen35_foldable = llama_foldable ++ [_][]const u8{ "attn_qkv", "attn_gate", "ssm_out" };
 
 // -- types ------------------------------------------------------------------
 
@@ -101,6 +120,58 @@ pub const GdnParams = struct {
     }
 };
 
+/// The Hadamard rotation of a file with folded matrices. The slices borrow from the parse.
+pub const HadamardRotation = struct {
+    /// The order of one diagonal block of H, a power of two.
+    block: u32,
+    /// The input width of each sign vector, in file order. Each is a multiple of `block`.
+    sign_widths: []const i32,
+    /// The sign vectors back to back, in `sign_widths` order. Each value is +1 or -1.
+    sign_values: []const i32,
+    /// The folded matrices, by tensor name.
+    weight_names: []const []const u8,
+    /// The head order of the `ssm_out` input. Null: the file keeps the tiled order.
+    head_regroup: ?HeadRegroup,
+
+    /// The sign vector of the input width `width`, or null when the file holds none.
+    pub fn signs(self: HadamardRotation, width: usize) ?[]const i32 {
+        assert(self.sign_widths.len <= hadamard_sign_widths_max);
+
+        var offset: usize = 0;
+        for (self.sign_widths) |w| {
+            const len: usize = @intCast(w);
+            if (len == width) return self.sign_values[offset..][0..len];
+            offset += len;
+        }
+
+        return null;
+    }
+
+    /// The widest input of a rotated matrix, the row width of the rotation scratch.
+    pub fn maxWidth(self: HadamardRotation) u32 {
+        assert(self.sign_widths.len >= 1);
+
+        var widest: u32 = 0;
+        for (self.sign_widths) |w| {
+            widest = @max(widest, @as(u32, @intCast(w)));
+        }
+
+        return widest;
+    }
+};
+
+/// The head order of a GDN value vector that a folded `ssm_out` reads: `repeat` heads of each of
+/// the `key_heads` key heads, side by side.
+pub const HeadRegroup = struct {
+    head_dim: u32,
+    key_heads: u32,
+    repeat: u32,
+
+    pub fn width(self: HeadRegroup) u64 {
+        return @as(u64, self.head_dim) * self.key_heads * self.repeat;
+    }
+};
+
 pub const ModelCard = struct {
     arch: Arch,
     architecture: []const u8,
@@ -130,6 +201,9 @@ pub const ModelCard = struct {
 
     /// Gated-DeltaNet params. Null for Llama.
     gdn: ?GdnParams = null,
+
+    /// The rotation of the folded matrices. Null: the file folds no matrix.
+    hadamard_rotation: ?HadamardRotation = null,
 
     /// The dimensions that size the KV, as a plain value for the planner.
     pub fn kvShape(self: ModelCard) kv_budget.KvShape {
@@ -217,6 +291,35 @@ const MetadataReader = struct {
             },
             else => self.wrongType(key, v),
         };
+    }
+
+    fn ints(self: MetadataReader, key: []const u8) Error![]const i32 {
+        const v = try self.value(key);
+        return switch (v.*) {
+            .array => |a| switch (a) {
+                .i32s => |s| s,
+                else => self.wrongType(key, v),
+            },
+            else => self.wrongType(key, v),
+        };
+    }
+
+    /// The value of an optional key. Only an absent key takes `default`. A wrong type fails.
+    fn boolOr(self: MetadataReader, key: []const u8, default: bool) Error!bool {
+        const v = findMetadata(self.parsed, key) orelse return default;
+        return switch (v.*) {
+            .bool_val => |b| b,
+            else => self.wrongType(key, v),
+        };
+    }
+
+    /// Refuse a string key that holds another value than `want`.
+    fn expectString(self: MetadataReader, key: []const u8, want: []const u8) Error!void {
+        const got = try self.string(key);
+        if (std.mem.eql(u8, got, want)) return;
+
+        self.fail("the key {s} holds {s}, and the engine reads {s} only", .{ key, got, want });
+        return error.BadKeyValue;
     }
 
     /// A value that does not fit a `u32` is a bad value, not a narrowing cast.
@@ -325,6 +428,11 @@ pub fn loadWith(
         try bindTensors(arena, parsed, bytes, file, .debug)
     else
         try bindTensors(arena, parsed, bytes, file, .err);
+    if (opts.quiet) {
+        try markRotations(refs, &card, file, .debug);
+    } else {
+        try markRotations(refs, &card, file, .err);
+    }
 
     const t_done = Io.Clock.Timestamp.now(io, .awake);
     if (!opts.quiet) {
@@ -424,6 +532,7 @@ pub fn cardFromParsed(
         .full_attention_interval = try meta.int(pk(&kb, arch_str, ".full_attention_interval")),
     } else null;
 
+    const hadamard_rotation = try readHadamard(meta, arch, gdn);
     const tokens = try meta.strings("tokenizer.ggml.tokens");
 
     // Check the bounds. A typed error here keeps a file from sizing past `core/limits.zig`.
@@ -525,6 +634,7 @@ pub fn cardFromParsed(
         .eos_token_id = eos,
         .chat_template = chat,
         .gdn = gdn,
+        .hadamard_rotation = hadamard_rotation,
     };
     try checkCard(card, file, refusal_level);
     return card;
@@ -539,7 +649,7 @@ pub fn bindTensors(
     bytes: []const u8,
     file: []const u8,
     comptime refusal_level: std.log.Level,
-) Error![]const TensorRef {
+) Error![]TensorRef {
     const refs = try arena.alloc(TensorRef, parsed.tensors.len);
     // The parser proves the starts in table order, so each tensor must start past the previous end.
     var prev_end: u64 = parsed.data_offset;
@@ -695,6 +805,56 @@ pub fn bindTensors(
     }
 
     return refs;
+}
+
+/// Mark each folded matrix of `refs` with the rotation of its input. Refuse a list name that the
+/// file does not hold as a matrix, a width without signs, a latent table without its own lm_head,
+/// and a Q2_0 matrix that the list misses. Each list name takes one pass over `refs`.
+pub fn markRotations(
+    refs: []TensorRef,
+    card: *const ModelCard,
+    file: []const u8,
+    comptime refusal_level: std.log.Level,
+) Error!void {
+    const rot = card.hadamard_rotation orelse return;
+    assert(rot.weight_names.len >= 1);
+    assert(rot.sign_widths.len >= 1);
+
+    const names_key = hadamard_prefix ++ "weight_names";
+    for (rot.weight_names) |name| {
+        const ref = findRef(refs, name) orelse {
+            refuse(refusal_level, "{s}: the key {s} names {s}, which the file does not hold", .{
+                file, names_key, name,
+            });
+            return error.BadKeyValue;
+        };
+        try markOne(ref, rot, file, refusal_level);
+    }
+
+    // The table entries are latent, so the lm_head must be a folded matrix of its own.
+    const inverse_key = hadamard_prefix ++ "inverse_weight_names";
+    const embed = findRef(refs, embed_tensor);
+    const embed_signed = if (embed) |e| rot.signs(e.tensor.shape[0]) != null else false;
+    if (!embed_signed or findRef(refs, head_tensor) == null) {
+        refuse(
+            refusal_level,
+            "{s}: the key {s} names " ++ embed_tensor ++ ", and the file holds no such " ++
+                "table with a sign vector of its width, or no " ++ head_tensor,
+            .{ file, inverse_key },
+        );
+        return error.BadKeyValue;
+    }
+
+    for (refs) |ref| {
+        if (ref.tensor.dtype != .q2_0) continue;
+        if (ref.tensor.input_rotation != .none) continue;
+        if (std.mem.eql(u8, ref.name, embed_tensor)) continue;
+
+        refuse(refusal_level, "{s}: the key {s} misses the Q2_0 matrix {s}", .{
+            file, names_key, ref.name,
+        });
+        return error.BadKeyValue;
+    }
 }
 
 /// Whether the engine applies the RoPE scaling a file declares. It applies none, or the llama3
@@ -870,6 +1030,225 @@ fn checkGdn(
         );
         return error.BadKeyValue;
     }
+}
+
+/// The Hadamard rotation of the file, or null when it holds no version key. Each key gets a check
+/// here, because a wrong sign or block changes every output and nothing downstream detects it.
+fn readHadamard(meta: MetadataReader, arch: Arch, gdn: ?GdnParams) Error!?HadamardRotation {
+    const version_key = hadamard_prefix ++ "version";
+    if (findMetadata(meta.parsed, version_key) == null) return null;
+
+    const version = try meta.int(version_key);
+    if (version != 1) {
+        meta.fail("the key {s} holds {d}, and the engine reads version 1 only", .{
+            version_key, version,
+        });
+        return error.BadKeyValue;
+    }
+
+    // Version 1 keeps an lm_head of its own.
+    const tied_key = hadamard_prefix ++ "tied_output";
+    if (try meta.boolOr(tied_key, false)) {
+        meta.fail("the key {s} is true, and version 1 holds no tied output", .{tied_key});
+        return error.BadKeyValue;
+    }
+
+    const block_key = hadamard_prefix ++ "block_size";
+    const block = try meta.int(block_key);
+    if (block == 0 or !std.math.isPowerOfTwo(block)) {
+        meta.fail("the key {s} holds {d}, which is not a power of two", .{ block_key, block });
+        return error.BadKeyValue;
+    }
+
+    try meta.expectString(hadamard_prefix ++ "transform", "normalized-sylvester-walsh-hadamard");
+    try meta.expectString(hadamard_prefix ++ "axis", "input-last-dimension");
+    try meta.expectString(hadamard_prefix ++ "sign_mode", "explicit");
+
+    const widths = try meta.ints(hadamard_prefix ++ "sign_widths");
+    const values = try meta.ints(hadamard_prefix ++ "sign_values");
+    try checkSigns(meta, block, widths, values);
+
+    const names = try readFoldedNames(meta, arch);
+    const inverse_key = hadamard_prefix ++ "inverse_weight_names";
+    const inverse = try meta.strings(inverse_key);
+    if (inverse.len != 1 or !std.mem.eql(u8, inverse[0], embed_tensor)) {
+        meta.fail("the key {s} holds {d} names, and the engine reads [" ++ embed_tensor ++
+            "] only", .{ inverse_key, inverse.len });
+        return error.BadKeyValue;
+    }
+
+    const grouped = try meta.boolOr(hadamard_prefix ++ "gdn_v_grouped", false);
+    return .{
+        .block = block,
+        .sign_widths = widths,
+        .sign_values = values,
+        .weight_names = names,
+        .head_regroup = if (grouped) try headRegroup(meta, gdn) else null,
+    };
+}
+
+/// Refuse a sign table whose widths do not split the values into whole blocks, or whose values
+/// are not +1 or -1.
+fn checkSigns(
+    meta: MetadataReader,
+    block: u32,
+    widths: []const i32,
+    values: []const i32,
+) Error!void {
+    assert(std.math.isPowerOfTwo(block));
+
+    const widths_key = hadamard_prefix ++ "sign_widths";
+    if (widths.len == 0 or widths.len > hadamard_sign_widths_max) {
+        meta.fail("the key {s} holds {d} widths, and the engine reads 1 to {d}", .{
+            widths_key, widths.len, hadamard_sign_widths_max,
+        });
+        return error.BadKeyValue;
+    }
+
+    var total: u64 = 0;
+    for (widths, 0..) |w, i| {
+        const duplicate = std.mem.indexOfScalar(i32, widths[0..i], w) != null;
+        if (w <= 0 or @as(u32, @intCast(w)) % block != 0 or duplicate) {
+            meta.fail("the key {s} holds the width {d}, which is not a new multiple of {d}", .{
+                widths_key, w, block,
+            });
+            return error.BadKeyValue;
+        }
+
+        total += @intCast(w);
+    }
+
+    const values_key = hadamard_prefix ++ "sign_values";
+    if (total != values.len) {
+        meta.fail("the key {s} holds {d} values, and the widths sum to {d}", .{
+            values_key, values.len, total,
+        });
+        return error.BadKeyValue;
+    }
+
+    for (values) |v| {
+        if (v == 1 or v == -1) continue;
+
+        meta.fail("the key {s} holds {d}, which is not +1 or -1", .{ values_key, v });
+        return error.BadKeyValue;
+    }
+}
+
+/// The list of folded matrices. The format folds only the foldable matrices of the family.
+fn readFoldedNames(meta: MetadataReader, arch: Arch) Error![]const []const u8 {
+    const names_key = hadamard_prefix ++ "weight_names";
+    const names = try meta.strings(names_key);
+    if (names.len == 0) {
+        meta.fail("the key {s} is empty", .{names_key});
+        return error.BadKeyValue;
+    }
+
+    for (names) |name| {
+        if (foldable(arch, name)) continue;
+
+        meta.fail("the key {s} names {s}, which is not a foldable matrix of {t}", .{
+            names_key, name, arch,
+        });
+        return error.BadKeyValue;
+    }
+
+    return names;
+}
+
+/// The regroup of a GDN value vector into the grouped head order of a folded `ssm_out`.
+fn headRegroup(meta: MetadataReader, gdn: ?GdnParams) Error!HeadRegroup {
+    const key = hadamard_prefix ++ "gdn_v_grouped";
+    const g = gdn orelse {
+        meta.fail("the key {s} is true, and the architecture has no GDN layer", .{key});
+        return error.BadKeyValue;
+    };
+    if (g.group_count == 0 or g.time_step_rank % g.group_count != 0) {
+        meta.fail("the key {s} is true, and {d} value heads do not split over {d} key heads", .{
+            key, g.time_step_rank, g.group_count,
+        });
+        return error.BadKeyValue;
+    }
+
+    return .{
+        .head_dim = g.state_size,
+        .key_heads = g.group_count,
+        .repeat = g.time_step_rank / g.group_count,
+    };
+}
+
+/// Mark one listed matrix. The file names it once, as a matrix, at a width with a sign vector.
+fn markOne(
+    ref: *TensorRef,
+    rot: HadamardRotation,
+    file: []const u8,
+    comptime refusal_level: std.log.Level,
+) Error!void {
+    const names_key = hadamard_prefix ++ "weight_names";
+    const t = &ref.tensor;
+    if (t.n_dims != 2 or t.input_rotation != .none) {
+        refuse(refusal_level, "{s}: the key {s} names {s} twice, or a tensor of {d} dims", .{
+            file, names_key, ref.name, t.n_dims,
+        });
+        return error.BadKeyValue;
+    }
+
+    const width = t.shape[0];
+    if (rot.signs(width) == null) {
+        refuse(refusal_level, "{s}: the key {s} names {s}, and no sign vector has its width {d}", .{
+            file, names_key, ref.name, width,
+        });
+        return error.BadKeyValue;
+    }
+
+    const ssm_out = std.mem.endsWith(u8, ref.name, ".ssm_out.weight");
+    const regroup = if (ssm_out) rot.head_regroup else null;
+    if (regroup) |r| {
+        if (r.width() != width) {
+            refuse(refusal_level, "{s}: {s} has the width {d}, and the GDN heads hold {d}", .{
+                file, ref.name, width, r.width(),
+            });
+            return error.BadKeyValue;
+        }
+    }
+
+    t.input_rotation = if (regroup != null) .hadamard_after_head_regroup else .hadamard;
+}
+
+/// Whether `name` is `output.weight` or `blk.<layer>.<kind>.weight` with a foldable kind of `arch`.
+fn foldable(arch: Arch, name: []const u8) bool {
+    if (std.mem.eql(u8, name, head_tensor)) return true;
+
+    const prefix = "blk.";
+    const suffix = ".weight";
+    if (!std.mem.startsWith(u8, name, prefix)) return false;
+    if (!std.mem.endsWith(u8, name, suffix)) return false;
+
+    const rest = name[prefix.len..];
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return false;
+    if (dot == 0) return false;
+    for (rest[0..dot]) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+
+    if (rest.len < dot + 1 + suffix.len) return false;
+    const kind = rest[dot + 1 .. rest.len - suffix.len];
+    const kinds: []const []const u8 = switch (arch) {
+        .llama => &llama_foldable,
+        .qwen35 => &qwen35_foldable,
+    };
+    for (kinds) |k| {
+        if (std.mem.eql(u8, k, kind)) return true;
+    }
+
+    return false;
+}
+
+fn findRef(refs: []TensorRef, name: []const u8) ?*TensorRef {
+    for (refs) |*ref| {
+        if (std.mem.eql(u8, ref.name, name)) return ref;
+    }
+
+    return null;
 }
 
 /// The product of two card values, or a refusal when it passes 32 bits.
@@ -1522,4 +1901,267 @@ test "property: parse then bind over a mutated sample binds inside the bytes or 
         prop.genSeed(*const parser.Sample),
         checkParseBind,
     );
+}
+
+/// The block of the test rotation, and its three sign widths: the 32 of the hidden vector, the 64
+/// of the FFN, and the 96 of the GDN value vector.
+const test_block = 16;
+const test_widths = [_]i32{ 32, 64, 96 };
+const test_signs: [192]i32 = blk: {
+    var signs: [192]i32 = undefined;
+    for (&signs, 0..) |*s, i| {
+        s.* = if ((i * 7) % 3 == 0) -1 else 1;
+    }
+    break :blk signs;
+};
+
+/// The value of each `prism.hadamard.<field>` key of a test file. Null: the file omits the key.
+const HadamardKeys = struct {
+    version: ?parser.Value = .{ .u32_val = 1 },
+    tied_output: ?parser.Value = null,
+    block_size: ?parser.Value = .{ .u32_val = test_block },
+    transform: ?parser.Value = .{ .string = "normalized-sylvester-walsh-hadamard" },
+    axis: ?parser.Value = .{ .string = "input-last-dimension" },
+    sign_mode: ?parser.Value = .{ .string = "explicit" },
+    sign_widths: ?parser.Value = .{ .array = .{ .i32s = &test_widths } },
+    sign_values: ?parser.Value = .{ .array = .{ .i32s = &test_signs } },
+    weight_names: ?parser.Value = .{ .array = .{ .strings = &.{
+        "output.weight",
+        "blk.0.ssm_out.weight",
+        "blk.0.ffn_down.weight",
+    } } },
+    inverse_weight_names: ?parser.Value = .{ .array = .{ .strings = &.{embed_tensor} } },
+    gdn_v_grouped: ?parser.Value = .{ .bool_val = true },
+};
+
+/// The small card of `arch` with six GDN value heads over two key heads, so the regroup moves
+/// heads, and the value vector is 96 wide. The key head count and the repeat differ, so a swap of
+/// the two shows.
+fn rotationCard(comptime arch: Arch) ModelCard {
+    var card = smallCard(arch);
+    if (card.gdn) |*g| {
+        g.time_step_rank = 6;
+        g.inner_size = 96;
+    }
+
+    return card;
+}
+
+/// The card of a test file that holds the keys of `keys`.
+fn rotationCardOf(comptime arch: Arch, keys: HadamardKeys) Error!ModelCard {
+    var base: [24]parser.MetadataPair = undefined;
+    const common = cardMetadata(arch, rotationCard(arch), &base);
+    var pairs: [24 + @typeInfo(HadamardKeys).@"struct".fields.len]parser.MetadataPair = undefined;
+    @memcpy(pairs[0..common.len], common);
+    var len = common.len;
+    inline for (@typeInfo(HadamardKeys).@"struct".fields) |f| {
+        if (@field(keys, f.name)) |v| {
+            pairs[len] = .{ .key = hadamard_prefix ++ f.name, .value = v };
+            len += 1;
+        }
+    }
+
+    const parsed: parser.Parsed = .{
+        .header = undefined,
+        .metadata = pairs[0..len],
+        .tensors = &.{},
+        .data_offset = 0,
+        .alignment = 1,
+    };
+    return cardFromParsed(parsed, "case.gguf", .debug);
+}
+
+test "cardFromParsed: a valid rotation loads with its signs and its head regroup" {
+    const card = try rotationCardOf(.qwen35, .{});
+    const rot = card.hadamard_rotation.?;
+    try std.testing.expectEqual(@as(u32, test_block), rot.block);
+    try std.testing.expectEqualSlices(i32, test_signs[0..32], rot.signs(32).?);
+    try std.testing.expectEqualSlices(i32, test_signs[32..96], rot.signs(64).?);
+    try std.testing.expectEqualSlices(i32, test_signs[96..], rot.signs(96).?);
+    try std.testing.expect(rot.signs(48) == null);
+    try std.testing.expectEqual(@as(u32, 96), rot.maxWidth());
+    const r = rot.head_regroup.?;
+    try std.testing.expectEqual(HeadRegroup{ .head_dim = 16, .key_heads = 2, .repeat = 3 }, r);
+
+    // A file without the version key folds no matrix.
+    const plain = try rotationCardOf(.qwen35, .{ .version = null });
+    try std.testing.expect(plain.hadamard_rotation == null);
+
+    // A Llama file folds its attention and its lm_head, with no head regroup.
+    const llama = try rotationCardOf(.llama, .{
+        .weight_names = .{ .array = .{ .strings = &.{ head_tensor, "blk.0.attn_q.weight" } } },
+        .gdn_v_grouped = null,
+    });
+    const llama_rot = llama.hadamard_rotation.?;
+    try std.testing.expect(llama_rot.head_regroup == null);
+    try std.testing.expectEqual(@as(usize, 2), llama_rot.weight_names.len);
+}
+
+test "cardFromParsed: each Hadamard key refuses a value that breaks its rule" {
+    const Case = struct { arch: Arch = .qwen35, keys: HadamardKeys, want: Error };
+    const bad = error.BadKeyValue;
+    const wrong = error.WrongKeyType;
+    const missing = error.MissingKey;
+    const S = parser.Value;
+    const strings = struct {
+        fn of(comptime names: []const []const u8) ?parser.Value {
+            return .{ .array = .{ .strings = names } };
+        }
+    }.of;
+    const signs_short: S = .{ .array = .{ .i32s = test_signs[0..191] } };
+    var signs_zero = test_signs;
+    signs_zero[5] = 0;
+    const cases = [_]Case{
+        .{ .keys = .{ .version = .{ .u32_val = 2 } }, .want = bad },
+        .{ .keys = .{ .version = .{ .string = "1" } }, .want = wrong },
+        .{ .keys = .{ .tied_output = .{ .bool_val = true } }, .want = bad },
+        .{ .keys = .{ .tied_output = .{ .u32_val = 0 } }, .want = wrong },
+        .{ .keys = .{ .block_size = .{ .u32_val = 12 } }, .want = bad },
+        .{ .keys = .{ .block_size = .{ .u32_val = 0 } }, .want = bad },
+        .{ .keys = .{ .block_size = null }, .want = missing },
+        .{ .keys = .{ .transform = .{ .string = "walsh" } }, .want = bad },
+        .{ .keys = .{ .axis = .{ .string = "output-first-dimension" } }, .want = bad },
+        .{ .keys = .{ .sign_mode = .{ .string = "identity" } }, .want = bad },
+        .{ .keys = .{ .sign_widths = .{ .array = .{ .i32s = &.{} } } }, .want = bad },
+        .{ .keys = .{ .sign_widths = .{ .array = .{ .i32s = &.{ 32, 56, 8 } } } }, .want = bad },
+        .{ .keys = .{ .sign_widths = .{ .array = .{ .i32s = &.{ 32, 32, 32 } } } }, .want = bad },
+        .{ .keys = .{ .sign_widths = .{ .array = .{ .i32s = &.{ -32, 128 } } } }, .want = bad },
+        .{ .keys = .{ .sign_widths = .{ .array = .{ .u32s = &.{ 32, 64 } } } }, .want = wrong },
+        .{ .keys = .{ .sign_values = signs_short }, .want = bad },
+        .{ .keys = .{ .sign_values = .{ .array = .{ .i32s = &signs_zero } } }, .want = bad },
+        .{ .keys = .{ .sign_values = null }, .want = missing },
+        .{ .keys = .{ .weight_names = strings(&.{}) }, .want = bad },
+        .{ .keys = .{ .weight_names = strings(&.{"blk.0.ssm_alpha.weight"}) }, .want = bad },
+        .{ .keys = .{ .weight_names = strings(&.{embed_tensor}) }, .want = bad },
+        .{ .keys = .{ .weight_names = strings(&.{"blk.x.attn_q.weight"}) }, .want = bad },
+        .{ .keys = .{ .weight_names = strings(&.{"blk.0.attn_q"}) }, .want = bad },
+        .{
+            .arch = .llama,
+            .keys = .{ .weight_names = strings(&.{"blk.0.ssm_out.weight"}), .gdn_v_grouped = null },
+            .want = bad,
+        },
+        .{ .keys = .{ .inverse_weight_names = null }, .want = missing },
+        .{ .keys = .{ .inverse_weight_names = strings(&.{head_tensor}) }, .want = bad },
+        .{ .keys = .{ .inverse_weight_names = strings(&.{}) }, .want = bad },
+        .{ .arch = .llama, .keys = .{ .weight_names = strings(&.{head_tensor}) }, .want = bad },
+        .{ .keys = .{ .gdn_v_grouped = .{ .u32_val = 1 } }, .want = wrong },
+    };
+    // Every case runs, so one failure does not hide the next.
+    var failed: u32 = 0;
+    for (cases, 0..) |c, i| {
+        const got = switch (c.arch) {
+            inline else => |a| rotationCardOf(a, c.keys),
+        };
+        std.testing.expectError(c.want, got) catch {
+            std.debug.print("Hadamard key case {d} failed\n", .{i});
+            failed += 1;
+        };
+    }
+
+    try std.testing.expectEqual(@as(u32, 0), failed);
+}
+
+/// One tensor of a rotation test file. Only the name, the dtype, and the shape matter.
+fn testRef(name: []const u8, t: dtype.GgmlType, shape: []const u32) TensorRef {
+    var dims: [4]u32 = .{ 1, 1, 1, 1 };
+    @memcpy(dims[0..shape.len], shape);
+    return .{ .name = name, .tensor = .{
+        .dtype = t,
+        .n_dims = @intCast(shape.len),
+        .shape = dims,
+        .byte_stride = .{ 0, 0, 0, 0 },
+        .data = &.{},
+    } };
+}
+
+/// The tensors of a valid rotation test file, in the order of `markCase` edits.
+fn rotationRefs() [5]TensorRef {
+    const q2: dtype.GgmlType = .q2_0;
+    return .{
+        testRef(embed_tensor, q2, &.{ 32, 8 }),
+        testRef(head_tensor, q2, &.{ 32, 8 }),
+        testRef("blk.0.ssm_out.weight", q2, &.{ 96, 32 }),
+        testRef("blk.0.ffn_down.weight", q2, &.{ 64, 32 }),
+        testRef("blk.0.ssm_alpha.weight", .f32, &.{ 32, 4 }),
+    };
+}
+
+test "markRotations: each listed matrix gets the rotation of its input" {
+    const card = try rotationCardOf(.qwen35, .{});
+    var refs = rotationRefs();
+    try markRotations(&refs, &card, "case.gguf", .debug);
+    const want = [_]tensor_mod.InputRotation{
+        .none,
+        .hadamard,
+        .hadamard_after_head_regroup,
+        .hadamard,
+        .none,
+    };
+    for (refs, want) |ref, w| {
+        try std.testing.expectEqual(w, ref.tensor.input_rotation);
+    }
+
+    // A card without a rotation marks no tensor.
+    const plain = try rotationCardOf(.qwen35, .{ .version = null });
+    var plain_refs = rotationRefs();
+    try markRotations(&plain_refs, &plain, "case.gguf", .debug);
+    for (plain_refs) |ref| {
+        try std.testing.expectEqual(tensor_mod.InputRotation.none, ref.tensor.input_rotation);
+    }
+}
+
+test "markRotations: a file that breaks the list of folded matrices refuses" {
+    const Edit = *const fn (*[5]TensorRef) void;
+    const E = struct {
+        fn noOutput(r: *[5]TensorRef) void {
+            r[1].name = "output_b.weight";
+        }
+        fn noEmbed(r: *[5]TensorRef) void {
+            r[0].name = "token_embd_b.weight";
+        }
+        fn embedWidth(r: *[5]TensorRef) void {
+            r[0].tensor.shape[0] = 48;
+        }
+        fn missingName(r: *[5]TensorRef) void {
+            r[3].name = "blk.1.ffn_down.weight";
+        }
+        fn vector(r: *[5]TensorRef) void {
+            r[3].tensor.n_dims = 1;
+        }
+        fn noSigns(r: *[5]TensorRef) void {
+            r[3].tensor.shape[0] = 48;
+        }
+        fn regroupWidth(r: *[5]TensorRef) void {
+            r[2].tensor.shape[0] = 32;
+        }
+        fn unlistedQ2(r: *[5]TensorRef) void {
+            r[4].tensor.dtype = .q2_0;
+        }
+    };
+    const card = try rotationCardOf(.qwen35, .{});
+    const edits = [_]Edit{
+        &E.noOutput,
+        &E.noEmbed,
+        &E.embedWidth,
+        &E.missingName,
+        &E.vector,
+        &E.noSigns,
+        &E.regroupWidth,
+        &E.unlistedQ2,
+    };
+    for (edits) |edit| {
+        var refs = rotationRefs();
+        edit(&refs);
+        try std.testing.expectError(error.BadKeyValue, markRotations(&refs, &card, "x", .debug));
+    }
+
+    // A name that the list holds twice refuses.
+    const twice = try rotationCardOf(.qwen35, .{ .weight_names = .{ .array = .{ .strings = &.{
+        "output.weight",
+        "blk.0.ssm_out.weight",
+        "blk.0.ffn_down.weight",
+        "output.weight",
+    } } } });
+    var refs = rotationRefs();
+    try std.testing.expectError(error.BadKeyValue, markRotations(&refs, &twice, "x", .debug));
 }

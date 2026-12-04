@@ -15,6 +15,11 @@
 //! Next-token blocks. A file can hold blocks after the trunk, as a multi-token prediction file
 //! does. Each such block holds the weights of the last trunk layer and four next-token tensors.
 //! No runner reads them.
+//!
+//! Rotated twin. With a Hadamard block, the Qwen file holds the same model in the rotated basis.
+//! Each folded matrix is `W * P' * D * H` in f32, where P regroups the GDN value heads of `ssm_out`
+//! and is the identity elsewhere. The table holds `H * D * e` for each primal entry e. The fold
+//! runs in f64 over the exact primal values, so each stored value has one f32 rounding.
 
 const std = @import("std");
 const dtype = @import("../../core/dtype.zig");
@@ -37,6 +42,7 @@ pub const alignment = 32;
 const type_u32: u32 = 4;
 const type_i32: u32 = 5;
 const type_f32: u32 = 6;
+const type_bool: u32 = 7;
 const type_string: u32 = 8;
 const type_array: u32 = 9;
 
@@ -75,6 +81,8 @@ pub const Field = struct {
 pub const Options = struct {
     /// The next-token blocks after the trunk. The file then states `nextn_predict_layers`.
     nextn_layers: u32 = 0,
+    /// The block of the Hadamard rotation of a Qwen file. Null: the file holds primal weights.
+    hadamard_block: ?u32 = null,
 };
 
 /// The bytes of one file and its changeable fields. The arena owns both.
@@ -89,6 +97,8 @@ const Spec = struct {
     dims: [2]u32,
     dtype: dtype.GgmlType,
     fill: f32,
+    /// The f32 data of a folded tensor. Null: the data follows the dtype and `fill`.
+    values: ?[]const f32 = null,
 };
 
 /// The little-endian writes of the file, and the record of each changeable field.
@@ -147,6 +157,29 @@ const Writer = struct {
         try self.key(name, type_string);
         try self.string(v);
     }
+
+    fn keyBool(self: Writer, name: []const u8, v: bool) !void {
+        try self.key(name, type_bool);
+        try self.out.append(self.arena, @intFromBool(v));
+    }
+
+    fn keyI32s(self: Writer, name: []const u8, v: []const i32) !void {
+        try self.key(name, type_array);
+        try self.int(u32, type_i32);
+        try self.int(u64, v.len);
+        for (v) |x| {
+            try self.int(i32, x);
+        }
+    }
+
+    fn keyStrings(self: Writer, name: []const u8, v: []const []const u8) !void {
+        try self.key(name, type_array);
+        try self.int(u32, type_string);
+        try self.int(u64, v.len);
+        for (v) |x| {
+            try self.string(x);
+        }
+    }
 };
 
 // -- api --------------------------------------------------------------------
@@ -192,6 +225,10 @@ pub fn card(comptime arch: loader.Arch) loader.ModelCard {
 /// holds its own head.
 pub fn build(arena: Allocator, comptime Family: type, options: Options) !Built {
     std.debug.assert(options.nextn_layers <= 1);
+    if (options.hadamard_block != null) {
+        std.debug.assert(Family.arch == .qwen35);
+        std.debug.assert(options.nextn_layers == 0);
+    }
 
     var c = card(Family.arch);
     c.nextn_layers = options.nextn_layers;
@@ -203,13 +240,18 @@ pub fn build(arena: Allocator, comptime Family: type, options: Options) !Built {
     // Collect the tensors.
     var specs: [tensors_max]Spec = undefined;
     const n_specs = try tensorSpecs(arena, Family, &c, &specs);
+    const folded = if (options.hadamard_block) |b|
+        try foldSpecs(arena, &c, specs[0..n_specs], b)
+    else
+        &.{};
 
     // Write the header and the card.
     const p = @tagName(Family.arch);
     // Eleven card keys and five tokenizer keys, then the six GDN keys of Qwen, then the next-token
     // key.
     const n_nextn_kvs: u64 = if (c.nextn_layers > 0) 1 else 0;
-    const n_kvs: u64 = 16 + @as(u64, if (c.gdn != null) 6 else 0) + n_nextn_kvs;
+    const n_rotation_kvs: u64 = if (options.hadamard_block != null) hadamard_keys else 0;
+    const n_kvs: u64 = 16 + @as(u64, if (c.gdn != null) 6 else 0) + n_nextn_kvs + n_rotation_kvs;
     try out.appendSlice(arena, "GGUF");
     try w.int(u32, 3);
     try w.int(u64, n_specs);
@@ -236,6 +278,10 @@ pub fn build(arena: Allocator, comptime Family: type, options: Options) !Built {
         try w.keyU32(p ++ ".ssm.inner_size", g.inner_size);
         try w.keyU32(p ++ ".ssm.time_step_rank", g.time_step_rank);
         try w.keyU32(p ++ ".full_attention_interval", g.full_attention_interval);
+    }
+
+    if (options.hadamard_block) |b| {
+        try writeHadamardKeys(w, &c, b, folded);
     }
 
     // Write the tokenizer.
@@ -371,8 +417,9 @@ fn specBytes(s: Spec) u64 {
 fn writeData(w: Writer, s: Spec) !void {
     switch (s.dtype) {
         .f32 => {
-            for (0..specBytes(s) / @sizeOf(f32)) |_| {
-                try w.int(u32, @bitCast(s.fill));
+            for (0..specBytes(s) / @sizeOf(f32)) |i| {
+                const v = if (s.values) |values| values[i] else s.fill;
+                try w.int(u32, @bitCast(v));
             }
         },
         .q8_0 => {
@@ -380,11 +427,146 @@ fn writeData(w: Writer, s: Spec) !void {
             for (0..specBytes(s) / dtype.bytesPerBlock(.q8_0)) |b| {
                 try w.int(u16, q8_scale_bits);
                 for (0..dtype.blockSize(.q8_0)) |i| {
-                    const q: i8 = @intCast(@as(i32, @intCast((b * 7 + i * 5) % 15)) - 7);
-                    try w.int(i8, q);
+                    try w.int(i8, q8Quant(b, i));
                 }
             }
         },
         else => unreachable, // The writer holds Q8_0 matrices and f32 vectors only.
     }
+}
+
+/// The quant of element `i` of Q8_0 block `b`, in -7..7.
+fn q8Quant(b: usize, i: usize) i8 {
+    return @intCast(@as(i32, @intCast((b * 7 + i * 5) % 15)) - 7);
+}
+
+// -- rotated twin -----------------------------------------------------------
+
+/// The `prism.hadamard.*` keys of the rotated twin.
+const hadamard_keys = 10;
+
+/// The input widths of the folded Qwen matrices: the hidden vector, the FFN and attention output,
+/// and the GDN value vector.
+fn signWidths(c: *const loader.ModelCard) [3]u32 {
+    const g = c.gdn.?;
+    std.debug.assert(c.n_heads * c.head_dim == c.feed_forward_length);
+    return .{ c.embedding_length, c.feed_forward_length, g.inner_size };
+}
+
+/// The sign of input `i` of the sign vector of width `width`. The pattern mixes both signs in
+/// each block, and each width gets its own vector.
+fn sign(width: u32, i: usize) i32 {
+    return if ((i * 7 + width / 16) % 3 == 0) -1 else 1;
+}
+
+/// A matrix of the GDN gates reads no rotated input, because the file keeps it primal.
+fn foldable(name: []const u8) bool {
+    if (std.mem.endsWith(u8, name, ".ssm_alpha.weight")) return false;
+    if (std.mem.endsWith(u8, name, ".ssm_beta.weight")) return false;
+
+    return true;
+}
+
+/// Fold each Q8_0 matrix and the table into f32 values in place, and return the folded matrix
+/// names. The table is the inverse name, so the list leaves it out.
+fn foldSpecs(
+    arena: Allocator,
+    c: *const loader.ModelCard,
+    specs: []Spec,
+    block: u32,
+) ![]const []const u8 {
+    std.debug.assert(std.math.isPowerOfTwo(block));
+
+    var names: std.ArrayList([]const u8) = .empty;
+    for (specs) |*s| {
+        if (s.dtype != .q8_0 or !foldable(s.name)) continue;
+
+        const in = s.dims[0];
+        std.debug.assert(in % block == 0);
+        const grouped = std.mem.endsWith(u8, s.name, ".ssm_out.weight");
+        s.values = try foldMatrix(arena, c, s.*, block, grouped);
+        s.dtype = .f32;
+        if (!std.mem.eql(u8, s.name, loader.embed_tensor)) {
+            try names.append(arena, s.name);
+        }
+    }
+
+    return names.items;
+}
+
+/// The f32 values of `W * P' * D * H` for the Q8_0 matrix of `s`, `out` outputs of `in` inputs.
+/// Each output sums `block` exact products in f64 and rounds once to f32.
+fn foldMatrix(
+    arena: Allocator,
+    c: *const loader.ModelCard,
+    s: Spec,
+    block: u32,
+    grouped: bool,
+) ![]f32 {
+    const in: usize = s.dims[0];
+    const out: usize = s.dims[1];
+    const q_block = dtype.blockSize(.q8_0);
+    const scale: f64 = 1.0 / 128.0;
+    const inv_sqrt: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(block)));
+    const folded = try arena.alloc(f32, in * out);
+    for (0..out) |j| {
+        for (0..in) |col| {
+            const base = col - col % block;
+            var acc: f64 = 0;
+            for (base..base + block) |k| {
+                const e = j * in + (if (grouped) tiledIndex(c, k) else k);
+                const v = scale * @as(f64, @floatFromInt(q8Quant(e / q_block, e % q_block)));
+                const odd = @popCount((k - base) & (col - base)) % 2 == 1;
+                const h = if (odd) -inv_sqrt else inv_sqrt;
+                acc += v * @as(f64, @floatFromInt(sign(@intCast(in), k))) * h;
+            }
+
+            folded[j * in + col] = @floatCast(acc);
+        }
+    }
+
+    return folded;
+}
+
+/// The tiled input of the grouped index `g` of the GDN value vector: grouped head `rep * k + r`
+/// reads tiled head `k + nk * r`.
+fn tiledIndex(c: *const loader.ModelCard, g: usize) usize {
+    const gdn = c.gdn.?;
+    const hd: usize = gdn.state_size;
+    const nk: usize = gdn.group_count;
+    const rep: usize = gdn.time_step_rank / gdn.group_count;
+    const head = g / hd;
+    const k = head / rep;
+    const r = head % rep;
+    return hd * (k + nk * r) + g % hd;
+}
+
+/// Write the ten `prism.hadamard.*` keys of a rotation with block `block` over `folded`.
+fn writeHadamardKeys(
+    w: Writer,
+    c: *const loader.ModelCard,
+    block: u32,
+    folded: []const []const u8,
+) !void {
+    const widths = signWidths(c);
+    var width_values: [widths.len]i32 = undefined;
+    var signs: std.ArrayList(i32) = .empty;
+    for (widths, &width_values) |width, *v| {
+        v.* = @intCast(width);
+        for (0..width) |i| {
+            try signs.append(w.arena, sign(width, i));
+        }
+    }
+
+    const p = "prism.hadamard.";
+    try w.keyU32(p ++ "version", 1);
+    try w.keyU32(p ++ "block_size", block);
+    try w.keyString(p ++ "transform", "normalized-sylvester-walsh-hadamard");
+    try w.keyString(p ++ "axis", "input-last-dimension");
+    try w.keyString(p ++ "sign_mode", "explicit");
+    try w.keyI32s(p ++ "sign_widths", &width_values);
+    try w.keyI32s(p ++ "sign_values", signs.items);
+    try w.keyStrings(p ++ "weight_names", folded);
+    try w.keyStrings(p ++ "inverse_weight_names", &.{loader.embed_tensor});
+    try w.keyBool(p ++ "gdn_v_grouped", true);
 }

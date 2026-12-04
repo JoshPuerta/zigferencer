@@ -602,6 +602,7 @@ fn sliceWeightOutputs(weight: Tensor, start: usize, end: usize) Tensor {
         },
         .byte_stride = weight.byte_stride,
         .data = weight.data[start * output_bytes .. end * output_bytes],
+        .input_rotation = weight.input_rotation,
     };
 }
 
@@ -620,9 +621,11 @@ test "sliceWeightOutputs preserves layout, slices data" {
         .shape = .{ 32, 4, 0, 0 }, // in=32, out=4
         .byte_stride = .{ 34, 0, 0, 0 },
         .data = &fake_bytes,
+        .input_rotation = .hadamard,
     };
     const slice = sliceWeightOutputs(w, 1, 3);
     try std.testing.expectEqual(.q8_0, slice.dtype);
+    try std.testing.expectEqual(.hadamard, slice.input_rotation);
     try std.testing.expectEqual(@as(u32, 32), slice.shape[0]);
     try std.testing.expectEqual(@as(u32, 2), slice.shape[1]);
     try std.testing.expectEqual(@as(usize, 68), slice.data.len); // 2 outputs x 34 bytes

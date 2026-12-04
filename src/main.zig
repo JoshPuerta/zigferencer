@@ -308,6 +308,7 @@ fn isUserError(err: anyerror) bool {
         error.GdnHeadDimUnsupported,
         error.GdnHeadsUnsupported,
         error.HeadsPastDispatchLimit,
+        error.HadamardRotationUnsupported,
         error.QwenHeadDimUnsupported,
         error.NoKvLayerInRange,
         // The fused init logged the device failure and the retry.
@@ -440,6 +441,7 @@ test {
     _ = lane_tree_simd;
     _ = gdn_simd;
     _ = @import("ops/linear_simd.zig");
+    _ = @import("ops/hadamard.zig");
     _ = @import("ops/elementwise_simd.zig");
     if (build_options.use_vulkan and log.hot) {
         _ = dispatch_list;

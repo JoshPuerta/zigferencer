@@ -38,7 +38,9 @@
 //! `Family.activationWidth`. Row i of a step owns the i-th stripe of each. `max_rows` is decoupled
 //! from `n_slots`, so a prefill chunk can be wider than the session count, and it is never
 //! narrower. Each of the `max_rows` rows owns its attention part records, because the rows of a
-//! step attend in one fork. The init log line gives their bytes.
+//! step attend in one fork. The init log line gives their bytes. A card with a Hadamard rotation
+//! adds one `rotated` buffer at `max_rows` rows of the widest rotated input. A `project` call and
+//! the lm_head write their rotated input rows there.
 //!
 //! Compact logits. Only the `want_logits` rows get an lm_head: the decode rows and the last row of
 //! the last chunk of a prompt. They number at most `n_slots`, so `logits` has `n_slots` rows. The
@@ -76,7 +78,8 @@ const weight_check = @import("weight_check.zig");
 const naive = @import("../ops/naive.zig");
 const tensor_lookup = @import("tensor_lookup.zig");
 const layer_kernels = @import("layer_kernels.zig");
-const CpuLayerKernels = @import("cpu_layer_kernels.zig").CpuLayerKernels;
+const cpu_layer_kernels = @import("cpu_layer_kernels.zig");
+const CpuLayerKernels = cpu_layer_kernels.CpuLayerKernels;
 
 const Allocator = std.mem.Allocator;
 const Activation = layer_kernels.Activation;
@@ -149,6 +152,8 @@ pub fn CpuRunner(comptime Family: type) type {
         /// The scratch of each activation, one stripe per step row. Empty: the family holds no such
         /// buffer.
         scratch: std.EnumArray(Activation, []f32),
+        /// The rotated input rows of a folded matmul. Empty: the card has no rotation.
+        rotated: []f32,
         attn_parts: []f32,
         /// The compact logits rows, `n_slots` rows. Empty in a prefix runner.
         logits: []f32,
@@ -270,6 +275,7 @@ pub fn CpuRunner(comptime Family: type) type {
                 .gdn_state = gdn_state,
                 .gdn_conv_state = gdn_conv_state,
                 .scratch = try allocScratch(arena, &widths, rows_cap),
+                .rotated = try arena.alloc(f32, rotatedLen(&c, rows_cap)),
                 .attn_parts = try arena.alloc(f32, attnPartsLen(&c, rows_cap)),
                 .logits = try arena.alloc(f32, logits_len),
             };
@@ -357,6 +363,7 @@ pub fn CpuRunner(comptime Family: type) type {
                 ops.embedLookup(self.embed.*, r.token, d, x[i * d ..][0..d]);
             }
 
+            cpu_layer_kernels.unrotateEmbeddings(&self.card, x[0 .. rows.len * d], d);
             sp_embed.end();
 
             // Run all layers through one kernel set.
@@ -420,10 +427,22 @@ pub fn CpuRunner(comptime Family: type) type {
             sp_norm.end();
             const n_logits = rows.len - first;
             const sp_head = span.begin(.ofOps(.initOne(.lm_head)));
+            const head_in = x_norm[first * d .. rows.len * d];
+            const lm_in = switch (output.input_rotation) {
+                .none => head_in,
+                .hadamard => cpu_layer_kernels.rotateRows(
+                    self.card.hadamard_rotation.?,
+                    .hadamard,
+                    head_in,
+                    d,
+                    self.rotated,
+                ),
+                .hadamard_after_head_regroup => unreachable,
+            };
             linear_dispatch.linearBatchDispatch(
                 self.pool,
                 self.policy,
-                x_norm[first * d .. rows.len * d],
+                lm_in,
                 output.*,
                 self.logits[0..],
                 n_logits,
@@ -448,6 +467,7 @@ pub fn CpuRunner(comptime Family: type) type {
                 .kv_index = self.kv_index,
                 .widths = &self.activation_widths,
                 .scratch = self.scratch,
+                .rotated = self.rotated,
                 .attn_parts = self.attn_parts,
                 .kv_slots = self.kv_slots,
                 .kv_dtype = self.kv_dtype,
@@ -733,6 +753,15 @@ pub fn CpuRunner(comptime Family: type) type {
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/// The elements of the rotated input rows: `rows` rows of the widest rotated input. Zero for a card
+/// without a rotation.
+fn rotatedLen(card: *const loader.ModelCard, rows: u32) usize {
+    assert(rows >= 1);
+
+    const rot = card.hadamard_rotation orelse return 0;
+    return @as(usize, rows) * rot.maxWidth();
+}
 
 /// The scratch of each activation at `rows` step rows. A zero width gets an empty slice.
 fn allocScratch(
