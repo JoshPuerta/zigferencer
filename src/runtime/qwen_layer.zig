@@ -394,6 +394,15 @@ test "recurrentElems: one GDN slot holds the fixed bytes that the cost vector si
             (@as(u64, elems.state) + elems.conv) * @sizeOf(f32);
         try testing.expectEqual(fixed, entry.fixed_bytes_per_slot);
     }
+
+    // The Ternary-Bonsai-2.5-27B shape: 48 value heads over 16 key heads, a qkv of 10240.
+    var big = card;
+    big.embedding_length = 5120;
+    big.gdn.?.time_step_rank = 48;
+    big.gdn.?.inner_size = 6144;
+    const big_elems = recurrentElems(&big);
+    try testing.expectEqual(@as(u32, 48 * 128 * 128), big_elems.state);
+    try testing.expectEqual(@as(u32, 3 * 10240), big_elems.conv);
 }
 
 test "forward: a projection multiplies exactly the matrix roles of the layer" {

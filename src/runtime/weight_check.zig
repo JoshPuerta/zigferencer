@@ -185,9 +185,29 @@ const test_fakes = @import("testing/test_fakes.zig");
 /// The two families, each with its anchor card.
 const test_families = .{ llama_layer, qwen_layer };
 
+/// The Ternary-Bonsai-2.5-27B shape: q, the attention output, and the GDN value are wider than
+/// the embedding, and each key head serves three value heads.
+fn bonsaiCard() loader.ModelCard {
+    var card = test_fakes.testCard(.qwen35);
+    card.n_layers = 64;
+    card.n_heads = 24;
+    card.n_kv_heads = 4;
+    card.embedding_length = 5120;
+    card.feed_forward_length = 17408;
+    card.gdn.?.time_step_rank = 48;
+    card.gdn.?.inner_size = 6144;
+    return card;
+}
+
 test "weightDims: every projected weight holds the widths that the forward pass reads and writes" {
-    inline for (test_families) |Family| {
-        const card = test_fakes.testCard(Family.arch);
+    const cases = .{
+        .{ llama_layer, test_fakes.testCard(.llama) },
+        .{ qwen_layer, test_fakes.testCard(.qwen35) },
+        .{ qwen_layer, bonsaiCard() },
+    };
+    inline for (cases) |c| {
+        const Family = c[0];
+        const card = c[1];
         var layer: u32 = 0;
         while (layer < card.n_layers) : (layer += 1) {
             var log_state: layer_kernels.LogKernels.Log = .{};
@@ -205,6 +225,12 @@ test "weightDims: every projected weight holds the widths that the forward pass 
             }
         }
     }
+
+    const big = bonsaiCard();
+    try std.testing.expectEqual([2]u32{ 6144, 5120 }, qwen_layer.weightDims(&big, .attn_o));
+    try std.testing.expectEqual([2]u32{ 6144, 5120 }, qwen_layer.weightDims(&big, .ssm_out));
+    try std.testing.expectEqual([2]u32{ 5120, 10240 }, qwen_layer.weightDims(&big, .ssm_qkv));
+    try std.testing.expectEqual([2]u32{ 5120, 12288 }, qwen_layer.weightDims(&big, .attn_q));
 }
 
 test "weightDims: every weight of a layer has an input width" {

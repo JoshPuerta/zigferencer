@@ -803,6 +803,17 @@ fn checkGdn(
         return error.BadKeyValue;
     }
 
+    // Each key head serves a whole tile of value heads. The zero check ran before this one.
+    std.debug.assert(g.group_count >= 1);
+    if (g.time_step_rank % g.group_count != 0) {
+        refuse(
+            refusal_level,
+            "{s}: the GDN value heads {d} do not split into groups over {d} key heads",
+            .{ file, g.time_step_rank, g.group_count },
+        );
+        return error.BadKeyValue;
+    }
+
     const qkv_wide = 2 * @as(u64, key_dim) + value_dim;
     const qkv = std.math.cast(u32, qkv_wide) orelse {
         refuse(
@@ -1219,6 +1230,14 @@ test "cardFromParsed: each card rule refuses a file value that breaks it" {
             c.gdn.?.time_step_rank = 1 << 21;
             matchInnerSize(c);
         }
+        fn valueHeadsNotWholeTiles(c: *ModelCard) void {
+            c.gdn.?.time_step_rank = 3;
+            matchInnerSize(c);
+        }
+        fn valueHeadsThreeTiles(c: *ModelCard) void {
+            c.gdn.?.time_step_rank = 6;
+            matchInnerSize(c);
+        }
         fn stateBytesPastModelLimit(c: *ModelCard) void {
             c.n_layers = 64;
             c.gdn.?.time_step_rank = 1 << 13;
@@ -1256,6 +1275,8 @@ test "cardFromParsed: each card rule refuses a file value that breaks it" {
         .{ .arch = .qwen35, .edit = &E.freqBaseNegative, .want = bad },
         .{ .arch = .llama, .edit = &E.freqBaseNan, .want = bad },
         .{ .arch = .llama, .edit = &E.freqBaseInf, .want = bad },
+        .{ .arch = .qwen35, .edit = &E.valueHeadsNotWholeTiles, .want = bad },
+        .{ .arch = .qwen35, .edit = &E.valueHeadsThreeTiles, .want = null },
     };
     // Every case runs, so one failure does not hide the next.
     var failed: u32 = 0;

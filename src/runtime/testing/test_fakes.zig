@@ -5,7 +5,8 @@
 //! only for the tests under `tests/`.
 //!
 //! Anchor cards. `testCard` holds one device-free card of each family, a Llama-3.1-8B shape and
-//! the Qwen3.5-2B shape. The layer, runner, cost, and guard tests all read these two cards.
+//! a Qwen3.5 shape near the 2B: 16 heads and an FFN of 8192, where the 2B has 8 and 6144. The
+//! layer, runner, cost, and guard tests all read these two cards.
 //!
 //! Fake model. The model is a pure function of the token of each row: argmax of the logits of row
 //! i is `(rows[i].token + 1) % vocab`. Greedy parameters then give fully predictable streams, so a

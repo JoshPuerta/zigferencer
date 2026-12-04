@@ -132,7 +132,9 @@ const Writer = struct {
 
 // -- api --------------------------------------------------------------------
 
-/// The card of the file of `arch`. Two layers, and the Qwen interval of 2 makes layer 1 full.
+/// The card of the file of `arch`. Two layers, and the Qwen interval of 2 makes layer 1 full. The
+/// Qwen widths differ from the embedding width as in the larger models: q is 64 wide, the GDN
+/// value is 96 wide, and each key head serves three value heads.
 pub fn card(comptime arch: loader.Arch) loader.ModelCard {
     var c: loader.ModelCard = .{
         .arch = arch,
@@ -153,12 +155,13 @@ pub fn card(comptime arch: loader.Arch) loader.ModelCard {
         .chat_template = "",
     };
     if (arch == .qwen35) {
+        c.n_heads = 4;
         c.gdn = .{
             .conv_kernel = 4,
             .state_size = 16,
             .group_count = 2,
-            .inner_size = 32,
-            .time_step_rank = 2,
+            .inner_size = 96,
+            .time_step_rank = 6,
             .full_attention_interval = 2,
         };
     }
