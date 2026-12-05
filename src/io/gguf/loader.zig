@@ -1790,7 +1790,7 @@ test "bindTensors: a descriptor binds inside the file at its stride, or fails ty
         .{ .dtype = .q6_k, .shape = &.{ 32, 1 }, .want = error.BadTensorShape },
         .{ .shape = &.{ 4, 2 }, .file_len = 31, .want = error.NotEnoughBytes },
         .{ .shape = &.{64}, .offset_in_data = 4, .want = error.NotEnoughBytes },
-        .{ .dtype = .iq2_xxs, .shape = &.{256}, .want = error.UnsupportedTensorDtype },
+        .{ .dtype = .iq2_xs, .shape = &.{256}, .want = error.UnsupportedTensorDtype },
         .{ .dtype = @enumFromInt(9999), .shape = &.{1}, .want = error.UnsupportedTensorDtype },
         .{ .shape = &.{4}, .data_offset = 2, .want = error.TensorDataUnaligned },
         .{ .dtype = .f16, .shape = &.{4}, .offset_in_data = 1, .want = error.TensorDataUnaligned },

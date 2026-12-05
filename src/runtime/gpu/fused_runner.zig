@@ -1218,7 +1218,7 @@ pub fn FusedRunner(comptime Family: type) type {
         fn checkModel(loaded: *const loader.Loaded, first: u32) InitError!CheckedModel {
             const card = &loaded.card;
             try weight_check.requireFamily(Family, card);
-            try linear_dispatch.requireWeights(loaded.tensors, card.n_layers);
+            try linear_dispatch.requireWeights(loaded.tensors, card.n_layers, .gpu);
             try weight_check.checkWeights(Family, card, loaded.tensors);
             try kernels.AttentionSplit.guardHeadDim(card.head_dim);
             try Family.fusedGuard(card);

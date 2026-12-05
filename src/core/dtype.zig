@@ -1,12 +1,13 @@
 //! GGUF `ggml_type` enum plus per-type block geometry: how many bytes a tensor of N elements
 //! occupies on disk and in memory.
 //!
-//! Kernel coverage. The CPU kernels read F32, Q8_0, Q4_0, Q4_1, Q6_K, and Q2_0 directly. The GPU
-//! kernels read Q8_0 and Q4_0. The enum lists the other types so the parser can recognize a mixed
-//! GGUF. `blockSize` and `bytesPerBlock` panic on a type no kernel handles, because a loud failure
+//! Kernel coverage. The CPU kernels read F32, Q8_0, Q4_0, Q4_1, Q6_K, and Q2_0 directly. The naive
+//! CPU backend also reads IQ2_XXS and IQ4_NL, and a Q4_K embedding table. The GPU kernels read
+//! Q8_0 and Q4_0. The enum lists the other types so the parser can recognize a mixed GGUF.
+//! `blockSize` and `bytesPerBlock` panic on a type no kernel handles, because a loud failure
 //! beats a silently wrong one. The k-quant sizes exist so the loader can map a mixed GGUF. Of the
-//! k-quants, only q6_k has kernels: a CPU dequant-and-dot linear for the Q6_K logit head of a Q4_0
-//! file, and a load-time requantize to q4_0 for the GPU path.
+//! k-quants, q6_k has a CPU dequant-and-dot linear for the Q6_K logit head of a Q4_0 file, and a
+//! load-time requantize to q4_0 for the GPU path. q4_k has a CPU dequant for an embedding table.
 //!
 //! Block geometry. It is the unit every kernel iterates over. The N elements of one run of the
 //! first axis are N/32 contiguous blocks, or N/64 for Q2_0. An f16 scale `d` leads each block:
@@ -149,19 +150,22 @@ pub fn hasBlockGeometry(t: GgmlType) bool {
         .q6_k,
         .q8_k,
         .q2_0,
+        .iq2_xxs,
+        .iq4_nl,
         => true,
         else => false,
     };
 }
 
-/// Elements per quant block (1 for scalars, 32 for q*_0/_1, 64 for q2_0, 256 for k-quants).
+/// Elements per quant block (1 for scalars, 32 for q*_0/_1 and iq4_nl, 64 for q2_0, 256 for
+/// k-quants and iq2_xxs).
 /// The caller must gate on `hasBlockGeometry` first.
 pub fn blockSize(t: GgmlType) usize {
     return switch (t) {
         .f32, .f16, .bf16, .f64, .i8, .i16, .i32, .i64 => 1,
-        .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q8_1 => 32,
+        .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q8_1, .iq4_nl => 32,
         .q2_0 => 64,
-        .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .q8_k => 256,
+        .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .q8_k, .iq2_xxs => 256,
         else => @panic("blockSize: unsupported dtype"),
     };
 }
@@ -180,6 +184,8 @@ pub fn bytesPerBlock(t: GgmlType) usize {
         .q8_0 => 34,
         .q8_1 => 36,
         .q2_0 => 18,
+        .iq4_nl => 18,
+        .iq2_xxs => 66,
         // k-quant superblocks of 256 elements.
         .q2_k => 84,
         .q3_k => 110,
@@ -234,11 +240,11 @@ const geometry_entries = [_]struct {
     .{ .t = .q5_k, .geometry = .{ .block = 256, .bytes = 176 } },
     .{ .t = .q6_k, .geometry = .{ .block = 256, .bytes = 210 } },
     .{ .t = .q8_k, .geometry = .{ .block = 256, .bytes = 292 } },
-    .{ .t = .iq2_xxs, .geometry = null },
+    .{ .t = .iq2_xxs, .geometry = .{ .block = 256, .bytes = 66 } },
     .{ .t = .iq2_xs, .geometry = null },
     .{ .t = .iq3_xxs, .geometry = null },
     .{ .t = .iq1_s, .geometry = null },
-    .{ .t = .iq4_nl, .geometry = null },
+    .{ .t = .iq4_nl, .geometry = .{ .block = 32, .bytes = 18 } },
     .{ .t = .iq3_s, .geometry = null },
     .{ .t = .iq2_s, .geometry = null },
     .{ .t = .iq4_xs, .geometry = null },

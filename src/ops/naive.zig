@@ -29,6 +29,8 @@
 //! - Q2_0: a block of 64 values in 18 bytes, an f16 scale `d` and `qs[16]`. Weight `j` is the
 //!   2-bit code `(qs[j / 4] >> 2 * (j % 4)) & 3`, and it dequantizes as `(code - 1) * d`. Code 3
 //!   gives +2. The format allows it, so a kernel must decode it.
+//! - Q4_K, IQ2_XXS, and IQ4_NL: `quant_decode.zig` holds their index maps, their dequants, and
+//!   the IQ2_XXS and IQ4_NL linears. This file re-exports them, and a Q4_K table can embed.
 //!
 //! Batch. A batched linear runs `batch` input rows against one weight. Row b reads
 //! `inputs[b * in ..][0..in]` and writes `outs[b * out_stride ..][0..out]`. `out_stride` lets a
@@ -48,10 +50,12 @@
 
 const std = @import("std");
 const attention_naive = @import("attention_naive.zig");
+const dtype = @import("../core/dtype.zig");
 const gdn = @import("gdn.zig");
 const hadamard = @import("hadamard.zig");
 const limits = @import("../core/limits.zig");
 const op_requires = @import("../core/op_requires.zig");
+const quant_decode = @import("quant_decode.zig");
 const Tensor = @import("../core/tensor.zig").Tensor;
 
 // -- constants --------------------------------------------------------------
@@ -545,7 +549,19 @@ pub fn linearF32Q20Batch(
     }
 }
 
+/// The IQ2_XXS and IQ4_NL linears exist in this backend only. A SIMD build refuses a weight of
+/// these types at runner init.
+pub const linearF32Iq2Xxs = quant_decode.linearF32Iq2Xxs;
+pub const linearF32Iq2XxsBatch = quant_decode.linearF32Iq2XxsBatch;
+pub const linearF32Iq4Nl = quant_decode.linearF32Iq4Nl;
+pub const linearF32Iq4NlBatch = quant_decode.linearF32Iq4NlBatch;
+
 // -- api: dequant and quant ---------------------------------------------------
+
+/// The Q4_K dequant exists in this backend only, and its name is the Q4_K embedding gate.
+pub const dequantQ4K = quant_decode.dequantQ4K;
+pub const dequantIq2Xxs = quant_decode.dequantIq2Xxs;
+pub const dequantIq4Nl = quant_decode.dequantIq4Nl;
 
 /// Dequantize a Q8_0 buffer (`src.len % 34 == 0`) into f32 (`dst.len == (src.len/34)*32`).
 pub fn dequantQ80(src: []const u8, dst: []f32) void {
@@ -778,6 +794,14 @@ pub fn embedLookup(weight: Tensor, token_id: u32, dim: usize, dst: []f32) void {
             const embedding_bytes = (dim / 64) * 18;
             const embedding_start = @as(usize, token_id) * embedding_bytes;
             dequantQ20(weight.data[embedding_start..][0..embedding_bytes], dst[0..dim]);
+        },
+        .q4_k => {
+            const block = dtype.blockSize(.q4_k);
+            std.debug.assert(dim % block == 0);
+
+            const embedding_bytes = (dim / block) * dtype.bytesPerBlock(.q4_k);
+            const embedding_start = @as(usize, token_id) * embedding_bytes;
+            dequantQ4K(weight.data[embedding_start..][0..embedding_bytes], dst[0..dim]);
         },
         else => unreachable, // `requireWeights` refuses any other dtype at runner init
     }
@@ -1831,4 +1855,5 @@ test "linearBatchPerRow over linearF32Q80 is bit-identical to per-row calls" {
 
 test {
     _ = attention_naive;
+    _ = quant_decode;
 }

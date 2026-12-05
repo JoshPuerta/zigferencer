@@ -223,7 +223,7 @@ pub fn CpuRunner(comptime Family: type) type {
             assert(n_layers >= 1);
             assert(n_layers <= c.n_layers);
             if (with_head) assert(n_layers == c.n_layers);
-            try linear_dispatch.requireWeights(loaded.tensors, n_layers);
+            try linear_dispatch.requireWeights(loaded.tensors, n_layers, .cpu);
             try weight_check.checkWeights(Family, &c, loaded.tensors);
             assert(c.rope_dim_count >= 2);
             assert(c.rope_dim_count % 2 == 0);
