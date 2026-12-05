@@ -34,10 +34,14 @@ const arch_entries = [_]ArchEntry{
                 "naive",
                 "GDN recurrence + attention on CPU. q8_0, or q2_0 with a Hadamard rotation",
             ),
-            cpu("simd", "simd kernels of llama, the GDN key-head unit. q8_0 (q2_0 naive)"),
+            cpu(
+                "simd",
+                "simd kernels of llama, the GDN key-head unit. q8_0, or q2_0 with a Hadamard " ++
+                    "rotation",
+            ),
             cpu(
                 "simd_pf",
-                "simd with prefetch (the auto pick), the GDN key-head unit. q8_0 (q2_0 naive)",
+                "simd with prefetch (the auto pick). q8_0, or q2_0 with a Hadamard rotation",
             ),
             vulkan(
                 "vulkan_fused",

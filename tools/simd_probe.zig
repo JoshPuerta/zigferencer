@@ -21,8 +21,8 @@
 //! and the attention part kernel. linearF32Q80, the hot quantized matmul, and the attention part
 //! kernel exist across all three backends. linearF32, the dense f32 matmul, exists in naive and
 //! in `linear_simd`, which both SIMD backends export. The list names those once per specializing
-//! backend. The Q8_0 linears of simd and simd_pf share
-//! the source of `linear_simd`, so a wrapper per backend gives each its own symbol.
+//! backend. The Q8_0 and Q2_0 linears of simd and simd_pf share the source of `linear_simd`, so a
+//! wrapper per backend gives each its own symbol.
 //! The lane-wise sigmoid of `exp_simd` and `sumSquares` of `lane_tree_simd` take one wrapper
 //! each, because naive has no such op and both SIMD backends share the one source. The
 //! elementwise ops `rmsnorm`, `swiglu`, `sigmoidGate`, and `residualAdd` are plain functions of
@@ -49,6 +49,11 @@ const probed_ops = .{
     &linearF32Q80SimdPf, // simd_pf: register-blocked + prefetch
     &linearF32Q80BatchSimd, // simd: batch panel path
     &linearF32Q80BatchSimdPf, // simd_pf: batch panel path
+    &zigferencer.ops.linearF32Q20, // naive: scalar reference
+    &linearF32Q20Simd, // simd: @Vector(8), exact weight + the bit rule
+    &linearF32Q20SimdPf, // simd_pf: register-blocked + prefetch per line
+    &linearF32Q20BatchSimd, // simd: batch panel path
+    &linearF32Q20BatchSimdPf, // simd_pf: batch panel path
     &zigferencer.ops.linearF32, // naive: scalar reference
     &zigferencer.ops_simd.linearF32, // simd and simd_pf: @Vector(8), 4 FMA chains + lane tree
     // The part kernel is generic over the KV element type. A wrapper per type
@@ -262,6 +267,42 @@ fn linearF32Q80BatchSimdPf(
     @call(
         .always_inline,
         zigferencer.ops_simd_pf.linearF32Q80Batch,
+        .{ inputs, weight, outs, batch, out_stride },
+    );
+}
+
+fn linearF32Q20Simd(input: []const f32, weight: Tensor, out: []f32) void {
+    @call(.always_inline, zigferencer.ops_simd.linearF32Q20, .{ input, weight, out });
+}
+
+fn linearF32Q20SimdPf(input: []const f32, weight: Tensor, out: []f32) void {
+    @call(.always_inline, zigferencer.ops_simd_pf.linearF32Q20, .{ input, weight, out });
+}
+
+fn linearF32Q20BatchSimd(
+    inputs: []const f32,
+    weight: Tensor,
+    outs: []f32,
+    batch: usize,
+    out_stride: usize,
+) void {
+    @call(
+        .always_inline,
+        zigferencer.ops_simd.linearF32Q20Batch,
+        .{ inputs, weight, outs, batch, out_stride },
+    );
+}
+
+fn linearF32Q20BatchSimdPf(
+    inputs: []const f32,
+    weight: Tensor,
+    outs: []f32,
+    batch: usize,
+    out_stride: usize,
+) void {
+    @call(
+        .always_inline,
+        zigferencer.ops_simd_pf.linearF32Q20Batch,
         .{ inputs, weight, outs, batch, out_stride },
     );
 }

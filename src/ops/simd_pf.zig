@@ -1,5 +1,5 @@
-//! The backend that prefetches. It takes the Q8_0 linears from `linear_simd.prefetched`, the f32
-//! linears from `linear_simd`, the attention kernels from `attention_simd.prefetched`,
+//! The backend that prefetches. It takes the Q8_0 and Q2_0 linears from `linear_simd.prefetched`,
+//! the f32 linears from `linear_simd`, the attention kernels from `attention_simd.prefetched`,
 //! `residualAdd`, `rmsnorm`, `swiglu`, and `sigmoidGate` from `elementwise_simd`, the GDN key-head
 //! unit from `gdn_simd`, and every other op from `naive`. The f32 linears are the ones of `simd`,
 //! with no prefetch. This is the auto default on x86_64 with AVX2 and FMA and on aarch64 with NEON.
@@ -7,9 +7,10 @@
 //! Requirements. Every AVX2 target also carries F16C. Without F16C the f16 widening stays
 //! correct and runs scalar, so `requires` does not list it.
 //!
-//! Q4, Q6_K, and Q2_0. No vector kernel exists for these weight types, so they run the scalar
+//! Q4 and Q6_K. No vector kernel exists for these weight types, so they run the scalar
 //! dequant-and-dot of naive. The runner still parallelizes it across outputs. A Q4_0 model is
-//! much slower on the CPU than its Q8_0 form.
+//! much slower on the CPU than its Q8_0 form. Q2_0 has a vector kernel in `linear_simd` under the
+//! bit rule of the Q8_0 kernel.
 
 const std = @import("std");
 const attention_simd = @import("attention_simd.zig");
@@ -55,8 +56,8 @@ pub const linearF32Q41 = naive.linearF32Q41;
 pub const linearF32Q41Batch = naive.linearF32Q41Batch;
 pub const linearF32Q6K = naive.linearF32Q6K;
 pub const linearF32Q6KBatch = naive.linearF32Q6KBatch;
-pub const linearF32Q20 = naive.linearF32Q20;
-pub const linearF32Q20Batch = naive.linearF32Q20Batch;
+pub const linearF32Q20 = linear_simd.prefetched.linearF32Q20;
+pub const linearF32Q20Batch = linear_simd.prefetched.linearF32Q20Batch;
 pub const linearF32Q80 = linear_simd.prefetched.linearF32Q80;
 pub const linearF32Q80Batch = linear_simd.prefetched.linearF32Q80Batch;
 pub const linearF32 = linear_simd.linearF32;
@@ -148,5 +149,56 @@ test "simd_pf linearF32Q80Batch is bit-identical to per-row linearF32Q80" {
         for (out_single, outs[b * out_stride ..][0..out_features]) |s, g| {
             try std.testing.expectEqual(@as(u32, @bitCast(s)), @as(u32, @bitCast(g)));
         }
+    }
+}
+
+test "simd_pf linearF32Q20 and its batch match naive within a normwise tolerance" {
+    const gpa = std.testing.allocator;
+    const in_features: usize = 576;
+    const out_features: usize = 1531;
+    const batch: usize = 3;
+    const output_bytes = (in_features / 64) * 18;
+
+    const inputs = try gpa.alloc(f32, batch * in_features);
+    defer gpa.free(inputs);
+
+    const w_data = try gpa.alloc(u8, out_features * output_bytes);
+    defer gpa.free(w_data);
+
+    const out_naive = try gpa.alloc(f32, batch * out_features);
+    defer gpa.free(out_naive);
+
+    const out_pf = try gpa.alloc(f32, batch * out_features);
+    defer gpa.free(out_pf);
+
+    var prng = std.Random.DefaultPrng.init(0x20_9f);
+    for (inputs) |*x| {
+        x.* = prng.random().float(f32) * 2 - 1;
+    }
+
+    linear_simd.fillTestWeightQ20(prng.random(), w_data, in_features, out_features);
+    const w: Tensor = .{
+        .dtype = .q2_0,
+        .n_dims = 2,
+        .shape = .{ @intCast(in_features), @intCast(out_features), 0, 0 },
+        .byte_stride = .{ @intCast(output_bytes), 0, 0, 0 },
+        .data = w_data,
+    };
+
+    naive.linearF32Q20Batch(inputs, w, out_naive, batch, out_features);
+    for ([_]usize{ 1, batch }) |b| {
+        const n = b * out_features;
+        linearF32Q20Batch(inputs[0 .. b * in_features], w, out_pf, b, out_features);
+
+        // A dot of random ternary weights can cancel to near zero, so one output cannot carry a
+        // relative bound. The bound holds for the largest difference against the largest output.
+        var max_diff: f32 = 0;
+        var max_ref: f32 = 0;
+        for (out_naive[0..n], out_pf[0..n]) |r, s| {
+            max_diff = @max(max_diff, @abs(r - s));
+            max_ref = @max(max_ref, @abs(r));
+        }
+        try std.testing.expect(max_ref > 0);
+        try std.testing.expect(max_diff <= 1e-3 * max_ref);
     }
 }

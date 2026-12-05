@@ -26,6 +26,12 @@
 //! max |ref|` against `naive` over all rows of the call, and the line passes at the declared
 //! `requires.tolerance`. The max-relative error of `computeErrors` prints on a line below each
 //! case, because one cancelling output decides it.
+//!
+//! Q2_0. `benchQ20` times the Q2_0 kernels of naive, simd, and simd_pf on one thread over the
+//! matrix shapes of a 5120-wide model, then `simd_pf.linearF32Q20Batch` at B = 1, 8, and 64. A
+//! random ternary dot can cancel, so the rel_err column holds the normwise error, as in the CPU
+//! batched lines. A line below each case gives the weight bytes per second of each line, the
+//! figure to hold against the DRAM bandwidth.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -86,6 +92,20 @@ const BatchCpuCtx = struct {
             self.b,
             self.out_stride,
         );
+    }
+};
+
+/// One CPU call of a Q2_0 kernel over `b` rows, through its batch entry.
+const Q20Ctx = struct {
+    kernel: *const fn ([]const f32, Tensor, []f32, usize, usize) void,
+    input: []const f32,
+    w: Tensor,
+    o: []f32,
+    b: usize,
+
+    pub fn run(self: @This()) !void {
+        const out_features: usize = @intCast(self.w.shape[1]);
+        self.kernel(self.input, self.w, self.o, self.b, out_features);
     }
 };
 
@@ -591,7 +611,196 @@ pub fn benchBatchCpu(gpa: std.mem.Allocator, io: std.Io) !void {
     }
 }
 
+/// Q2_0 matmul on one thread: the B = 1 kernels of naive, simd, and simd_pf, then the batch
+/// kernel of simd_pf.
+pub fn benchQ20(gpa: std.mem.Allocator, io: std.Io) !void {
+    printSectionHeader("linearF32Q20, 1 thread (rel_err is normwise)");
+    const cases = [_]Case{
+        .{ .label = "5120 -> 17408", .in = 5120, .out = 17408 },
+        .{ .label = "17408 -> 5120", .in = 17408, .out = 5120 },
+        .{ .label = "5120 -> 10240", .in = 5120, .out = 10240 },
+        .{ .label = "5120 -> 248320", .in = 5120, .out = 248320 },
+    };
+    const kernels = [_]*const fn ([]const f32, Tensor, []f32, usize, usize) void{
+        zigferencer.ops.linearF32Q20Batch,
+        zigferencer.ops_simd.linearF32Q20Batch,
+        zigferencer.ops_simd_pf.linearF32Q20Batch,
+    };
+    const names = [_][]const u8{ "naive", "simd", "simd_pf" };
+    for (cases) |c| {
+        var gbps: [kernels.len]f64 = undefined;
+        try q20Lines(gpa, io, c, &kernels, &names, &.{1}, &gbps);
+        std.debug.print(
+            "    weight GB/s: naive {d:.2}, simd {d:.2}, simd_pf {d:.2}\n",
+            .{ gbps[0], gbps[1], gbps[2] },
+        );
+    }
+
+    printSectionHeader("linearF32Q20Batch simd_pf, 1 thread (B rows / call)");
+    const pf = [_]*const fn ([]const f32, Tensor, []f32, usize, usize) void{
+        zigferencer.ops_simd_pf.linearF32Q20Batch,
+    };
+    const batch_case: Case = .{ .label = "5120 -> 17408", .in = 5120, .out = 17408 };
+    var gbps: [3]f64 = undefined;
+    try q20Lines(gpa, io, batch_case, &pf, &.{"simd_pf"}, &.{ 1, 8, 64 }, &gbps);
+    std.debug.print(
+        "    weight GB/s: 1 row {d:.2}, 8 rows {d:.2}, 64 rows {d:.2}\n",
+        .{ gbps[0], gbps[1], gbps[2] },
+    );
+}
+
 // -- helpers ----------------------------------------------------------------
+
+/// Time each kernel at each batch size on one Q2_0 case, against the naive output of the same
+/// rows. Write the weight GB/s of each line into `gbps`, kernels first, then batch sizes.
+fn q20Lines(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    c: Case,
+    kernels: []const *const fn ([]const f32, Tensor, []f32, usize, usize) void,
+    names: []const []const u8,
+    batches: []const usize,
+    gbps: []f64,
+) !void {
+    std.debug.assert(c.in % 64 == 0);
+    std.debug.assert(kernels.len == names.len);
+    std.debug.assert(gbps.len == kernels.len * batches.len);
+
+    const max_b = std.mem.max(usize, batches);
+    const output_bytes = (c.in / 64) * 18;
+    const w_bytes_total = c.out * output_bytes;
+
+    const input = try gpa.alignedAlloc(f32, .of(f32), max_b * c.in);
+    defer gpa.free(input);
+
+    const w_bytes = try gpa.alignedAlloc(u8, .@"32", w_bytes_total);
+    defer gpa.free(w_bytes);
+
+    fillSyntheticInputAndWeightQ20(input, w_bytes, c.in, c.out);
+    const w_tensor: Tensor = .{
+        .dtype = .q2_0,
+        .n_dims = 2,
+        .shape = .{ @intCast(c.in), @intCast(c.out), 0, 0 },
+        .byte_stride = .{ @intCast(output_bytes), 0, 0, 0 },
+        .data = w_bytes,
+    };
+
+    // The naive reference runs once at the largest batch. The smaller batches use its first rows.
+    const ref_out = try gpa.alignedAlloc(f32, .of(f32), max_b * c.out);
+    defer gpa.free(ref_out);
+    zigferencer.ops.linearF32Q20Batch(input, w_tensor, ref_out, max_b, c.out);
+
+    const out = try gpa.alignedAlloc(f32, .of(f32), max_b * c.out);
+    defer gpa.free(out);
+
+    const tol = zigferencer.ops_simd_pf.requires.tolerance;
+    for (kernels, names, 0..) |kernel, name, ki| {
+        for (batches, 0..) |b, bi| {
+            const ctx: Q20Ctx = .{
+                .kernel = kernel,
+                .input = input[0 .. b * c.in],
+                .w = w_tensor,
+                .o = out[0 .. b * c.out],
+                .b = b,
+            };
+            try ctx.run();
+
+            const norm = bench_util.normwiseError(ref_out[0 .. b * c.out], out[0 .. b * c.out]);
+            const work: f64 = @floatFromInt(b * c.in * c.out * f32_flops_per_mac);
+            const t = try bench_util.timed(io, b * c.in * c.out, ctx);
+            const variant = if (batches.len == 1) name else switch (b) {
+                1 => "1 row",
+                8 => "8 rows",
+                64 => "64 rows",
+                else => name,
+            };
+            rawLine(
+                c.label,
+                variant,
+                t.ms,
+                bench_util.rate(t, work),
+                norm,
+                hashOut(out[0 .. b * c.out]),
+                bench_util.opStatus(tol, norm, false),
+            );
+            gbps[ki * batches.len + bi] = @as(f64, @floatFromInt(w_bytes_total)) / (t.ms * 1e6);
+        }
+    }
+    flush();
+}
+
+/// The lines of `benchQ20Gpu` on the device of `r`.
+fn benchQ20GpuOn(gpa: std.mem.Allocator, io: std.Io, r: *zigferencer.vulkan_runner.Runner) !void {
+    printSectionHeader("linearF32Q20 on the GPU (compare GFLOP/s vs the q4_0 section)");
+    const cases = [_]Case{
+        .{ .label = "5120 -> 17408", .in = 5120, .out = 17408 },
+        .{ .label = "17408 -> 5120", .in = 17408, .out = 5120 },
+        .{ .label = "5120 -> 10240", .in = 5120, .out = 10240 },
+        .{ .label = "5120 -> 248320", .in = 5120, .out = 248320 },
+    };
+
+    var kernel = try ops_vulkan.LinearReduce.init(&r.ctx, .q2_0);
+    defer kernel.deinit();
+
+    for (cases) |c| {
+        // Build the fixtures.
+        std.debug.assert(c.in % 64 == 0);
+        const output_bytes = (c.in / 64) * 18;
+
+        const input = try gpa.alignedAlloc(f32, .of(f32), c.in);
+        defer gpa.free(input);
+
+        const w_bytes = try gpa.alignedAlloc(u8, .@"32", c.out * output_bytes);
+        defer gpa.free(w_bytes);
+
+        fillSyntheticInputAndWeightQ20(input, w_bytes, c.in, c.out);
+        const w_tensor: Tensor = .{
+            .dtype = .q2_0,
+            .n_dims = 2,
+            .shape = .{ @intCast(c.in), @intCast(c.out), 0, 0 },
+            .byte_stride = .{ @intCast(output_bytes), 0, 0, 0 },
+            .data = w_bytes,
+        };
+
+        const ref_out = try gpa.alignedAlloc(f32, .of(f32), c.out);
+        defer gpa.free(ref_out);
+
+        zigferencer.ops.linearF32Q20(input, w_tensor, ref_out);
+        const ref_hash = hashOut(ref_out);
+
+        // Time the GPU line.
+        var gpu_weight = try ops_vulkan.Q80Weight.initQ20(&r.ctx, w_bytes, c.in, c.out);
+        defer gpu_weight.deinit();
+
+        const gpu_out = try gpa.alignedAlloc(f32, .of(f32), c.out);
+        defer gpa.free(gpu_out);
+
+        const GpuQ2 = struct {
+            k: *ops_vulkan.LinearReduce,
+            w: *const ops_vulkan.Q80Weight,
+            input: []const f32,
+            out: []f32,
+
+            pub fn run(self: @This()) !void {
+                try self.k.dispatch(self.w, self.input, self.out);
+            }
+        };
+        try gpuLine(
+            io,
+            c.in * c.out,
+            c.label,
+            "vk_q2_0_re",
+            @floatFromInt(c.in * c.out * f32_flops_per_mac),
+            ops_vulkan.LinearReduce.Quant.q2_0.tolerance,
+            ref_out,
+            ref_hash,
+            gpu_out,
+            GpuQ2{ .k = &kernel, .w = &gpu_weight, .input = input, .out = gpu_out },
+        );
+
+        flush();
+    }
+}
 
 fn isEligible(v: Variant) bool {
     if (!op_requires.isMetBy(v.requires, builtin.cpu)) return false;
@@ -699,6 +908,31 @@ fn fillSyntheticInputAndWeight(
                 const v: i8 = @intCast(v_i32);
                 w_bytes[blk_off + 2 + i] = @bitCast(v);
             }
+        }
+    }
+}
+
+/// Fill `input` with a sine and `w_bytes` with Q2_0 blocks: a scale that changes sign from block
+/// to block, and code bytes that step by 37, so that every code occurs.
+fn fillSyntheticInputAndWeightQ20(
+    input: []f32,
+    w_bytes: []u8,
+    in_features: usize,
+    out_features: usize,
+) void {
+    for (input, 0..) |*x, i| {
+        x.* = @sin(@as(f32, @floatFromInt(i)));
+    }
+
+    const n_blocks = out_features * (in_features / 64);
+    std.debug.assert(w_bytes.len == n_blocks * 18);
+    for (0..n_blocks) |blk| {
+        const blk_off = blk * 18;
+        // The f16 values 0.03125 and -0.03125.
+        const scale_bits: u16 = if (blk % 2 == 0) 0x2800 else 0xa800;
+        std.mem.writeInt(u16, w_bytes[blk_off..][0..2], scale_bits, .little);
+        for (0..16) |i| {
+            w_bytes[blk_off + 2 + i] = @intCast((blk * 16 + i) * 37 % 256);
         }
     }
 }

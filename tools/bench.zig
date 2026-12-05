@@ -21,6 +21,8 @@
 //! CPU batch alone. `zig build bench -- matmul-batch-cpu` runs the CPU batched Q8_0 matmul lines
 //! alone.
 //!
+//! Q2_0 alone. `zig build bench -- matmul-q20-cpu` runs the CPU Q2_0 matmul lines alone.
+//!
 //! Roofs alone. `zig build bench -- peak` runs the compute and cache roofs of `bench_peak` and then
 //! the DRAM bandwidth table, before the GPU runner starts.
 
@@ -57,6 +59,12 @@ pub fn main(init: std.process.Init) !void {
     // Run the CPU batched matmul lines alone when asked, before the GPU runner starts.
     if (args.len >= 2 and std.mem.eql(u8, args[1], "matmul-batch-cpu")) {
         try matmul.benchBatchCpu(gpa, io);
+        return;
+    }
+
+    // Run the Q2_0 matmul lines alone when asked, before the GPU runner starts.
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "matmul-q20-cpu")) {
+        try matmul.benchQ20(gpa, io);
         return;
     }
 
@@ -99,6 +107,7 @@ pub fn main(init: std.process.Init) !void {
     // Run the CPU sections, which every build includes.
     try matmul.runQ80(gpa, io, runner);
     try matmul.benchQ40(gpa, io, runner);
+    try matmul.benchQ20(gpa, io);
     try layer.benchElementwise(gpa, io, runner);
     try gdn.benchGdn(gpa, io, runner);
     try gdn.benchGdnChunked(gpa, io, runner);
