@@ -12,6 +12,12 @@
 //! Shared sets. The ops that bind no layer buffer share one set across the layers: the rope, the
 //! gate, the residual, and the SwiGLU.
 //!
+//! Rotation. A rotating op holds one more set after its own sets: the source rows and the
+//! destination rows of the rotation pass, and the signs. A norm rotates `x_norm` into
+//! `x_norm_rotated`, and every other op binds its output as both. The layers share one such set
+//! for each rotated buffer. A folded weight that reads `x_norm` binds `x_norm_rotated` as its
+//! input, and an unfolded weight of the same call binds `x_norm`.
+//!
 //! Holds. A `BindInput` points at what the runner owns, and the pass owns nothing but the sets that
 //! it makes from the pool.
 //!
@@ -27,10 +33,12 @@ const naive = @import("../../ops/naive.zig");
 const kernels = @import("../../ops_vulkan/kernels.zig");
 const fused_layer_kernels = @import("fused_layer_kernels.zig");
 const layer_kernels = @import("../layer_kernels.zig");
+const rotation_plan = @import("rotation_plan.zig");
 
 const Activation = layer_kernels.Activation;
 const LayerBinding = layer_kernels.LayerBinding;
 const LayerOp = layer_kernels.LayerOp;
+const LayerRotations = rotation_plan.LayerRotations;
 const Projection = layer_kernels.Projection;
 const Weight = layer_kernels.Weight;
 const op_sets_max = layer_kernels.op_sets_max;
@@ -76,6 +84,11 @@ pub const BindInput = struct {
     widths: *const std.EnumArray(Activation, u32),
     /// The buffer of each activation. Null: no buffer.
     acts: std.EnumArray(Activation, ?vk.DescriptorBufferInfo),
+    /// The rotations of each layer of the range.
+    layer_rotations: []const LayerRotations,
+    /// The rotated norm rows and the sign vectors. Null: the card has no rotation.
+    x_norm_rotated: ?vk.DescriptorBufferInfo,
+    signs: ?vk.DescriptorBufferInfo,
     /// The divisor of each rotated pair, binding 1 of the rope shaders.
     rope_freqs: vk.DescriptorBufferInfo,
     /// The part records of the split attention.
@@ -120,13 +133,16 @@ const BindKernels = struct {
     swiglu_set: ?vk.DescriptorSet = null,
     /// The residual sets, keyed by the activation that the op adds to `x`.
     residual_sets: std.EnumArray(Activation, ?vk.DescriptorSet) = .initFill(null),
+    /// The rotation sets, keyed by the activation that an op rotates.
+    rotate_sets: std.EnumArray(Activation, ?vk.DescriptorSet) = .initFill(null),
 
     pub fn norm(self: *BindKernels, layer: u32, op: LayerOp, weight: Weight) void {
         assert(op == .attn_norm or op == .ffn_norm);
 
         const layout = self.input.k_rmsnorm.pipeline.set_layout;
         const w = self.vector(layer, weight);
-        self.put(layer, op, &.{self.make(layout, &.{ self.act(.x), w, self.act(.x_norm) })});
+        const set = self.make(layout, &.{ self.act(.x), w, self.act(.x_norm) });
+        self.putRotating(layer, op, &.{set}, .x_norm);
     }
 
     pub fn project(
@@ -141,14 +157,19 @@ const BindKernels = struct {
 
         // The record pass reads the matmul shape from the widths, so each weight must hold it.
         const layout = self.input.linear_set_layout;
+        const folded = &self.input.layer_rotations[self.rangeIndex(layer)].folded;
         var sets: [layer_kernels.projections_max]vk.DescriptorSet = undefined;
         for (outs, sets[0..outs.len]) |p, *set| {
+            // A norm keeps its plain rows, so its folded readers take the rotated copy. Every
+            // other rotating op rotates in place, so its readers take the buffer of the op.
+            const copied = in == .x_norm and folded.contains(p.weight);
+            const input = if (copied) self.input.x_norm_rotated.? else self.act(in);
             // No barrier sits between the per-row matvecs of one weight.
-            assert(self.act(in).buffer != self.act(p.out).buffer);
+            assert(input.buffer != self.act(p.out).buffer);
             const w = self.matrix(layer, p.weight);
             assert(w.in_features == self.input.widths.get(in));
             assert(w.out_features == self.input.widths.get(p.out));
-            set.* = self.make(layout, &.{ self.act(in), w.scales, w.quants, self.act(p.out) });
+            set.* = self.make(layout, &.{ input, w.scales, w.quants, self.act(p.out) });
         }
 
         self.put(layer, op, sets[0..outs.len]);
@@ -218,7 +239,7 @@ const BindKernels = struct {
             self.gate_set = self.make(layout, &.{ self.act(.attn_out), self.act(.gate) });
         }
 
-        self.put(layer, .attn_gate, &.{self.gate_set.?});
+        self.putRotating(layer, .attn_gate, &.{self.gate_set.?}, .attn_out);
     }
 
     pub fn residual(self: *BindKernels, layer: u32, op: LayerOp, src: Activation) void {
@@ -240,7 +261,7 @@ const BindKernels = struct {
             self.swiglu_set = self.make(layout, &.{ ffn_gate, self.act(.ffn_up), ffn_gate });
         }
 
-        self.put(layer, .swiglu, &.{self.swiglu_set.?});
+        self.putRotating(layer, .swiglu, &.{self.swiglu_set.?}, .ffn_gate);
     }
 
     pub fn gdn(self: *BindKernels, layer: u32) void {
@@ -266,7 +287,7 @@ const BindKernels = struct {
         // the conv ring of the step set, so a chunk leaves both as a step expects.
         const step_layout = resources.gdn.?.pipeline.set_layout;
         const k_chunk = &resources.gdn_chunk.?;
-        self.put(layer, .gdn, &.{
+        self.putRotating(layer, .gdn, &.{
             self.make(step_layout, &.{
                 qkv, z, alpha, beta, conv1d, a, dt, norm_w, state, conv, mix_o,
             }),
@@ -276,7 +297,39 @@ const BindKernels = struct {
             self.make(k_chunk.pipeline_scan.set_layout, &.{
                 chunk[0], chunk[1], chunk[2], alpha, beta, a, dt, norm_w, z, state, mix_o,
             }),
-        });
+        }, .mix_o);
+    }
+
+    /// Key `sets` as the sets of `op` in `layer`. When a folded weight reads the output `out` of
+    /// the op, the rotation set of `out` follows them.
+    fn putRotating(
+        self: *BindKernels,
+        layer: u32,
+        op: LayerOp,
+        sets: []const vk.DescriptorSet,
+        out: Activation,
+    ) void {
+        assert(sets.len < op_sets_max);
+
+        if (self.input.layer_rotations[self.rangeIndex(layer)].of(op) == .none) {
+            self.put(layer, op, sets);
+            return;
+        }
+
+        // A norm keeps `x_norm` and writes `x_norm_rotated`. Every other op rotates `out` in
+        // place, so its set binds `out` as the source and as the destination.
+        const shared = self.rotate_sets.getPtr(out);
+        if (shared.* == null) {
+            const layout = self.input.op_resources.rotate.?.pipeline.set_layout;
+            const src = self.act(out);
+            const dst = if (out == .x_norm) self.input.x_norm_rotated.? else src;
+            shared.* = self.make(layout, &.{ src, dst, self.input.signs.? });
+        }
+
+        var all: [op_sets_max]vk.DescriptorSet = undefined;
+        @memcpy(all[0..sets.len], sets);
+        all[sets.len] = shared.*.?;
+        self.put(layer, op, all[0 .. sets.len + 1]);
     }
 
     /// Make one set of `layout` over `infos`, and count it. The count pass makes none.

@@ -38,6 +38,13 @@
 //! `scratchVramBytes` sizes the buffers of `allocBuffers`, so the reservation of the planner is
 //! the sum of the preflight.
 //!
+//! Rotation. A model with folded weights holds a Hadamard rotation on its card. `rotation_plan`
+//! names the ops that rotate their output, and it refuses a rotation that the kernels cannot
+//! apply. The runner holds the sign vectors on the device and the rotated norm rows in
+//! `x_norm_rotated`. The embedding table of such a model holds latent embeddings, so the host turns
+//! the embedding of each token into the plain basis. The final norm rotates its rows for a folded
+//! lm_head.
+//!
 //! KV commit. At a narrower KV dtype, one dispatch per layer narrows the f32 K and V rows into the
 //! narrowed pair, and the copies read that pair. At f32 the copies read the f32 rows. The
 //! recurrent state stays f32 under every KV dtype.
@@ -62,7 +69,9 @@ const vk = @import("vulkan");
 const vulkan_ctx = @import("../../ops_vulkan/vulkan_ctx.zig");
 const kernels = @import("../../ops_vulkan/kernels.zig");
 const naive = @import("../../ops/naive.zig");
+const cpu_ops = @import("../cpu_ops.zig").ops;
 const Tensor = @import("../../core/tensor.zig").Tensor;
+const InputRotation = @import("../../core/tensor.zig").InputRotation;
 const dtype = @import("../../core/dtype.zig");
 const limits = @import("../../core/limits.zig");
 const kv_budget = @import("../../core/kv_budget.zig");
@@ -74,7 +83,6 @@ const step_stats = @import("../../core/step_stats.zig");
 const time = @import("../../core/utils/time.zig");
 const loader = @import("../../io/gguf/loader.zig");
 const attn_record = @import("attn_record.zig");
-const dispatch_guard = @import("dispatch_guard.zig");
 const fused_commands = @import("fused_commands.zig");
 const fused_weights = @import("fused_weights.zig");
 const fused_layer_kernels = @import("fused_layer_kernels.zig");
@@ -85,6 +93,7 @@ const kv_cost = @import("../kv_cost.zig");
 const layer_kernels = @import("../layer_kernels.zig");
 const linear_dispatch = @import("../linear_dispatch.zig");
 const matmul_kernel = @import("matmul_kernel.zig");
+const rotation_plan = @import("rotation_plan.zig");
 const weight_check = @import("../weight_check.zig");
 const step_row = @import("../step_row.zig");
 const tensor_lookup = @import("../tensor_lookup.zig");
@@ -167,9 +176,15 @@ const Buffers = struct {
     logits: kernels.DeviceBuffer,
     /// The frequency divisor of each rotated pair, binding 1 of the rope shaders.
     rope_factors: kernels.HostBuffer,
+    /// The rotated rows of `x_norm`, which the folded weights read. Empty: no rotation.
+    x_norm_rotated: kernels.DeviceBuffer,
+    /// The sign vectors of the rotation as f32, back to back in card order. Empty: no rotation.
+    signs: kernels.DeviceBuffer,
 
     fn empty(ctx: *const vulkan_ctx.Context) Buffers {
         return .{
+            .x_norm_rotated = .{ .ctx = ctx },
+            .signs = .{ .ctx = ctx },
             .acts = .initFill(.{ .ctx = ctx }),
             .k_narrowed = .{ .ctx = ctx },
             .v_narrowed = .{ .ctx = ctx },
@@ -180,6 +195,8 @@ const Buffers = struct {
     }
 
     fn deinit(self: *Buffers) void {
+        self.signs.deinit();
+        self.x_norm_rotated.deinit();
         self.rope_factors.deinit();
         self.logits.deinit();
         self.attn_records.deinit();
@@ -291,6 +308,8 @@ pub fn FusedRunner(comptime Family: type) type {
 
         desc_pool: vk.DescriptorPool,
         set_output_norm: vk.DescriptorSet,
+        /// The rotation set of the final norm rows. A null handle with an unfolded lm_head.
+        set_head_rotate: vk.DescriptorSet,
         set_lm_head: vk.DescriptorSet,
         /// The one merge set of the split attention: the records and the attention output.
         set_attention_merge: vk.DescriptorSet,
@@ -302,6 +321,12 @@ pub fn FusedRunner(comptime Family: type) type {
         kv_index: []?u32,
         /// The quant of each matrix of each layer. It picks the matmul kernels and the upload.
         quants: []layer_kernels.LayerQuants,
+        /// The ops of each layer that rotate their output, and the weights that read it rotated.
+        layer_rotations: []rotation_plan.LayerRotations,
+        /// The head order of the GDN kernels, and whether any op rotates.
+        range_plan: rotation_plan.RangePlan,
+        /// The rotation of the final norm rows that the lm_head reads.
+        head_rotation: InputRotation,
         /// The elements of each activation buffer in one step row.
         activation_widths: std.EnumArray(Activation, u32),
         /// True after init binds the last set. A ring recording stays valid only while no set
@@ -309,6 +334,9 @@ pub fn FusedRunner(comptime Family: type) type {
         sets_fixed: bool,
         /// The logits rows of the last call, compact in step row order.
         logits: []f32,
+        /// The embedding of one token in heap memory, where the host turns the latent embedding
+        /// of a card with a rotation into the plain basis. Empty: the card has no rotation.
+        token_embedding: []f32,
         /// Telemetry only: the DMA and memcpy split of the last evict or restore, for a bench.
         last_swap_split: kernels.SwapSplit,
 
@@ -329,7 +357,7 @@ pub fn FusedRunner(comptime Family: type) type {
             BindCountMismatch,
             NoKvLayerInRange,
             DeviceFailedAtInit,
-        } || tensor_lookup.Error || GuardError || OpResources.InitError ||
+        } || tensor_lookup.Error || GuardError || rotation_plan.Error || OpResources.InitError ||
             vulkan_ctx.InitError ||
             Pipelines.InitError ||
             kernels.LinearReduce.InitError ||
@@ -376,6 +404,7 @@ pub fn FusedRunner(comptime Family: type) type {
             const rows: u64 = prefill_rows_max;
             const f32_bytes = rows * per_row * @sizeOf(f32) +
                 OpResources.scratchBytes(Family, &card, rows) +
+                rotationBytes(&card, rows) +
                 attnSplitScratch(card).totalBytes();
             if (kv_dtype == .f32) return f32_bytes;
 
@@ -495,13 +524,16 @@ pub fn FusedRunner(comptime Family: type) type {
             // Refuse a model that the kernels cannot run, then a plan past the device.
             const refs = range.loaded.tensors;
             const checked = try checkModel(range.loaded, range.first);
+            var rotations_buf: [limits.max_layers]rotation_plan.LayerRotations = undefined;
+            const layer_rotations = rotations_buf[0 .. range.loaded.card.n_layers - range.first];
+            const range_plan = try planRotations(range.loaded, range.first, layer_rotations);
             const kv_layout = try checkPlan(ctx, range, plan, kv_dtype);
 
             // Reserve the runner, and fill the fields that need no device allocation.
             const self = try gpa.create(Self);
             errdefer gpa.destroy(self);
 
-            self.* = try initFields(gpa, ctx, range, plan, kv_dtype, checked.quant);
+            self.* = try initFields(gpa, ctx, range, plan, kv_dtype, checked.quant, range_plan);
             // Generic callers read the field, and the scratch and the bindings hold the constant.
             assert(self.prefill_batch_max == prefill_rows_max);
             errdefer self.commands.deinit();
@@ -520,7 +552,8 @@ pub fn FusedRunner(comptime Family: type) type {
             self.pipelines = try .init(ctx, kv_dtype, linear);
             errdefer self.pipelines.deinit();
 
-            self.op_resources = try .init(Family, ctx, &self.card, self.prefill_batch_max);
+            const rows_max = self.prefill_batch_max;
+            self.op_resources = try .init(Family, ctx, &self.card, rows_max, self.range_plan);
             errdefer self.op_resources.deinit();
 
             errdefer self.buffers.deinit();
@@ -531,11 +564,12 @@ pub fn FusedRunner(comptime Family: type) type {
 
             // Allocate the host stages, the host logits, and the tables of the range.
             errdefer self.freeHost();
-            try self.allocHost(range.loaded);
+            try self.allocHost(range.loaded, layer_rotations);
 
             // Upload the weights of each layer and of the head, then zero the recurrent slabs.
             errdefer if (kernels.drainStaging(ctx)) self.freeSlabs();
             try self.uploadWeights(refs);
+            try self.uploadSigns();
             try self.allocSlabs();
 
             // Make the descriptor pool at its exact size, then the head sets and the layer sets.
@@ -1188,7 +1222,6 @@ pub fn FusedRunner(comptime Family: type) type {
             try weight_check.checkWeights(Family, card, loaded.tensors);
             try kernels.AttentionSplit.guardHeadDim(card.head_dim);
             try Family.fusedGuard(card);
-            try dispatch_guard.requireNoRotation(card);
 
             // Refuse a matrix of the range or a head that no kernel of the family reads.
             var used: std.EnumSet(WeightQuant) = .initEmpty();
@@ -1204,6 +1237,39 @@ pub fn FusedRunner(comptime Family: type) type {
 
             used.insert(try headQuant(loaded, first));
             return .{ .quant = try modelQuant(loaded), .used_quants = used };
+        }
+
+        /// Plan the rotations of the layers from model layer `first` into `out`, from the marks
+        /// that the loader set on the weights. It refuses a rotation that no kernel applies.
+        fn planRotations(
+            loaded: *const loader.Loaded,
+            first: u32,
+            out: []rotation_plan.LayerRotations,
+        ) InitError!rotation_plan.RangePlan {
+            const card = &loaded.card;
+            assert(out.len == card.n_layers - first);
+            assert(out.len <= limits.max_layers);
+
+            var marks_buf: [limits.max_layers]rotation_plan.Marks = undefined;
+            const marks = marks_buf[0..out.len];
+            for (marks, 0..) |*layer_marks, r| {
+                const layer = first + @as(u32, @intCast(r));
+                layer_marks.* = .initFill(.none);
+                for (Family.layerWeights(card, layer)) |role| {
+                    const ref = try tensor_lookup.findRole(Family, loaded.tensors, role, layer);
+                    layer_marks.set(role, ref.tensor.input_rotation);
+                }
+            }
+
+            const head = try headTensor(loaded.tensors);
+            return rotation_plan.planRange(Family, card, first, marks, head.input_rotation, out);
+        }
+
+        /// The lm_head tensor. A tied model reuses the embedding table.
+        fn headTensor(refs: []const loader.TensorRef) InitError!*const Tensor {
+            if (findOptional(refs, loader.head_tensor)) |head| return head;
+
+            return findTensor(refs, loader.embed_tensor);
         }
 
         /// The quant of the first matrix of model layer 0. A hybrid runner runs that layer on the
@@ -1386,9 +1452,11 @@ pub fn FusedRunner(comptime Family: type) type {
             plan: kv_budget.KvPlan,
             kv_dtype: dtype.KvDtype,
             quant: WeightQuant,
+            range_plan: rotation_plan.RangePlan,
         ) InitError!Self {
             const card = range.loaded.card;
             const embed = try findTensor(range.loaded.tensors, loader.embed_tensor);
+            const head = try headTensor(range.loaded.tensors);
             const tag = if (range.first == 0) Family.fused_gpu_runner else Family.hybrid_gpu_runner;
             return .{
                 .gpa = gpa,
@@ -1415,15 +1483,20 @@ pub fn FusedRunner(comptime Family: type) type {
                 .head = .empty,
                 .desc_pool = .null_handle,
                 .set_output_norm = .null_handle,
+                .set_head_rotate = .null_handle,
                 .set_lm_head = .null_handle,
                 .set_attention_merge = .null_handle,
                 .set_kv_commit = .null_handle,
                 .bindings = &.{},
                 .kv_index = &.{},
                 .quants = &.{},
+                .layer_rotations = &.{},
+                .range_plan = range_plan,
+                .head_rotation = head.input_rotation,
                 .activation_widths = activationWidths(&card),
                 .sets_fixed = false,
                 .logits = &.{},
+                .token_embedding = &.{},
                 .last_swap_split = .{ .dma_ms = 0, .memcpy_ms = 0 },
             };
         }
@@ -1450,6 +1523,13 @@ pub fn FusedRunner(comptime Family: type) type {
                 try b.v_narrowed.ensure(rows * self.kvRowBytes());
             }
 
+            // The rotated norm rows and the sign vectors of a card with a rotation.
+            if (self.card.hadamard_rotation) |rot| {
+                const hidden: u64 = self.card.embedding_length;
+                try b.x_norm_rotated.ensure(rows * hidden * f32_size);
+                try b.signs.ensure(rot.sign_values.len * f32_size);
+            }
+
             // The split records, then the logits rows of one call.
             try b.attn_records.ensure(self.attn_scratch.totalBytes());
             try b.logits.ensure(@as(u64, self.logit_rows_max) * self.card.vocab_size * f32_size);
@@ -1471,13 +1551,20 @@ pub fn FusedRunner(comptime Family: type) type {
         /// Allocate the host stages, the host logits, and the tables of the range: an empty store,
         /// a binding, a KV index, and the matrix quants of each layer. The caller frees a partial
         /// allocation.
-        fn allocHost(self: *Self, loaded: *const loader.Loaded) InitError!void {
+        fn allocHost(
+            self: *Self,
+            loaded: *const loader.Loaded,
+            layer_rotations: []const rotation_plan.LayerRotations,
+        ) InitError!void {
             // The input stage holds one row per step row, and the output stage the logits rows.
             const rows: u64 = self.prefill_batch_max;
             const logits_elems = @as(usize, self.logit_rows_max) * self.card.vocab_size;
             const logits_bytes = @as(u64, logits_elems) * @sizeOf(f32);
             try self.commands.allocStages(rows * self.hiddenRowBytes(), logits_bytes);
             self.logits = try self.gpa.alloc(f32, logits_elems);
+            if (self.card.hadamard_rotation != null) {
+                self.token_embedding = try self.gpa.alloc(f32, self.card.embedding_length);
+            }
 
             // Allocate the tables of the range.
             self.layers = try self.gpa.alloc(LayerStore, self.n_layers);
@@ -1485,6 +1572,8 @@ pub fn FusedRunner(comptime Family: type) type {
             self.bindings = try self.gpa.alloc(layer_kernels.LayerBinding, self.n_layers);
             self.kv_index = try self.gpa.alloc(?u32, self.n_layers);
             self.quants = try self.gpa.alloc(layer_kernels.LayerQuants, self.n_layers);
+            assert(layer_rotations.len == self.n_layers);
+            self.layer_rotations = try self.gpa.dupe(rotation_plan.LayerRotations, layer_rotations);
 
             // Give each layer its KV index. The rule counts what the walk counts, and the walk
             // fills the KV height of the store.
@@ -1510,10 +1599,12 @@ pub fn FusedRunner(comptime Family: type) type {
         /// Free the host logits and the tables of `allocHost`. An empty slice frees nothing, and
         /// `commands` frees the stages.
         fn freeHost(self: *Self) void {
+            self.gpa.free(self.layer_rotations);
             self.gpa.free(self.quants);
             self.gpa.free(self.kv_index);
             self.gpa.free(self.bindings);
             self.gpa.free(self.layers);
+            self.gpa.free(self.token_embedding);
             self.gpa.free(self.logits);
         }
 
@@ -1633,6 +1724,38 @@ pub fn FusedRunner(comptime Family: type) type {
             }
         }
 
+        /// Write the sign vectors of the card into the device sign buffer as f32, in one staged
+        /// copy. A card without a rotation uploads nothing.
+        fn uploadSigns(self: *Self) InitError!void {
+            const rot = self.card.hadamard_rotation orelse return;
+            const ctx = self.commands.ctx;
+            const signs = &self.buffers.signs;
+            const n = rot.sign_values.len;
+            const bytes: vk.DeviceSize = n * @sizeOf(f32);
+            assert(n >= 1);
+            assert(signs.capacity == bytes);
+
+            var stage: kernels.HostBuffer = .{ .ctx = ctx };
+            // A failed wait can leave the copy pending, and it reads the stage.
+            defer if (kernels.drainStaging(ctx)) stage.deinit();
+
+            try stage.ensure(bytes);
+            for (stage.sliceTyped(f32, n), rot.sign_values) |*value, sign| {
+                assert(sign == 1 or sign == -1);
+                value.* = @floatFromInt(sign);
+            }
+
+            const copy = stagedCopy(false, stage.buffer, 0, signs.buffer, 0, bytes);
+            kernels.runStagingCopies(ctx, &.{copy}) catch |err| {
+                // The pending copy writes the sign buffer, so the buffer must outlive it.
+                if (!kernels.drainStaging(ctx)) {
+                    signs.* = .{ .ctx = ctx };
+                }
+
+                return err;
+            };
+        }
+
         /// Allocate the zeroed recurrent slabs of each layer without KV. The caller frees a partial
         /// allocation.
         fn allocSlabs(self: *Self) InitError!void {
@@ -1726,11 +1849,18 @@ pub fn FusedRunner(comptime Family: type) type {
             const x_norm = bi(b.acts.get(.x_norm));
             const lm_head = self.head.lm_head.?;
             const norm_infos = [_]vk.DescriptorBufferInfo{ x, self.head.norm.?, x_norm };
+            // A folded lm_head reads the rotated rows of the final norm.
+            const head_rotates = self.head_rotation != .none;
             const lm_head_infos = [_]vk.DescriptorBufferInfo{
-                x_norm,
+                if (head_rotates) bi(b.x_norm_rotated) else x_norm,
                 lm_head.scales,
                 lm_head.quants,
                 bi(b.logits),
+            };
+            const rotate_infos = [_]vk.DescriptorBufferInfo{
+                x_norm,
+                bi(b.x_norm_rotated),
+                bi(b.signs),
             };
             const merge_infos = [_]vk.DescriptorBufferInfo{
                 bi(b.attn_records),
@@ -1743,10 +1873,12 @@ pub fn FusedRunner(comptime Family: type) type {
                 bi(b.v_narrowed),
             };
             const commits: u32 = @intFromBool(self.pipelines.kv_commit != null);
+            const rotates: u32 = @intFromBool(head_rotates);
             const always: u32 = norm_infos.len + lm_head_infos.len + merge_infos.len;
             const head: fused_layer_bind.SetCount = .{
-                .sets = 3 + commits,
-                .descriptors = always + commits * @as(u32, commit_infos.len),
+                .sets = 3 + commits + rotates,
+                .descriptors = always + commits * @as(u32, commit_infos.len) +
+                    rotates * @as(u32, rotate_infos.len),
             };
 
             // Size the pool to the head sets and to the layer sets that the count pass counts.
@@ -1762,6 +1894,11 @@ pub fn FusedRunner(comptime Family: type) type {
             self.set_attention_merge = try self.mkSet(merge_layout, &merge_infos);
             if (p.kv_commit) |*k| {
                 self.set_kv_commit = try self.mkSet(k.pipeline.set_layout, &commit_infos);
+            }
+
+            if (head_rotates) {
+                const layout = self.op_resources.rotate.?.pipeline.set_layout;
+                self.set_head_rotate = try self.mkSet(layout, &rotate_infos);
             }
 
             // The pool holds exactly the counted sets, so a bind pass that makes another count
@@ -1847,6 +1984,9 @@ pub fn FusedRunner(comptime Family: type) type {
                 .kv_index = self.kv_index,
                 .widths = &self.activation_widths,
                 .acts = acts,
+                .layer_rotations = self.layer_rotations,
+                .x_norm_rotated = if (b.x_norm_rotated.capacity > 0) bi(b.x_norm_rotated) else null,
+                .signs = if (b.signs.capacity > 0) bi(b.signs) else null,
                 .rope_freqs = bi(b.rope_factors),
                 .attn_records = bi(b.attn_records),
                 .kv = &self.kv,
@@ -1908,6 +2048,7 @@ pub fn FusedRunner(comptime Family: type) type {
                 .widths = &self.activation_widths,
                 .recurrent = Family.recurrentElems(&self.card),
                 .quants = self.quants,
+                .layer_rotations = self.layer_rotations,
                 .linear = &p.linear,
                 .k_rmsnorm = &p.rmsnorm,
                 .k_rmsnorm_batch = &p.rmsnorm_batch,
@@ -1998,6 +2139,10 @@ pub fn FusedRunner(comptime Family: type) type {
             self.pipelines.rmsnorm.recordInto(cb, set, card.embedding_length, card.rms_norm_eps);
             barrierShader(vkd, cb);
             prof.mark(cb, .initOne(.final_norm), null);
+            if (self.head_rotation != .none) {
+                self.recordHeadRotation(cb, prof, 0, 1);
+            }
+
             const linear = &self.pipelines.linear;
             const shape = self.headShape(1);
             recordMatmul(cb, linear, self.head_quant, self.set_lm_head, "lm_head", shape);
@@ -2024,10 +2169,16 @@ pub fn FusedRunner(comptime Family: type) type {
             const hidden = card.embedding_length;
             self.pipelines.rmsnorm_batch.recordInto(cb, set, n, hidden, card.rms_norm_eps);
 
-            // Compact the suffix to the front through `x`, which is free after the final norm.
-            // `cmdCopyBuffer` forbids overlap, and a small step can have first < n_logits.
+            // A folded lm_head reads the rotated rows, and the rotation pass writes the suffix at
+            // the front of `x_norm_rotated`. Else compact the suffix through `x`, which is free
+            // after the final norm. `cmdCopyBuffer` forbids overlap, and a small step can have
+            // first < n_logits.
             const n_logits = n - first;
-            if (first > 0) {
+            if (self.head_rotation != .none) {
+                barrierShader(vkd, cb);
+                prof.mark(cb, .initOne(.final_norm), null);
+                self.recordHeadRotation(cb, prof, first, n_logits);
+            } else if (first > 0) {
                 const x = self.buffers.acts.get(.x).buffer;
                 const x_norm = self.buffers.acts.get(.x_norm).buffer;
                 const row_bytes = self.hiddenRowBytes();
@@ -2037,12 +2188,13 @@ pub fn FusedRunner(comptime Family: type) type {
                 barrierTransferToTransfer(vkd, cb);
                 copyDeviceToDevice(vkd, cb, x, 0, x_norm, 0, suffix_bytes);
                 barrierTransferToShader(vkd, cb);
+                prof.mark(cb, .initOne(.final_norm), null);
             } else {
                 barrierShader(vkd, cb);
+                prof.mark(cb, .initOne(.final_norm), null);
             }
 
             // Run the lm_head over the suffix, and read the logits back.
-            prof.mark(cb, .initOne(.final_norm), null);
             const linear = &self.pipelines.linear;
             const shape = self.headShape(n_logits);
             recordMatmul(cb, linear, self.head_quant, self.set_lm_head, "lm_head", shape);
@@ -2051,15 +2203,47 @@ pub fn FusedRunner(comptime Family: type) type {
             self.recordReadback(cb, prof, n_logits);
         }
 
-        /// The shape of the lm_head over `rows` rows. The lm_head set binds the whole `x_norm` and
-        /// logits buffers, so each row must fit in them.
+        /// Rotate `rows` rows of `x_norm` from row `first` into the front of `x_norm_rotated`,
+        /// for a folded lm_head. The caller closed the final norm.
+        fn recordHeadRotation(
+            self: *Self,
+            cb: vk.CommandBuffer,
+            prof: *gpu_profile.GpuProfile,
+            first: u32,
+            rows: u32,
+        ) void {
+            assert(self.head_rotation == .hadamard);
+            assert(rows >= 1);
+            assert(first + rows <= self.prefill_batch_max);
+
+            // The plan proved at boot that the card holds a sign vector of the hidden width.
+            const hidden = self.card.embedding_length;
+            const sign_off = self.card.hadamard_rotation.?.signOffset(hidden);
+            assert(sign_off != null);
+            self.op_resources.rotate.?.recordInto(cb, self.set_head_rotate, .{
+                .rows = rows,
+                .width = hidden,
+                .src_off = first * hidden,
+                .sign_off = @intCast(sign_off.?),
+            });
+            barrierShader(self.commands.ctx.vkd, cb);
+            prof.mark(cb, .initOne(.hadamard_rotate), null);
+        }
+
+        /// The shape of the lm_head over `rows` rows. The lm_head set binds its whole input buffer
+        /// and the whole logits buffer, so each row must fit in them.
         fn headShape(self: *const Self, rows: u32) fused_layer_kernels.MatmulShape {
             const k = self.card.embedding_length;
             const n = self.card.vocab_size;
+            const b = &self.buffers;
+            const input = if (self.head_rotation == .none)
+                b.acts.get(.x_norm).capacity
+            else
+                b.x_norm_rotated.capacity;
             assert(rows >= 1);
             assert(rows <= self.logit_rows_max);
-            assert(@as(u64, rows) * n * @sizeOf(f32) <= self.buffers.logits.capacity);
-            assert(@as(u64, rows) * k * @sizeOf(f32) <= self.buffers.acts.get(.x_norm).capacity);
+            assert(@as(u64, rows) * n * @sizeOf(f32) <= b.logits.capacity);
+            assert(@as(u64, rows) * k * @sizeOf(f32) <= input);
             return .{ .rows = rows, .k = k, .n = n };
         }
 
@@ -2341,9 +2525,26 @@ pub fn FusedRunner(comptime Family: type) type {
         fn embedRow(self: *Self, row: usize, token: u32) void {
             const d = self.card.embedding_length;
             const x_host = self.commands.stage_in.sliceTyped(f32, (row + 1) * d);
-            naive.embedLookup(self.embed.*, token, d, x_host[row * d ..][0..d]);
-            // The boot refuses a rotation, because the device layers apply none.
-            assert(self.card.hadamard_rotation == null);
+            const staged = x_host[row * d ..][0..d];
+            const rot = self.card.hadamard_rotation orelse {
+                naive.embedLookup(self.embed.*, token, d, staged);
+                return;
+            };
+
+            // The table of a card with a rotation holds latent embeddings. The inverse reads and
+            // writes each value many times, so it runs in heap memory and not in the device stage.
+            const x = self.token_embedding;
+            assert(x.len == d);
+            naive.embedLookup(self.embed.*, token, d, x);
+            cpu_ops.hadamardUnrotateEmbedding(x, rot.signs(d).?, rot.block);
+            @memcpy(staged, x);
+        }
+
+        /// The device bytes of the rotation scratch at `rows` step rows: the rotated norm rows
+        /// and the sign vectors. Zero on a card without a rotation.
+        fn rotationBytes(card: *const loader.ModelCard, rows: u64) u64 {
+            const rot = card.hadamard_rotation orelse return 0;
+            return (rows * card.embedding_length + rot.sign_values.len) * @sizeOf(f32);
         }
     };
 }

@@ -135,12 +135,20 @@ pub const HadamardRotation = struct {
 
     /// The sign vector of the input width `width`, or null when the file holds none.
     pub fn signs(self: HadamardRotation, width: usize) ?[]const i32 {
+        const offset = self.signOffset(width) orelse return null;
+        return self.sign_values[offset..][0..width];
+    }
+
+    /// The index in `sign_values` of the first sign of the input width `width`, or null when the
+    /// file holds no sign vector of that width.
+    pub fn signOffset(self: HadamardRotation, width: usize) ?usize {
         assert(self.sign_widths.len <= hadamard_sign_widths_max);
 
         var offset: usize = 0;
         for (self.sign_widths) |w| {
             const len: usize = @intCast(w);
-            if (len == width) return self.sign_values[offset..][0..len];
+            if (len == width) return offset;
+
             offset += len;
         }
 
@@ -1979,6 +1987,10 @@ test "cardFromParsed: a valid rotation loads with its signs and its head regroup
     try std.testing.expectEqualSlices(i32, test_signs[32..96], rot.signs(64).?);
     try std.testing.expectEqualSlices(i32, test_signs[96..], rot.signs(96).?);
     try std.testing.expect(rot.signs(48) == null);
+    try std.testing.expectEqual(@as(?usize, 0), rot.signOffset(32));
+    try std.testing.expectEqual(@as(?usize, 32), rot.signOffset(64));
+    try std.testing.expectEqual(@as(?usize, 96), rot.signOffset(96));
+    try std.testing.expectEqual(@as(?usize, null), rot.signOffset(48));
     try std.testing.expectEqual(@as(u32, 96), rot.maxWidth());
     const r = rot.head_regroup.?;
     try std.testing.expectEqual(HeadRegroup{ .head_dim = 16, .key_heads = 2, .repeat = 3 }, r);

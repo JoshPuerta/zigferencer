@@ -343,6 +343,14 @@ synchronization alone. The fused runners record the whole step instead:
 - The decode ring (`runtime/gpu/decode_ring.zig`) holds two command buffers. While the
   GPU runs step N, the host records the predicted step N + 1 into the other buffer.
   When the prediction misses, the next step records its own buffer before it submits.
+- A model with folded weights reads some matmul inputs in the rotated basis of its file.
+  The step then records one `hadamard_rotate` pass after each op that writes such an
+  input, in the same command buffer. A layer of a Qwen3.5 model with folded weights
+  records 4 passes: after the two norms, after the SwiGLU, and after the attention gate
+  or the GDN. The head records 1 more. The rotation of one block lives in
+  `hadamard_block.glsl`, the one include file of the shaders, so one source fixes the
+  order of its operations. That order is the order of the CPU rotation, so the pass
+  gives the CPU bits for zero and normal values.
 
 ## 12. Why Vulkan?
 

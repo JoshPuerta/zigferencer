@@ -7,9 +7,6 @@
 //! on an axis, so the gate reads the constant and needs no device. The constant is the count that
 //! Vulkan guarantees on every axis. The attention kernels assert against the same constant.
 //!
-//! Rotation. The fused kernels apply no Hadamard input rotation, so the fused runner refuses a card
-//! with one. The CPU runner applies it.
-//!
 //! This file touches no device, so a CPU test proves each refusal with an in-memory card.
 
 const std = @import("std");
@@ -26,7 +23,7 @@ const refusal_level: std.log.Level = if (builtin.is_test) .debug else .err;
 
 // -- types ------------------------------------------------------------------
 
-pub const Error = error{ HeadsPastDispatchLimit, HadamardRotationUnsupported };
+pub const Error = error{HeadsPastDispatchLimit};
 
 // -- api --------------------------------------------------------------------
 
@@ -55,20 +52,6 @@ pub fn requireHeads(card: *const loader.ModelCard) Error!void {
     }
 }
 
-/// Refuse a card with a Hadamard input rotation, which only the CPU runner applies.
-pub fn requireNoRotation(card: *const loader.ModelCard) Error!void {
-    if (card.hadamard_rotation == null) return;
-
-    const format = "The model rotates the input of its folded matrices, and the GPU kernels " ++
-        "do not apply the rotation. Run this model on a CPU build";
-    switch (refusal_level) {
-        .err => log.err(format, .{}),
-        else => log.debug(format, .{}),
-    }
-
-    return error.HadamardRotationUnsupported;
-}
-
 // -- tests ------------------------------------------------------------------
 
 const test_fakes = @import("../testing/test_fakes.zig");
@@ -94,19 +77,4 @@ test "requireHeads: the anchor cards pass, and a head count past one axis refuse
     var at_limit = test_fakes.testCard(.qwen35);
     at_limit.gdn.?.group_count = limits.max_workgroups;
     try requireHeads(&at_limit);
-}
-
-test "requireNoRotation: a card with a rotation refuses, and the anchor cards pass" {
-    try requireNoRotation(&test_fakes.testCard(.llama));
-    try requireNoRotation(&test_fakes.testCard(.qwen35));
-
-    var rotated = test_fakes.testCard(.qwen35);
-    rotated.hadamard_rotation = .{
-        .block = 1024,
-        .sign_widths = &.{2048},
-        .sign_values = &.{},
-        .weight_names = &.{"output.weight"},
-        .head_regroup = null,
-    };
-    try std.testing.expectError(error.HadamardRotationUnsupported, requireNoRotation(&rotated));
 }

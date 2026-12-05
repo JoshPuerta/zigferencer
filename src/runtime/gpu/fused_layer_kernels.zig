@@ -9,7 +9,14 @@
 //!
 //! Op resources. `OpResources` owns the kernels and the scratch of the ops that a family can lack:
 //! the QK norm, the attention gate, and the GDN. It builds each for an op that the forward of the
-//! family calls, so the runner names none of these ops.
+//! family calls, so the runner names none of these ops. It also owns the rotation kernel of a
+//! model with folded weights.
+//!
+//! Rotation. A folded weight reads its input rotated, and `layer_rotations` names the ops of
+//! each layer that rotate their output. A rotating op records its own dispatches and its mark,
+//! then one rotation pass and the `hadamard_rotate` mark. The pass of a norm reads `x_norm` and
+//! writes `x_norm_rotated`, so an unfolded weight still reads `x_norm`. The SwiGLU, the attention
+//! gate, and the GDN rotate their output where it sits.
 //!
 //! Barriers. An op records its dispatches, then one barrier, then its mark. The KV commit keeps the
 //! barrier between its narrowing and its copies, and it closes with a transfer-to-shader barrier.
@@ -56,6 +63,7 @@ const fused_commands = @import("fused_commands.zig");
 const fused_pipelines = @import("fused_pipelines.zig");
 const layer_kernels = @import("../layer_kernels.zig");
 const layer_op = @import("../../core/layer_op.zig");
+const rotation_plan = @import("rotation_plan.zig");
 const core_log = @import("../../core/utils/log.zig");
 const StepRow = @import("../step_row.zig").StepRow;
 const KvKind = @import("../../core/kv_index.zig").KvKind;
@@ -64,6 +72,7 @@ const Activation = layer_kernels.Activation;
 const LayerBinding = layer_kernels.LayerBinding;
 const LayerOp = layer_kernels.LayerOp;
 const LayerQuants = layer_kernels.LayerQuants;
+const LayerRotations = rotation_plan.LayerRotations;
 const MatmulKernels = fused_pipelines.MatmulKernels;
 const OpPart = layer_op.OpPart;
 const Projection = layer_kernels.Projection;
@@ -126,6 +135,8 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
 
         /// The quant of each matrix of each layer of the range.
         quants: []const LayerQuants,
+        /// The ops of each layer of the range that rotate their output.
+        layer_rotations: []const LayerRotations,
         /// The matmul kernels of each quant of the family.
         linear: *std.EnumArray(WeightQuant, ?MatmulKernels),
         k_rmsnorm: *kernels.Rmsnorm,
@@ -149,22 +160,27 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
         step: Step,
 
         /// Record the RMS norm of `x` into `x_norm` with the norm weight that the set of `op`
-        /// binds.
+        /// binds. A rotating norm also writes the rotated rows into `x_norm_rotated`.
         pub fn norm(self: *Self, layer: u32, op: LayerOp, weight: Weight) void {
             assert(op == .attn_norm or op == .ffn_norm);
             assert(weight == .attn_norm or weight == .ffn_norm);
 
-            const set = self.oneSet(layer, op);
+            const rotates = self.opRotates(layer, op);
+            const sets = self.opSets(layer, op, if (rotates) 2 else 1);
             const eps = self.card.rms_norm_eps;
             const hidden = self.width(.x);
             switch (kind) {
-                .decode => self.k_rmsnorm.recordInto(self.cb, set, hidden, eps),
+                .decode => self.k_rmsnorm.recordInto(self.cb, sets[0], hidden, eps),
                 .decode_batch, .prefill_chunk => {
-                    self.k_rmsnorm_batch.recordInto(self.cb, set, self.rowCount(), hidden, eps);
+                    const rows = self.rowCount();
+                    self.k_rmsnorm_batch.recordInto(self.cb, sets[0], rows, hidden, eps);
                 },
             }
 
             self.closeShader(op, null);
+            if (rotates) {
+                self.rotate(sets[1], hidden);
+            }
         }
 
         /// Record one matmul for each projection of `outs`, all of them over `in`.
@@ -386,14 +402,19 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
             self.closeShader(.attention, if (plan.group_count > 0) .merge else null);
         }
 
-        /// Multiply `attn_out` by the sigmoid of the attention gate, in place.
+        /// Multiply `attn_out` by the sigmoid of the attention gate, in place. A rotating gate
+        /// then rotates `attn_out` in place.
         pub fn gate(self: *Self, layer: u32) void {
-            const set = self.oneSet(layer, .attn_gate);
+            const rotates = self.opRotates(layer, .attn_gate);
+            const sets = self.opSets(layer, .attn_gate, if (rotates) 2 else 1);
             const width_out = self.width(.attn_out);
             assert(width_out == self.width(.gate));
 
-            self.op_resources.gate.?.recordInto(self.cb, set, self.rowCount() * width_out);
+            self.op_resources.gate.?.recordInto(self.cb, sets[0], self.rowCount() * width_out);
             self.closeShader(.attn_gate, null);
+            if (rotates) {
+                self.rotate(sets[1], width_out);
+            }
         }
 
         /// Add `src` to `x`, in place.
@@ -406,22 +427,29 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
             self.closeShader(op, null);
         }
 
-        /// Write `silu(ffn_gate) * ffn_up` into `ffn_gate`.
+        /// Write `silu(ffn_gate) * ffn_up` into `ffn_gate`. A rotating SwiGLU then rotates
+        /// `ffn_gate` in place.
         pub fn swiglu(self: *Self, layer: u32) void {
-            const set = self.oneSet(layer, .swiglu);
+            const rotates = self.opRotates(layer, .swiglu);
+            const sets = self.opSets(layer, .swiglu, if (rotates) 2 else 1);
             const width_ffn = self.width(.ffn_gate);
             assert(width_ffn == self.width(.ffn_up));
 
-            self.k_swiglu.recordInto(self.cb, set, self.rowCount() * width_ffn);
+            self.k_swiglu.recordInto(self.cb, sets[0], self.rowCount() * width_ffn);
             self.closeShader(.swiglu, null);
+            if (rotates) {
+                self.rotate(sets[1], width_ffn);
+            }
         }
 
         /// Run the conv, the delta rule, and the gated norm of a GDN layer into `mix_o`. The
-        /// state and the conv ring of each slot update in place.
+        /// state and the conv ring of each slot update in place. A rotating GDN then rotates
+        /// `mix_o` in place, and its kernels write `mix_o` in the head order of the mark.
         pub fn gdn(self: *Self, layer: u32) void {
             // Read the sets of a recurrent layer, which holds no KV.
             assert(self.kv_index[self.rangeIndex(layer)] == null);
-            const sets = self.opSets(layer, .gdn, 3);
+            const rotates = self.opRotates(layer, .gdn);
+            const sets = self.opSets(layer, .gdn, if (rotates) 4 else 3);
             const g = self.card.gdn.?;
             const eps = self.card.rms_norm_eps;
             const n = self.rowCount();
@@ -486,6 +514,32 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
 
             // Close the pass with a barrier and a profile mark.
             self.closeShader(.gdn, if (kind == .prefill_chunk) .scan else null);
+            if (rotates) {
+                self.rotate(sets[3], self.width(.mix_o));
+            }
+        }
+
+        /// True when a folded weight reads the output of `op` in `layer`.
+        fn opRotates(self: *const Self, layer: u32, op: LayerOp) bool {
+            assert(self.layer_rotations.len == self.bindings.len);
+
+            return self.layer_rotations[self.rangeIndex(layer)].of(op) != .none;
+        }
+
+        /// Record the rotation pass of the step rows that `set` binds, `row_width` values each,
+        /// and close it. The rows start at element 0 of the source and of the destination.
+        fn rotate(self: *Self, set: vk.DescriptorSet, row_width: u32) void {
+            // The plan proved at boot that the card holds a sign vector of this width.
+            const rot = self.card.hadamard_rotation.?;
+            const sign_off = rot.signOffset(row_width);
+            assert(sign_off != null);
+            self.op_resources.rotate.?.recordInto(self.cb, set, .{
+                .rows = self.rowCount(),
+                .width = row_width,
+                .sign_off = @intCast(sign_off.?),
+            });
+            fused_commands.barrierShader(self.vkd.*, self.cb);
+            self.prof.mark(self.cb, .initOne(.hadamard_rotate), null);
         }
 
         /// The step rows of the value.
@@ -621,23 +675,28 @@ pub const OpResources = struct {
     /// The q, k, and v rows that the conv of a GDN prefill chunk writes for its scan. Empty when
     /// the forward calls no GDN.
     chunk_rows: [3]kernels.DeviceBuffer,
+    /// The rotation pass. Null: no weight of the range is folded.
+    rotate: ?kernels.HadamardRotate,
 
     pub const InitError = kernels.QwenQkNorm.InitError ||
         kernels.SigmoidGate.InitError ||
         kernels.GdnDecode.InitError ||
         kernels.GdnChunkParallel.InitError ||
+        kernels.HadamardRotate.InitError ||
         error{NoSuitableMemoryType} ||
         vk.DeviceWrapper.CreateBufferError ||
         vk.DeviceWrapper.AllocateMemoryError ||
         vk.DeviceWrapper.BindBufferMemoryError;
 
     /// Build the kernels of the ops that the forward of `DecoderLayer` calls on `card`, and the
-    /// GDN chunk rows at `rows` step rows.
+    /// GDN chunk rows at `rows` step rows. `plan` picks the head order of the GDN kernels and
+    /// asks for the rotation kernel.
     pub fn init(
         comptime DecoderLayer: type,
         ctx: *const vulkan_ctx.Context,
         card: *const loader.ModelCard,
         rows: u32,
+        plan: rotation_plan.RangePlan,
     ) InitError!OpResources {
         assert(rows >= 1);
         assert(rows <= attn_split.max_plan_rows);
@@ -649,6 +708,7 @@ pub const OpResources = struct {
             .gdn = null,
             .gdn_chunk = null,
             .chunk_rows = @splat(.{ .ctx = ctx }),
+            .rotate = null,
         };
         errdefer self.deinit();
 
@@ -661,11 +721,16 @@ pub const OpResources = struct {
         }
 
         if (ops.contains(.gdn)) {
-            self.gdn = try kernels.GdnDecode.init(ctx);
-            self.gdn_chunk = try kernels.GdnChunkParallel.init(ctx);
+            const order: kernels.GdnHeadOrder = if (plan.gdn_grouped) .grouped else .tiled;
+            self.gdn = try kernels.GdnDecode.initWith(ctx, order);
+            self.gdn_chunk = try kernels.GdnChunkParallel.initWith(ctx, order);
             for (&self.chunk_rows, chunkWidths(card)) |*buffer, width| {
                 try buffer.ensure(@as(u64, rows) * width * @sizeOf(f32));
             }
+        }
+
+        if (plan.rotates) {
+            self.rotate = try kernels.HadamardRotate.init(ctx);
         }
 
         return self;
@@ -673,6 +738,10 @@ pub const OpResources = struct {
 
     /// Free every kernel and buffer, in reverse construction order. An empty entry frees nothing.
     pub fn deinit(self: *OpResources) void {
+        if (self.rotate) |*k| {
+            k.deinit();
+        }
+
         for (&self.chunk_rows) |*buffer| {
             buffer.deinit();
         }

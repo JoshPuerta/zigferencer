@@ -23,7 +23,8 @@
 //! Set order. The sets of one op keep a fixed order. `project` follows its `outs` order, and
 //! `qkNorm` and `rope` put q before k. `attention` holds the resident set of a decode step or a
 //! prefill chunk, then the multi-stream set, then the split set. `gdn` holds the recurrence set,
-//! then the conv set, then the scan set.
+//! then the conv set, then the scan set. An op that rotates its output for a folded weight holds
+//! its rotation set after its own sets.
 //!
 //! Ops. `LayerOp` comes from `core/layer_op.zig`, the one list of op names. A CPU kernel set opens
 //! the span of each op, and a fused kernel set marks each op, so both profiles read one list.

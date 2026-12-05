@@ -45,7 +45,8 @@ const arch_entries = [_]ArchEntry{
             ),
             vulkan(
                 "vulkan_fused",
-                "one command buffer per token, GDN + attention on GPU. q8_0 only",
+                "one command buffer per token, GDN + attention on GPU. q8_0, or q2_0 with a " ++
+                    "Hadamard rotation",
             ),
         },
     },

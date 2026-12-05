@@ -219,7 +219,7 @@ pub const span_threads_max: u32 = 64;
 /// counts it.
 pub const spans_per_thread: u32 = 1024 * 1024;
 
-/// The capacity of the GPU submit ring. A record and its ready flag cost 281 bytes.
+/// The capacity of the GPU submit ring. A record and its ready flag cost 289 bytes.
 pub const trace_gpu_records: u32 = 64 * 1024;
 
 /// The largest ring capacity that `trace_spans_env` sets. A thread allocates its ring at its first

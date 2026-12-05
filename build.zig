@@ -209,6 +209,7 @@ const vulkan_integration_tests = [_][]const u8{
 const fused_integration_tests = [_][]const u8{
     "tests/llama_vulkan_serve_equivalence_test.zig",
     "tests/qwen_vulkan_serve_equivalence_test.zig",
+    "tests/qwen_vulkan_rotation_test.zig",
     "tests/llama_hybrid_residency_test.zig",
     "tests/llama_hybrid_serve_test.zig",
 };

@@ -56,11 +56,12 @@ const attn_groups_max: u32 = std.math.divCeil(
 ) catch unreachable;
 
 /// The most marks of one layer: one per op of the list, a second pass of the KV commit and of the
-/// GDN, and the split mark and the merge mark of each attention record group.
-const layer_marks_max: u32 = layer_op.op_count + 2 + 2 * attn_groups_max;
+/// GDN, three more rotation passes, and the split mark and the merge mark of each attention record
+/// group. A layer holds four rotating ops at most: two norms, the mixer output, and the SwiGLU.
+const layer_marks_max: u32 = layer_op.op_count + 2 + 3 + 2 * attn_groups_max;
 
-/// The input copy, the final norm, the lm_head, and the readback.
-const head_marks = 4;
+/// The input copy, the final norm, its rotation pass, the lm_head, and the readback.
+const head_marks = 5;
 
 /// Bound on timestamps per profiled submit: the start, the marks of `limits.max_layers` layers,
 /// and the marks of the input copy and of the head.

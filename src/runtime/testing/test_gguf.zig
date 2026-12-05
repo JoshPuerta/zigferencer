@@ -19,7 +19,15 @@
 //! Rotated twin. With a Hadamard block, the Qwen file holds the same model in the rotated basis.
 //! Each folded matrix is `W * P' * D * H` in f32, where P regroups the GDN value heads of `ssm_out`
 //! and is the identity elsewhere. The table holds `H * D * e` for each primal entry e. The fold
-//! runs in f64 over the exact primal values, so each stored value has one f32 rounding.
+//! runs in f64 over the exact primal values, so each stored value has one f32 rounding. With
+//! `folded_dtype = .q8_0` or `.q2_0` each folded matrix rounds again into blocks of that quant.
+//! That file is no longer the plain model, so a test compares two runners on it. With
+//! `ssm_gate_dtype = .f32` the two GDN gate projections hold their Q8_0 values as F32, the dtypes
+//! of a file with Q2_0 weights.
+//!
+//! Device shape. `Shape.device` holds the widths that the GPU kernels and the GPU rotation take:
+//! a head of 256, a GDN head of 128, and every rotated width a multiple of 1024. Its three sign
+//! widths differ, so a wrong sign vector changes the output.
 
 const std = @import("std");
 const dtype = @import("../../core/dtype.zig");
@@ -83,7 +91,20 @@ pub const Options = struct {
     nextn_layers: u32 = 0,
     /// The block of the Hadamard rotation of a Qwen file. Null: the file holds primal weights.
     hadamard_block: ?u32 = null,
+    /// The dtype of the folded matrices of a rotated twin.
+    folded_dtype: FoldedDtype = .f32,
+    /// The dtype of `ssm_alpha` and `ssm_beta` of a Qwen file, which no file folds.
+    ssm_gate_dtype: GateDtype = .q8_0,
+    shape: Shape = .small,
 };
+
+pub const FoldedDtype = enum { f32, q8_0, q2_0 };
+
+pub const GateDtype = enum { q8_0, f32 };
+
+/// The widths of the file. `small` runs a CPU step fast. `device` is a Qwen file that the GPU
+/// kernels take.
+pub const Shape = enum { small, device };
 
 /// The bytes of one file and its changeable fields. The arena owns both.
 pub const Built = struct {
@@ -188,6 +209,12 @@ const Writer = struct {
 /// Qwen widths differ from the embedding width as in the larger models: q is 64 wide, the GDN
 /// value is 96 wide, and each key head serves three value heads.
 pub fn card(comptime arch: loader.Arch) loader.ModelCard {
+    return cardOf(arch, .small);
+}
+
+/// The card of the file of `arch` at `shape`. The device shape holds 8 GDN key heads of 3 value
+/// heads each, so a block of 1024 values holds 8 value heads of more than one key head.
+pub fn cardOf(comptime arch: loader.Arch, shape: Shape) loader.ModelCard {
     var c: loader.ModelCard = .{
         .arch = arch,
         .architecture = @tagName(arch),
@@ -218,6 +245,18 @@ pub fn card(comptime arch: loader.Arch) loader.ModelCard {
         };
     }
 
+    if (shape == .small) return c;
+
+    std.debug.assert(arch == .qwen35);
+    c.n_heads = 8;
+    c.n_kv_heads = 2;
+    c.head_dim = 256;
+    c.embedding_length = 1024;
+    c.feed_forward_length = 2048;
+    c.gdn.?.state_size = 128;
+    c.gdn.?.group_count = 8;
+    c.gdn.?.time_step_rank = 24;
+    c.gdn.?.inner_size = 3072;
     return c;
 }
 
@@ -229,8 +268,14 @@ pub fn build(arena: Allocator, comptime Family: type, options: Options) !Built {
         std.debug.assert(Family.arch == .qwen35);
         std.debug.assert(options.nextn_layers == 0);
     }
+    if (options.folded_dtype != .f32) {
+        std.debug.assert(options.hadamard_block != null);
+    }
+    if (options.ssm_gate_dtype != .q8_0) {
+        std.debug.assert(Family.arch == .qwen35);
+    }
 
-    var c = card(Family.arch);
+    var c = cardOf(Family.arch, options.shape);
     c.nextn_layers = options.nextn_layers;
     var out: std.ArrayList(u8) = .empty;
     var fields: std.ArrayList(Field) = .empty;
@@ -240,8 +285,11 @@ pub fn build(arena: Allocator, comptime Family: type, options: Options) !Built {
     // Collect the tensors.
     var specs: [tensors_max]Spec = undefined;
     const n_specs = try tensorSpecs(arena, Family, &c, &specs);
+    if (options.ssm_gate_dtype == .f32) {
+        try widenGates(arena, specs[0..n_specs]);
+    }
     const folded = if (options.hadamard_block) |b|
-        try foldSpecs(arena, &c, specs[0..n_specs], b)
+        try foldSpecs(arena, &c, specs[0..n_specs], b, options.folded_dtype)
     else
         &.{};
 
@@ -423,15 +471,61 @@ fn writeData(w: Writer, s: Spec) !void {
             }
         },
         .q8_0 => {
-            // Each block holds a scale, then 32 quants in -7..7.
+            // Each block holds a scale, then 32 quants: in -7..7, or the folded values of the
+            // block in quants of its largest magnitude.
+            const n = dtype.blockSize(.q8_0);
             for (0..specBytes(s) / dtype.bytesPerBlock(.q8_0)) |b| {
-                try w.int(u16, q8_scale_bits);
-                for (0..dtype.blockSize(.q8_0)) |i| {
-                    try w.int(i8, q8Quant(b, i));
+                const values = if (s.values) |all| all[b * n ..][0..n] else {
+                    try w.int(u16, q8_scale_bits);
+                    for (0..n) |i| {
+                        try w.int(i8, q8Quant(b, i));
+                    }
+
+                    continue;
+                };
+
+                var largest: f32 = 0;
+                for (values) |v| {
+                    largest = @max(largest, @abs(v));
+                }
+
+                // The readers take the scale as f16, so the quants divide by the stored scale.
+                const d: f16 = @floatCast(largest / 127.0);
+                try w.int(u16, @bitCast(d));
+                for (values) |v| {
+                    const q = if (d == 0) 0 else @round(v / @as(f32, d));
+                    try w.int(i8, @intFromFloat(std.math.clamp(q, -127, 127)));
                 }
             }
         },
-        else => unreachable, // The writer holds Q8_0 matrices and f32 vectors only.
+        .q2_0 => {
+            // Each block holds a scale d, then 64 codes of 2 bits. Code c is the value (c - 1) d,
+            // so a block holds -d, 0, d, and 2 d. Half of the largest magnitude of the folded
+            // values is d, which keeps three of the four codes in use.
+            const values = s.values.?;
+            const n = dtype.blockSize(.q2_0);
+            for (0..values.len / n) |b| {
+                const block = values[b * n ..][0..n];
+                var largest: f32 = 0;
+                for (block) |v| {
+                    largest = @max(largest, @abs(v));
+                }
+
+                const d: f16 = @floatCast(largest / 2.0);
+                try w.int(u16, @bitCast(d));
+                for (0..n / 4) |byte| {
+                    var codes: u8 = 0;
+                    for (block[byte * 4 ..][0..4], 0..) |v, k| {
+                        const q = if (d == 0) 0 else @round(v / @as(f32, d));
+                        const code: u8 = @intFromFloat(std.math.clamp(q + 1, 0, 3));
+                        codes |= code << @intCast(2 * k);
+                    }
+
+                    try w.int(u8, codes);
+                }
+            }
+        },
+        else => unreachable, // The writer holds Q8_0 and Q2_0 matrices and f32 tensors only.
     }
 }
 
@@ -467,13 +561,33 @@ fn foldable(name: []const u8) bool {
     return true;
 }
 
+/// Turn `ssm_alpha` and `ssm_beta` of each layer into F32 matrices with the values of their Q8_0
+/// blocks.
+fn widenGates(arena: Allocator, specs: []Spec) !void {
+    const q_block = dtype.blockSize(.q8_0);
+    const scale: f32 = 1.0 / 128.0;
+    for (specs) |*s| {
+        if (s.dtype != .q8_0 or foldable(s.name)) continue;
+
+        const values = try arena.alloc(f32, @as(usize, s.dims[0]) * s.dims[1]);
+        for (values, 0..) |*v, e| {
+            v.* = scale * @as(f32, @floatFromInt(q8Quant(e / q_block, e % q_block)));
+        }
+
+        s.values = values;
+        s.dtype = .f32;
+    }
+}
+
 /// Fold each Q8_0 matrix and the table into f32 values in place, and return the folded matrix
-/// names. The table is the inverse name, so the list leaves it out.
+/// names. The table is the inverse name, so the list leaves it out. A folded matrix then takes
+/// `folded_dtype`.
 fn foldSpecs(
     arena: Allocator,
     c: *const loader.ModelCard,
     specs: []Spec,
     block: u32,
+    folded_dtype: FoldedDtype,
 ) ![]const []const u8 {
     std.debug.assert(std.math.isPowerOfTwo(block));
 
@@ -485,7 +599,11 @@ fn foldSpecs(
         std.debug.assert(in % block == 0);
         const grouped = std.mem.endsWith(u8, s.name, ".ssm_out.weight");
         s.values = try foldMatrix(arena, c, s.*, block, grouped);
-        s.dtype = .f32;
+        s.dtype = switch (folded_dtype) {
+            .f32 => .f32,
+            .q8_0 => .q8_0,
+            .q2_0 => .q2_0,
+        };
         if (!std.mem.eql(u8, s.name, loader.embed_tensor)) {
             try names.append(arena, s.name);
         }
@@ -495,7 +613,8 @@ fn foldSpecs(
 }
 
 /// The f32 values of `W * P' * D * H` for the Q8_0 matrix of `s`, `out` outputs of `in` inputs.
-/// Each output sums `block` exact products in f64 and rounds once to f32.
+/// H is symmetric, so each output is the transform of its signed weights. The butterflies sum
+/// exact multiples of 1/128 in f64, so each value takes the rounding of the scale and one to f32.
 fn foldMatrix(
     arena: Allocator,
     c: *const loader.ModelCard,
@@ -509,19 +628,33 @@ fn foldMatrix(
     const scale: f64 = 1.0 / 128.0;
     const inv_sqrt: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(block)));
     const folded = try arena.alloc(f32, in * out);
+    const signed = try arena.alloc(f64, in);
     for (0..out) |j| {
-        for (0..in) |col| {
-            const base = col - col % block;
-            var acc: f64 = 0;
-            for (base..base + block) |k| {
-                const e = j * in + (if (grouped) tiledIndex(c, k) else k);
-                const v = scale * @as(f64, @floatFromInt(q8Quant(e / q_block, e % q_block)));
-                const odd = @popCount((k - base) & (col - base)) % 2 == 1;
-                const h = if (odd) -inv_sqrt else inv_sqrt;
-                acc += v * @as(f64, @floatFromInt(sign(@intCast(in), k))) * h;
-            }
+        for (signed, 0..) |*v, k| {
+            const e = j * in + (if (grouped) tiledIndex(c, k) else k);
+            const w = scale * @as(f64, @floatFromInt(q8Quant(e / q_block, e % q_block)));
+            v.* = w * @as(f64, @floatFromInt(sign(@intCast(in), k)));
+        }
 
-            folded[j * in + col] = @floatCast(acc);
+        // The loops run in / block blocks of log2(block) passes of block / 2 pairs each.
+        var base: usize = 0;
+        while (base < in) : (base += block) {
+            const b = signed[base..][0..block];
+            var len: usize = 1;
+            while (len < block) : (len *= 2) {
+                var i: usize = 0;
+                while (i < block) : (i += 2 * len) {
+                    for (b[i..][0..len], b[i + len ..][0..len]) |*lo, *hi| {
+                        const sum = lo.* + hi.*;
+                        hi.* = lo.* - hi.*;
+                        lo.* = sum;
+                    }
+                }
+            }
+        }
+
+        for (folded[j * in ..][0..in], signed) |*f, v| {
+            f.* = @floatCast(v * inv_sqrt);
         }
     }
 

@@ -69,7 +69,8 @@ pub fn isParallel(op: LayerOp) bool {
     };
 }
 
-/// True when `family` times this op. The two transfers of a GPU step have no CPU form.
+/// True when `family` times this op. The two transfers and the rotation pass of a GPU step have no
+/// CPU form: a CPU projection rotates its own input inside its span.
 pub fn usedBy(op: LayerOp, family: Family) bool {
     return switch (op) {
         .embed,
@@ -94,7 +95,7 @@ pub fn usedBy(op: LayerOp, family: Family) bool {
         .qk_norm,
         .attn_gate,
         => family == .qwen,
-        .stage_in, .readback => false,
+        .stage_in, .readback, .hadamard_rotate => false,
     };
 }
 
@@ -104,8 +105,8 @@ test "cpu profile: each family times a fixed op set" {
     var llama: u32 = 0;
     var qwen: u32 = 0;
     for (std.enums.values(LayerOp)) |op| {
-        // Only the GPU transfers are dead on the CPU.
-        const gpu_only = op == .stage_in or op == .readback;
+        // Only the GPU transfers and the GPU rotation pass are dead on the CPU.
+        const gpu_only = op == .stage_in or op == .readback or op == .hadamard_rotate;
         try std.testing.expectEqual(!gpu_only, usedBy(op, .llama) or usedBy(op, .qwen));
         if (usedBy(op, .llama)) {
             // One op has one name, so a Llama line is also a Qwen line.

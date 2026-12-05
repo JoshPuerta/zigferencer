@@ -345,7 +345,7 @@ pub fn HybridRunner(comptime Family: type) type {
                 naive.embedLookup(self.prefix.embed.*, r.token, d, x[i * d ..][0..d]);
             }
 
-            // The boot refuses a rotation, because the device layers apply none.
+            // The boot refuses a rotation on a hybrid placement.
             std.debug.assert(self.card.hadamard_rotation == null);
 
             var l: u32 = 0;

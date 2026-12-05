@@ -2,9 +2,9 @@
 //! mark time. Pure values, std only.
 //!
 //! Ops. `LayerOp` holds the ops of a decoder layer, then the ops of the runner: the embed, the
-//! final norm, the lm_head, and the two transfers of a GPU step. A decoder layer calls each layer
-//! op at most once, so a layer op keys the binding of one call. Each op has one `OpClass`, so a
-//! profile table can group its lines.
+//! final norm, the lm_head, the two transfers of a GPU step, and the rotation pass of a GPU step.
+//! A decoder layer calls each layer op at most once, so a layer op keys the binding of one call.
+//! Each op has one `OpClass`, so a profile table can group its lines.
 //!
 //! Keys. A CPU span or a GPU mark times one `OpKey`: one op, one pass of a split op, or the op set
 //! of one fused kernel. A pass carries its `OpPart`, and each part belongs to one op. A profile
@@ -88,6 +88,9 @@ pub const LayerOp = enum(u8) {
     stage_in,
     /// The copy of the logits rows out of a GPU step.
     readback,
+    /// The Hadamard rotation of the input of a folded weight in a GPU step. The op that writes
+    /// the input records it, so one step holds one pass for each rotating op.
+    hadamard_rotate,
 
     pub fn class(self: LayerOp) OpClass {
         return switch (self) {
@@ -96,6 +99,7 @@ pub const LayerOp = enum(u8) {
             .attention => .attention,
             .gdn => .recurrent,
             .rope, .attn_gate, .mixer_residual, .swiglu, .ffn_residual => .elementwise,
+            .hadamard_rotate => .elementwise,
             .attn_norm, .qk_norm, .ffn_norm, .final_norm => .norm,
             .kv_commit, .embed, .stage_in, .readback => .transfer,
         };

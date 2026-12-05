@@ -276,7 +276,7 @@ Using `LogKernels` to execute `Family.forward` lists the ops that a family calls
 | Method | Layer Op(s) | Llama | Qwen3.5 Full Attn | Qwen3.5 GDN | CPU Execution (`CpuLayerKernels`) | Fused GPU Shaders (`FusedLayerKernels`) |
 | --- | --- | :---: | :---: | :---: | --- | --- |
 | `norm` | `attn_norm`, `ffn_norm` | yes | yes | yes | `ops.rmsnorm` | `rmsnorm` (`step`), `rmsnorm_batch` (other steps) |
-| `project` | `attn_proj`, `o_proj`, `gdn_proj`, `gdn_out`, `gate_up_proj`, `down_proj` | yes | yes | yes | `linear_dispatch` on thread pool; first rotates the input once when a weight of the call carries an `input_rotation` (a Hadamard-folded file) | The kernels of the quant of each weight: `linear_<quant>_reduce` (1 row; Q8_0 and Q2_0 also once per row up to `limits.max_batch` rows), `linear_<quant>_batch`, and `linear_<quant>_gemm` (Q8_0 and Q2_0, 64 rows or more), for Q8_0, Q2_0, and Llama Q4_0; `linear_f32_reduce` (every row in one dispatch) for the F32 GDN gates `ssm_alpha` and `ssm_beta` |
+| `project` | `attn_proj`, `o_proj`, `gdn_proj`, `gdn_out`, `gate_up_proj`, `down_proj` | yes | yes | yes | `linear_dispatch` on thread pool; first rotates the input once when a weight of the call carries an `input_rotation` (a Hadamard-folded file) | The kernels of the quant of each weight: `linear_<quant>_reduce` (1 row; Q8_0 and Q2_0 also once per row up to `limits.max_batch` rows), `linear_<quant>_batch`, and `linear_<quant>_gemm` (Q8_0 and Q2_0, 64 rows or more), for Q8_0, Q2_0, and Llama Q4_0; `linear_f32_reduce` (every row in one dispatch) for the F32 GDN gates `ssm_alpha` and `ssm_beta`. A folded weight reads `x_norm_rotated` or an output that its producer rotated in place |
 | `qkNorm` | `qk_norm` | no | yes | no | `ops.rmsnorm` per head | `qwen_qk_norm` |
 | `rope` | `rope` | yes (adjacent) | yes (half-split) | no | `ops.ropeHeads` with precomputed base angles | `rope_multi` (`step`), `rope_multi_batch` (other steps) |
 | `kvCommit` | `kv_commit` | yes | yes | no | Copy into slot, narrowing to `kv_dtype` | Optional `kv_commit_f16` narrow + `vkCmdCopyBuffer` |
@@ -286,7 +286,7 @@ Using `LogKernels` to execute `Family.forward` lists the ops that a family calls
 | `swiglu` | `swiglu` | yes | yes | yes | `parallel.swiglu` on thread pool | `swiglu` |
 | `residual` | `mixer_residual`, `ffn_residual` | yes | yes | yes | `ops.residualAdd` | `residual_add` |
 
-For a Hadamard-folded file, the CPU runner also turns each embedding row into the primal basis and rotates the input of `lm_head`.
+For a Hadamard-folded file, both runners also turn each embedding row into the primal basis on the host and rotate the input of `lm_head`. The fused runner rotates on the device, in the op that writes the input of a folded weight: one `hadamard_rotate` pass after the op. A norm rotates `x_norm` into `x_norm_rotated`, because the unfolded GDN gates read `x_norm`. The SwiGLU, the attention gate, and the GDN rotate their output in place, and the GDN then writes its value heads in the grouped order of the folded `ssm_out`. `runtime/gpu/rotation_plan.zig` names the rotating ops of each layer from the `forward` of the family and refuses a rotation that these kernels cannot apply.
 
 ### Steps and Rows
 
@@ -335,8 +335,8 @@ Recording every command of a step on the CPU still leaves the GPU idle if record
 
 | Execution Path | Families | Supported Weight Quantizations | KV Cache Dtypes |
 | --- | --- | --- | --- |
-| CPU (`naive`, `simd`, `simd_pf`) | Llama 3, Qwen3.5 | `Q8_0`, `Q4_0`, `Q4_1`, `Q6_K`, `Q2_0` *(note: `simd`/`simd_pf` accelerate `Q8_0`, `Q2_0`, and `f32`; `Q4_*` and `Q6_K` fall back to `naive` kernels parallelized across outputs)*. A file with a Hadamard rotation (`prism.hadamard.*` keys) runs here only | `f32`, `f16` |
-| Fused GPU & Hybrid (`vulkan_fused`) | Llama 3, Qwen3.5 | Llama: `Q8_0`, `Q4_0`. Qwen3.5: `Q8_0`, `Q2_0`, and `f32` for `ssm_alpha` and `ssm_beta` only. The runner detects the quant of each matrix, so one model can mix the quants of its family. Boot refuses a Hadamard rotation | `f32`, `f16` |
+| CPU (`naive`, `simd`, `simd_pf`) | Llama 3, Qwen3.5 | `Q8_0`, `Q4_0`, `Q4_1`, `Q6_K`, `Q2_0` *(note: `simd`/`simd_pf` accelerate `Q8_0`, `Q2_0`, and `f32`; `Q4_*` and `Q6_K` fall back to `naive` kernels parallelized across outputs)*. A file with a Hadamard rotation (`prism.hadamard.*` keys) runs here and on the fused GPU path | `f32`, `f16` |
+| Fused GPU & Hybrid (`vulkan_fused`) | Llama 3, Qwen3.5 | Llama: `Q8_0`, `Q4_0`. Qwen3.5: `Q8_0`, `Q2_0`, and `f32` for `ssm_alpha` and `ssm_beta` only. The runner detects the quant of each matrix, so one model can mix the quants of its family. A Qwen3.5 file with a Hadamard rotation runs on the fused runner. A hybrid split of such a file refuses | `f32`, `f16` |
 
 Activations are `f32` across all paths, and GDN recurrent states remain `f32` regardless of `--kv-dtype`.
 
