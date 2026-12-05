@@ -11,7 +11,7 @@
 //     angle = pos * theta / ff[i]
 //     (x[a], x[b]) = (x[a] cos - x[b] sin, x[a] sin + x[b] cos)
 //
-//   Pairing follows the rope type of the architecture, in the vocabulary of llama.cpp:
+//   Pairing follows the rope type of the architecture:
 //
 //     style_norm = 1  a = 2i, b = 2i + 1      the llama family, adjacent pairs
 //     style_norm = 0  a = i, b = i + half     the neox and Qwen family, half = rope_dim / 2

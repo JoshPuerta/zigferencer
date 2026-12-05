@@ -31,21 +31,21 @@
 //!        o[j] = o[j]*rsqrt(mean_j(o^2)+eps)*ssm_norm[j]*silu(z[j])
 //!   7. project (caller): out = ssm_out.o  -> hidden
 //!
-//! Layout. This follows the llama.cpp qwen3next optimized path. qkv is contiguous as
-//! `[q(inner) | k(inner) | v(inner)]`, split at offsets key_dim and 2*key_dim, and each block
-//! `[head_dim, n_heads]` is contiguous. The readout `o` and the gate `z` are contiguous per head.
-//! The conv weight `w(tap,chan)` sits at `conv_w[chan*K + tap]`, with tap 0 the oldest. The entry
-//! conv_state[t*conv_dim + c] holds the input t steps in the past, with t=0 the oldest. The
-//! full-attention q and gate use a per-head interleaved layout, and the runner handles that one.
+//! Layout. The GGUF `attn_qkv` rows give qkv as `[q(inner) | k(inner) | v(inner)]`, split at
+//! offsets key_dim and 2*key_dim. Each block `[head_dim, n_heads]` is contiguous. The readout `o`
+//! and the gate `z` are contiguous per head. The conv weight `w(tap,chan)` sits at
+//! `conv_w[chan*K + tap]`, with tap 0 the oldest. The entry conv_state[t*conv_dim + c] holds the
+//! input t steps in the past, with t=0 the oldest. The full-attention q and gate use a per-head
+//! interleaved layout, and the runner handles that one.
 //!
-//! Head mapping. When n_v_heads > n_k_heads, each VALUE head carries its own d x d state. Value
-//! head j uses key head j mod n_k, NOT the contiguous j / v_per_k, because llama.cpp repeats q and
-//! k with ggml_repeat, which TILES the key heads. The 2B is the n_v == n_k case.
+//! Head mapping. When n_v_heads > n_k_heads, each VALUE head carries its own d x d state. The
+//! GGUF file stores the value heads in the tiled order. So value head j uses key head j mod n_k,
+//! not the contiguous j / v_per_k. The 2B is the n_v == n_k case.
 //!
-//! Scale. `stepPrologue` and `stepKeyHead` scale q by 1/sqrt(head_dim) once per key head, so the
-//! scale lands exactly once even when v_per_k > 1. It matches llama.cpp
-//! `ggml_scale(q, 1/sqrt(S_k))` and feeds only the readout. Dropping it inflates the output about
-//! 1.5x, because eps breaks the scale invariance of the gated RMSNorm when the state is small.
+//! Scale. The model scales q by 1/sqrt(head_dim) before the recurrence. `stepPrologue` and
+//! `stepKeyHead` apply it once per key head, so the scale lands exactly once even when
+//! v_per_k > 1. The scale feeds only the readout. Dropping it inflates the output about 1.5x,
+//! because eps breaks the scale invariance of the gated RMSNorm when the state is small.
 //!
 //! Chunked form. `chunkScan` matches `recurStep` run over the T tokens in sequence, but the form
 //! is matrix ops plus one T x T strictly-lower-triangular solve. The serial t-loop collapses into

@@ -29,7 +29,7 @@
 //! letters, which covers Latin and CJK words and the `\p{M}` marks of qwen. Non-ASCII digits and
 //! punctuation are a documented gap, because the full Unicode tables are absent.
 //!
-//! Smollm regex. The llama.cpp `smollm` regex is `{ "\p{N}", "'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+|
+//! Smollm regex. The `smollm` pre-tokenizer regex is `{ "\p{N}", "'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+|
 //!  ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)" }`. The leading `\p{N}` pass isolates every digit, so
 //! digits are single pre-tokens and a digit also bounds the trailing-whitespace lookahead. It
 //! differs from llama3 and qwen in three ways: lowercase contractions, an optional leading char

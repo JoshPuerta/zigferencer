@@ -37,8 +37,7 @@ const lanes = exp_simd.lanes;
 
 /// The accumulators of `dot` and `sumSquares`. The count is part of the bit rule, so a change
 /// moves bits. A norm runs one sum over the hidden values of one row, which are in cache, so the
-/// sum is a small part of a step. More accumulators gain little there, and the count stays at 4,
-/// as in XNNPACK `rsum2`.
+/// sum is a small part of a step. More accumulators gain little there, so the count stays at 4.
 const square_accs = 4;
 
 // -- types ------------------------------------------------------------------

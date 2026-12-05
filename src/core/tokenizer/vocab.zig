@@ -11,8 +11,8 @@
 //! merge maps are u64-keyed, and `specials_sorted` is length-descending so the encoder
 //! greedy-matches the longest special token first.
 //!
-//! Pre-tokenization. `tokenizer.ggml.pre` selects a `PreType` that mirrors the per-family regexes
-//! of llama.cpp. `.default` BPE-merges the whole inter-special span as one segment, which is
+//! Pre-tokenization. `tokenizer.ggml.pre` selects a `PreType`, the split regex of one tokenizer
+//! family. `.default` BPE-merges the whole inter-special span as one segment, which is
 //! correct only for a tokenizer that does no pre-split. The other types split the text into
 //! pre-tokens first, so merges never cross a boundary. `.llama3` (`llama-bpe`) uses the GPT-2 and
 //! llama3 regex with digit runs of 1-3, plus `ignore_merges`: a whole pre-token that is a token
@@ -151,7 +151,7 @@ pub fn buildFromParsed(arena: Allocator, p: parser.Parsed) Error!Vocab {
     const eos = try lookupU32(p, "tokenizer.ggml.eos_token_id");
     const pre = try preType(p);
     const add_bos = addBos(p, pre);
-    // llama.cpp enables ignore_merges for the llama3 pre-tokenizer.
+    // The llama3 tokenizer sets `ignore_merges`, so a whole-token pre-token skips the merges.
     const ignore_merges = (pre == .llama3);
 
     // Dev tools call this function directly, so it checks the file values the loader also checks.
@@ -275,7 +275,7 @@ pub fn buildFromParsed(arena: Allocator, p: parser.Parsed) Error!Vocab {
 
 // -- helpers ----------------------------------------------------------------
 
-/// Whether the encoder prepends BOS, as in llama.cpp. The pre type sets the default, true for
+/// Whether the encoder prepends BOS. The pre type sets the default, true for
 /// llama3. An explicit `tokenizer.ggml.add_bos_token` wins. Llama-3 GGUFs carry no explicit key,
 /// and without their BOS anchor short raw prompts decode to garbage.
 fn addBos(p: parser.Parsed, pre: PreType) bool {

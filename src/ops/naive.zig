@@ -23,9 +23,9 @@
 //!   nibble dequantizes as `nibble * d + m`, with no -8 bias. The `m` term carries that bias.
 //! - Q6_K: a superblock of 256 values in 210 bytes, `ql[128]` (low 4 bits) | `qh[64]` (high 2
 //!   bits) | `scales[16]` (i8) | `d` (f16). Each value is `d * scale * (q6 - 32)`, where the
-//!   6-bit `q6` comes from one ql nibble plus two qh bits. This mirrors ggml `block_q6_K`. The
+//!   6-bit `q6` comes from one ql nibble plus two qh bits. This is the GGUF `block_q6_K`. The
 //!   linear op dequantizes one superblock at a time into a 256-element stack buffer, so the
-//!   caller needs no scratch. ggml emits Q6_K for the logit head of Q4_0 ftypes.
+//!   caller needs no scratch. A Q4_0 GGUF file keeps its logit head in Q6_K.
 //! - Q2_0: a block of 64 values in 18 bytes, an f16 scale `d` and `qs[16]`. Weight `j` is the
 //!   2-bit code `(qs[j / 4] >> 2 * (j % 4)) & 3`, and it dequantizes as `(code - 1) * d`. Code 3
 //!   gives +2. The format allows it, so a kernel must decode it.
@@ -37,12 +37,11 @@
 //! once for all inputs. For one (row, output) pair the reduction order is exactly the B=1 order,
 //! so each row is bit-identical to a B=1 call. The engine batch tests pin that.
 //!
-//! RoPE. `RopeStyle` follows the llama.cpp rope type per architecture: the llama family is
-//! `norm`, the qwen family is `neox`. The style must match how the conversion laid out the GGUF Q
-//! and K weights. The wrong style scrambles attention geometry, and greedy decode degenerates into
-//! loops. `freq_factors` is the per-pair frequency divisor from a `rope_freqs.weight` tensor
-//! (Llama-3.1 long-context scaling). Pair i rotates by `pos * base^(-2i/D) / freq_factors[i]`.
-//! Null is classic RoPE.
+//! RoPE. `RopeStyle` must match the layout of the GGUF Q and K weights. The llama family uses
+//! `norm`, and the qwen family uses `neox`. The wrong style scrambles attention geometry, and
+//! greedy decode degenerates into loops. `freq_factors` is the per-pair frequency divisor from a
+//! `rope_freqs.weight` tensor (Llama-3.1 long-context scaling). Pair i rotates by
+//! `pos * base^(-2i/D) / freq_factors[i]`. Null is classic RoPE.
 //!
 //! Attention. The part kernel, the merge, and the serial row live in
 //! `attention_naive.zig`, and this file re-exports their names.

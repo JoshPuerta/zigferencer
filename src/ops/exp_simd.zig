@@ -30,8 +30,8 @@
 //! `0xc0bc17a1` (-5.8778844). Only 14 of those 1.1e9 inputs err by more than 1 ulp. `exp_ulp_tol`
 //! rounds that maximum up.
 //!
-//! Sigmoid. This is the `rr2-p5-div` shape of the XNNPACK sigmoid kernels on `expNeg`, with the
-//! two-constant range reduction of step 2.
+//! Sigmoid. The sigmoid takes `expNeg`, with the two-constant range reduction of step 2, and one
+//! true division.
 //! 1. The negative half. `e = expNeg(-|x|)` and `f = e / (e + 1)` give `sigmoid(-|x|)`. No
 //!    exponential overflows, and `f` lies in `[0, 1/2]`.
 //! 2. The positive half. `sigmoid(x) = 1 - sigmoid(-x)`, so a lane with `x > 0` gives `1 - f`.

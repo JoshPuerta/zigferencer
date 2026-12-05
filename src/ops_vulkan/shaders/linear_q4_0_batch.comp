@@ -12,7 +12,7 @@
 //     C[b][n] = sum_blk sum_i A[b][blk * 32 + i] * q[n][blk][i]
 //     q[n][blk][i] = scale[n][blk] * (nibble[n][blk][i] - 8)
 //
-//   The ggml Q4_0 block packs each 32-weight block into 16 bytes, which is 4 uint32 words. Weight
+//   The GGUF Q4_0 block packs each 32-weight block into 16 bytes, which is 4 uint32 words. Weight
 //   i (i < 16) is the low nibble of byte i, and weight i + 16 is the high nibble of byte i.
 //
 // Schedule
