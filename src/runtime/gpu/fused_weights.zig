@@ -18,8 +18,8 @@
 //!
 //! Head. A Q6_K lm_head next to Q4_0 layers converts to Q4_0, because no Q6_K kernel exists.
 //!
-//! Q2_0. No fused kernel reads Q2_0, so `requireGpuDtypes` refuses a Q2_0 tensor before the first
-//! upload.
+//! F32. An F32 matrix uploads raw into the small arena and holds no quants view. Its weight binds
+//! the same view as scales and as quants, because the shared set layout needs a valid buffer.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -30,7 +30,6 @@ const kernels = @import("../../ops_vulkan/kernels.zig");
 const naive = @import("../../ops/naive.zig");
 const Tensor = @import("../../core/tensor.zig").Tensor;
 const dtype = @import("../../core/dtype.zig");
-const loader = @import("../../io/gguf/loader.zig");
 const layer_kernels = @import("../layer_kernels.zig");
 const linear_dispatch = @import("../linear_dispatch.zig");
 
@@ -73,8 +72,9 @@ pub const Upload = struct {
         };
     }
 
-    /// The bytes of the view in each arena. A matrix keeps the f16 scale of each block in the
-    /// small arena and the quants in the quants arena, both in the form of its quant.
+    /// The bytes of the view in each arena. A quant matrix keeps the f16 scale of each block in
+    /// the small arena and the quants in the quants arena, both in the form of its quant. A vector
+    /// and an F32 matrix keep their raw bytes in the small arena and nothing in the quants arena.
     pub fn arenaBytes(self: Upload) ArenaBytes {
         assert(self.isMatrix() == (self.quant != null));
         const quant = self.quant orelse return .{ .small = self.tensor.data.len, .quants = 0 };
@@ -83,7 +83,7 @@ pub const Upload = struct {
             .q8_0 => .q8_0,
             .q4_0 => .q4_0,
             .q2_0 => .q2_0,
-            .f32 => unreachable, // The detect refuses a quant with no kernel, and F32 has none.
+            .f32 => return .{ .small = self.tensor.data.len, .quants = 0 },
         };
         const n_in: u64 = self.tensor.shape[0];
         const n_out: u64 = self.tensor.shape[1];
@@ -147,7 +147,9 @@ pub const WeightMemory = struct {
             largest.small = @max(largest.small, bytes.small);
             largest.quants = @max(largest.quants, bytes.quants);
             _ = try small.place(gpa, bytes.small);
-            if (u.isMatrix()) {
+            // An F32 matrix places no quants view, and `place` refuses a view of zero bytes.
+            if (bytes.quants > 0) {
+                assert(u.isMatrix());
                 _ = try quants.place(gpa, bytes.quants);
             }
         }
@@ -184,8 +186,7 @@ pub const WeightMemory = struct {
         assert(self.heldBytes() <= planned + self.paddingBound());
     }
 
-    /// Upload one matmul weight in the form of `quant`, the quant of its tensor. A quant that no
-    /// upload form reads is refused.
+    /// Upload one matmul weight in the form of `quant`, the quant of its tensor.
     pub fn matrix(
         self: *WeightMemory,
         stage: *kernels.UploadStage,
@@ -196,10 +197,8 @@ pub const WeightMemory = struct {
         const held: dtype.GgmlType = switch (quant) {
             .q8_0 => .q8_0,
             .q4_0 => .q4_0,
-            .q2_0, .f32 => {
-                refuseDtype(name, t.dtype);
-                return error.UnsupportedWeightDtype;
-            },
+            .q2_0 => .q2_0,
+            .f32 => .f32,
         };
         assert(t.dtype == held);
 
@@ -213,7 +212,17 @@ pub const WeightMemory = struct {
         const weight = switch (quant) {
             .q8_0 => try Q80Weight.initInArenas(ctx, stage, small, quants, t.data, n_in, n_out),
             .q4_0 => try Q80Weight.initInArenasQ40(ctx, stage, small, quants, t.data, n_in, n_out),
-            .q2_0, .f32 => unreachable, // The switch above refused them.
+            .q2_0 => try Q80Weight.initInArenasQ20(ctx, stage, small, quants, t.data, n_in, n_out),
+            .f32 => f32_weight: {
+                const view = try self.vector(stage, name, t);
+                break :f32_weight Q80Weight{
+                    .ctx = ctx,
+                    .scales = view,
+                    .quants = view,
+                    .in_features = @intCast(n_in),
+                    .out_features = @intCast(n_out),
+                };
+            },
         };
         assert(weight.owned == null);
         return weight;
@@ -292,18 +301,6 @@ pub fn stageBytes(largest: ArenaBytes, chunk_bytes: u64) ArenaBytes {
     assert(out.small <= chunk_bytes);
     assert(out.quants <= chunk_bytes);
     return out;
-}
-
-/// Refuse a model with a Q2_0 tensor at boot, before the first upload. No fused kernel reads Q2_0,
-/// and `matrix` refuses a weight only when the upload reaches it.
-pub fn requireGpuDtypes(tensors: []const loader.TensorRef) error{UnsupportedWeightDtype}!void {
-    for (tensors) |r| {
-        if (r.tensor.dtype != .q2_0) continue;
-
-        const args = .{ r.name, r.tensor.dtype };
-        log.err("tensor {s}: no GPU kernel reads dtype {t}. Run this model on a CPU build", args);
-        return error.UnsupportedWeightDtype;
-    }
 }
 
 /// Log the refusal of a weight that no fused kernel reads, in the line of the CPU dispatch.

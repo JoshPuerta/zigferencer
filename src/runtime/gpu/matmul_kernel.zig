@@ -9,9 +9,10 @@
 //!
 //! Forms. `quantForms` gives what the kernels of one quant can record: the most rows that take one
 //! reduce dispatch per row, and the GEMM. A Q8_0 matmul of 2 to `row_matvec_max` rows takes the
-//! reduce kernel once per row, so each row gets the bits of a one-row step. Q4_0 takes the reduce
-//! kernel for one row alone and has no GEMM. Its rows 2 to `row_matvec_max` stay on the batch
-//! kernel, so a Q4_0 model keeps the bits of its batch steps.
+//! reduce kernel once per row, so each row gets the bits of a one-row step. Q2_0 takes the forms of
+//! Q8_0. Q4_0 takes the reduce kernel for one row alone and has no GEMM. Its rows 2 to
+//! `row_matvec_max` stay on the batch kernel, so a Q4_0 model keeps the bits of its batch steps.
+//! F32 has the reduce kernel alone, which takes every row of a step in one dispatch.
 //!
 //! Rule. A matmul of at most `reduce_rows_max` rows takes the reduce kernel once per row. From
 //! `gemm_min_batch` rows a quant with a GEMM takes it, and the batch kernel takes the other counts.
@@ -48,8 +49,8 @@ pub const MatmulKernel = enum { reduce, batch, gemm };
 
 /// What the kernels of one quant record on one device. `matmulKernel` reads it alone.
 pub const Forms = struct {
-    /// The most rows that take one reduce dispatch per row: the smaller of the limit of the quant
-    /// and the limit of the driver.
+    /// The most rows that take the reduce kernel: the smaller of the limit of the quant and the
+    /// limit of the driver, or every row of a step for a quant with no batch kernel.
     reduce_rows_max: u32,
     /// The quant holds a GEMM kernel.
     gemm: bool,
@@ -79,17 +80,17 @@ pub fn weightQuant(quants: []const WeightQuant, role: ?Weight, d: dtype.GgmlType
 }
 
 /// The forms of the kernels of `quant` on a driver with `row_matvec_max`, in a family that builds
-/// the GEMM when `gemm` holds. Null: no fused kernel reads the quant.
-pub fn quantForms(quant: WeightQuant, row_matvec_max: u32, gemm: bool) ?Forms {
+/// the GEMM when `gemm` holds.
+pub fn quantForms(quant: WeightQuant, row_matvec_max: u32, gemm: bool) Forms {
     assert(row_matvec_max >= 1);
     assert(row_matvec_max < gemm_min_batch);
 
     const forms: Forms = switch (quant) {
-        .q8_0 => .{ .reduce_rows_max = row_matvec_max, .gemm = gemm },
+        .q8_0, .q2_0 => .{ .reduce_rows_max = row_matvec_max, .gemm = gemm },
         .q4_0 => .{ .reduce_rows_max = 1, .gemm = false },
-        .q2_0, .f32 => return null,
+        .f32 => .{ .reduce_rows_max = limits.step_rows_max, .gemm = false },
     };
-    assert(forms.reduce_rows_max <= row_matvec_max);
+    if (quant != .f32) assert(forms.reduce_rows_max <= row_matvec_max);
     if (forms.gemm) assert(gemm);
     return forms;
 }
@@ -101,7 +102,8 @@ pub fn matmulKernel(rows: u32, forms: Forms) MatmulKernel {
     assert(rows >= 1);
     assert(rows <= attn_split.max_plan_rows);
     assert(forms.reduce_rows_max >= 1);
-    assert(forms.reduce_rows_max < gemm_min_batch);
+    // Only a quant with no batch kernel takes the reduce kernel at a GEMM row count.
+    if (forms.gemm) assert(forms.reduce_rows_max < gemm_min_batch);
 
     const choice: MatmulKernel = if (rows <= forms.reduce_rows_max)
         .reduce
@@ -158,11 +160,11 @@ test "quantForms: Q4_0 takes the reduce kernel for one row only and never the GE
     for ([_]bool{ false, true }) |gemm| {
         var t: u32 = 1;
         while (t < gemm_min_batch) : (t += 1) {
-            const q8 = quantForms(.q8_0, t, gemm).?;
+            const q8 = quantForms(.q8_0, t, gemm);
             try testing.expectEqual(t, q8.reduce_rows_max);
             try testing.expectEqual(gemm, q8.gemm);
 
-            const q4 = quantForms(.q4_0, t, gemm).?;
+            const q4 = quantForms(.q4_0, t, gemm);
             try testing.expectEqual(@as(u32, 1), q4.reduce_rows_max);
             try testing.expect(!q4.gemm);
 
@@ -175,26 +177,47 @@ test "quantForms: Q4_0 takes the reduce kernel for one row only and never the GE
             }
         }
     }
-
-    // No fused kernel reads Q2_0 or F32.
-    try testing.expectEqual(@as(?Forms, null), quantForms(.q2_0, 1, true));
-    try testing.expectEqual(@as(?Forms, null), quantForms(.f32, 1, true));
 }
 
-test "weightQuant: every family refuses a Q2_0 matrix and a dtype with no quant" {
+test "quantForms: Q2_0 takes the forms of Q8_0, and F32 takes the reduce kernel for every row" {
+    for ([_]bool{ false, true }) |gemm| {
+        var t: u32 = 1;
+        while (t < gemm_min_batch) : (t += 1) {
+            try testing.expectEqual(quantForms(.q8_0, t, gemm), quantForms(.q2_0, t, gemm));
+
+            // The F32 kernel takes no driver limit, because it has no batch kernel to fall to.
+            const f32_forms = quantForms(.f32, t, gemm);
+            try testing.expect(!f32_forms.gemm);
+            var rows: u32 = 1;
+            while (rows <= attn_split.max_plan_rows) : (rows += 1) {
+                try testing.expectEqual(MatmulKernel.reduce, matmulKernel(rows, f32_forms));
+            }
+        }
+    }
+}
+
+test "weightQuant: Q2_0 loads only on a family that lists it, and no family takes Q6_K or F16" {
     const families = [_][]const WeightQuant{ llama_layer.fused_quants, qwen_layer.fused_quants };
     for (families) |quants| {
+        const q2: ?WeightQuant = if (std.mem.indexOfScalar(WeightQuant, quants, .q2_0) != null)
+            .q2_0
+        else
+            null;
         for (std.enums.values(Weight)) |role| {
             if (!role.isMatrix()) continue;
 
-            try testing.expectEqual(@as(?WeightQuant, null), weightQuant(quants, role, .q2_0));
+            try testing.expectEqual(q2, weightQuant(quants, role, .q2_0));
             try testing.expectEqual(@as(?WeightQuant, null), weightQuant(quants, role, .q6_k));
             try testing.expectEqual(@as(?WeightQuant, null), weightQuant(quants, role, .f16));
             try testing.expectEqual(@as(?WeightQuant, .q8_0), weightQuant(quants, role, .q8_0));
         }
 
-        try testing.expectEqual(@as(?WeightQuant, null), weightQuant(quants, null, .q2_0));
+        try testing.expectEqual(q2, weightQuant(quants, null, .q2_0));
     }
+
+    // The two families of the tree differ here, so the test covers both outcomes.
+    try testing.expect(std.mem.indexOfScalar(WeightQuant, llama_layer.fused_quants, .q2_0) == null);
+    try testing.expect(std.mem.indexOfScalar(WeightQuant, qwen_layer.fused_quants, .q2_0) != null);
 }
 
 test "weightQuant: F32 is a quant of ssm_alpha and ssm_beta alone" {

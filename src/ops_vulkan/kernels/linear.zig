@@ -1,15 +1,19 @@
-//! The linear kernel wrappers over the resident Q8_0 and Q4_0 weights: the decode forms of one
-//! input row and the batch forms of a prefill chunk.
+//! The linear kernel wrappers over the resident Q8_0, Q4_0, Q2_0, and F32 weights: the decode
+//! forms of one input row and the batch forms of a prefill chunk.
 //!
 //! Forms. The fused runners record three forms: `LinearReduce`, `LinearBatch`, and `LinearGemm`.
 //! The quants of one form share its bindings and its push constants, so a quant is a `Quant` entry
 //! of the form, with its SPIR-V and its measured tolerance, and not a type of its own.
+//!
+//! F32. The F32 reduce reads the small GDN gate matrices that a quantized file keeps in f32. It
+//! records every row of a step in one dispatch, so it has no batch and no GEMM form.
 
 const std = @import("std");
 const vk = @import("vulkan");
 const limits = @import("../../core/limits.zig");
 const op_requires = @import("../../core/op_requires.zig");
 const GgmlType = @import("../../core/dtype.zig").GgmlType;
+const blockSize = @import("../../core/dtype.zig").blockSize;
 const vulkan_ctx = @import("../vulkan_ctx.zig");
 
 const spirv = @import("spirv.zig");
@@ -25,6 +29,8 @@ const weights = @import("weights.zig");
 const Q80Weight = weights.Q80Weight;
 const q80_block_values = weights.q8_0_block_elems;
 const q80_block_bytes = weights.q8_0_block_bytes;
+const q20_block_values = weights.q2_0_block_elems;
+const q20_block_bytes = weights.q2_0_block_bytes;
 const VecAdd = @import("elementwise.zig").VecAdd;
 
 // -- constants --------------------------------------------------------------
@@ -172,9 +178,10 @@ pub const LinearQ80 = struct {
     }
 };
 
-/// Workgroup-cooperative matvec over a resident quant weight, with the shape and the storage layout
-/// of `LinearQ80`. The caller builds the weight once, and `k` must be a multiple of 32. One
-/// workgroup owns one output. The Q8_0 form gives the bits of `laneOrderOutput`.
+/// Workgroup-cooperative matvec over a resident weight, with the shape and the storage layout of
+/// `LinearQ80`. The caller builds the weight once, and `k` must fill whole blocks of the quant.
+/// One workgroup owns one output. The Q8_0, Q2_0, and F32 forms give the bits of
+/// `laneOrderOutput`, `laneOrderOutputQ20`, and `laneOrderOutputF32`.
 pub const LinearReduce = struct {
     ctx: *const vulkan_ctx.Context,
     pipeline: Pipeline,
@@ -192,6 +199,9 @@ pub const LinearReduce = struct {
         dtype: GgmlType,
         spv: []align(@alignOf(u32)) const u8,
         tolerance: op_requires.Tolerance,
+        /// One dispatch takes every row of a step on the z axis of the grid. False: one dispatch
+        /// per row at the offsets of that row.
+        rows_on_z: bool = false,
 
         pub const q8_0: Quant = .{
             .dtype = .q8_0,
@@ -207,6 +217,23 @@ pub const LinearReduce = struct {
             // The Q4 quantization error belongs to the data. The bench measures against the Q4_0
             // CPU reference, so the cross-lane reduce drift is the only error the kernel adds.
             .tolerance = .{ .relative = 2e-4 },
+        };
+
+        pub const q2_0: Quant = .{
+            .dtype = .q2_0,
+            .spv = &spirv.linear_q2_0_reduce_spv,
+            // The bits equal `laneOrderOutputQ20`. The CPU drift test of that twin at k = 17408,
+            // the widest Bonsai-27B shape, holds the bound.
+            .tolerance = .{ .relative = 1e-5 },
+        };
+
+        pub const @"f32": Quant = .{
+            .dtype = .f32,
+            .spv = &spirv.linear_f32_reduce_spv,
+            // The bits equal `laneOrderOutputF32`. The CPU drift test of that twin at k = 5120,
+            // the width of the GDN gate matrices, holds the bound.
+            .tolerance = .{ .relative = 1e-5 },
+            .rows_on_z = true,
         };
     };
 
@@ -291,6 +318,58 @@ pub const LinearReduce = struct {
         return sum;
     }
 
+    /// Output `j` of a GGUF Q2_0 image over `input`, in the f32 order of `linear_q2_0_reduce`:
+    /// lane L sums the blocks L, L + 32, ... with i ascending, then the lane partials add in lane
+    /// order. Each term is `x * (d * (code - 1))`, and the weight product is exact.
+    pub fn laneOrderOutputQ20(gguf: []const u8, input: []const f32, j: u32) f32 {
+        std.debug.assert(input.len % q20_block_values == 0);
+        const blocks = input.len / q20_block_values;
+        const output_bytes = blocks * q20_block_bytes;
+        std.debug.assert(gguf.len >= (@as(usize, j) + 1) * output_bytes);
+
+        const weight = gguf[@as(usize, j) * output_bytes ..][0..output_bytes];
+        var sum: f32 = 0.0;
+        for (0..reduce_lanes) |lane| {
+            var partial: f32 = 0.0;
+            var blk = lane;
+            while (blk < blocks) : (blk += reduce_lanes) {
+                const block = weight[blk * q20_block_bytes ..][0..q20_block_bytes];
+                const scale: f32 = @as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little)));
+                const xs = input[blk * q20_block_values ..][0..q20_block_values];
+                for (xs, 0..) |x, i| {
+                    const code: u2 = @truncate(block[2 + i / 4] >> @intCast(2 * (i % 4)));
+                    const level: f32 = @floatFromInt(@as(i32, code) - 1);
+                    partial += x * (scale * level);
+                }
+            }
+            sum += partial;
+        }
+
+        return sum;
+    }
+
+    /// Output `j` of a row-major f32 weight over `input`, in the f32 order of
+    /// `linear_f32_reduce.comp`: lane L sums the elements L, L + 32, ... ascending, then the 32
+    /// lane partials add in lane order.
+    pub fn laneOrderOutputF32(weight: []const f32, input: []const f32, j: u32) f32 {
+        const k = input.len;
+        std.debug.assert(k >= 1);
+        std.debug.assert(weight.len >= (@as(usize, j) + 1) * k);
+
+        const w = weight[@as(usize, j) * k ..][0..k];
+        var sum: f32 = 0.0;
+        for (0..reduce_lanes) |lane| {
+            var partial: f32 = 0.0;
+            var i = lane;
+            while (i < k) : (i += reduce_lanes) {
+                partial += input[i] * w[i];
+            }
+            sum += partial;
+        }
+
+        return sum;
+    }
+
     /// The workgroups of a matvec over `n` outputs, before `limits.reduceGrid` folds them.
     pub fn groups(outputs: u32, n: u32) u32 {
         std.debug.assert(outputs >= 1);
@@ -328,6 +407,7 @@ pub const LinearReduce = struct {
         // This is the rows of one step, not the per-row bound, because the caller picks the kernel.
         std.debug.assert(rows <= limits.step_rows_max);
         std.debug.assert(k >= 1);
+        std.debug.assert(k % blockSize(self.quant.dtype) == 0);
         std.debug.assert(n >= 1);
         // The shader reads a 32-bit index as signed, so the last element of each row must stay
         // below 2^31.
@@ -346,6 +426,11 @@ pub const LinearReduce = struct {
         );
 
         // The rows write disjoint outputs and read one input, so no barrier sits between them.
+        if (self.quant.rows_on_z) {
+            self.recordGrid(cb, k, n, rows);
+            return;
+        }
+
         var row: u32 = 0;
         while (row < rows) : (row += 1) {
             self.recordRow(cb, k, n, row);
@@ -363,7 +448,23 @@ pub const LinearReduce = struct {
             @sizeOf(PushConsts),
             @ptrCast(&pc),
         );
-        recordReduceGrid(self.ctx, cb, groups(self.outputs, n));
+        recordReduceGrid(self.ctx, cb, groups(self.outputs, n), 1);
+    }
+
+    /// Record every row of a step in one grid, with the rows on the z axis. The caller bound the
+    /// pipeline and the set.
+    fn recordGrid(self: *LinearReduce, cb: vk.CommandBuffer, k: u32, n: u32, rows: u32) void {
+        std.debug.assert(self.quant.rows_on_z);
+        const pc: PushConsts = .{ .k = k, .n = n, .in_off = 0, .out_off = 0 };
+        self.ctx.vkd.cmdPushConstants(
+            cb,
+            self.pipeline.pipeline_layout,
+            .{ .compute_bit = true },
+            0,
+            @sizeOf(PushConsts),
+            @ptrCast(&pc),
+        );
+        recordReduceGrid(self.ctx, cb, groups(self.outputs, n), rows);
     }
 
     pub fn dispatch(
@@ -536,7 +637,7 @@ pub const LinearQ80Subgroup = struct {
             @sizeOf(PushConsts),
             @ptrCast(&pc),
         );
-        recordReduceGrid(self.ctx, self.oneshot.cmd_buffer, weight.out_features);
+        recordReduceGrid(self.ctx, self.oneshot.cmd_buffer, weight.out_features, 1);
         try self.ctx.vkd.endCommandBuffer(self.oneshot.cmd_buffer);
 
         // Submit, wait, and read the result back.
@@ -584,6 +685,22 @@ pub const LinearBatch = struct {
             .output_tile = limits.q4_batch_n_tile,
             .tolerance = .{ .relative = 2e-4 },
         };
+
+        // The Q2_0 batch shader indexes its input tile with the output lane, so the output tile
+        // must equal its K tile of half a block.
+        comptime {
+            std.debug.assert(limits.q2_batch_n_tile == 32);
+        }
+
+        pub const q2_0: Quant = .{
+            .dtype = .q2_0,
+            .spv = &spirv.linear_q2_0_batch_spv,
+            .batch_tile = limits.q2_batch_b_tile,
+            .output_tile = limits.q2_batch_n_tile,
+            // The bound of the Q8_0 and Q4_0 batch: a GPU driver can fuse a multiply and an add,
+            // which the software device of the Q2_0 batch test does not do.
+            .tolerance = .{ .relative = 2e-4 },
+        };
     };
 
     const PushConsts = extern struct { b: u32, k: u32, n: u32 };
@@ -618,6 +735,7 @@ pub const LinearBatch = struct {
         k: u32,
         n: u32,
     ) void {
+        std.debug.assert(k % blockSize(self.quant.dtype) == 0);
         self.ctx.vkd.cmdBindPipeline(cb, .compute, self.pipeline.handle);
         const desc_sets = [_]vk.DescriptorSet{desc_set};
         self.ctx.vkd.cmdBindDescriptorSets(
@@ -647,8 +765,9 @@ pub const LinearBatch = struct {
         self.ctx.vkd.cmdDispatch(cb, wg_n, wg_b, 1);
     }
 
-    /// One-shot batched Q8_0 matmul for the correctness gate and the bench, through
-    /// `matmulOneShot`. `input` is `[b, in_features]` row-major and `out` is `[b, out_features]`.
+    /// One-shot batched matmul over a Q8_0 or Q2_0 image for the correctness gate and the bench,
+    /// through `matmulOneShot`. `input` is `[b, in_features]` row-major and `out` is
+    /// `[b, out_features]`.
     pub fn runOneShot(
         self: *LinearBatch,
         input: []const f32,
@@ -658,8 +777,6 @@ pub const LinearBatch = struct {
         out_features: usize,
         out: []f32,
     ) !void {
-        // The one-shot weight reads a Q8_0 image.
-        std.debug.assert(self.quant.dtype == .q8_0);
         return matmulOneShot(self, input, weight_bytes, b, in_features, out_features, out);
     }
 };
@@ -687,6 +804,13 @@ pub const LinearGemm = struct {
         pub const q8_0: Quant = .{
             .dtype = .q8_0,
             .spv = &spirv.linear_q8_0_gemm_spv,
+            .tolerance = .{ .relative = 2e-4 },
+        };
+
+        pub const q2_0: Quant = .{
+            .dtype = .q2_0,
+            .spv = &spirv.linear_q2_0_gemm_spv,
+            // A GPU driver can fuse a multiply and an add, so the bound takes the Q2_0 batch value.
             .tolerance = .{ .relative = 2e-4 },
         };
     };
@@ -724,6 +848,7 @@ pub const LinearGemm = struct {
         k: u32,
         n: u32,
     ) void {
+        std.debug.assert(k % blockSize(self.quant.dtype) == 0);
         self.ctx.vkd.cmdBindPipeline(cb, .compute, self.pipeline.handle);
         const desc_sets = [_]vk.DescriptorSet{desc_set};
         self.ctx.vkd.cmdBindDescriptorSets(
@@ -751,7 +876,8 @@ pub const LinearGemm = struct {
         self.ctx.vkd.cmdDispatch(cb, wg_n, wg_m, 1);
     }
 
-    /// One-shot Q8_0 GEMM for the correctness gate and the bench, through `matmulOneShot`.
+    /// One-shot GEMM over a Q8_0 or Q2_0 image for the correctness gate and the bench, through
+    /// `matmulOneShot`.
     pub fn runOneShot(
         self: *LinearGemm,
         input: []const f32,
@@ -761,26 +887,33 @@ pub const LinearGemm = struct {
         out_features: usize,
         out: []f32,
     ) !void {
-        // The one-shot weight reads a Q8_0 image.
-        std.debug.assert(self.quant.dtype == .q8_0);
         return matmulOneShot(self, input, weight_bytes, b, in_features, out_features, out);
     }
 };
 
 // -- helpers ----------------------------------------------------------------
 
-/// Record the grid of a reduce matvec over `groups` workgroups. The shaders read the same width
-/// through their GRID_X define.
-fn recordReduceGrid(ctx: *const vulkan_ctx.Context, cb: vk.CommandBuffer, groups: u32) void {
+/// Record the grid of a reduce matvec over `groups` workgroups for each of `rows` rows on z. The
+/// shaders read the same width through their GRID_X define.
+fn recordReduceGrid(
+    ctx: *const vulkan_ctx.Context,
+    cb: vk.CommandBuffer,
+    groups: u32,
+    rows: u32,
+) void {
     const grid = limits.reduceGrid(groups);
+    // Vulkan guarantees the same minimum workgroup count on all three axes, so the x limit also
+    // bounds y and the rows on z.
     std.debug.assert(grid.x <= max_workgroups_x);
     std.debug.assert(grid.y <= max_workgroups_x);
-    ctx.vkd.cmdDispatch(cb, grid.x, grid.y, 1);
+    std.debug.assert(rows >= 1);
+    std.debug.assert(rows <= max_workgroups_x);
+    ctx.vkd.cmdDispatch(cb, grid.x, grid.y, rows);
 }
 
 /// The shared one-shot driver of `LinearBatch` and `LinearGemm`, for tests and the bench.
-/// `kernel` points at a kernel that exposes `.ctx`, `.pipeline`, and `recordInto(cb, set, b, k,
-/// n)`.
+/// `kernel` points at a kernel that exposes `.ctx`, `.pipeline`, `.quant`, and `recordInto(cb,
+/// set, b, k, n)`. The weight bytes are an image of the quant of the kernel, Q8_0 or Q2_0.
 fn matmulOneShot(
     kernel: anytype,
     input: []const f32,
@@ -797,7 +930,11 @@ fn matmulOneShot(
     const ctx = kernel.ctx;
     // A failed wait can leave the dispatch pending, so every object of the call goes only after a
     // drain. An empty buffer frees nothing.
-    var w = try Q80Weight.init(ctx, weight_bytes, in_features, out_features);
+    var w = switch (kernel.quant.dtype) {
+        .q8_0 => try Q80Weight.init(ctx, weight_bytes, in_features, out_features),
+        .q2_0 => try Q80Weight.initQ20(ctx, weight_bytes, in_features, out_features),
+        else => unreachable, // The one-shot callers run the Q8_0 and Q2_0 forms alone.
+    };
     defer if (drainStaging(ctx)) w.deinit();
 
     // Stage the input and size the output.

@@ -73,12 +73,19 @@ const q4_batch_defines = [_][]const u8{
     print("B_TILE={d}u", .{limits.q4_batch_b_tile}),
     print("N_TILE={d}u", .{limits.q4_batch_n_tile}),
 };
+const q2_batch_defines = [_][]const u8{
+    print("B_TILE={d}u", .{limits.q2_batch_b_tile}),
+    print("N_TILE={d}u", .{limits.q2_batch_n_tile}),
+};
 const gemm_defines = [_][]const u8{
     print("BM={d}u", .{limits.gemm_m_tile}),
     print("BN={d}u", .{limits.gemm_n_tile}),
     print("BK={d}u", .{limits.gemm_k_tile}),
     print("LDS_PAD={d}u", .{limits.gemm_lds_pad}),
 };
+/// The Q2_0 form of the GEMM source. A k-tile stays 32 values, half a Q2_0 block, because a tile of
+/// 64 values passes the 32 KiB LDS limit.
+const gemm_q2_defines = gemm_defines ++ [_][]const u8{"W_Q2_0"};
 const gdn_scan_defines = [_][]const u8{
     print("CSUB={d}u", .{limits.gdn_scan_sub}),
     print("W={d}u", .{limits.gdn_scan_cols}),
@@ -111,6 +118,10 @@ const vulkan_shaders = [_]Shader{
     .{ .name = "linear_q8_0_batch", .defines = &q8_batch_defines },
     .{ .name = "linear_q8_0_gemm", .defines = &gemm_defines },
     .{ .name = "linear_q4_0_batch", .defines = &q4_batch_defines },
+    .{ .name = "linear_q2_0_reduce", .defines = &reduce_defines },
+    .{ .name = "linear_q2_0_batch", .defines = &q2_batch_defines },
+    .variant("linear_q2_0_gemm", "linear_q8_0_gemm", &gemm_q2_defines),
+    .{ .name = "linear_f32_reduce", .defines = &reduce_defines },
     .{ .name = "rmsnorm_batch" },
     .{ .name = "rope_multi_batch" },
     .{ .name = "attention_batch", .defines = &attention_defines },

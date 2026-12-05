@@ -1,0 +1,173 @@
+// linear_q2_0_reduce: the Q2_0 decode matvec, (1, K) f32 input times (N, K) weight to (N) f32.
+//
+// What
+//   This is the Q2_0 sibling of `linear_q8_0_reduce.comp`, with the same lanes, offsets, and
+//   reduce order. Only the dequant changes: a block holds 64 weights of 2 bits each, so a lane
+//   reads one uvec4 of codes and one scale per block.
+//
+// Math
+//   Here input[blk] is the 64 elements at blk * 64, and blk runs over the k / 64 blocks:
+//
+//     partial[L] = sum_{blk % 32 = L} input[blk] . dequant(weight[j][blk])
+//     out[j]     = sum_{L in 0..31} partial[L]
+//     dequant(w) = scale * (code - 1), code in [0, 3]
+//
+//   Code i of a block is bits 2 * (i % 16) to 2 * (i % 16) + 1 of code word i / 16. The four code
+//   words of a block are the 16 file bytes of the block, read as little-endian uints.
+//
+// Schedule
+//   grid       (min(n, GRID_X), ceil(n / GRID_X), 1)
+//   workgroup  32 lanes. One workgroup owns one output j = gl_WorkGroupID.y * GRID_X +
+//              gl_WorkGroupID.x, so a vocabulary past one axis of the grid folds onto y.
+//   lane       Lane L owns the weight blocks L, L + 32, L + 64, ... of output j.
+//
+//     pass 1  sum     each lane sums its strided blocks and stores the partial to LDS
+//     pass 2  reduce  lane 0 sums the 32 partials in lane order and writes out[j]
+//
+// Memory
+//   LDS at 32 lanes. The driver limit is 32 KiB.
+//
+//     lds_partials  [32] f32  128 B  one partial per lane
+//
+// Hardware
+//   Waves: local_size_x = 32 is one wave32 wave, so a barrier waits for no other wave.
+//   Pass 1: adjacent lanes read adjacent 16-byte code runs, so one wave reads 512 contiguous bytes.
+//   A block is 16 calls of `add_quad` in the source, so the SPIR-V holds no inner loop to unroll.
+//   Tails: a workgroup past n stores a zero partial and leaves through the same barrier.
+//
+// Numerics
+//   Tolerance: `LinearReduce.Quant.q2_0` declares `.relative = 1e-5` against the CPU reference.
+//   The bits equal `LinearReduce.laneOrderOutputQ20`. Each term is `in_v * (scale * (code - 1))`,
+//   and the weight product is exact. A lane adds blk and i ascending, and pass 2 adds L ascending.
+//   Every add of both passes is `precise`, so no multiply and add fuse.
+//
+// Bindings
+//   0     readonly   f32   input[in_off + k]
+//   1     readonly   f16   scales[(k / 64) * n]
+//   2     readonly   uint  codes[(k / 16) * n]
+//   3     writeonly  f32   out[out_off + n]
+//   push  uint k, uint n, uint in_off, uint out_off
+//
+//   The push constants match `linear_q8_0_reduce.comp`, so one host wrapper records both. The
+//   offsets count elements. They change only the indices, and the float operations stay the same.
+//
+// Defines
+//   GRID_X  workgroups on the x axis, from `limits.reduce_grid_x`
+
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// -- configuration ----------------------------------------------------------
+// The shader table gives the same value to the host dispatch that sizes the grid.
+#ifndef GRID_X
+#error "GRID_X must come from the build (the vulkan_shaders table)"
+#endif
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    float data[];
+} input_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer ScalesBuf {
+    float16_t data[];
+} scales_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer QuantsBuf {
+    uint data[];
+} quants_buf;
+
+layout(std430, set = 0, binding = 3) writeonly buffer OutBuf {
+    float data[];
+} out_buf;
+
+layout(push_constant) uniform Params {
+    uint k;
+    uint n;
+    uint in_off;
+    uint out_off;
+} params;
+
+shared float lds_partials[32];
+
+// -- helpers ----------------------------------------------------------------
+
+// The exact weight of the code at bit `shift` of `word`.
+float weight_at(uint word, uint shift, float scale) {
+    return scale * float(int(bitfieldExtract(word, int(shift), 2)) - 1);
+}
+
+// The partial after the 4 terms of the codes 4q to 4q + 3 of `word`, in element order. The 4
+// inputs start at element `base` of the input.
+float add_quad(float partial, uint base, uint word, uint q, float scale) {
+    vec4 in4 = vec4(
+        input_buf.data[base],
+        input_buf.data[base + 1u],
+        input_buf.data[base + 2u],
+        input_buf.data[base + 3u]);
+    uint shift = q * 8u;
+    precise float sum = partial;
+    sum += in4.x * weight_at(word, shift, scale);
+    sum += in4.y * weight_at(word, shift + 2u, scale);
+    sum += in4.z * weight_at(word, shift + 4u, scale);
+    sum += in4.w * weight_at(word, shift + 6u, scale);
+    return sum;
+}
+
+// The partial after the 16 terms of code word `w` of a block whose inputs start at `base`.
+float add_word(float partial, uint base, uint word, float scale) {
+    float sum = partial;
+    sum = add_quad(sum, base, word, 0u, scale);
+    sum = add_quad(sum, base + 4u, word, 1u, scale);
+    sum = add_quad(sum, base + 8u, word, 2u, scale);
+    sum = add_quad(sum, base + 12u, word, 3u, scale);
+    return sum;
+}
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint j = gl_WorkGroupID.y * GRID_X + gl_WorkGroupID.x;
+    uint local = gl_LocalInvocationID.x;
+    if (j >= params.n) {
+        lds_partials[local] = 0.0;
+        barrier();
+
+        return;
+    }
+
+    uint blocks_per_output = params.k / 64u;
+    uint words_per_output = params.k / 16u;
+
+    // Pass 1: sum the strided blocks of this lane.
+    float partial = 0.0;
+    for (uint blk = local; blk < blocks_per_output; blk += 32u) {
+        float scale = float(scales_buf.data[j * blocks_per_output + blk]);
+        uint word_base = j * words_per_output + blk * 4u;
+        uvec4 words = uvec4(
+            quants_buf.data[word_base],
+            quants_buf.data[word_base + 1u],
+            quants_buf.data[word_base + 2u],
+            quants_buf.data[word_base + 3u]);
+        uint base = params.in_off + blk * 64u;
+
+        partial = add_word(partial, base, words.x, scale);
+        partial = add_word(partial, base + 16u, words.y, scale);
+        partial = add_word(partial, base + 32u, words.z, scale);
+        partial = add_word(partial, base + 48u, words.w, scale);
+    }
+
+    lds_partials[local] = partial;
+    barrier();
+
+    // Pass 2: lane 0 sums the partials in lane order.
+    if (local == 0u) {
+        precise float sum = 0.0;
+        for (uint i = 0u; i < 32u; ++i) {
+            sum += lds_partials[i];
+        }
+
+        out_buf.data[params.out_off + j] = sum;
+    }
+}

@@ -43,7 +43,7 @@ pub const rope_freqs: ?[]const u8 = null;
 pub const profile_family: cpu_profile.Family = .qwen;
 
 /// The weight quants of the fused runner.
-pub const fused_quants: []const layer_kernels.WeightQuant = &.{.q8_0};
+pub const fused_quants: []const layer_kernels.WeightQuant = &.{ .q8_0, .q2_0, .f32 };
 
 /// From `gemm_min_batch` rows, the fused runner records the tiled GEMM.
 pub const fused_gemm = true;

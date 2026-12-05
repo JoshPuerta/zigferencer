@@ -753,7 +753,8 @@ pub fn recordMatmul(
     assert(shape.k >= 1);
     assert(shape.n >= 1);
 
-    // The runner builds the kernels of every quant of the family, and detect accepts no other.
+    // The runner builds the kernels of every quant that a weight of its range holds.
+    assert(linear.get(quant) != null);
     const m = &linear.getPtr(quant).*.?;
     const choice = matmulKernel(shape.rows, m.forms);
     if (comptime core_log.hot) {
@@ -763,7 +764,7 @@ pub fn recordMatmul(
 
     switch (choice) {
         .reduce => m.reduce.recordRows(cb, set, shape.k, shape.n, shape.rows),
-        .batch => m.batch.recordInto(cb, set, shape.rows, shape.k, shape.n),
+        .batch => m.batch.?.recordInto(cb, set, shape.rows, shape.k, shape.n),
         .gemm => m.gemm.?.recordInto(cb, set, shape.rows, shape.k, shape.n),
     }
 }

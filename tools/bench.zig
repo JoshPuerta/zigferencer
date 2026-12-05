@@ -108,6 +108,7 @@ pub fn main(init: std.process.Init) !void {
     try matmul.runQ80(gpa, io, runner);
     try matmul.benchQ40(gpa, io, runner);
     try matmul.benchQ20(gpa, io);
+    try matmul.benchQ20Gpu(gpa, io, runner);
     try layer.benchElementwise(gpa, io, runner);
     try gdn.benchGdn(gpa, io, runner);
     try gdn.benchGdnChunked(gpa, io, runner);

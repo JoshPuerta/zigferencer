@@ -126,6 +126,14 @@ comptime {
 
 // -- types ------------------------------------------------------------------
 
+/// What `checkModel` found in the weights of a range.
+const CheckedModel = struct {
+    /// The quant of the first matrix of model layer 0.
+    quant: WeightQuant,
+    /// The quants of the matrices of the range and of the lm_head: the matmul kernels to build.
+    used_quants: std.EnumSet(WeightQuant),
+};
+
 /// The model of `initRange`: the loaded model and the first layer of the range. The range ends at
 /// the last layer, so the runner always owns the head.
 const ModelRange = struct {
@@ -342,11 +350,6 @@ pub fn FusedRunner(comptime Family: type) type {
             layer_kernels.assertFamily(Family);
             layer_kernels.assertFusedFamily(Family);
             assert(Family.fused_quants.len >= 1);
-            // Every quant of the family has kernels, so a record site finds the kernels of each
-            // quant that detect accepts.
-            for (Family.fused_quants) |q| {
-                assert(matmul_kernel.quantForms(q, 1, true) != null);
-            }
             assert(prefill_rows_max >= 1);
             assert(prefill_rows_max <= limits.max_prefill_chunk);
         }
@@ -491,14 +494,14 @@ pub fn FusedRunner(comptime Family: type) type {
         ) InitError!*Self {
             // Refuse a model that the kernels cannot run, then a plan past the device.
             const refs = range.loaded.tensors;
-            const quant = try checkModel(range.loaded, range.first);
+            const checked = try checkModel(range.loaded, range.first);
             const kv_layout = try checkPlan(ctx, range, plan, kv_dtype);
 
             // Reserve the runner, and fill the fields that need no device allocation.
             const self = try gpa.create(Self);
             errdefer gpa.destroy(self);
 
-            self.* = try initFields(gpa, ctx, range, plan, kv_dtype, quant);
+            self.* = try initFields(gpa, ctx, range, plan, kv_dtype, checked.quant);
             // Generic callers read the field, and the scratch and the bindings hold the constant.
             assert(self.prefill_batch_max == prefill_rows_max);
             errdefer self.commands.deinit();
@@ -506,9 +509,15 @@ pub fn FusedRunner(comptime Family: type) type {
             errdefer if (kernels.drainStaging(ctx)) self.memory.deinit();
 
             // Build the kernels, the op resources, the device scratch, and the KV store.
-            const quants = Family.fused_quants;
-            const gemm = Family.fused_gemm;
-            self.pipelines = try .init(ctx, kv_dtype, quants, gemm, self.row_matvec_max);
+            // The matmul kernels follow the quants that the weights of the range hold, so a model
+            // of one quant builds the pipelines of that quant alone.
+            const linear: Pipelines.Linear = .{
+                .family_quants = Family.fused_quants,
+                .used = checked.used_quants,
+                .gemm = Family.fused_gemm,
+                .row_matvec_max = self.row_matvec_max,
+            };
+            self.pipelines = try .init(ctx, kv_dtype, linear);
             errdefer self.pipelines.deinit();
 
             self.op_resources = try .init(Family, ctx, &self.card, self.prefill_batch_max);
@@ -1171,25 +1180,30 @@ pub fn FusedRunner(comptime Family: type) type {
 
         /// Refuse a card of another family, a weight that no kernel reads or that the card does
         /// not describe, and a shape past the shader arrays. Returns the quant of the first matrix
-        /// of model layer 0.
-        fn checkModel(loaded: *const loader.Loaded, first: u32) InitError!WeightQuant {
+        /// of model layer 0, and the quants that the range and the head hold.
+        fn checkModel(loaded: *const loader.Loaded, first: u32) InitError!CheckedModel {
             const card = &loaded.card;
             try weight_check.requireFamily(Family, card);
             try linear_dispatch.requireWeights(loaded.tensors, card.n_layers);
-            try fused_weights.requireGpuDtypes(loaded.tensors);
             try weight_check.checkWeights(Family, card, loaded.tensors);
             try kernels.AttentionSplit.guardHeadDim(card.head_dim);
             try Family.fusedGuard(card);
             try dispatch_guard.requireNoRotation(card);
 
             // Refuse a matrix of the range or a head that no kernel of the family reads.
+            var used: std.EnumSet(WeightQuant) = .initEmpty();
             var layer = first;
             while (layer < card.n_layers) : (layer += 1) {
-                _ = try layerQuants(loaded, layer);
+                const quants = try layerQuants(loaded, layer);
+                for (quants.values) |quant| {
+                    if (quant) |q| {
+                        used.insert(q);
+                    }
+                }
             }
 
-            _ = try headQuant(loaded, first);
-            return modelQuant(loaded);
+            used.insert(try headQuant(loaded, first));
+            return .{ .quant = try modelQuant(loaded), .used_quants = used };
         }
 
         /// The quant of the first matrix of model layer 0. A hybrid runner runs that layer on the
@@ -1605,7 +1619,13 @@ pub fn FusedRunner(comptime Family: type) type {
                 else => try self.memory.matrix(stage, quant, u.name, u.tensor),
             };
             assert(weight.scales.range == bytes.small);
-            assert(weight.quants.range == bytes.quants);
+            if (quant == .f32) {
+                // An F32 weight binds its one view as the quants too.
+                assert(bytes.quants == 0);
+                assert(weight.quants.offset == weight.scales.offset);
+            } else {
+                assert(weight.quants.range == bytes.quants);
+            }
             switch (u.site) {
                 .layer => |at| self.layers[at.index].matrices.set(at.role, weight),
                 .lm_head => self.head.lm_head = weight,

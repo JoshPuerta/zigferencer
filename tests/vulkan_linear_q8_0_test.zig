@@ -16,14 +16,23 @@
 //! Q4_0 rows. The Q4_0 form of `LinearReduce` fuses no `precise` chain, so its oracle is
 //! `linearF32Q40` within the declared relative tolerance. Its row offsets must place each row.
 //!
+//! Q2_0 and F32. The Q2_0 and F32 forms of `LinearReduce` give the bits of their lane-order twins,
+//! `laneOrderOutputQ20` and `laneOrderOutputF32`. Each twin stays within the declared tolerance of
+//! the naive op, so a twin and a kernel cannot share one mistake. The Q2_0 batch and GEMM kernels
+//! reorder the reduction, so their oracle is `linearF32Q20` within the declared tolerance.
+//!
 //! Faults. A divergence names one of three faults. The reduction order does not match, the f16 to
 //! f32 decode of the scale differs, or the i8 byte decode differs. A tolerance absorbs all three.
 //!
 //! Skips. The test returns `error.SkipZigTest` when Vulkan cannot start, which covers a host with
 //! no driver and a device with a missing feature.
+//!
+//! Device. `limits.software_device_env` set to 1 takes the software device and no other, so a
+//! run on a host without a free GPU checks the kernels on the CPU.
 
 const std = @import("std");
 const zigferencer = @import("zigferencer");
+const vulkan_device = @import("vulkan_device.zig");
 const cpu_ops = zigferencer.ops;
 const Tensor = zigferencer.tensor.Tensor;
 
@@ -93,9 +102,54 @@ fn buildQ40Weight(weight_data: []u8, in_features: usize, out_features: usize) vo
     }
 }
 
-/// The runner of the host device, or a skip when the host has no usable Vulkan device.
+/// Fill `weight_data` with a random Q2_0 weight: 18-byte blocks of an f16 scale in [0.005, 0.025)
+/// and 16 random code bytes, the scale range of a real Q2_0 file.
+fn buildQ20Weight(weight_data: []u8, in_features: usize, out_features: usize, seed: u64) void {
+    const blocks = in_features / kernels.q2_0_block_elems;
+    const block_bytes = kernels.q2_0_block_bytes;
+    std.debug.assert(weight_data.len == out_features * blocks * block_bytes);
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const r = prng.random();
+    for (0..out_features * blocks) |b| {
+        const block = weight_data[b * block_bytes ..][0..block_bytes];
+        const scale: f16 = @floatCast(0.005 + 0.02 * r.float(f32));
+        std.mem.writeInt(u16, block[0..2], @bitCast(scale), .little);
+        r.bytes(block[2..]);
+    }
+}
+
+/// The Q2_0 tensor over `weight_bytes`, in the GGUF shape {in, out}.
+fn q20Tensor(weight_bytes: []const u8, in_features: usize, out_features: usize) Tensor {
+    const blocks = in_features / kernels.q2_0_block_elems;
+    return .{
+        .dtype = .q2_0,
+        .n_dims = 2,
+        .shape = .{ @intCast(in_features), @intCast(out_features), 0, 0 },
+        .byte_stride = .{ @intCast(blocks * kernels.q2_0_block_bytes), 0, 0, 0 },
+        .data = weight_bytes,
+    };
+}
+
+/// The largest error of `got` against `want`, over the largest magnitude of `want`: the measure
+/// of a `.relative` tolerance.
+fn relativeError(got: []const f32, want: []const f32) f32 {
+    std.debug.assert(got.len == want.len);
+    var scale_max: f32 = 0;
+    var err_max: f32 = 0;
+    for (got, want) |g, w| {
+        scale_max = @max(scale_max, @abs(w));
+        err_max = @max(err_max, @abs(g - w));
+    }
+
+    std.debug.assert(scale_max > 0);
+    return err_max / scale_max;
+}
+
+/// The runner of the host device, or a skip when the host has no usable Vulkan device. With
+/// `limits.software_device_env` set to 1 it takes the software device and no other.
 fn openRunner(allocator: std.mem.Allocator) !*zigferencer.vulkan_runner.Runner {
-    return zigferencer.vulkan_runner.Runner.init(allocator) catch |e| switch (e) {
+    const options = try vulkan_device.options(allocator);
+    return zigferencer.vulkan_runner.Runner.initWith(allocator, options) catch |e| switch (e) {
         error.NoVulkanDevice,
         error.InitializationFailed,
         error.IncompatibleDriver,
@@ -358,6 +412,139 @@ fn runQ40RowsCheck(
     }
 }
 
+/// Run the Q2_0 form of `LinearReduce.recordRows` over `rows` distinct input rows. Each output row
+/// must hold the bits of `laneOrderOutputQ20` on its own input row, and the guard outputs after
+/// the last row must stay NaN.
+fn runQ20RowsCheck(
+    allocator: std.mem.Allocator,
+    in_features: usize,
+    out_features: usize,
+    rows: u32,
+) !void {
+    const runner = try openRunner(allocator);
+    defer runner.deinit();
+
+    const blocks = in_features / kernels.q2_0_block_elems;
+    const weight_bytes = try allocator.alloc(u8, out_features * blocks * kernels.q2_0_block_bytes);
+    defer allocator.free(weight_bytes);
+    buildQ20Weight(weight_bytes, in_features, out_features, 0x9201 + rows);
+
+    const input = try allocator.alloc(f32, rows * in_features);
+    defer allocator.free(input);
+    for (input, 0..) |*v, i| {
+        v.* = @sin(@as(f32, @floatFromInt(i)));
+    }
+
+    // One guard block of `out_features` outputs follows the last row.
+    const out = try allocator.alloc(f32, (rows + 1) * out_features);
+    defer allocator.free(out);
+    @memset(out, std.math.nan(f32));
+
+    const ctx = &runner.ctx;
+    var weight = try kernels.Q80Weight.initQ20(ctx, weight_bytes, in_features, out_features);
+    defer weight.deinit();
+
+    var kernel = try kernels.LinearReduce.init(ctx, .q2_0);
+    defer kernel.deinit();
+
+    try kernel.dispatchRows(&weight, input, rows, out);
+    const Reduce = kernels.LinearReduce;
+    for (0..rows) |r| {
+        const row_in = input[r * in_features ..][0..in_features];
+        for (out[r * out_features ..][0..out_features], 0..) |got, j| {
+            const want = Reduce.laneOrderOutputQ20(weight_bytes, row_in, @intCast(j));
+            if (@as(u32, @bitCast(got)) != @as(u32, @bitCast(want))) {
+                const args = .{ rows, r, j, @as(u32, @bitCast(got)), @as(u32, @bitCast(want)) };
+                std.debug.print("rows={d} row={d} j={d} gpu={x:0>8} lane_order={x:0>8}\n", args);
+                return error.Q20RowDivergesFromLaneOrder;
+            }
+        }
+    }
+
+    for (out[rows * out_features ..]) |guard| {
+        try std.testing.expect(std.math.isNan(guard));
+    }
+}
+
+/// Run the F32 form of `LinearReduce.recordRows`, which takes the rows on the z axis of one grid.
+/// Each output row must hold the bits of `laneOrderOutputF32` on its own input row, and the guard
+/// outputs after the last row must stay NaN.
+fn runF32RowsCheck(
+    allocator: std.mem.Allocator,
+    in_features: usize,
+    out_features: usize,
+    rows: u32,
+) !void {
+    const runner = try openRunner(allocator);
+    defer runner.deinit();
+
+    const weight_values = try allocator.alloc(f32, out_features * in_features);
+    defer allocator.free(weight_values);
+    var prng: std.Random.DefaultPrng = .init(0xF320 + rows);
+    for (weight_values) |*v| {
+        v.* = prng.random().floatNorm(f32) * 0.02;
+    }
+
+    const input = try allocator.alloc(f32, rows * in_features);
+    defer allocator.free(input);
+    for (input, 0..) |*v, i| {
+        v.* = @sin(@as(f32, @floatFromInt(i)));
+    }
+
+    const out = try allocator.alloc(f32, (rows + 1) * out_features);
+    defer allocator.free(out);
+    @memset(out, std.math.nan(f32));
+
+    const ctx = &runner.ctx;
+    var weight = try kernels.Q80Weight.initF32(ctx, weight_values, in_features, out_features);
+    defer weight.deinit();
+
+    var kernel = try kernels.LinearReduce.init(ctx, .f32);
+    defer kernel.deinit();
+
+    try kernel.dispatchRows(&weight, input, rows, out);
+    const Reduce = kernels.LinearReduce;
+    for (0..rows) |r| {
+        const row_in = input[r * in_features ..][0..in_features];
+        for (out[r * out_features ..][0..out_features], 0..) |got, j| {
+            const want = Reduce.laneOrderOutputF32(weight_values, row_in, @intCast(j));
+            if (@as(u32, @bitCast(got)) != @as(u32, @bitCast(want))) {
+                const args = .{ rows, r, j, @as(u32, @bitCast(got)), @as(u32, @bitCast(want)) };
+                std.debug.print("rows={d} row={d} j={d} gpu={x:0>8} lane_order={x:0>8}\n", args);
+                return error.F32RowDivergesFromLaneOrder;
+            }
+        }
+    }
+
+    for (out[rows * out_features ..]) |guard| {
+        try std.testing.expect(std.math.isNan(guard));
+    }
+}
+
+/// Run a Q2_0 batch-form kernel, `LinearBatch` or `LinearGemm`, over `b` rows, and return its
+/// relative error against `linearF32Q20`. The caller checks the error against the tolerance.
+fn q20BatchError(allocator: std.mem.Allocator, kernel: anytype, b: usize, k: usize, n: usize) !f32 {
+    const blocks = k / kernels.q2_0_block_elems;
+    const weight_bytes = try allocator.alloc(u8, n * blocks * kernels.q2_0_block_bytes);
+    defer allocator.free(weight_bytes);
+    buildQ20Weight(weight_bytes, k, n, 0x9202 + b);
+
+    const input = try allocator.alloc(f32, b * k);
+    defer allocator.free(input);
+    for (input, 0..) |*v, i| {
+        v.* = @sin(@as(f32, @floatFromInt(i)));
+    }
+
+    const got = try allocator.alloc(f32, b * n);
+    defer allocator.free(got);
+    try kernel.runOneShot(input, weight_bytes, b, k, n, got);
+
+    const want = try allocator.alloc(f32, b * n);
+    defer allocator.free(want);
+    cpu_ops.linearF32Q20Batch(input, q20Tensor(weight_bytes, k, n), want, b, n);
+    return relativeError(got, want);
+}
+
 // -- tests ------------------------------------------------------------------
 
 test "linearF32Q80: GPU bit-exact to CPU naive, k=64 n=32" {
@@ -408,4 +595,114 @@ test "LinearReduce Q4_0: each row of `recordRows` stays within the tolerance, no
 
     // Row 1 writes at the offset 65537 through a grid whose last line holds groups past n.
     try runQ40RowsCheck(std.testing.allocator, 32, 65537, 2);
+}
+
+test "laneOrderOutputQ20: the twin stays within the Q2_0 reduce tolerance at the Bonsai widths" {
+    // This check needs no device: the kernel gives the bits of the twin, so the drift of the twin
+    // against the naive op is the drift of the kernel.
+    const allocator = std.testing.allocator;
+    const n = 16;
+    const tolerance = kernels.LinearReduce.Quant.q2_0.tolerance.relative;
+    for ([_]usize{ 5120, 6144, 17408 }) |k| {
+        const blocks = k / kernels.q2_0_block_elems;
+        const weight_bytes = try allocator.alloc(u8, n * blocks * kernels.q2_0_block_bytes);
+        defer allocator.free(weight_bytes);
+        buildQ20Weight(weight_bytes, k, n, 0x9203 + k);
+
+        const input = try allocator.alloc(f32, k);
+        defer allocator.free(input);
+        for (input, 0..) |*v, i| {
+            v.* = @sin(@as(f32, @floatFromInt(i)));
+        }
+
+        var want: [n]f32 = undefined;
+        cpu_ops.linearF32Q20(input, q20Tensor(weight_bytes, k, n), &want);
+        var twin: [n]f32 = undefined;
+        for (&twin, 0..) |*v, j| {
+            v.* = kernels.LinearReduce.laneOrderOutputQ20(weight_bytes, input, @intCast(j));
+        }
+
+        try std.testing.expect(relativeError(&twin, &want) <= tolerance);
+    }
+}
+
+test "laneOrderOutputF32: the twin stays within the F32 reduce tolerance at the gate width" {
+    const allocator = std.testing.allocator;
+    const k = 5120;
+    const n = 48;
+    const weight = try allocator.alloc(f32, n * k);
+    defer allocator.free(weight);
+    var prng: std.Random.DefaultPrng = .init(0xF321);
+    for (weight) |*v| {
+        v.* = prng.random().floatNorm(f32) * 0.02;
+    }
+
+    var input: [k]f32 = undefined;
+    for (&input, 0..) |*v, i| {
+        v.* = @sin(@as(f32, @floatFromInt(i)));
+    }
+
+    const w_tensor: Tensor = .{
+        .dtype = .f32,
+        .n_dims = 2,
+        .shape = .{ k, n, 0, 0 },
+        .byte_stride = .{ k * @sizeOf(f32), 0, 0, 0 },
+        .data = std.mem.sliceAsBytes(weight),
+    };
+    var want: [n]f32 = undefined;
+    cpu_ops.linearF32(&input, w_tensor, &want);
+    var twin: [n]f32 = undefined;
+    for (&twin, 0..) |*v, j| {
+        v.* = kernels.LinearReduce.laneOrderOutputF32(weight, &input, @intCast(j));
+    }
+
+    const tolerance = kernels.LinearReduce.Quant.f32.tolerance.relative;
+    try std.testing.expect(relativeError(&twin, &want) <= tolerance);
+}
+
+test "LinearReduce Q2_0: each row of `recordRows` gives the lane-order bits, none past the last" {
+    // k=4224 is 66 blocks, so lanes 0 and 1 own 3 blocks and the other lanes 2.
+    for ([_]u32{ 1, 2, 7 }) |rows| {
+        try runQ20RowsCheck(std.testing.allocator, 4224, 49, rows);
+    }
+
+    // Row 1 writes at the offset 65537 through a grid whose last line holds groups past n.
+    try runQ20RowsCheck(std.testing.allocator, 64, 65537, 2);
+}
+
+test "LinearReduce F32: the rows on z give the lane-order bits, none past the last row" {
+    // The GDN gate shape [5120, 48], with one row and with rows past a full wave of outputs.
+    for ([_]u32{ 1, 3, 70 }) |rows| {
+        try runF32RowsCheck(std.testing.allocator, 5120, 48, rows);
+    }
+
+    // A k that is no multiple of 32 leaves the last lanes short.
+    try runF32RowsCheck(std.testing.allocator, 100, 33, 2);
+}
+
+test "LinearBatch and LinearGemm Q2_0: each stays within its tolerance of linearF32Q20" {
+    const allocator = std.testing.allocator;
+    const runner = try openRunner(allocator);
+    defer runner.deinit();
+
+    var batch = try kernels.LinearBatch.init(&runner.ctx, .q2_0);
+    defer batch.deinit();
+
+    var gemm = try kernels.LinearGemm.init(&runner.ctx, .q2_0);
+    defer gemm.deinit();
+
+    // Shapes as {b, k, n}: tails of both tiles, one GEMM tile, and two Bonsai-27B widths.
+    const shapes = [_][3]usize{
+        .{ 5, 64, 40 },
+        .{ 70, 192, 200 },
+        .{ 64, 128, 64 },
+        .{ 9, 5120, 96 },
+        .{ 67, 17408, 64 },
+    };
+    for (shapes) |sh| {
+        const batch_err = try q20BatchError(allocator, &batch, sh[0], sh[1], sh[2]);
+        try std.testing.expect(batch_err <= kernels.LinearBatch.Quant.q2_0.tolerance.relative);
+        const gemm_err = try q20BatchError(allocator, &gemm, sh[0], sh[1], sh[2]);
+        try std.testing.expect(gemm_err <= kernels.LinearGemm.Quant.q2_0.tolerance.relative);
+    }
 }

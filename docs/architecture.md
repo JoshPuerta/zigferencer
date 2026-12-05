@@ -276,7 +276,7 @@ Using `LogKernels` to execute `Family.forward` lists the ops that a family calls
 | Method | Layer Op(s) | Llama | Qwen3.5 Full Attn | Qwen3.5 GDN | CPU Execution (`CpuLayerKernels`) | Fused GPU Shaders (`FusedLayerKernels`) |
 | --- | --- | :---: | :---: | :---: | --- | --- |
 | `norm` | `attn_norm`, `ffn_norm` | yes | yes | yes | `ops.rmsnorm` | `rmsnorm` (`step`), `rmsnorm_batch` (other steps) |
-| `project` | `attn_proj`, `o_proj`, `gdn_proj`, `gdn_out`, `gate_up_proj`, `down_proj` | yes | yes | yes | `linear_dispatch` on thread pool; first rotates the input once when a weight of the call carries an `input_rotation` (a Hadamard-folded file) | `linear_q8_0_reduce` (1 row, and once per row up to `limits.max_batch` rows), `linear_q8_0_batch`, `linear_q8_0_gemm` (Q8_0, 64 rows or more); `linear_q4_0_*` for Llama Q4_0 |
+| `project` | `attn_proj`, `o_proj`, `gdn_proj`, `gdn_out`, `gate_up_proj`, `down_proj` | yes | yes | yes | `linear_dispatch` on thread pool; first rotates the input once when a weight of the call carries an `input_rotation` (a Hadamard-folded file) | The kernels of the quant of each weight: `linear_<quant>_reduce` (1 row; Q8_0 and Q2_0 also once per row up to `limits.max_batch` rows), `linear_<quant>_batch`, and `linear_<quant>_gemm` (Q8_0 and Q2_0, 64 rows or more), for Q8_0, Q2_0, and Llama Q4_0; `linear_f32_reduce` (every row in one dispatch) for the F32 GDN gates `ssm_alpha` and `ssm_beta` |
 | `qkNorm` | `qk_norm` | no | yes | no | `ops.rmsnorm` per head | `qwen_qk_norm` |
 | `rope` | `rope` | yes (adjacent) | yes (half-split) | no | `ops.ropeHeads` with precomputed base angles | `rope_multi` (`step`), `rope_multi_batch` (other steps) |
 | `kvCommit` | `kv_commit` | yes | yes | no | Copy into slot, narrowing to `kv_dtype` | Optional `kv_commit_f16` narrow + `vkCmdCopyBuffer` |
@@ -336,7 +336,7 @@ Recording every command of a step on the CPU still leaves the GPU idle if record
 | Execution Path | Families | Supported Weight Quantizations | KV Cache Dtypes |
 | --- | --- | --- | --- |
 | CPU (`naive`, `simd`, `simd_pf`) | Llama 3, Qwen3.5 | `Q8_0`, `Q4_0`, `Q4_1`, `Q6_K`, `Q2_0` *(note: `simd`/`simd_pf` accelerate `Q8_0`, `Q2_0`, and `f32`; `Q4_*` and `Q6_K` fall back to `naive` kernels parallelized across outputs)*. A file with a Hadamard rotation (`prism.hadamard.*` keys) runs here only | `f32`, `f16` |
-| Fused GPU & Hybrid (`vulkan_fused`) | Llama 3, Qwen3.5 | Llama: `Q8_0`, `Q4_0`, Qwen3.5: `Q8_0`. Boot refuses `Q2_0` and a Hadamard rotation | `f32`, `f16` |
+| Fused GPU & Hybrid (`vulkan_fused`) | Llama 3, Qwen3.5 | Llama: `Q8_0`, `Q4_0`. Qwen3.5: `Q8_0`, `Q2_0`, and `f32` for `ssm_alpha` and `ssm_beta` only. The runner detects the quant of each matrix, so one model can mix the quants of its family. Boot refuses a Hadamard rotation | `f32`, `f16` |
 
 Activations are `f32` across all paths, and GDN recurrent states remain `f32` regardless of `--kv-dtype`.
 
@@ -651,9 +651,10 @@ prompt text
 - CPU: each step runs the layers on the thread pool. A prefill chunk is a batch of rows, so the
   weights stream once for the whole chunk.
 - Fused GPU: a decode step uses two command buffers in turn. While the GPU runs one step, the CPU
-  records the next one, so the record adds almost no time to a token. A Q8_0 prefill chunk of
-  64 rows or more uses a tiled GEMM, and a shorter chunk uses the batch matvec. On the fused Qwen3.5
-  path, `--prompt-cache` restores the saved state of a known prompt prefix and skips its prefill.
+  records the next one, so the record adds almost no time to a token. A Q8_0 or Q2_0 prefill chunk
+  of 64 rows or more uses a tiled GEMM, and a shorter chunk uses the batch matvec. On the fused
+  Qwen3.5 path, `--prompt-cache` restores the saved state of a known prompt prefix and skips its
+  prefill.
 - Hybrid: each step runs the host layers on the CPU, then the GPU layers.
 
 ### `serve`: many sessions
@@ -681,8 +682,8 @@ client <--tokens--- frontend task <------------ queue of the connection
 - `serve` uses a binary protocol, and `serve-openai` uses the OpenAI chat API over HTTP. Both run
   the same engine. Only the frontend tasks differ.
 - On the fused GPU path, each step records and submits its own command buffer. Two to
-  `limits.max_batch` decode rows take the one-row kernel once per row, so each row keeps the bits of
-  a one-row step. A Q8_0 chunk of 64 rows or more uses the GEMM.
+  `limits.max_batch` decode rows take the one-row kernel of a Q8_0 or Q2_0 matrix once per row, so
+  each row keeps the bits of a one-row step. A Q8_0 or Q2_0 chunk of 64 rows or more uses the GEMM.
 
 The engine is a stack of generic types: `ServeEngine` over a `Scheduler`, over `Residency`, over
 `Sessions`, over the runner. Each type uses the members of the type below it by name, and the
@@ -704,8 +705,13 @@ turn on one runner.
   `runtime/cpu_layer_kernels.zig` and `runtime/gpu/fused_layer_kernels.zig`, and its bind method in
   `runtime/gpu/fused_layer_bind.zig`.
 - A new weight type: its tag and block geometry in `core/dtype.zig`, and its naive dequant, matvec,
-  batch, and embedding case in `ops/naive.zig`. Its cases go in `runtime/linear_dispatch.zig`, and
-  a kernel or a boot refusal in `runtime/gpu/fused_weights.zig`.
+  batch, and embedding case in `ops/naive.zig`. Its cases go in `runtime/linear_dispatch.zig`. On
+  the fused GPU path it is one quant: a `WeightQuant` entry in `runtime/layer_kernels.zig`, its
+  cases in `weightQuant` and `quantForms` of `runtime/gpu/matmul_kernel.zig`, a `Quant` entry in
+  the `Quant` tables of `LinearReduce`, `LinearBatch`, and `LinearGemm` in
+  `ops_vulkan/kernels/linear.zig` for each form that it has, its kernels in `MatmulKernels` of
+  `runtime/gpu/fused_pipelines.zig`, and its upload in `runtime/gpu/fused_weights.zig`. A family
+  reads it when its `fused_quants` names it, and the fused runner refuses it in any other family.
 - A new tokenizer pre-split: a `PreType` tag and its table row in `core/tokenizer/vocab.zig`, and
   its split in `core/tokenizer/bpe.zig`. A name that the table does not hold refuses the file.
 - A new CPU kernel: the scalar reference in `ops/naive.zig`. A SIMD form of the same name goes in

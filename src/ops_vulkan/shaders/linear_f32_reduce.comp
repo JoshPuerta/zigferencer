@@ -1,0 +1,114 @@
+// linear_f32_reduce: the f32 matmul of small matrices, (rows, K) f32 input times (N, K) f32 weight.
+//
+// What
+//   This kernel reads a weight that stays f32 in a quantized file, such as the GDN gate matrices
+//   `ssm_alpha` and `ssm_beta`. The weights stay exact. One dispatch covers every row of a step,
+//   with the rows on the z axis of the grid, so the kernel has no batch or GEMM form.
+//
+// Math
+//   Here row r of the input is input[r * k ..], and i runs over the k elements:
+//
+//     partial[r][j][L] = sum_{i % 32 = L} input[r][i] * weight[j][i]
+//     out[r][j]        = sum_{L in 0..31} partial[r][j][L]
+//
+// Schedule
+//   grid       (min(n, GRID_X), ceil(n / GRID_X), rows)
+//   workgroup  32 lanes. Workgroup (x, y, r) owns output j = y * GRID_X + x of row r.
+//   lane       Lane L owns the elements L, L + 32, L + 64, ... of output j.
+//
+//     pass 1  sum     each lane sums its strided elements and stores the partial to LDS
+//     pass 2  reduce  lane 0 sums the 32 partials in lane order and writes out[r][j]
+//
+// Memory
+//   LDS at 32 lanes. The driver limit is 32 KiB.
+//
+//     lds_partials  [32] f32  128 B  one partial per lane
+//
+// Hardware
+//   Waves: local_size_x = 32 is one wave32 wave, so a barrier waits for no other wave.
+//   Pass 1: adjacent lanes read adjacent words of the weight and of the input, so a wave reads
+//   one contiguous run of 128 bytes of each per step.
+//   Tails: a workgroup past n stores a zero partial and leaves through the same barrier.
+//
+// Numerics
+//   Tolerance: `LinearReduce.Quant.@"f32"` declares `.relative = 1e-5` against the CPU reference.
+//   The bits equal `LinearReduce.laneOrderOutputF32`. Each term is `in_v * w_v`. A lane adds i
+//   ascending, and pass 2 adds L ascending. Every add is `precise`, so no multiply and add fuse.
+//
+// Bindings
+//   0     readonly   f32   input[in_off + rows * k]
+//   1     readonly   f32   weight[n * k]
+//   2     (none)           the shader reads no binding 2, and the host binds a valid buffer
+//   3     writeonly  f32   out[out_off + rows * n]
+//   push  uint k, uint n, uint in_off, uint out_off
+//
+//   The push constants match `linear_q8_0_reduce.comp`, so one host wrapper records both.
+//
+// Defines
+//   GRID_X  workgroups on the x axis, from `limits.reduce_grid_x`
+
+#version 450
+
+// -- configuration ----------------------------------------------------------
+// The shader table gives the same value to the host dispatch that sizes the grid.
+#ifndef GRID_X
+#error "GRID_X must come from the build (the vulkan_shaders table)"
+#endif
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    float data[];
+} input_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer WeightBuf {
+    float data[];
+} weight_buf;
+
+layout(std430, set = 0, binding = 3) writeonly buffer OutBuf {
+    float data[];
+} out_buf;
+
+layout(push_constant) uniform Params {
+    uint k;
+    uint n;
+    uint in_off;
+    uint out_off;
+} params;
+
+shared float lds_partials[32];
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint j = gl_WorkGroupID.y * GRID_X + gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.z;
+    uint local = gl_LocalInvocationID.x;
+    if (j >= params.n) {
+        lds_partials[local] = 0.0;
+        barrier();
+
+        return;
+    }
+
+    // Pass 1: sum the strided elements of this lane.
+    uint in_base = params.in_off + row * params.k;
+    uint w_base = j * params.k;
+    precise float partial = 0.0;
+    for (uint i = local; i < params.k; i += 32u) {
+        partial += input_buf.data[in_base + i] * weight_buf.data[w_base + i];
+    }
+
+    lds_partials[local] = partial;
+    barrier();
+
+    // Pass 2: lane 0 sums the partials in lane order.
+    if (local == 0u) {
+        precise float sum = 0.0;
+        for (uint i = 0u; i < 32u; ++i) {
+            sum += lds_partials[i];
+        }
+
+        out_buf.data[params.out_off + row * params.n + j] = sum;
+    }
+}

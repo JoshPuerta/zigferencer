@@ -23,6 +23,7 @@ const vk = @import("vulkan");
 const vulkan_ctx = @import("../../ops_vulkan/vulkan_ctx.zig");
 const kernels = @import("../../ops_vulkan/kernels.zig");
 const dtype = @import("../../core/dtype.zig");
+const limits = @import("../../core/limits.zig");
 const gpu_profile = @import("../../ops_vulkan/gpu_profile.zig");
 const layer_kernels = @import("../layer_kernels.zig");
 const matmul_kernel = @import("matmul_kernel.zig");
@@ -41,36 +42,44 @@ comptime {
 /// The matmul kernels of one quant, and what they record on the device of the runner.
 pub const MatmulKernels = struct {
     reduce: kernels.LinearReduce,
-    batch: kernels.LinearBatch,
+    /// Null: the quant has no batch form, so its reduce kernel takes every row of a step.
+    batch: ?kernels.LinearBatch,
     /// Null: the family records no GEMM, or the quant has no GEMM form.
     gemm: ?kernels.LinearGemm,
     forms: Forms,
 
     pub const Forms = matmul_kernel.Forms;
 
-    /// The kernels of `quant` with `forms`. Null: no fused kernel reads the quant.
+    /// The kernels of `quant` with `forms`.
     fn init(
         ctx: *const vulkan_ctx.Context,
         quant: WeightQuant,
         forms: Forms,
-    ) kernels.LinearReduce.InitError!?MatmulKernels {
+    ) kernels.LinearReduce.InitError!MatmulKernels {
         const Reduce = kernels.LinearReduce.Quant;
         const Batch = kernels.LinearBatch.Quant;
         const Gemm = kernels.LinearGemm.Quant;
-        const sources: struct { reduce: Reduce, batch: Batch, gemm: ?Gemm } =
+        const sources: struct { reduce: Reduce, batch: ?Batch, gemm: ?Gemm } =
             switch (quant) {
-                .q8_0 => .{ .reduce = .q8_0, .batch = .q8_0, .gemm = Gemm.q8_0 },
-                .q4_0 => .{ .reduce = .q4_0, .batch = .q4_0, .gemm = null },
-                .q2_0, .f32 => return null,
+                .q8_0 => .{ .reduce = .q8_0, .batch = Batch.q8_0, .gemm = Gemm.q8_0 },
+                .q4_0 => .{ .reduce = .q4_0, .batch = Batch.q4_0, .gemm = null },
+                .q2_0 => .{ .reduce = .q2_0, .batch = Batch.q2_0, .gemm = Gemm.q2_0 },
+                .f32 => .{ .reduce = Reduce.f32, .batch = null, .gemm = null },
             };
-        // A quant with no GEMM form has no GEMM in its forms.
+        // A quant with no GEMM form has no GEMM in its forms, and a quant with no batch form takes
+        // the reduce kernel for every row of a step.
         if (forms.gemm) assert(sources.gemm != null);
+        if (sources.batch == null) assert(forms.reduce_rows_max >= limits.step_rows_max);
+        if (sources.batch == null) assert(sources.reduce.rows_on_z);
 
         var reduce: kernels.LinearReduce = try .init(ctx, sources.reduce);
         errdefer reduce.deinit();
 
-        var batch: kernels.LinearBatch = try .init(ctx, sources.batch);
-        errdefer batch.deinit();
+        var batch: ?kernels.LinearBatch = null;
+        if (sources.batch) |b| {
+            batch = try kernels.LinearBatch.init(ctx, b);
+        }
+        errdefer if (batch) |*b| b.deinit();
 
         var gemm: ?kernels.LinearGemm = null;
         if (forms.gemm) {
@@ -84,7 +93,10 @@ pub const MatmulKernels = struct {
             k.deinit();
         }
 
-        self.batch.deinit();
+        if (self.batch) |*k| {
+            k.deinit();
+        }
+
         self.reduce.deinit();
     }
 };
@@ -125,13 +137,25 @@ pub const Pipelines = struct {
         deinitLinear(&self.linear);
     }
 
+    /// The matmul kernels to build: the quants that the weights of a runner hold, out of the
+    /// quants of its family.
+    pub const Linear = struct {
+        family_quants: []const WeightQuant,
+        /// At least one quant, and no quant outside `family_quants`.
+        used: std.EnumSet(WeightQuant),
+        /// True when the family records the GEMM form.
+        gemm: bool,
+        /// The most rows of one step that take one reduce dispatch per row.
+        row_matvec_max: u32,
+    };
+
     /// The set layout that every linear pipeline shares: the layout of the first reduce kernel.
     pub fn linearSetLayout(self: *const Pipelines) vk.DescriptorSetLayout {
         for (&self.linear.values) |*entry| {
             if (entry.*) |*m| return m.reduce.pipeline.set_layout;
         }
 
-        unreachable; // A family lists at least one quant with kernels.
+        unreachable; // `init` builds the kernels of at least one quant.
     }
 
     /// The attention kernel set over the attention pipelines. It marks its passes in `prof`, and
@@ -149,26 +173,26 @@ pub const Pipelines = struct {
     pub const InitError = kernels.LinearReduce.InitError || kernels.Attention.InitError ||
         kernels.KvCommitF16.InitError;
 
-    /// Build the kernels. The matmul kernels follow `quants` and `gemm`, with at most
-    /// `row_matvec_max` rows of one reduce dispatch per row. The narrowing follows `kv_dtype`.
+    /// Build the kernels. The matmul kernels follow `linear`: one set for each quant that a
+    /// weight of the runner holds. The narrowing follows `kv_dtype`.
     pub fn init(
         ctx: *const vulkan_ctx.Context,
         kv_dtype: dtype.KvDtype,
-        comptime quants: []const WeightQuant,
-        comptime gemm: bool,
-        row_matvec_max: u32,
+        linear: Linear,
     ) InitError!Pipelines {
-        comptime assert(quants.len >= 1);
+        assert(linear.used.count() >= 1);
         var p: Pipelines = undefined;
 
-        // Build the matmul kernels of each quant of the family, in the order of the enum.
+        // Build the matmul kernels of each used quant, in the order of the enum.
         p.linear = .initFill(null);
         errdefer deinitLinear(&p.linear);
 
         for (std.enums.values(WeightQuant)) |quant| {
-            if (std.mem.indexOfScalar(WeightQuant, quants, quant) == null) continue;
+            if (!linear.used.contains(quant)) continue;
 
-            const forms = matmul_kernel.quantForms(quant, row_matvec_max, gemm) orelse continue;
+            // The weight check of the runner accepts a quant of the family only.
+            assert(std.mem.indexOfScalar(WeightQuant, linear.family_quants, quant) != null);
+            const forms = matmul_kernel.quantForms(quant, linear.row_matvec_max, linear.gemm);
             p.linear.set(quant, try MatmulKernels.init(ctx, quant, forms));
         }
 

@@ -17,6 +17,10 @@
 //! Q4_0. Decode is bandwidth-bound, and Q4_0 reads about half the weight bytes of Q8_0. On the
 //! large shapes the Q4_0 GFLOP/s therefore reaches about 2x the Q8_0 GFLOP/s.
 //!
+//! Q2_0 GPU. `benchQ20Gpu` times the Q2_0 reduce kernel over the matrix shapes of a 5120-wide
+//! model against the naive Q2_0 reference. It reads about 0.28 bytes per weight, so the large
+//! shapes show the decode rate of a Q2_0 model. A build without a GPU runner prints no line.
+//!
 //! Batched. `benchBatchedMatmul` runs B input rows per dispatch, so the weight streams once for
 //! B outputs. Compare its GFLOP/s against the decode `vk_q8_0_re` line to see the prefill
 //! amortization. It is GPU-only. The CPU reference is the naive kernel looped over the B rows.
@@ -383,6 +387,15 @@ pub fn benchQ40(gpa: std.mem.Allocator, io: std.Io, runner: anytype) !void {
         }
 
         flush();
+    }
+}
+
+/// Q2_0 decode matvec: the Q2_0 reduce kernel against the naive Q2_0 CPU reference, GPU-only.
+pub fn benchQ20Gpu(gpa: std.mem.Allocator, io: std.Io, runner: anytype) !void {
+    if (comptime build_options.use_vulkan) {
+        if (runner) |r| {
+            try benchQ20GpuOn(gpa, io, r);
+        }
     }
 }
 

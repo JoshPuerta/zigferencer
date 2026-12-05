@@ -4,6 +4,7 @@
 //   This is the prefill matmul for a chunk of many rows. It has the storage bindings and the
 //   push constants of `linear_q8_0_batch.comp`, so the runner swaps one for the other at
 //   `recordInto`. The two kernels differ in their mapping. This one is built for occupancy.
+//   The variant `linear_q2_0_gemm` compiles this source with `W_Q2_0` and reads Q2_0 weights.
 //
 // Math
 //   C[B, N] = A[B, K] @ dequant(W[N, K])^T, with A and C in f32:
@@ -12,7 +13,8 @@
 //
 //   W is Q8_0: one f16 scale per 32-element block, and i8 quants packed 4 per uint, row-major
 //   [N][K]. K is a multiple of 32. The kernel steps K in BK = 32, one Q8_0 block, so one k-tile
-//   holds exactly one scale per output column.
+//   holds exactly one scale per output column. Under W_Q2_0 a k-tile is half a Q2_0 block, the
+//   weight is scale[n][k / 64] * (code - 1), and code k is 2 bits of the code word k / 16.
 //
 // Schedule
 //   grid       (ceil(N / BN), ceil(B / BM), 1)
@@ -41,6 +43,7 @@
 //
 //   Pass 2: the step s word w = tid + 256 * s is word w % 8 of column w / 8. The 256 lanes and
 //   2 steps give each of the 512 words of the W tile one lane, and each Bs element one store.
+//   Under W_Q2_0 lane tid writes the 8 codes 8 * (tid % 4) to 8 * (tid % 4) + 7 of column tid / 4.
 //
 // Memory
 //   LDS at BM = BN = 64, BK = 32, and LDS_PAD = 1. The driver limit is 32 KiB.
@@ -69,9 +72,9 @@
 //   Tails: every lane reaches each barrier, because a row or column past the tail zero-fills.
 //
 // Numerics
-//   Tolerance: `LinearGemm.Quant.q8_0` declares `.relative = 2e-4`. The micro-tile accumulation
-//   reorders the reduction, and no `precise` marks it, so the device compiler can fuse a multiply
-//   and an add into an FMA.
+//   Tolerance: `LinearGemm.Quant.q8_0` declares `.relative = 2e-4`, and `LinearGemm.Quant.q2_0`
+//   declares `.relative = 2e-4`. The micro-tile accumulation reorders the reduction, and no
+//   `precise` marks it, so the device compiler can fuse a multiply and an add into an FMA.
 //   Order: each output has one accumulator, k ascends, and each term adds as `acc + a * b`. The
 //   LDS layout and the lane map move values between words and lanes, and change no term.
 //
@@ -82,11 +85,14 @@
 //   3     writeonly  f32   out[B * n]
 //   push  uint b, uint k, uint n
 //
+//   Under W_Q2_0 the scales hold (k / 64) * n values and the codes (k / 16) * n words.
+//
 // Defines
 //   BM       batch rows of one tile, from `limits.gemm_m_tile`
 //   BN       output columns of one tile, from `limits.gemm_n_tile`
 //   BK       k values of one k-tile, one Q8_0 block, from `limits.gemm_k_tile`
 //   LDS_PAD  pad words after each k of As and Bs, from `limits.gemm_lds_pad`
+//   W_Q2_0   the Q2_0 weight form, set by the variant `linear_q2_0_gemm` alone
 
 #version 450
 #extension GL_EXT_shader_16bit_storage : require
@@ -171,6 +177,27 @@ void main() {
             As[c][r] = v;
         }
 
+#ifdef W_Q2_0
+        // The Q2_0 form of pass 2 stages 8 codes per lane: 256 lanes cover 64 columns of 32
+        // codes. A column past the tail takes a zero scale, so its values are zero.
+        {
+            uint c = tid >> 2;    // 0..63, the col in the tile
+            uint part = tid & 3u; // 0..3, the 8 codes of the k-tile
+            uint col = bn_base + c;
+            float scale = 0.0;
+            uint word = 0u;
+            if (col < N) {
+                scale = float(scales_buf.data[col * (K / 64u) + (k_base >> 6)]);
+                word = quants_buf.data[col * (K / 16u) + (k_base >> 4) + (part >> 1)];
+            }
+
+            uint shift = (part & 1u) * 16u;
+            for (uint e = 0u; e < 8u; e++) {
+                int code = int(bitfieldExtract(word, int(shift + 2u * e), 2));
+                Bs[part * 8u + e][c] = scale * float(code - 1);
+            }
+        }
+#else
         // Pass 2: stage the W tile one quant word at a time, 512 words over 256 lanes, 2 each.
         // A column past the tail takes a zero scale and a zero word, so its values are +0.0.
         for (uint s = 0u; s < (BN * BK / 4u) / 256u; s++) {
@@ -190,6 +217,7 @@ void main() {
                 Bs[wq * 4u + e][c] = scale * float(qi);
             }
         }
+#endif
         barrier();
 
         // Pass 3: add the micro-tile outer products of this k-tile.

@@ -120,6 +120,30 @@ pub const linear_q4_0_batch_spv: [
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("linear_q4_0_batch.spv").*;
 
+pub const linear_q2_0_reduce_spv: [
+    @embedFile(
+        "linear_q2_0_reduce.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_reduce.spv").*;
+
+pub const linear_q2_0_batch_spv: [
+    @embedFile(
+        "linear_q2_0_batch.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_batch.spv").*;
+
+pub const linear_q2_0_gemm_spv: [
+    @embedFile(
+        "linear_q2_0_gemm.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_gemm.spv").*;
+
+pub const linear_f32_reduce_spv: [
+    @embedFile(
+        "linear_f32_reduce.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_f32_reduce.spv").*;
+
 pub const rmsnorm_batch_spv: [
     @embedFile(
         "rmsnorm_batch.spv",
@@ -220,6 +244,10 @@ pub const spv_names: []const SpvName = if (core_log.hot) &.{
     .{ .code = &linear_q8_0_batch_spv, .name = "linear_q8_0_batch" },
     .{ .code = &linear_q8_0_gemm_spv, .name = "linear_q8_0_gemm" },
     .{ .code = &linear_q4_0_batch_spv, .name = "linear_q4_0_batch" },
+    .{ .code = &linear_q2_0_reduce_spv, .name = "linear_q2_0_reduce" },
+    .{ .code = &linear_q2_0_batch_spv, .name = "linear_q2_0_batch" },
+    .{ .code = &linear_q2_0_gemm_spv, .name = "linear_q2_0_gemm" },
+    .{ .code = &linear_f32_reduce_spv, .name = "linear_f32_reduce" },
     .{ .code = &rmsnorm_batch_spv, .name = "rmsnorm_batch" },
     .{ .code = &rope_multi_batch_spv, .name = "rope_multi_batch" },
     .{ .code = &attention_batch_spv, .name = "attention_batch" },

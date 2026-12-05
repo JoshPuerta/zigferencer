@@ -13,11 +13,11 @@ plain slice goes in, a caller-owned `[]f32` comes out, and no device handle esca
 | `kernels/pipeline.zig` | `Pipeline`, and the descriptor and command-buffer helpers. |
 | `kernels/memory.zig` | `HostBuffer`, `DeviceBuffer`, `KvStore`, and `VramArena`. |
 | `kernels/submit.zig` | `OneShot`, `submitOnce`, the staging copies, and `walkStage`. |
-| `kernels/weights.zig` | `Q80Weight`, `UploadStage`, and the repack of the GGUF blocks. |
+| `kernels/weights.zig` | `Q80Weight`, `UploadStage`, and the repack of the GGUF blocks into planes. |
 | `kernels/elementwise.zig` | The adds, the output gate, the RMS norms, SwiGLU, and `QwenQkNorm`. |
 | `kernels/rope.zig` | `Rope`, `RopeMulti`, and `RopeMultiBatch`. |
 | `kernels/attention.zig` | The attention kernels, `SplitAttnKernels`, and `KvCommitF16`. |
-| `kernels/linear.zig` | The Q8_0 and Q4_0 linear kernels, decode and batch. |
+| `kernels/linear.zig` | The Q8_0, Q4_0, Q2_0, and F32 linear kernels: `LinearReduce`, `LinearBatch`, and `LinearGemm`, with a `Quant` entry for each quant. |
 | `kernels/gdn.zig` | `GdnDecode` and `GdnChunkParallel`. |
 | `kernels/memory_roof.zig` | `MemoryRoof`: the copy and read runs of the device memory roof. |
 | `kernels/pipeline_stats.zig` | The statistics and the internal representations of a compute pipeline, such as the ISA text. |

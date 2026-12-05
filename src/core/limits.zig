@@ -92,6 +92,12 @@ pub const q4_batch_b_tile: u32 = 8;
 
 pub const q4_batch_n_tile: u32 = 32;
 
+/// The same geometry for the Q2_0 prefill matmul. A lane holds the 32 weights of a K tile in
+/// registers, as the Q4_0 lane does, so the kernel takes the Q4_0 batch rows.
+pub const q2_batch_b_tile: u32 = 8;
+
+pub const q2_batch_n_tile: u32 = 32;
+
 /// Output-tile geometry of the register-blocked Q8_0 GEMM: 64 by 64 per workgroup of 256 threads.
 /// The build feeds BM and BN of `linear_q8_0_gemm.comp`. A workgroup stages one weight tile through
 /// shared memory, and every one of the 64 rows reuses it.

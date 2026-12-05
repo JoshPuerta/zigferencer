@@ -167,7 +167,8 @@ How the kernels use this:
   else. On a Qwen3.5-9B decode the matrix time measured 18.7 ms against a floor of
   18.6 ms (9.5 GB at 512 GB/s).
 - Fewer bytes for each weight raise the limit. A Q4_0 block stores 32 weights in 18
-  bytes, about half of Q8_0.
+  bytes, about half of Q8_0. A Q2_0 block stores 64 weights in 18 bytes, 0.28 bytes for
+  each weight, about a quarter of Q8_0.
 - One submission for each step removes the host gaps between kernels (section 11).
 - The prefill kernels feed many rows through one read of the weights, so they move
   toward the arithmetic limit (section 8).
@@ -240,6 +241,10 @@ How the kernels use this:
   workgroups on each grid axis, and an lm_head of a registered model has up to 248320
   outputs. The loader takes up to `limits.max_vocab` (262144). So the groups past
   `limits.reduce_grid_x` (32768) fold onto the y axis of the grid.
+- `linear_q2_0_reduce` keeps the map of the Q8_0 kernel. Lane `L` reads the 16 code
+  bytes of block `L` in one 16-byte load, so a wave reads 512 adjacent bytes.
+  `linear_f32_reduce` gives lane `L` the elements `L`, `L + 32`, and so on, so a wave
+  reads 128 adjacent bytes of the weight and of the input at each step.
 - Split attention loads K in 16-byte vectors, eight loads for each 128-byte line.
 - One counter-example stays on purpose. The resident decode attention gives each
   lane its own K row, so the K reads do not coalesce across the wave. Its V pass
@@ -270,6 +275,13 @@ A tile helps only when the same bytes feed more than one output.
   and 64 rows or more take the GEMM where the family has one. The lm_head follows the
   same rule by its logits rows. On a 9B prefill the GEMM cut the matrix time from
   564 ms to 379 ms.
+- The quant of each weight picks its kernels (`quantForms`), so one model can hold
+  matrices of more than one quant. Q2_0 follows the rule of Q8_0. Its batch kernel
+  steps K in tiles of 32, half a block, and its GEMM is the Q8_0 GEMM source compiled
+  with `W_Q2_0`. Q4_0 takes the matrix-vector kernel for one row only and has no GEMM.
+  The F32 matrix-vector kernel serves the small GDN gate matrices. It puts the rows of
+  a step on the z axis of the grid, so one dispatch serves every row, and it has no
+  batch or GEMM form.
 
 ## 9. Quantized weights without 8-bit storage
 
@@ -280,7 +292,9 @@ load the engine therefore splits the blocks of each weight into two arrays. One
 array holds the f16 scales, and one holds the 8-bit values (`kernels/weights.zig`). A shader reads the 8-bit array
 as 32-bit words and takes each value out with `bitfieldExtract(int(word), (i & 3) *
 8, 8)`. A Q4_0 shader takes its two 4-bit values out of each byte with a shift and a
-mask.
+mask. A Q2_0 block holds 64 2-bit codes and one f16 scale, 18 bytes in all. Its 16 code
+bytes go to the second array, where a shader reads them as 4 words. Code `i` of a block
+is the 2 bits at `2 * (i % 16)` of word `i / 16`, and the weight is `scale * (code - 1)`.
 
 The split also helps the reads: each array is contiguous, so a wave reads the scales
 and the values with coalesced loads.

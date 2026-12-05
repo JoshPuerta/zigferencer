@@ -29,9 +29,10 @@ GPU skips the test, and the suite stays green.
 | `openai_integration_test.zig` | The HTTP frontend over real sockets. |
 | `serve_harness.zig` | The shared boot of the serve tests. Not a test. |
 | `test_policy.zig` | The thread policy of the runner tests. Not a test. |
+| `vulkan_device.zig` | The context of a Vulkan test, on the software device on request. Not a test. |
 | `tidy_test.zig` | The source and script rules of the whole repository. |
 | `vulkan_vec_add_test.zig` | `vec_add` on the GPU against the CPU. |
-| `vulkan_linear_q8_0_test.zig` | `linearF32Q80` on the GPU against `naive`. |
+| `vulkan_linear_q8_0_test.zig` | The Q8_0, Q4_0, Q2_0, and F32 matmul kernels on the GPU against `naive` or a lane-order twin. |
 | `vulkan_kv_commit_f16_test.zig` | The f16 rounding of the KV commit. |
 | `vulkan_attention_test.zig` | GPU attention against the CPU reference. |
 | `vulkan_prefill_kernels_test.zig` | The batched-prefill kernels at the Qwen shapes. |
@@ -81,7 +82,8 @@ gates skip the model and build synthetic inputs.
   A machine that says where its models are must run every model test.
   A GPU test also skips when the device probe returns `NoVulkanDevice`,
   `InitializationFailed`, `IncompatibleDriver`, or `FeatureNotPresent`, and a
-  fused or hybrid test also skips on `error.VramBudgetExceeded`.
+  fused or hybrid test also skips on `error.VramBudgetExceeded`. A test that opens its device
+  through `vulkan_device.zig` takes the software device when `ZIGFERENCER_VK_SOFTWARE` is 1.
 - **Run the Qwen tests in ReleaseSafe.** The Qwen3.5-2B fixture is about 2 GB.
   When the file is present, a Debug `zig build test` runs the Qwen runner tests
   for minutes. The gate runs the suite with `-Doptimize=ReleaseSafe`.
