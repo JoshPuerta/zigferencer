@@ -198,7 +198,7 @@ it. A thread past the thread table records nothing, and its spans count as
 holds 1,048,576 spans (`limits.spans_per_thread`) of 24 bytes each, so it reserves 24 MiB
 of address space. Memory pages fill only as spans arrive. A thread that records nothing
 costs nothing. `ZIGFERENCER_TRACE_SPANS` sets the capacity, up to 4,194,304. The GPU
-records have their own fixed capacity, 65,536 records of 289 bytes
+records have their own fixed capacity, 65,536 records of 305 bytes
 (`limits.trace_gpu_records`). A full log drops the new entry and counts it.
 
 `bench-decode-host --mode gap` reads the GPU idle time from the end stamp of one

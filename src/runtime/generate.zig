@@ -20,9 +20,9 @@
 //! the loop steps the last token. The token budget stops after the step and commits the KV of that
 //! token, so a follow-up turn resumes with it in context.
 //!
-//! Draft loop. A runner that declares `draftStep` and holds `draft_rows_max > 0` decodes in draft
-//! rounds, with `draft_round.zig` as the control unit. A runner type without `draftStep` compiles
-//! the plain loop alone. The draft loop needs four runner entries:
+//! Draft loop. A runner that declares `draftStep` and `commitDrafts` and holds `draft_rows_max > 0`
+//! decodes in draft rounds, with `draft_round.zig` as the control unit. A runner type without both
+//! declarations compiles the plain loop alone. The draft loop needs four runner entries:
 //!   - `draft_rows_max: u32`, the most drafts of one draft round, at most `max_draft_rows`.
 //!   - `draftStep(slot, token, pos, from) ![]f32`, the draft logits after `token` at `pos`. `from`
 //!     is `.last_hidden` for the first draft and `.chained` for the others.
@@ -439,7 +439,7 @@ fn commitAfterError(runner: anytype, matched: u32) void {
 
 /// True when the runner type declares the draft entries.
 fn hasDrafts(comptime T: type) bool {
-    return @hasDecl(Pointee(T), "draftStep");
+    return @hasDecl(Pointee(T), "draftStep") and @hasDecl(Pointee(T), "commitDrafts");
 }
 
 /// Greedy argmax with its wall time folded into `stat`. A row with a NaN, a +inf, or no finite

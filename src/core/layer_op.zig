@@ -1,8 +1,9 @@
 //! The one list of op names: the ops of a forward pass, and the keys that a CPU span and a GPU
 //! mark time. Pure values, std only.
 //!
-//! Ops. `LayerOp` holds the ops of a decoder layer, then the ops of the runner: the embed, the
-//! final norm, the lm_head, the two transfers of a GPU step, and the rotation pass of a GPU step.
+//! Ops. `LayerOp` holds the ops of a decoder layer, then the two ops of a next-token block before
+//! its attention layer, then the ops of the runner: the embed, the final norm, the lm_head, the two
+//! transfers of a GPU step, and the rotation pass of a GPU step.
 //! A decoder layer calls each layer op at most once, so a layer op keys the binding of one call.
 //! Each op has one `OpClass`, so a profile table can group its lines.
 //!
@@ -80,6 +81,10 @@ pub const LayerOp = enum(u8) {
     swiglu,
     down_proj,
     ffn_residual,
+    /// The two norms of a next-token block: the embedding row and the hidden row, into `pair`.
+    nextn_pair,
+    /// The projection of `pair` into the residual of a next-token block.
+    nextn_proj,
     /// The lookup of the embedding of each token.
     embed,
     final_norm,
@@ -95,12 +100,12 @@ pub const LayerOp = enum(u8) {
     pub fn class(self: LayerOp) OpClass {
         return switch (self) {
             .attn_proj, .o_proj, .gdn_proj, .gdn_out => .matmul,
-            .gate_up_proj, .down_proj, .lm_head => .matmul,
+            .gate_up_proj, .down_proj, .lm_head, .nextn_proj => .matmul,
             .attention => .attention,
             .gdn => .recurrent,
             .rope, .attn_gate, .mixer_residual, .swiglu, .ffn_residual => .elementwise,
             .hadamard_rotate => .elementwise,
-            .attn_norm, .qk_norm, .ffn_norm, .final_norm => .norm,
+            .attn_norm, .qk_norm, .ffn_norm, .final_norm, .nextn_pair => .norm,
             .kv_commit, .embed, .stage_in, .readback => .transfer,
         };
     }

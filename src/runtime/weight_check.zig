@@ -10,9 +10,11 @@
 //! Rules. The layer file of the family names each layer weight (`tensorName`) and the dims the card
 //! requires of it (`weightDims`). A weight with a second dim of 0 is a vector. Every layer weight
 //! and the four model tensors must exist where a runner reads them, with the required dimension
-//! count and dims. A vector and the rope factors must be f32, because the kernels read them in
-//! place. A matrix takes any dtype here, because `linear_dispatch.requireWeights` refuses a dtype
-//! that no kernel reads.
+//! count and dims. A card with a next-token block adds the weights of its first block,
+//! `next_token_weights` at the model index `n_layers`. The check needs them also with drafting off
+//! and on a GPU runner, because it reads the card and no runner option. A vector and the rope
+//! factors must be f32, because the kernels read them in place. A matrix takes any dtype here,
+//! because `linear_dispatch.requireWeights` refuses a dtype that no kernel reads.
 //!
 //! Comptime. `checkWeights` takes the family at comptime, so each weight name format is a comptime
 //! string, as `tensor_lookup.roleName` needs.
@@ -69,6 +71,13 @@ pub fn checkWeights(
     while (layer < card.n_layers) : (layer += 1) {
         for (Family.layerWeights(card, layer)) |role| {
             try checkLayerWeight(Family, card, tensors, role, layer);
+        }
+    }
+
+    // A runner reads the first next-token block alone, at the model index `n_layers`.
+    if (card.nextn_layers > 0) {
+        for (Family.next_token_weights) |role| {
+            try checkLayerWeight(Family, card, tensors, role, card.n_layers);
         }
     }
 
@@ -389,6 +398,34 @@ test "test_gguf: a next-token block loads as the plain trunk and steps to the sa
     const want = try stepLogits(qwen_layer, arena, &plain);
     const got = try stepLogits(qwen_layer, arena, &nextn);
     try std.testing.expectEqualSlices(f32, want, got);
+}
+
+test "checkWeights: a card with a next-token block needs every weight of the block" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const built = try test_gguf.build(arena, qwen_layer, .{ .nextn_layers = 1 });
+    const parsed = try parser.parse(arena, built.bytes);
+    const card = try loader.cardFromParsed(parsed, "test.gguf", .debug);
+    const refs = try loader.bindTensors(arena, parsed, built.bytes, "test.gguf", .debug);
+    try checkWeights(qwen_layer, &card, refs);
+
+    // Each block role is a tensor that the check needs.
+    var buf: [tensor_lookup.role_name_bytes_max]u8 = undefined;
+    for (qwen_layer.next_token_weights) |role| {
+        const name = tensor_lookup.roleName(qwen_layer, &buf, role, card.n_layers);
+        var kept: std.ArrayList(loader.TensorRef) = .empty;
+        for (refs) |r| {
+            if (!std.mem.eql(u8, r.name, name)) {
+                try kept.append(arena, r);
+            }
+        }
+
+        try std.testing.expectEqual(refs.len - 1, kept.items.len);
+        const refused = checkWeights(qwen_layer, &card, kept.items);
+        try std.testing.expectError(error.MissingTensor, refused);
+    }
 }
 
 /// Write the Qwen file of `options` into `tmp` as `name`, and load it as a `run` boot does.

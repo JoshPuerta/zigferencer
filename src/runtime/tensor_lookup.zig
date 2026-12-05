@@ -22,7 +22,8 @@ const Weight = @import("layer_kernels.zig").Weight;
 
 // -- constants --------------------------------------------------------------
 
-/// Fits every `blk.{d}.*` tensor name of both families at every layer of `limits.max_layers`.
+/// Fits every `blk.{d}.*` tensor name of both families at every layer of `limits.max_layers`, and
+/// at the next-token block after them.
 pub const role_name_bytes_max = 80;
 
 // -- types ------------------------------------------------------------------
@@ -52,14 +53,15 @@ pub fn findRequired(refs: []const loader.TensorRef, name: []const u8) Error!*con
 }
 
 /// The GGUF name of `role` in the model layer `layer`, written into `buf`. Every role of
-/// `Family.layerWeights` has a name.
+/// `Family.layerWeights` and `Family.next_token_weights` has a name. The next-token block of a
+/// trunk of `limits.max_layers` layers has the index `limits.max_layers`.
 pub fn roleName(
     comptime Family: type,
     buf: *[role_name_bytes_max]u8,
     role: Weight,
     layer: u32,
 ) []const u8 {
-    std.debug.assert(layer < limits.max_layers);
+    std.debug.assert(layer <= limits.max_layers);
 
     switch (role) {
         inline else => |r| {

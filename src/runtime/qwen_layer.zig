@@ -12,6 +12,14 @@
 //! only. The KV index of a full layer counts the full layers in `[first, layer)`. A model index
 //! used in place of the KV index reads the KV of another layer, and no bounds check catches it.
 //!
+//! Next-token block. A file with drafts holds one more full-attention layer after the trunk, at
+//! the model index `n_layers`. A row of the block takes a token and the final-norm row of the
+//! position before it. `nextn_pair` norms the embedding of the token and that hidden row into the
+//! two halves of `pair`, and `nextn_proj` projects `pair` into the residual `x`. Then the block
+//! runs the full-attention layer of `forward` with its own weights and KV. The K and V of a block
+//! row depend on the pair of that row alone, so `.keys` stops after the KV commit and gives the KV
+//! rows of `.full` in bytes.
+//!
 //! Tests. The logging kernel set of `layer_kernels` records the calls of `forward`. The tests check
 //! the op order of both layer kinds, and that each op occurs at most once in a layer, which the
 //! binding table needs.
@@ -71,6 +79,14 @@ const full_weights = [_]Weight{
     .ffn_down,
 };
 
+/// The weight roles of the next-token block: the full-attention layer, then its four own roles.
+pub const next_token_weights: []const Weight = &(full_weights ++ [_]Weight{
+    .nextn_eh_proj,
+    .nextn_enorm,
+    .nextn_hnorm,
+    .nextn_head_norm,
+});
+
 /// The weight roles of a GDN layer.
 const gdn_weights = [_]Weight{
     .attn_norm,
@@ -89,6 +105,16 @@ const gdn_weights = [_]Weight{
     .ffn_down,
 };
 
+// -- types ------------------------------------------------------------------
+
+/// The part of the next-token block that `forwardNextToken` runs.
+pub const NextTokenPart = enum {
+    /// The pair, the projection, and the attention layer up to its KV commit.
+    keys,
+    /// The whole block. Its output rows stay in `x`.
+    full,
+};
+
 // -- api --------------------------------------------------------------------
 
 /// One Qwen3.5 decoder layer over the step rows that `kernels` holds. `layer` is the model index,
@@ -100,17 +126,8 @@ pub fn forward(comptime Kernels: type, kernels: *Kernels, layer: u32) void {
     // Norm the layer input, then run the mixer of this layer.
     kernels.norm(layer, .attn_norm, .attn_norm);
     if (isFullAttention(kernels.card, layer)) {
-        kernels.project(layer, .attn_proj, .x_norm, &.{
-            .{ .weight = .attn_q, .out = .q_gate },
-            .{ .weight = .attn_k, .out = .k },
-            .{ .weight = .attn_v, .out = .v },
-        });
-        kernels.qkNorm(layer);
-        kernels.rope(layer, .neox);
-        kernels.kvCommit(layer);
-        kernels.attention(layer);
-        kernels.gate(layer);
-        kernels.project(layer, .o_proj, .attn_out, &.{.{ .weight = .attn_o, .out = .mix_out }});
+        attentionKeys(Kernels, kernels, layer);
+        attentionOut(Kernels, kernels, layer);
     } else {
         kernels.project(layer, .gdn_proj, .x_norm, &.{
             .{ .weight = .ssm_qkv, .out = .qkv },
@@ -122,16 +139,32 @@ pub fn forward(comptime Kernels: type, kernels: *Kernels, layer: u32) void {
         kernels.project(layer, .gdn_out, .mix_o, &.{.{ .weight = .ssm_out, .out = .mix_out }});
     }
 
-    // Add the mixer residual, then run the FFN and add its residual.
-    kernels.residual(layer, .mixer_residual, .mix_out);
-    kernels.norm(layer, .ffn_norm, .ffn_norm);
-    kernels.project(layer, .gate_up_proj, .x_norm, &.{
-        .{ .weight = .ffn_gate, .out = .ffn_gate },
-        .{ .weight = .ffn_up, .out = .ffn_up },
-    });
-    kernels.swiglu(layer);
-    kernels.project(layer, .down_proj, .ffn_gate, &.{.{ .weight = .ffn_down, .out = .mix_out }});
-    kernels.residual(layer, .ffn_residual, .mix_out);
+    residualAndFfn(Kernels, kernels, layer);
+}
+
+/// The next-token block over the step rows that `kernels` holds, at the model index
+/// `card.n_layers`. Each row holds the embedding of its token in `x` and the hidden row of the
+/// position before it in `mix_out`. `.full` leaves the output rows of the block in `x`.
+pub fn forwardNextToken(comptime Kernels: type, kernels: *Kernels, part: NextTokenPart) void {
+    comptime layer_kernels.assertLayerKernels(Kernels);
+    comptime {
+        const Pair = fn (*Kernels, u32) void;
+        if (!@hasDecl(Kernels, "pair") or @TypeOf(Kernels.pair) != Pair) {
+            @compileError("layer kernel set " ++ @typeName(Kernels) ++ " lacks pair");
+        }
+    }
+
+    assert(kernels.card.nextn_layers >= 1);
+
+    const layer = kernels.card.n_layers;
+    kernels.pair(layer);
+    kernels.project(layer, .nextn_proj, .pair, &.{.{ .weight = .nextn_eh_proj, .out = .x }});
+    kernels.norm(layer, .attn_norm, .attn_norm);
+    attentionKeys(Kernels, kernels, layer);
+    if (part == .keys) return;
+
+    attentionOut(Kernels, kernels, layer);
+    residualAndFfn(Kernels, kernels, layer);
 }
 
 /// True for a full-attention layer, false for a GDN layer. `layer` is the model index.
@@ -166,6 +199,10 @@ pub fn tensorName(comptime weight: Weight) ?[]const u8 {
         .ffn_gate => "blk.{d}.ffn_gate.weight",
         .ffn_up => "blk.{d}.ffn_up.weight",
         .ffn_down => "blk.{d}.ffn_down.weight",
+        .nextn_eh_proj => "blk.{d}.nextn.eh_proj.weight",
+        .nextn_enorm => "blk.{d}.nextn.enorm.weight",
+        .nextn_hnorm => "blk.{d}.nextn.hnorm.weight",
+        .nextn_head_norm => "blk.{d}.nextn.shared_head_norm.weight",
     };
 }
 
@@ -191,6 +228,9 @@ pub fn activationWidth(card: *const loader.ModelCard, act: Activation) u32 {
         .alpha, .beta => g.time_step_rank,
         .ffn_gate, .ffn_up => card.feed_forward_length,
         .ffn_down => 0,
+        // A runner with drafting off holds no pair. A runner with drafting on sizes it from the
+        // input width of `nextn_eh_proj`.
+        .pair => 0,
     };
 }
 
@@ -222,6 +262,8 @@ pub fn weightDims(card: *const loader.ModelCard, weight: Weight) [2]u32 {
         .ssm_norm => .{ g.state_size, 0 },
         .ffn_gate, .ffn_up => .{ emb, ffn },
         .ffn_down => .{ ffn, emb },
+        .nextn_eh_proj => .{ 2 * emb, emb },
+        .nextn_enorm, .nextn_hnorm, .nextn_head_norm => .{ emb, 0 },
     };
 }
 
@@ -257,6 +299,40 @@ pub fn fusedGuard(card: *const loader.ModelCard) qwen_gpu_guard.Error!void {
     return qwen_gpu_guard.requireShape(card);
 }
 
+// -- helpers ----------------------------------------------------------------
+
+/// The q, k, and v projections of a full-attention layer, their norms and rope, and the KV commit.
+fn attentionKeys(comptime Kernels: type, kernels: *Kernels, layer: u32) void {
+    kernels.project(layer, .attn_proj, .x_norm, &.{
+        .{ .weight = .attn_q, .out = .q_gate },
+        .{ .weight = .attn_k, .out = .k },
+        .{ .weight = .attn_v, .out = .v },
+    });
+    kernels.qkNorm(layer);
+    kernels.rope(layer, .neox);
+    kernels.kvCommit(layer);
+}
+
+/// The attention of a full-attention layer after its KV commit, its gate, and the o projection.
+fn attentionOut(comptime Kernels: type, kernels: *Kernels, layer: u32) void {
+    kernels.attention(layer);
+    kernels.gate(layer);
+    kernels.project(layer, .o_proj, .attn_out, &.{.{ .weight = .attn_o, .out = .mix_out }});
+}
+
+/// Add the mixer residual, then run the FFN and add its residual.
+fn residualAndFfn(comptime Kernels: type, kernels: *Kernels, layer: u32) void {
+    kernels.residual(layer, .mixer_residual, .mix_out);
+    kernels.norm(layer, .ffn_norm, .ffn_norm);
+    kernels.project(layer, .gate_up_proj, .x_norm, &.{
+        .{ .weight = .ffn_gate, .out = .ffn_gate },
+        .{ .weight = .ffn_up, .out = .ffn_up },
+    });
+    kernels.swiglu(layer);
+    kernels.project(layer, .down_proj, .ffn_gate, &.{.{ .weight = .ffn_down, .out = .mix_out }});
+    kernels.residual(layer, .ffn_residual, .mix_out);
+}
+
 // -- tests ------------------------------------------------------------------
 
 const testing = std.testing;
@@ -271,9 +347,54 @@ fn logLayer(card: *const loader.ModelCard, layer: u32, log: *LogKernels.Log) voi
     forward(LogKernels, &kernels, layer);
 }
 
+fn logNextToken(card: *const loader.ModelCard, part: NextTokenPart, log: *LogKernels.Log) void {
+    var kernels: LogKernels = .{ .card = card, .log = log };
+    forwardNextToken(LogKernels, &kernels, part);
+}
+
+/// The test card with one next-token block.
+fn nextTokenCard() loader.ModelCard {
+    var card = test_fakes.testCard(.qwen35);
+    card.nextn_layers = 1;
+    return card;
+}
+
+test "forwardNextToken: the pair, then a full layer, and .keys ends at the KV commit" {
+    const card = nextTokenCard();
+    var full: LogKernels.Log = .{};
+    logNextToken(&card, .full, &full);
+    try testing.expectEqualSlices(LayerOp, &.{
+        .nextn_pair,     .nextn_proj, .attn_norm,    .attn_proj, .qk_norm,
+        .rope,           .kv_commit,  .attention,    .attn_gate, .o_proj,
+        .mixer_residual, .ffn_norm,   .gate_up_proj, .swiglu,    .down_proj,
+        .ffn_residual,
+    }, full.calls());
+    try testing.expectEqual(@as(?u32, card.n_layers), full.layer);
+    const proj = full.projections.get(.nextn_eh_proj);
+    try testing.expectEqual(@as(?[2]Activation, .{ .pair, .x }), proj);
+
+    // The block reads its own roles, and the runner reads the head norm after it.
+    var roles = full.weights;
+    roles.insert(.nextn_head_norm);
+    try testing.expect(roles.eql(.initMany(next_token_weights)));
+
+    // `.keys` is a prefix of `.full` that ends with the KV commit.
+    var keys: LogKernels.Log = .{};
+    logNextToken(&card, .keys, &keys);
+    try testing.expectEqual(LayerOp.kv_commit, keys.calls()[keys.len - 1]);
+    try testing.expectEqualSlices(LayerOp, full.calls()[0..keys.len], keys.calls());
+
+    // The pair reads the input width of the projection.
+    const dims = weightDims(&card, .nextn_eh_proj);
+    try testing.expectEqual(2 * card.embedding_length, dims[0]);
+    try testing.expectEqual(card.embedding_length, dims[1]);
+    try testing.expectEqual(@as(u32, 0), activationWidth(&card, .pair));
+}
+
 test {
     // The GPU load gate of the family has no other test reference in a CPU build.
     _ = qwen_gpu_guard;
+    _ = @import("next_token_test.zig");
 }
 
 test "forward: a full layer and a GDN layer make their ops in the order of the model" {
@@ -326,7 +447,12 @@ test "forward: each op occurs at most once, on exactly the weights and buffers o
         try testing.expect(!log.acts.contains(.ffn_down));
     }
 
-    // The two layer kinds cover every role, and every role has its own GGUF name.
+    // The block adds its own roles.
+    for (next_token_weights) |w| {
+        names_seen.insert(w);
+    }
+
+    // The two layer kinds and the block cover every role, and every role has its own GGUF name.
     const roles = comptime std.meta.tags(Weight);
     const names = comptime names: {
         var out: [roles.len][]const u8 = undefined;
@@ -345,7 +471,7 @@ test "forward: each op occurs at most once, on exactly the weights and buffers o
     }
 }
 
-test "forward: the two layer kinds call each Qwen CPU profile line of a layer, and no other op" {
+test "forward: the layer kinds and the block call each Qwen CPU profile line, and no other op" {
     const card = test_fakes.testCard(.qwen35);
     var called: std.EnumSet(LayerOp) = .initEmpty();
     for ([_]u32{ 0, 3 }) |layer| {
@@ -354,6 +480,13 @@ test "forward: the two layer kinds call each Qwen CPU profile line of a layer, a
         for (log.calls()) |op| {
             called.insert(op);
         }
+    }
+
+    var block: LogKernels.Log = .{};
+    const block_card = nextTokenCard();
+    logNextToken(&block_card, .full, &block);
+    for (block.calls()) |op| {
+        called.insert(op);
     }
 
     // The runner owns the embed and the head, so only their ops stay outside.

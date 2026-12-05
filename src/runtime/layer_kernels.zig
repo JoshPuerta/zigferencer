@@ -13,7 +13,11 @@
 //! Family. A layer file (`llama_layer`, `qwen_layer`) is the family parameter of a runner. It
 //! declares the same names with the same types in every family. Zig has no conditional
 //! declaration, so a family without a feature states a value for it. Only the fused runner reads
-//! the `fused_` values.
+//! the `fused_` values. A family with an empty `next_token_weights` holds no next-token block, and
+//! a runner calls `forwardNextToken` only on a family with that block.
+//!
+//! Next-token kernels. A kernel set that runs a next-token block also declares `pair`, the
+//! `nextn_pair` op. `forwardNextToken` of the family checks it.
 //!
 //! Bindings. `LayerBinding` holds the descriptor sets of one layer, keyed by `LayerOp`, because a
 //! layer makes each op call at most once. A layer op holds one set unless `Set order` names it,
@@ -77,6 +81,8 @@ pub const Activation = enum {
     ffn_gate,
     ffn_up,
     ffn_down,
+    /// The two normed halves of a next-token row: the embedding, then the hidden row.
+    pair,
 };
 
 /// The role of one weight of a decoder layer, over all families. The `tensorName` of a family
@@ -102,6 +108,13 @@ pub const Weight = enum {
     ffn_gate,
     ffn_up,
     ffn_down,
+    /// The projection of the pair of a next-token block into its residual.
+    nextn_eh_proj,
+    /// The norm weights of the embedding half and of the hidden half of the pair.
+    nextn_enorm,
+    nextn_hnorm,
+    /// The norm weight of the output row of a next-token block, before the shared head.
+    nextn_head_norm,
 
     /// True for a matrix that a `project` call multiplies. False for an f32 vector that a norm,
     /// the QK norm, or the GDN reads.
@@ -119,6 +132,7 @@ pub const Weight = enum {
             .ffn_gate,
             .ffn_up,
             .ffn_down,
+            .nextn_eh_proj,
             => true,
             .attn_norm,
             .ffn_norm,
@@ -128,6 +142,9 @@ pub const Weight = enum {
             .ssm_a,
             .ssm_dt,
             .ssm_norm,
+            .nextn_enorm,
+            .nextn_hnorm,
+            .nextn_head_norm,
             => false,
         };
     }
@@ -268,6 +285,11 @@ pub const LogKernels = struct {
             &.{ .qkv, .z, .alpha, .beta, .mix_o },
         );
     }
+
+    pub fn pair(self: *LogKernels, layer: u32) void {
+        self.log.add(layer, .nextn_pair);
+        self.log.touch(&.{ .nextn_enorm, .nextn_hnorm }, &.{ .x, .mix_out, .pair });
+    }
 };
 
 // -- api --------------------------------------------------------------------
@@ -306,6 +328,7 @@ pub fn assertFamily(comptime F: type) void {
     assertDecls(F, .{
         .{ "arch", loader.Arch },
         .{ "has_recurrent_state", bool },
+        .{ "next_token_weights", []const Weight },
         .{ "rope_freqs", ?[]const u8 },
         .{ "profile_family", cpu_profile.Family },
         .{ "tensorName", fn (comptime Weight) ?[]const u8 },

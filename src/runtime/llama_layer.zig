@@ -40,6 +40,9 @@ pub const arch: loader.Arch = .llama;
 /// No Llama layer holds recurrent state, so the session surface needs no slot hooks.
 pub const has_recurrent_state = false;
 
+/// A Llama file holds no next-token block.
+pub const next_token_weights: []const Weight = &.{};
+
 /// The GGUF name of the rope factor tensor, one tensor for all layers.
 pub const rope_freqs: ?[]const u8 = loader.rope_freqs_tensor;
 
@@ -131,6 +134,10 @@ pub fn tensorName(comptime weight: Weight) ?[]const u8 {
         .ssm_a,
         .ssm_dt,
         .ssm_norm,
+        .nextn_eh_proj,
+        .nextn_enorm,
+        .nextn_hnorm,
+        .nextn_head_norm,
         => null,
     };
 }
@@ -153,7 +160,7 @@ pub fn activationWidth(card: *const loader.ModelCard, act: Activation) u32 {
         .q, .attn_out => q_dim,
         .k, .v => card.n_kv_heads * card.head_dim,
         .ffn_gate, .ffn_up => card.feed_forward_length,
-        .q_gate, .gate, .mix_out, .qkv, .z, .alpha, .beta, .mix_o => 0,
+        .q_gate, .gate, .mix_out, .qkv, .z, .alpha, .beta, .mix_o, .pair => 0,
     };
 }
 
@@ -184,6 +191,10 @@ pub fn weightDims(card: *const loader.ModelCard, weight: Weight) [2]u32 {
         .ssm_a,
         .ssm_dt,
         .ssm_norm,
+        .nextn_eh_proj,
+        .nextn_enorm,
+        .nextn_hnorm,
+        .nextn_head_norm,
         => .{ 0, 0 },
     };
 }

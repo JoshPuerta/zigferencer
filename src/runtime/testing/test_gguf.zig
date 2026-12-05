@@ -12,9 +12,13 @@
 //! Data. The Q8_0 matrices hold small quants under one scale, and the vectors hold values that
 //! keep the forward pass finite: unit norms, a negative GDN decay, and a small conv tap.
 //!
-//! Next-token blocks. A file can hold blocks after the trunk, as a multi-token prediction file
-//! does. Each such block holds the weights of the last trunk layer and four next-token tensors.
-//! No runner reads them.
+//! Next-token block. A Qwen file can hold one block after the trunk, as a multi-token prediction
+//! file does. The block holds the roles of `next_token_weights`. Its matrices hold the closed form
+//! of the trunk matrices at the element index plus a salt of each role. They hold it in Q4_0 or
+//! Q8_0 blocks under the same scale, so both dtypes hold the same values. Each norm weight of the
+//! block holds its own value. So a swap of two block weights changes the output, and the trunk
+//! keeps the values of a file without a block. A rotated twin keeps the block primal, because the
+//! rotation folds no block matrix.
 //!
 //! Rotated twin. With a Hadamard block, the Qwen file holds the same model in the rotated basis.
 //! Each folded matrix is `W * P' * D * H` in f32, where P regroups the GDN value heads of `ssm_out`
@@ -57,17 +61,12 @@ const type_array: u32 = 9;
 /// The f16 bits of 1/128, the scale of every Q8_0 block.
 const q8_scale_bits: u16 = 0x2000;
 
-/// The most tensors of a file: two trunk layers and one next-token block of at most 14 weights
-/// each, the four next-token tensors, and the three model tensors.
-const tensors_max = 3 * 14 + nextn_tensors.len + 3;
+/// The most tensors of a file: two trunk layers of at most 14 weights each, one next-token block
+/// of at most 15, and the three model tensors.
+const tensors_max = 2 * 14 + 15 + 3;
 
-/// The tensors of a next-token block that no trunk layer holds, as `blk.{d}.` suffixes.
-const nextn_tensors = [_][]const u8{
-    "nextn.eh_proj.weight",
-    "nextn.enorm.weight",
-    "nextn.hnorm.weight",
-    "nextn.shared_head_norm.weight",
-};
+/// The f16 bits of 1/128, the scale of every Q4_0 block.
+const q4_scale_bits: u16 = 0x2000;
 
 // -- types ------------------------------------------------------------------
 
@@ -89,6 +88,8 @@ pub const Field = struct {
 pub const Options = struct {
     /// The next-token blocks after the trunk. The file then states `nextn_predict_layers`.
     nextn_layers: u32 = 0,
+    /// The dtype of the matrices of the next-token block.
+    nextn_dtype: NextnDtype = .q4_0,
     /// The block of the Hadamard rotation of a Qwen file. Null: the file holds primal weights.
     hadamard_block: ?u32 = null,
     /// The dtype of the folded matrices of a rotated twin.
@@ -101,6 +102,8 @@ pub const Options = struct {
 pub const FoldedDtype = enum { f32, q8_0, q2_0 };
 
 pub const GateDtype = enum { q8_0, f32 };
+
+pub const NextnDtype = enum { q4_0, q8_0 };
 
 /// The widths of the file. `small` runs a CPU step fast. `device` is a Qwen file that the GPU
 /// kernels take.
@@ -120,6 +123,10 @@ const Spec = struct {
     fill: f32,
     /// The f32 data of a folded tensor. Null: the data follows the dtype and `fill`.
     values: ?[]const f32 = null,
+    /// The offset of the element index in the closed form of a matrix. Zero outside the block.
+    salt: usize = 0,
+    /// A weight of the next-token block, which the rotated twin keeps primal.
+    next_token: bool = false,
 };
 
 /// The little-endian writes of the file, and the record of each changeable field.
@@ -264,9 +271,11 @@ pub fn cardOf(comptime arch: loader.Arch, shape: Shape) loader.ModelCard {
 /// holds its own head.
 pub fn build(arena: Allocator, comptime Family: type, options: Options) !Built {
     std.debug.assert(options.nextn_layers <= 1);
+    if (options.nextn_layers > 0) {
+        std.debug.assert(Family.next_token_weights.len > 0);
+    }
     if (options.hadamard_block != null) {
         std.debug.assert(Family.arch == .qwen35);
-        std.debug.assert(options.nextn_layers == 0);
     }
     if (options.folded_dtype != .f32) {
         std.debug.assert(options.hadamard_block != null);
@@ -284,7 +293,7 @@ pub fn build(arena: Allocator, comptime Family: type, options: Options) !Built {
 
     // Collect the tensors.
     var specs: [tensors_max]Spec = undefined;
-    const n_specs = try tensorSpecs(arena, Family, &c, &specs);
+    const n_specs = try tensorSpecs(arena, Family, &c, options.nextn_dtype, &specs);
     if (options.ssm_gate_dtype == .f32) {
         try widenGates(arena, specs[0..n_specs]);
     }
@@ -382,13 +391,53 @@ pub fn build(arena: Allocator, comptime Family: type, options: Options) !Built {
     return .{ .bytes = bytes, .fields = fields.items };
 }
 
+/// The value of every element of an f32 weight of the trunk. The GDN decay rate is negative, so a
+/// step decays.
+pub fn vectorFill(role: Weight) f32 {
+    return switch (role) {
+        .ssm_a => -1,
+        .ssm_dt => 0,
+        .ssm_conv1d => 0.25,
+        else => 1,
+    };
+}
+
+/// The value of every element of an f32 weight of the next-token block. Each norm holds its own
+/// value, so a norm that reads another weight, or no weight, changes the output.
+pub fn blockVectorFill(role: Weight) f32 {
+    return switch (role) {
+        .attn_norm => 1.25,
+        .ffn_norm => 0.875,
+        .attn_q_norm => 1.5,
+        .attn_k_norm => 0.625,
+        .nextn_enorm => 0.5,
+        .nextn_hnorm => 2,
+        .nextn_head_norm => 0.75,
+        else => vectorFill(role),
+    };
+}
+
+/// The salt of a matrix of the next-token block. The closed form repeats every 15 Q8_0 blocks,
+/// and 37 is coprime to that period, so each role of the block holds other values.
+pub fn blockSalt(role: Weight) usize {
+    return (@as(usize, @intFromEnum(role)) + 1) * 37;
+}
+
+/// The value of element `e` of a Q8_0 or Q4_0 matrix with the salt `salt` that holds no folded
+/// values. The trunk matrices have the salt 0.
+pub fn matrixValue(salt: usize, e: usize) f32 {
+    return @as(f32, @floatFromInt(quantAt(salt, e))) / 128.0;
+}
+
 // -- helpers ----------------------------------------------------------------
 
-/// The tensors of the file: every layer weight at the dims of the card, then the model tensors.
+/// The tensors of the file: every layer weight at the dims of the card, the weights of the
+/// next-token block, then the model tensors.
 fn tensorSpecs(
     arena: Allocator,
     comptime Family: type,
     c: *const loader.ModelCard,
+    nextn_dtype: NextnDtype,
     specs: *[tensors_max]Spec,
 ) !usize {
     var n: usize = 0;
@@ -405,26 +454,21 @@ fn tensorSpecs(
         }
     }
 
-    // Write each next-token block as a copy of the last trunk layer, then its own tensors.
-    const last = c.n_layers - 1;
-    while (layer < c.n_layers + c.nextn_layers) : (layer += 1) {
-        for (Family.layerWeights(c, last)) |role| {
+    // The next-token block holds its own roles at the model index after the trunk.
+    if (c.nextn_layers > 0) {
+        const matrix_dtype: dtype.GgmlType = switch (nextn_dtype) {
+            .q4_0 => .q4_0,
+            .q8_0 => .q8_0,
+        };
+        for (Family.next_token_weights) |role| {
             specs[n] = .{
-                .name = try layerName(arena, Family, role, layer),
+                .name = try layerName(arena, Family, role, c.n_layers),
                 .dims = Family.weightDims(c, role),
-                .dtype = if (role.isMatrix()) .q8_0 else .f32,
-                .fill = vectorFill(role),
+                .dtype = if (role.isMatrix()) matrix_dtype else .f32,
+                .fill = blockVectorFill(role),
+                .salt = if (role.isMatrix()) blockSalt(role) else 0,
+                .next_token = true,
             };
-            n += 1;
-        }
-
-        for (nextn_tensors, 0..) |suffix, i| {
-            const width = c.embedding_length;
-            const name = try std.fmt.allocPrint(arena, "blk.{d}.{s}", .{ layer, suffix });
-            specs[n] = if (i == 0)
-                .{ .name = name, .dims = .{ 2 * width, width }, .dtype = .q8_0, .fill = 0 }
-            else
-                .{ .name = name, .dims = .{ width, 0 }, .dtype = .f32, .fill = 1 };
             n += 1;
         }
     }
@@ -445,16 +489,6 @@ fn tensorSpecs(
 fn layerName(arena: Allocator, comptime Family: type, role: Weight, layer: u32) ![]const u8 {
     var buf: [tensor_lookup.role_name_bytes_max]u8 = undefined;
     return arena.dupe(u8, tensor_lookup.roleName(Family, &buf, role, layer));
-}
-
-/// The value of every element of an f32 weight. The GDN decay rate is negative, so a step decays.
-fn vectorFill(role: Weight) f32 {
-    return switch (role) {
-        .ssm_a => -1,
-        .ssm_dt => 0,
-        .ssm_conv1d => 0.25,
-        else => 1,
-    };
 }
 
 fn specBytes(s: Spec) u64 {
@@ -478,7 +512,7 @@ fn writeData(w: Writer, s: Spec) !void {
                 const values = if (s.values) |all| all[b * n ..][0..n] else {
                     try w.int(u16, q8_scale_bits);
                     for (0..n) |i| {
-                        try w.int(i8, q8Quant(b, i));
+                        try w.int(i8, quantAt(s.salt, b * n + i));
                     }
 
                     continue;
@@ -525,13 +559,33 @@ fn writeData(w: Writer, s: Spec) !void {
                 }
             }
         },
-        else => unreachable, // The writer holds Q8_0 and Q2_0 matrices and f32 tensors only.
+        .q4_0 => {
+            // Each block holds the scale of the Q8_0 blocks, then 16 bytes. Byte i holds element i
+            // in its low nibble and element i + 16 in its high nibble, each offset by 8.
+            std.debug.assert(s.values == null);
+            const n = dtype.blockSize(.q4_0);
+            for (0..specBytes(s) / dtype.bytesPerBlock(.q4_0)) |b| {
+                try w.int(u16, q4_scale_bits);
+                for (0..n / 2) |i| {
+                    const lo: u8 = @intCast(@as(i32, quantAt(s.salt, b * n + i)) + 8);
+                    const hi: u8 = @intCast(@as(i32, quantAt(s.salt, b * n + i + n / 2)) + 8);
+                    try w.int(u8, lo | hi << 4);
+                }
+            }
+        },
+        else => unreachable, // The writer holds Q8_0, Q4_0, and Q2_0 matrices and f32 tensors.
     }
 }
 
 /// The quant of element `i` of Q8_0 block `b`, in -7..7.
 fn q8Quant(b: usize, i: usize) i8 {
     return @intCast(@as(i32, @intCast((b * 7 + i * 5) % 15)) - 7);
+}
+
+/// The quant of element `e` of a matrix with the salt `salt`, in -7..7.
+fn quantAt(salt: usize, e: usize) i8 {
+    const n = dtype.blockSize(.q8_0);
+    return q8Quant((e + salt) / n, (e + salt) % n);
 }
 
 // -- rotated twin -----------------------------------------------------------
@@ -593,7 +647,7 @@ fn foldSpecs(
 
     var names: std.ArrayList([]const u8) = .empty;
     for (specs) |*s| {
-        if (s.dtype != .q8_0 or !foldable(s.name)) continue;
+        if (s.dtype != .q8_0 or !foldable(s.name) or s.next_token) continue;
 
         const in = s.dims[0];
         std.debug.assert(in % block == 0);

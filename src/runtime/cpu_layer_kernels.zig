@@ -20,7 +20,8 @@
 //! their pool function once per step. Every other op takes no pool.
 //!
 //! Layer index. A method takes the model index of the layer. A CPU runner runs a prefix of the
-//! model, so the model index is also the index of its tables.
+//! model, so the model index is also the index of its tables. The next-token block has the
+//! index `n_layers`. Only the block kernels of a runner with drafting on hold a table entry there.
 
 const std = @import("std");
 const span = @import("../core/span.zig");
@@ -330,6 +331,27 @@ pub const CpuLayerKernels = struct {
         });
     }
 
+    /// RMS-norm the embedding row in `x` and the hidden row in `mix_out` of each row of a
+    /// next-token block into the two halves of `pair`.
+    pub fn pair(self: *CpuLayerKernels, layer: u32) void {
+        assert(layer == self.card.n_layers);
+        const d = self.width(.x);
+        assert(self.width(.mix_out) == d);
+        assert(self.width(.pair) == 2 * d);
+
+        const enorm = self.f32Weight(layer, .nextn_enorm);
+        const hnorm = self.f32Weight(layer, .nextn_hnorm);
+        const eps = self.card.rms_norm_eps;
+        const sp = span.begin(.ofOps(.initOne(.nextn_pair)));
+        defer sp.end();
+
+        for (0..self.rows.len) |i| {
+            const out = self.stripe(.pair, i);
+            ops.rmsnorm(self.stripe(.x, i), enorm, eps, out[0..d]);
+            ops.rmsnorm(self.stripe(.mix_out, i), hnorm, eps, out[d..]);
+        }
+    }
+
     // -- inner steps --------------------------------------------------------
 
     /// The input rows of a `project` call in the rotated basis, or an empty slice when no weight
@@ -392,9 +414,9 @@ pub const CpuLayerKernels = struct {
         );
     }
 
-    /// The tensor of `weight` in the model layer `layer`.
+    /// The tensor of `weight` in the model layer `layer`. The tables bound the index, because the
+    /// block kernels hold the next-token block at `layers.len - 1`.
     fn tensor(self: *const CpuLayerKernels, layer: u32, weight: Weight) *const Tensor {
-        assert(layer < self.card.n_layers);
         assert(layer < self.layers.len);
 
         return self.layers[layer].get(weight).?;

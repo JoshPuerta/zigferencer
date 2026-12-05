@@ -70,7 +70,8 @@ pub fn isParallel(op: LayerOp) bool {
 }
 
 /// True when `family` times this op. The two transfers and the rotation pass of a GPU step have no
-/// CPU form: a CPU projection rotates its own input inside its span.
+/// CPU form: a CPU projection rotates its own input inside its span. The ops of the next-token
+/// block take time only in a step with drafting on.
 pub fn usedBy(op: LayerOp, family: Family) bool {
     return switch (op) {
         .embed,
@@ -94,6 +95,8 @@ pub fn usedBy(op: LayerOp, family: Family) bool {
         .gdn_out,
         .qk_norm,
         .attn_gate,
+        .nextn_pair,
+        .nextn_proj,
         => family == .qwen,
         .stage_in, .readback, .hadamard_rotate => false,
     };
@@ -120,7 +123,7 @@ test "cpu profile: each family times a fixed op set" {
     }
 
     try std.testing.expectEqual(@as(u32, 15), llama);
-    try std.testing.expectEqual(@as(u32, 20), qwen);
+    try std.testing.expectEqual(@as(u32, 22), qwen);
 }
 
 test "cpu profile: the parallel lines are the matmul, attention, and recurrent classes" {

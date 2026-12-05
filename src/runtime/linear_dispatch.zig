@@ -31,7 +31,8 @@ const log = std.log.scoped(.runner);
 
 // -- constants --------------------------------------------------------------
 
-/// The name endings of the block weights that reach `linearBatchDispatch`, in both families.
+/// The name endings of the block weights that reach `linearBatchDispatch`, in both families. A
+/// next-token block adds its projection.
 const block_linear_ends = [_][]const u8{
     ".attn_q.weight",
     ".attn_k.weight",
@@ -45,14 +46,18 @@ const block_linear_ends = [_][]const u8{
     ".ffn_gate.weight",
     ".ffn_up.weight",
     ".ffn_down.weight",
+    ".nextn.eh_proj.weight",
 };
 
-/// The name endings of the block weights that the runners read as f32, with no kernel between.
+/// The name endings of the block weights that the runners read as f32, with no kernel between. The
+/// first ending covers the head norm of a next-token block.
 const block_f32_ends = [_][]const u8{
     "_norm.weight",
     ".ssm_a",
     ".ssm_dt.bias",
     ".ssm_conv1d.weight",
+    ".nextn.enorm.weight",
+    ".nextn.hnorm.weight",
 };
 
 const embed_name = loader.embed_tensor;
@@ -308,6 +313,29 @@ test "a SIMD build refuses the types of the naive backend alone, with the hint" 
             "Build with -Dops-backend=naive to read it",
         text,
     );
+}
+
+test "refusedWeight: the weights of a next-token block count when the range holds the block" {
+    const proj = "blk.1.nextn.eh_proj.weight";
+    const enorm = "blk.1.nextn.enorm.weight";
+    const hnorm = "blk.1.nextn.hnorm.weight";
+    const head_norm = "blk.1.nextn.shared_head_norm.weight";
+    const Case = struct { ref: loader.TensorRef, want: bool };
+    const cases = [_]Case{
+        .{ .ref = refFor(proj, .q4_0), .want = false },
+        .{ .ref = refFor(proj, .q5_0), .want = true },
+        .{ .ref = refFor(enorm, .q8_0), .want = true },
+        .{ .ref = refFor(hnorm, .f16), .want = true },
+        .{ .ref = refFor(head_norm, .q8_0), .want = true },
+        .{ .ref = refFor(hnorm, .f32), .want = false },
+    };
+    for (cases) |case| {
+        const refs = [_]loader.TensorRef{ refFor(embed_name, .q8_0), case.ref };
+        // A trunk of one layer leaves the block out, and a range of two holds it.
+        try std.testing.expectEqual(null, refusedWeight(&refs, 1));
+        const got = refusedWeight(&refs, 2);
+        try std.testing.expectEqual(case.want, got != null);
+    }
 }
 
 fn expectRunnerRefuses(comptime Runner: type, card: loader.ModelCard) !void {

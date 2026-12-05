@@ -52,6 +52,17 @@
 //! hardware round-to-nearest-even with F16C. The recurrent slabs stay f32 under every KV
 //! dtype, so the planner sizes them as one constant per slot.
 //!
+//! Drafts. A runner with `draft_rows_max > 0` also holds the first next-token block of the file.
+//! Its weights and its KV region come after those of the trunk, at the index `n_layers` of the
+//! block tables. Each slot holds `1 + draft_rows_max` hidden rows, the final-norm rows of its rows
+//! in the last step, and `hidden_index`, the row of position `pos - 1`. With drafting on, every
+//! step ends with the final norm of every row, the hidden rows, and the block up to its KV commit.
+//! Row i of a slot pairs its token with the hidden row of row i - 1, and the first row of a slot
+//! pairs with the kept hidden row of the slot. So every stepped position gets its block KV row from
+//! its true pair. `draftStep` then runs the whole block for one row, and the shared head gives the
+//! draft logits in their own row. A runner with drafting off allocates none of this, and its steps
+//! run the ops of a runner without a block.
+//!
 //! Blobs. A prefix snapshot moves the state of a slot to and from a host blob by memcpy. The blob
 //! walks the layers in model order: the K rows, then the V rows of a KV layer, and the recurrent
 //! slab, then the conv slab of a recurrent layer. A fused runner walks the same regions in the same
@@ -155,8 +166,37 @@ pub fn CpuRunner(comptime Family: type) type {
         /// The rotated input rows of a folded matmul. Empty: the card has no rotation.
         rotated: []f32,
         attn_parts: []f32,
-        /// The compact logits rows, `n_slots` rows. Empty in a prefix runner.
+        /// The compact logits rows: `n_slots` rows, or `1 + draft_rows_max` rows when that is more.
+        /// Empty in a prefix runner.
         logits: []f32,
+
+        /// The most draft rows of a verify run. Zero: drafting off, and every slice below is empty.
+        draft_rows_max: u32,
+        /// The weights and the KV region of each layer, then of the next-token block at `n_layers`.
+        block_layers: []LayerTensors,
+        block_kv_index: []?u32,
+        /// The `1 + draft_rows_max` hidden rows of each slot, and the row of position `pos - 1`.
+        last_hidden: []f32,
+        hidden_index: []u32,
+        /// The output row of the last `draftStep`, which a chained draft step reads.
+        draft_hidden: []f32,
+        /// The logits row of the last `draftStep`.
+        draft_logits: []f32,
+        /// The slot and the position of the next chained draft step. Null: no draft step since the
+        /// last step.
+        draft_next: ?DraftNext,
+
+        /// The hidden row that a draft step pairs its token with.
+        pub const DraftFrom = enum {
+            /// The kept hidden row of the slot, for the first draft step of a draft round.
+            last_hidden,
+            /// The output row of the draft step before, for each later draft step.
+            chained,
+        };
+
+        /// The slot and the position that a chained draft step must take. A chained step on
+        /// another slot or position reads a hidden row of another sequence.
+        const DraftNext = struct { slot: u32, pos: u32 };
 
         /// What `init` and `initPrefix` take beside the arena, the model, and the layer count.
         pub const Options = struct {
@@ -169,6 +209,9 @@ pub fn CpuRunner(comptime Family: type) type {
             policy: thread_policy.Policy,
             /// Flag resolution has gated the dtype against the model.
             kv_dtype: dtype.KvDtype,
+            /// The most draft rows of a verify run, at most `limits.max_draft_rows`. Zero: drafting
+            /// off. A positive count needs a file with a next-token block.
+            draft_rows_max: u32 = 0,
         };
 
         pub const Error = step_row.Error || weight_check.Error;
@@ -223,13 +266,23 @@ pub fn CpuRunner(comptime Family: type) type {
             assert(n_layers >= 1);
             assert(n_layers <= c.n_layers);
             if (with_head) assert(n_layers == c.n_layers);
-            try linear_dispatch.requireWeights(loaded.tensors, n_layers, .cpu);
+            const draft_rows_max = options.draft_rows_max;
+            assert(draft_rows_max <= limits.max_draft_rows);
+            if (draft_rows_max > 0) assert(with_head);
+            const n_blocks: u32 = if (draft_rows_max > 0) 1 else 0;
+            if (n_blocks > 0) {
+                try requireBlock(&c);
+            }
+
+            try linear_dispatch.requireWeights(loaded.tensors, n_layers + n_blocks, .cpu);
             try weight_check.checkWeights(Family, &c, loaded.tensors);
             assert(c.rope_dim_count >= 2);
             assert(c.rope_dim_count % 2 == 0);
 
-            // The row scratch holds the widest stepBatch, and never fewer rows than the slots.
-            const rows_cap: u32 = @max(n_slots, options.max_rows);
+            // The row scratch holds the widest stepBatch, never fewer rows than the slots, and one
+            // verify run.
+            const verify_rows: u32 = if (n_blocks > 0) 1 + draft_rows_max else 0;
+            const rows_cap: u32 = @max(n_slots, options.max_rows, verify_rows);
             assert(rows_cap <= limits.step_rows_max);
 
             // Find the weights that no layer owns, then the weights of each layer.
@@ -237,20 +290,38 @@ pub fn CpuRunner(comptime Family: type) type {
             const embed = try findTensor(refs, loader.embed_tensor);
             const norm_name = loader.output_norm_tensor;
             const output_norm = if (with_head) try findTensor(refs, norm_name) else null;
-            const layers = try arena.alloc(LayerTensors, n_layers);
-            const kv_index = try arena.alloc(?u32, n_layers);
+            const all_layers = try arena.alloc(LayerTensors, n_layers + n_blocks);
+            const all_kv_index = try arena.alloc(?u32, n_layers + n_blocks);
+            const layers = all_layers[0..n_layers];
+            const kv_index = all_kv_index[0..n_layers];
             const n_kv = try findLayers(refs, &c, layers, kv_index);
+            if (n_blocks > 0) {
+                try findBlock(refs, &c, &all_layers[n_layers]);
+                all_kv_index[n_layers] = n_kv;
+            }
 
             // Allocate the recurrent slabs and the KV slots.
             const kv_dtype = options.kv_dtype;
             const elems = Family.recurrentElems(&c);
             const gdn_state = try allocSlabs(arena, n_slots, kv_index, elems.state);
             const gdn_conv_state = try allocSlabs(arena, n_slots, kv_index, elems.conv);
-            const kv_slots = try allocKv(arena, &c, n_kv, plan, kv_dtype);
+            const kv_slots = try allocKv(arena, &c, n_kv + n_blocks, plan, kv_dtype);
 
             // Size the scratch of each activation, and the logits rows of a runner with a head.
-            const widths = activationWidths(&c);
-            const logits_len: usize = if (with_head) @as(usize, n_slots) * c.vocab_size else 0;
+            // The pair of the block reads the input width of its projection.
+            var widths = activationWidths(&c);
+            if (n_blocks > 0) {
+                widths.set(.pair, Family.weightDims(&c, .nextn_eh_proj)[0]);
+            }
+
+            const logits_rows: usize = @max(n_slots, verify_rows);
+            const logits_len: usize = if (with_head) logits_rows * c.vocab_size else 0;
+            const d = c.embedding_length;
+            const hidden_rows: usize = if (n_blocks > 0) n_slots * verify_rows else 0;
+            const last_hidden = try arena.alloc(f32, hidden_rows * d);
+            @memset(last_hidden, 0);
+            const hidden_index = try arena.alloc(u32, if (n_blocks > 0) n_slots else 0);
+            @memset(hidden_index, 0);
             const rope_thetas = try arena.alloc(f32, c.rope_dim_count / 2);
             naive.fillRopeThetas(rope_thetas, c.rope_freq_base);
             const runner: Self = .{
@@ -278,6 +349,14 @@ pub fn CpuRunner(comptime Family: type) type {
                 .rotated = try arena.alloc(f32, rotatedLen(&c, rows_cap)),
                 .attn_parts = try arena.alloc(f32, attnPartsLen(&c, rows_cap)),
                 .logits = try arena.alloc(f32, logits_len),
+                .draft_rows_max = draft_rows_max,
+                .block_layers = if (n_blocks > 0) all_layers else &.{},
+                .block_kv_index = if (n_blocks > 0) all_kv_index else &.{},
+                .last_hidden = last_hidden,
+                .hidden_index = hidden_index,
+                .draft_hidden = try arena.alloc(f32, n_blocks * d),
+                .draft_logits = try arena.alloc(f32, n_blocks * c.vocab_size),
+                .draft_next = null,
             };
             runner.logInit(n_kv);
             return runner;
@@ -355,16 +434,7 @@ pub fn CpuRunner(comptime Family: type) type {
                 .{ rows.len, rows[0].slot, rows[0].pos, rows[rows.len - 1].pos },
             );
 
-            // Embed each token.
-            const d = self.card.embedding_length;
-            const x = self.scratch.get(.x);
-            const sp_embed = span.begin(.ofOps(.initOne(.embed)));
-            for (rows, 0..) |r, i| {
-                ops.embedLookup(self.embed.*, r.token, d, x[i * d ..][0..d]);
-            }
-
-            cpu_layer_kernels.unrotateEmbeddings(&self.card, x[0 .. rows.len * d], d);
-            sp_embed.end();
+            self.embedRows(rows);
 
             // Run all layers through one kernel set.
             const live = (comptime core_log.hot) and core_log.enabled(.layer, .debug);
@@ -386,6 +456,9 @@ pub fn CpuRunner(comptime Family: type) type {
             }
 
             self.head(rows);
+            if (self.draft_rows_max > 0) {
+                self.nextTokenKeys(rows);
+            }
         }
 
         /// One decoder layer over all rows. It writes the KV of every row before any row attends,
@@ -407,7 +480,7 @@ pub fn CpuRunner(comptime Family: type) type {
             if (first == rows.len) return;
 
             // Only a runner with a head takes a want-logits row.
-            const output = self.output.?;
+            assert(self.output != null);
             assert(self.logits.len >= (rows.len - first) * @as(usize, self.card.vocab_size));
 
             // Norm each logits row, then project them in one batched pass.
@@ -426,31 +499,37 @@ pub fn CpuRunner(comptime Family: type) type {
 
             sp_norm.end();
             const n_logits = rows.len - first;
+            self.headLogits(x_norm[first * d .. rows.len * d], self.logits);
+            assert(first + n_logits == rows.len);
+        }
+
+        /// Project the final-norm rows `normed` through the lm_head into `out`, one logits row for
+        /// each row of `normed`.
+        fn headLogits(self: *Self, normed: []const f32, out: []f32) void {
+            const d = self.card.embedding_length;
+            assert(normed.len % d == 0);
+            const n_rows = normed.len / d;
+            assert(out.len >= n_rows * @as(usize, self.card.vocab_size));
+
+            const output = self.output.?;
             const sp_head = span.begin(.ofOps(.initOne(.lm_head)));
-            const head_in = x_norm[first * d .. rows.len * d];
+            defer sp_head.end();
+
             const lm_in = switch (output.input_rotation) {
-                .none => head_in,
+                .none => normed,
                 .hadamard => cpu_layer_kernels.rotateRows(
                     self.pool,
                     self.policy,
                     self.card.hadamard_rotation.?,
                     .hadamard,
-                    head_in,
+                    normed,
                     d,
                     self.rotated,
                 ),
                 .hadamard_after_head_regroup => unreachable,
             };
-            linear_dispatch.linearBatchDispatch(
-                self.pool,
-                self.policy,
-                lm_in,
-                output.*,
-                self.logits[0..],
-                n_logits,
-            );
-            sp_head.end();
-            assert(first + n_logits == rows.len);
+            const pool = self.pool;
+            linear_dispatch.linearBatchDispatch(pool, self.policy, lm_in, output.*, out, n_rows);
         }
 
         /// The layer kernel set of one call over `rows`. It points at the state of the runner.
@@ -485,6 +564,11 @@ pub fn CpuRunner(comptime Family: type) type {
         /// It cannot fail. The empty error set matches the hook of a GPU runner, which can.
         pub fn resetSlotState(self: *Self, slot: u32) error{}!void {
             assert(slot < self.n_slots);
+
+            if (self.draft_rows_max > 0) {
+                @memset(self.hiddenRows(slot), 0);
+                self.hidden_index[slot] = 0;
+            }
 
             if (comptime !has_recurrent_state) return;
 
@@ -528,6 +612,181 @@ pub fn CpuRunner(comptime Family: type) type {
                     self.gdn_conv_state[source_base + li],
                 );
             }
+        }
+
+        // -- drafts ---------------------------------------------------------
+
+        /// One block step of `token` at `pos` on `slot`, paired with the kept hidden row or the
+        /// output row of the draft step before. It writes only the block KV row `pos` of the slot,
+        /// and it returns the draft logits row that the runner owns.
+        pub fn draftStep(
+            self: *Self,
+            slot: u32,
+            token: u32,
+            pos: u32,
+            from: DraftFrom,
+        ) Error![]f32 {
+            assert(self.draft_rows_max > 0);
+            assert(slot < self.n_slots);
+
+            if (pos >= self.max_seq) return error.PositionOutOfRange;
+
+            // Stage the hidden row that the token pairs with, then embed the token.
+            const d = self.card.embedding_length;
+            const h = self.scratch.get(.mix_out)[0..d];
+            switch (from) {
+                .last_hidden => self.pairedHidden(slot, pos, h),
+                .chained => {
+                    assert(self.draft_next != null);
+                    const next = self.draft_next.?;
+                    assert(next.slot == slot);
+                    assert(next.pos == pos);
+                    @memcpy(h, self.draft_hidden);
+                },
+            }
+
+            const row: StepRow = .{ .slot = slot, .token = token, .pos = pos, .want_logits = true };
+            const rows = [_]StepRow{row};
+            self.embedRows(&rows);
+            var kernels = self.blockKernels(&rows);
+            if (comptime Family.next_token_weights.len > 0) {
+                Family.forwardNextToken(CpuLayerKernels, &kernels, .full);
+            } else {
+                unreachable; // `requireBlock` refuses drafting on a family without a block.
+            }
+
+            // Norm the output row of the block, then project it through the shared head.
+            const head_norm = self.block_layers[self.n_layers].get(.nextn_head_norm).?;
+            const sp_norm = span.begin(.ofOps(.initOne(.final_norm)));
+            const x = self.scratch.get(.x)[0..d];
+            ops.rmsnorm(x, fp32View(head_norm.*), self.card.rms_norm_eps, self.draft_hidden);
+            sp_norm.end();
+            self.draft_next = .{ .slot = slot, .pos = pos + 1 };
+
+            self.headLogits(self.draft_hidden, self.draft_logits);
+            assert(self.draft_logits.len == self.card.vocab_size);
+            return self.draft_logits;
+        }
+
+        /// The step epilogue with drafting on. `head` normed the logits suffix, so this norms the
+        /// rows before it, keeps the hidden rows, and writes the block KV row of every row.
+        fn nextTokenKeys(self: *Self, rows: []const StepRow) void {
+            assert(self.draft_rows_max > 0);
+            assert(rows.len <= self.max_rows);
+
+            const d = self.card.embedding_length;
+            const x = self.scratch.get(.x);
+            const x_norm = self.scratch.get(.x_norm);
+            const first = step_row.wantLogitsFirst(rows);
+            const sp_norm = span.begin(.ofOps(.initOne(.final_norm)));
+            for (0..first) |i| {
+                const row = x_norm[i * d ..][0..d];
+                ops.rmsnorm(x[i * d ..][0..d], self.output_norm, self.card.rms_norm_eps, row);
+            }
+
+            sp_norm.end();
+
+            // Stage the hidden row of the position before each row, before the kept rows change.
+            const hidden = self.scratch.get(.mix_out);
+            for (rows, 0..) |r, i| {
+                const h = hidden[i * d ..][0..d];
+                if (i > 0 and rows[i - 1].slot == r.slot) {
+                    @memcpy(h, x_norm[(i - 1) * d ..][0..d]);
+                } else {
+                    self.pairedHidden(r.slot, r.pos, h);
+                }
+            }
+
+            self.keepHidden(rows);
+            self.draft_next = null;
+            self.embedRows(rows);
+            var kernels = self.blockKernels(rows);
+            if (comptime Family.next_token_weights.len > 0) {
+                Family.forwardNextToken(CpuLayerKernels, &kernels, .keys);
+            } else {
+                unreachable; // `requireBlock` refuses drafting on a family without a block.
+            }
+        }
+
+        /// Copy into `out` the hidden row that the first row of `slot` at `pos` pairs with. The
+        /// first position of a sequence pairs with a zero row.
+        fn pairedHidden(self: *Self, slot: u32, pos: u32, out: []f32) void {
+            assert(out.len == self.card.embedding_length);
+
+            if (pos == 0) {
+                @memset(out, 0);
+            } else {
+                @memcpy(out, self.hiddenRow(slot, self.hidden_index[slot]));
+            }
+        }
+
+        /// Keep the final-norm rows of each slot of `rows` as its hidden rows. A run of at most
+        /// `1 + draft_rows_max` rows keeps every row. A longer run, a prefill chunk, keeps the last
+        /// row alone.
+        fn keepHidden(self: *Self, rows: []const StepRow) void {
+            const d = self.card.embedding_length;
+            const x_norm = self.scratch.get(.x_norm);
+            const cap = 1 + self.draft_rows_max;
+            var start: usize = 0;
+            while (start < rows.len) {
+                const slot = rows[start].slot;
+                var end = start + 1;
+                while (end < rows.len and rows[end].slot == slot) {
+                    end += 1;
+                }
+
+                const run: u32 = @intCast(end - start);
+                const kept: u32 = if (run <= cap) run else 1;
+                const from = end - kept;
+                @memcpy(
+                    self.hiddenRows(slot)[0 .. kept * d],
+                    x_norm[from * d ..][0 .. kept * d],
+                );
+                self.hidden_index[slot] = kept - 1;
+                start = end;
+            }
+
+            assert(start == rows.len);
+        }
+
+        /// The embedding of the token of each row in the primal basis, into `x`.
+        fn embedRows(self: *Self, rows: []const StepRow) void {
+            const d = self.card.embedding_length;
+            const x = self.scratch.get(.x);
+            const sp = span.begin(.ofOps(.initOne(.embed)));
+            defer sp.end();
+
+            for (rows, 0..) |r, i| {
+                ops.embedLookup(self.embed.*, r.token, d, x[i * d ..][0..d]);
+            }
+
+            cpu_layer_kernels.unrotateEmbeddings(&self.card, x[0 .. rows.len * d], d);
+        }
+
+        /// The kernel set of the next-token block over `rows`. Its tables hold the block.
+        fn blockKernels(self: *Self, rows: []const StepRow) CpuLayerKernels {
+            assert(self.block_layers.len == self.n_layers + 1);
+
+            var kernels = self.layerKernels(rows);
+            kernels.layers = self.block_layers;
+            kernels.kv_index = self.block_kv_index;
+            return kernels;
+        }
+
+        /// The `1 + draft_rows_max` hidden rows of `slot`.
+        fn hiddenRows(self: *Self, slot: u32) []f32 {
+            assert(slot < self.n_slots);
+
+            const len = @as(usize, 1 + self.draft_rows_max) * self.card.embedding_length;
+            return self.last_hidden[@as(usize, slot) * len ..][0..len];
+        }
+
+        /// The hidden row `index` of `slot`. Index 0 is the first row of the last run of the slot.
+        fn hiddenRow(self: *Self, slot: u32, index: u32) []f32 {
+            assert(index <= self.draft_rows_max);
+
+            const d = self.card.embedding_length;
+            return self.hiddenRows(slot)[index * d ..][0..d];
         }
 
         // -- tiered kv ------------------------------------------------------
@@ -643,6 +902,35 @@ pub fn CpuRunner(comptime Family: type) type {
             }
 
             return n_kv;
+        }
+
+        /// Refuse drafting on a card without a next-token block that the family runs.
+        fn requireBlock(card: *const loader.ModelCard) error{MissingTensor}!void {
+            if (card.nextn_layers > 0 and Family.next_token_weights.len > 0) return;
+
+            const level: std.log.Level = if (builtin.is_test) .debug else .err;
+            const text = "drafting needs a next-token block, and the file holds {d}";
+            switch (level) {
+                .err => log.err(text, .{card.nextn_layers}),
+                else => log.debug(text, .{card.nextn_layers}),
+            }
+
+            return error.MissingTensor;
+        }
+
+        /// Find the weights of the next-token block, the first block after the trunk.
+        fn findBlock(
+            refs: []const loader.TensorRef,
+            card: *const loader.ModelCard,
+            block: *LayerTensors,
+        ) Error!void {
+            assert(card.nextn_layers >= 1);
+
+            block.* = .initFill(null);
+            for (Family.next_token_weights) |role| {
+                const ref = try tensor_lookup.findRole(Family, refs, role, card.n_layers);
+                block.set(role, &ref.tensor);
+            }
         }
 
         /// The lm_head: `output.weight`, or the embedding table of a model that ties its head.
@@ -860,9 +1148,11 @@ fn expectProfilePartition(comptime Family: type) !void {
     const wall = time.elapsedNs(t0, t1);
 
     try std.testing.expectEqual(@as(u64, 1), prof.steps);
-    // Cover: one decode step times every op of the family, and no other op key.
+    // Cover: one decode step times every op of the family, and no other op key. A runner with
+    // drafting off runs no op of the next-token block.
     for (std.enums.values(LayerOp)) |op| {
-        if (cpu_profile.usedBy(op, family)) {
+        const block = op == .nextn_pair or op == .nextn_proj;
+        if (cpu_profile.usedBy(op, family) and !block) {
             try std.testing.expect(prof.nsOf(op) > 0);
         } else {
             try std.testing.expectEqual(@as(u64, 0), prof.nsOf(op));
