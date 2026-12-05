@@ -32,10 +32,11 @@ const needle_score: f32 = 9;
 /// A row that no dispatch writes keeps this NaN pattern and fails the check.
 const sentinel_bits: u32 = 0x7FC0_0BAD;
 
-/// The Qwen3.5-2B head geometry, then the SmolLM2 one.
+/// The Qwen3.5-2B head geometry, the SmolLM2 one, then the 27B one with group 6.
 const case_shapes = [_]CaseShape{
     .{ .n_heads = 8, .n_kv_heads = 2, .head_dim = 256 },
     .{ .n_heads = 9, .n_kv_heads = 3, .head_dim = 64 },
+    .{ .n_heads = 24, .n_kv_heads = 4, .head_dim = 256 },
 };
 
 // -- types ------------------------------------------------------------------

@@ -86,9 +86,10 @@ fn shapeCard(head_dim: u32, n_k_heads: u32, n_v_heads: u32) loader.ModelCard {
     return card;
 }
 
-test "requireShape: the file values of the 2B and the 9B pass" {
+test "requireShape: the file values of the 2B, the 9B, and the 27B pass" {
     try requireShape(&shapeCard(256, 16, 16));
     try requireShape(&shapeCard(256, 16, 32));
+    try requireShape(&shapeCard(256, 16, 48));
     try requireShape(&shapeCard(256, 2, 2 * limits.gdn_max_v_per_k));
 }
 

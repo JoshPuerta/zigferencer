@@ -188,6 +188,7 @@ pub fn benchGdn(gpa: std.mem.Allocator, io: std.Io, runner: anytype) !void {
     const cfgs = [_]Cfg{
         .{ .label = "gdn 2B (16k/16v d128)", .n_k = 16, .n_v = 16 },
         .{ .label = "gdn 9B (16k/32v d128)", .n_k = 16, .n_v = 32 },
+        .{ .label = "gdn 27B (16k/48v d128)", .n_k = 16, .n_v = 48 },
     };
 
     for (cfgs) |cf| {
@@ -213,6 +214,7 @@ pub fn benchGdnChunked(gpa: std.mem.Allocator, io: std.Io, runner: anytype) !voi
     const cfgs = [_]Cfg{
         .{ .label = "gdn 2B T=64 (16k/16v)", .n_k = 16, .n_v = 16 },
         .{ .label = "gdn 9B T=64 (16k/32v)", .n_k = 16, .n_v = 32 },
+        .{ .label = "gdn 27B T=64 (16k/48v)", .n_k = 16, .n_v = 48 },
     };
 
     for (cfgs) |cf| {

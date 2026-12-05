@@ -12,8 +12,9 @@
 //! the resident kernel. A Llama-1B and a Llama-8B shape at `t_len=512` run through `Attention`,
 //! which takes the split passes for any row past `limits.attn_split_len` (256). The head geometries
 //! of the three shapes, the Qwen3.5 geometry `(8, 2, 256)`, the Phi-3-mini and Phi-2 geometries
-//! `(32, 32, 96)` and `(32, 32, 80)`, and a multi-query geometry run at the resident depths up to
-//! `limits.attn_split_len` and at five split depths past it, at both KV element types. The Phi-2
+//! `(32, 32, 96)` and `(32, 32, 80)`, the 27B geometry `(24, 4, 256)`, and a multi-query geometry
+//! run at the resident depths up to `limits.attn_split_len` and at five split depths past it, at
+//! both KV element types. The Phi-2
 //! head at both KV types and the Phi-3-mini head at f16 KV are not whole 128-byte lines, so they
 //! run the tail loads of the split pass. The multi-query geometry `(16, 1, 128)` has a group wider
 //! than one split workgroup serves. One test repeats a split row to pin its bytes.
@@ -104,6 +105,9 @@ const mq16: Geometry = .{ .label = "mq16", .n_heads = 16, .n_kv_heads = 1, .head
 /// records past the full sub-groups.
 const g9: Geometry = .{ .label = "g9", .n_heads = 18, .n_kv_heads = 2, .head_dim = 64 };
 
+/// The Ternary-Bonsai-2.5-27B attention: group 6 at head size 256.
+const qwen27b: Geometry = .{ .label = "qwen27b", .n_heads = 24, .n_kv_heads = 4, .head_dim = 256 };
+
 const decode_geometries = [_]Geometry{
     smollm2,
     llama1b,
@@ -113,6 +117,7 @@ const decode_geometries = [_]Geometry{
     phi2,
     mq16,
     g9,
+    qwen27b,
 };
 
 const split_len = zigferencer.limits.attn_split_len;
@@ -738,7 +743,7 @@ const chunk_cases = [_]ChunkCase{
     .{ .label = "deeper", .start_pos = 4 * split_len + 1, .b = 5 },
 };
 
-const chunk_geometries = [_]Geometry{ smollm2, llama8b, qwen35 };
+const chunk_geometries = [_]Geometry{ smollm2, llama8b, qwen35, qwen27b };
 
 /// The q rows, the f16-exact K and V, and the CPU reference rows of `b` rows
 /// from `start_pos`. K and V hold one position past the last row, so a row
@@ -1767,11 +1772,11 @@ test "attention: Llama-8B shape (32h,8kv,d128,t512) within 2e-3" {
     try runAttentionCheck(f32, std.testing.allocator, &runner.attention, s, 2e-3);
 }
 
-test "attention: decode rows of eight shapes at resident and split depths within 2e-3 at f32 KV" {
+test "attention: decode rows of nine shapes at resident and split depths within 2e-3 at f32 KV" {
     try runDecodeChecks(f32, .f32);
 }
 
-test "attention: decode rows of eight shapes at resident and split depths within 2e-3 at f16 KV" {
+test "attention: decode rows of nine shapes at resident and split depths within 2e-3 at f16 KV" {
     try runDecodeChecks(f16, .f16);
 }
 

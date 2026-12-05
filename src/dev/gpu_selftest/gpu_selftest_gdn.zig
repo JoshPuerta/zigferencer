@@ -17,11 +17,12 @@ const gpu_selftest_common = @import("gpu_selftest_common.zig");
 
 // -- constants --------------------------------------------------------------
 
-/// GDN head counts as `{ n_k, n_v }`: the 2B config, then the decoupled 9B config.
-const gdn_decode_heads = [_][2]u32{ .{ 16, 16 }, .{ 16, 32 } };
+/// GDN head counts as `{ n_k, n_v }`: the 2B config, the decoupled 9B config, then the 27B config
+/// with ratio 3.
+const gdn_decode_heads = [_][2]u32{ .{ 16, 16 }, .{ 16, 32 }, .{ 16, 48 } };
 
 /// GDN chunk cases as `{ n_k, n_v, n_tokens }`.
-const gdn_chunk_cases = [_][3]u32{ .{ 16, 16, 7 }, .{ 16, 32, 7 } };
+const gdn_chunk_cases = [_][3]u32{ .{ 16, 16, 7 }, .{ 16, 32, 7 }, .{ 16, 48, 7 } };
 
 /// Chunked-parallel cases as `{ n_k, n_v, n_tokens }`. The token counts span the
 /// sub-chunk size of 16. The runner records the 2B chunk at the widths 64 and 128,
@@ -34,6 +35,8 @@ const gdn_parallel_cases = [_][3]u32{
     .{ 16, 16, 64 },
     .{ 16, 16, 100 },
     .{ 16, 16, 128 },
+    .{ 16, 48, 7 },
+    .{ 16, 48, 128 },
 };
 
 const gdn_head_dim: u32 = 128;
