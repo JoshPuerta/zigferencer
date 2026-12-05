@@ -19,8 +19,9 @@
 //! is emitted directly. `.smaug` (`smaug-bpe`) uses the llama3 regex with no `ignore_merges`.
 //! `.qwen` (`qwen35`, `qwen2`) uses the same regex with single-digit runs and no `ignore_merges`.
 //! `.smollm` uses the classic GPT-2 regex with a space-only leading char, lowercase contractions,
-//! single-digit runs, and simpler whitespace. The build refuses any other name, because a wrong
-//! split gives wrong tokens with no other signal.
+//! single-digit runs, and simpler whitespace. `.inkling2` uses the GPT-4o regex, which splits a
+//! word at a case change, plus `ignore_merges` and no BOS. The build refuses any other name,
+//! because a wrong split gives wrong tokens with no other signal.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -87,7 +88,7 @@ pub const Special = struct {
 };
 
 /// Pre-tokenization regime, from `tokenizer.ggml.pre`.
-pub const PreType = enum { default, llama3, smaug, qwen, smollm };
+pub const PreType = enum { default, llama3, smaug, qwen, smollm, inkling2 };
 
 pub const Vocab = struct {
     /// id to token bytes: byte-level for normal tokens, raw UTF-8 for specials. Backed by the mmap.
@@ -113,7 +114,7 @@ pub const Vocab = struct {
     add_bos: bool,
     /// Pre-tokenization regime. Selects the encode path in `bpe`.
     pre: PreType,
-    /// llama3: emit a whole pre-token directly when it is a vocab token. Mirrors `ignore_merges`.
+    /// llama3 and inkling2: emit a whole pre-token directly when it is a vocab token.
     ignore_merges: bool,
     /// Byte-level token string to id. Merge resolution and the `ignore_merges` lookup use it.
     token_to_id: std.StringHashMap(u32),
@@ -151,8 +152,8 @@ pub fn buildFromParsed(arena: Allocator, p: parser.Parsed) Error!Vocab {
     const eos = try lookupU32(p, "tokenizer.ggml.eos_token_id");
     const pre = try preType(p);
     const add_bos = addBos(p, pre);
-    // The llama3 tokenizer sets `ignore_merges`, so a whole-token pre-token skips the merges.
-    const ignore_merges = (pre == .llama3);
+    // These tokenizers set `ignore_merges`, so a whole-token pre-token skips the merges.
+    const ignore_merges = (pre == .llama3 or pre == .inkling2);
 
     // Dev tools call this function directly, so it checks the file values the loader also checks.
     if (tokens.len == 0 or tokens.len != token_types.len) {
@@ -279,6 +280,8 @@ pub fn buildFromParsed(arena: Allocator, p: parser.Parsed) Error!Vocab {
 /// llama3. An explicit `tokenizer.ggml.add_bos_token` wins. Llama-3 GGUFs carry no explicit key,
 /// and without their BOS anchor short raw prompts decode to garbage.
 fn addBos(p: parser.Parsed, pre: PreType) bool {
+    // The inkling2 format has no BOS token, so no key can add one.
+    if (pre == .inkling2) return false;
     if (lookupBool(p, "tokenizer.ggml.add_bos_token")) |explicit| return explicit;
     return pre == .llama3;
 }
@@ -297,6 +300,7 @@ fn preType(p: parser.Parsed) Error!PreType {
         .{ .name = "qwen35", .t = .qwen },
         .{ .name = "qwen2", .t = .qwen },
         .{ .name = "smollm", .t = .smollm },
+        .{ .name = "inkling2", .t = .inkling2 },
     };
     for (table) |e| {
         if (std.mem.eql(u8, pre, e.name)) return e.t;
@@ -497,7 +501,7 @@ test "buildFromParsed: a token type count or a special id that the token list br
     }
 }
 
-test "addBos: llama3-family pre defaults true, an explicit key wins, else false" {
+test "addBos: llama3-family pre defaults true, an explicit key wins, inkling2 never adds BOS" {
     const llama = [_]parser.MetadataPair{
         .{ .key = "tokenizer.ggml.pre", .value = .{ .string = "llama-bpe" } },
     };
@@ -512,6 +516,11 @@ test "addBos: llama3-family pre defaults true, an explicit key wins, else false"
     try std.testing.expect(!addBos(parsedWithMetadata(&llama_explicit_off), .llama3));
     try std.testing.expect(!addBos(parsedWithMetadata(&smollm), .smollm));
     try std.testing.expect(!addBos(parsedWithMetadata(&.{}), .default));
+    const inkling_explicit_on = [_]parser.MetadataPair{
+        .{ .key = "tokenizer.ggml.pre", .value = .{ .string = "inkling2" } },
+        .{ .key = "tokenizer.ggml.add_bos_token", .value = .{ .bool_val = true } },
+    };
+    try std.testing.expect(!addBos(parsedWithMetadata(&inkling_explicit_on), .inkling2));
 }
 
 test "preType: every known name maps to its type, and an unknown name refuses the file" {
@@ -523,7 +532,8 @@ test "preType: every known name maps to its type, and an unknown name refuses th
         .{ .pre = "smaug-bpe", .want = .smaug },
         .{ .pre = "qwen35", .want = .qwen },
         .{ .pre = "smollm", .want = .smollm },
-        .{ .pre = "inkling2", .want = error.UnknownPreTokenizer },
+        .{ .pre = "inkling2", .want = .inkling2 },
+        .{ .pre = "gpt-4o", .want = error.UnknownPreTokenizer },
         .{ .pre = "Qwen35", .want = error.UnknownPreTokenizer },
     };
     for (cases, 0..) |c, i| {

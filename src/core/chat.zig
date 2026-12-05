@@ -1,6 +1,6 @@
 //! Per-model chat-template wrap: a raw user message in, tokenizer-ready text out. The wrap
 //! interpolates the message into the scaffolding of the model's family (SmolLM2 ChatML, Llama-3
-//! chat, Qwen ChatML, or pass-through).
+//! chat, Qwen ChatML, Inkling blocks, or pass-through).
 //!
 //! Hand-coded templates. The GGUF embeds a full Jinja2 template, but a Jinja interpreter costs
 //! hundreds of lines against zero deps for marginal value. The hand-coded templates stay legible.
@@ -104,6 +104,22 @@ const chatml_qwen_continuation =
     \\
 ;
 
+// Every Inkling block repeats its role header and ends with `<|end_message|>`. The model file's
+// template writes the effort line before the first block that is not a system block.
+const inkling_effort =
+    "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>";
+
+const inkling_system = "<|message_system|><|content_text|>{s}<|end_message|>";
+
+const inkling_user = "<|message_user|><|content_text|>{s}<|end_message|>";
+
+const inkling_first_turn = inkling_effort ++ inkling_user;
+
+const inkling_reply_end = "<|content_model_end_sampling|>";
+
+// The KV never decoded the end token of the previous reply, as in the ChatML continuation.
+const inkling_continuation = inkling_reply_end ++ inkling_user;
+
 /// The tags the Qwen templates write.
 pub const qwen_think_text: ThinkText = .{
     .open = "<think>",
@@ -132,6 +148,9 @@ pub const Kind = union(enum) {
     llama3,
     /// Qwen ChatML, then the thinking tail of the mode. EOS is `<|im_end|>`.
     chatml_qwen: Thinking,
+    /// Inkling blocks, the effort line `inkling_effort` first. Tools, names, and reasoning blocks
+    /// are out of scope. EOS is `<|content_model_end_sampling|>`.
+    inkling,
 };
 
 /// The value of a `--thinking` flag. `auto` keeps the registry mode of the
@@ -217,7 +236,7 @@ pub fn resolveThinking(kind: Kind, flag: ThinkingFlag) error{ThinkingUnsupported
             .on => .on,
             .off => .off,
         } },
-        .none, .chatml_smollm2, .llama3 => blk: {
+        .none, .chatml_smollm2, .llama3, .inkling => blk: {
             if (flag == .on) return error.ThinkingUnsupported;
             break :blk kind;
         },
@@ -235,7 +254,7 @@ pub fn resolveThinking(kind: Kind, flag: ThinkingFlag) error{ThinkingUnsupported
 pub fn thinkOpen(kind: Kind) bool {
     return switch (kind) {
         .chatml_qwen => |mode| mode == .on,
-        .none, .chatml_smollm2, .llama3 => false,
+        .none, .chatml_smollm2, .llama3, .inkling => false,
     };
 }
 
@@ -244,7 +263,7 @@ pub fn thinkOpen(kind: Kind) bool {
 pub fn thinkText(kind: Kind) ?ThinkText {
     return switch (kind) {
         .chatml_qwen => qwen_think_text,
-        .none, .chatml_smollm2, .llama3 => null,
+        .none, .chatml_smollm2, .llama3, .inkling => null,
     };
 }
 
@@ -272,6 +291,7 @@ pub fn promptAlloc(gpa: Allocator, kind: Kind, user_msg: []const u8) Allocator.E
         .chatml_smollm2 => fillAlloc(gpa, chatml_smollm2, user_msg, ""),
         .llama3 => fillAlloc(gpa, llama3, user_msg, ""),
         .chatml_qwen => |mode| fillAlloc(gpa, chatml_qwen, user_msg, qwenThinkTail(mode)),
+        .inkling => fillAlloc(gpa, inkling_first_turn, user_msg, ""),
     };
 }
 
@@ -292,6 +312,7 @@ pub fn promptContinuationAlloc(
             user_msg,
             qwenThinkTail(mode),
         ),
+        .inkling => fillAlloc(gpa, inkling_continuation, user_msg, ""),
     };
 }
 
@@ -307,6 +328,7 @@ pub fn promptSystemAlloc(
         .none => fillAlloc(gpa, "{s}", system_prompt, ""),
         .chatml_smollm2, .chatml_qwen => fillAlloc(gpa, chatml_system, system_prompt, ""),
         .llama3 => fillAlloc(gpa, llama3_system, system_prompt, ""),
+        .inkling => fillAlloc(gpa, inkling_system, system_prompt, ""),
     };
 }
 
@@ -323,6 +345,7 @@ pub fn promptFirstTurnAlloc(
         // The Llama-3 template has no system block, so its first turn is the full wrap.
         .llama3 => fillAlloc(gpa, llama3, user_msg, ""),
         .chatml_qwen => |mode| fillAlloc(gpa, chatml_first_turn, user_msg, qwenThinkTail(mode)),
+        .inkling => fillAlloc(gpa, inkling_first_turn, user_msg, ""),
     };
 }
 
@@ -336,7 +359,7 @@ pub fn promptPairUserAlloc(
 ) Allocator.Error!Prompt {
     const closed: Kind = switch (kind) {
         .chatml_qwen => .{ .chatml_qwen = .off },
-        .none, .chatml_smollm2, .llama3 => kind,
+        .none, .chatml_smollm2, .llama3, .inkling => kind,
     };
 
     std.debug.assert(!thinkOpen(closed));
@@ -409,6 +432,32 @@ pub fn promptMessagesAlloc(
 
             try out.appendSlice(gpa, "<|start_header_id|>assistant<|end_header_id|>\n\n");
         },
+        .inkling => {
+            var effort_done = false;
+            for (messages) |m| {
+                if (!effort_done and m.role != .system) {
+                    try out.appendSlice(gpa, inkling_effort);
+                    effort_done = true;
+                }
+
+                try out.appendSlice(gpa, switch (m.role) {
+                    .system => "<|message_system|>",
+                    .user => "<|message_user|>",
+                    .assistant => "<|message_model|>",
+                });
+                try out.appendSlice(gpa, "<|content_text|>");
+                prompt.addPlain(out.items.len, m.content.len);
+                try out.appendSlice(gpa, m.content);
+                try out.appendSlice(gpa, "<|end_message|>");
+                if (m.role == .assistant) {
+                    try out.appendSlice(gpa, inkling_reply_end);
+                }
+            }
+
+            if (!effort_done) {
+                try out.appendSlice(gpa, inkling_effort);
+            }
+        },
     }
 
     // Log the result.
@@ -476,6 +525,7 @@ const templated_kinds = [_]Kind{
     .llama3,
     .{ .chatml_qwen = .off },
     .{ .chatml_qwen = .on },
+    .inkling,
 };
 const all_kinds = [_]Kind{.none} ++ templated_kinds;
 
@@ -697,6 +747,9 @@ test "resolveThinking maps every kind and flag" {
         .{ .kind = on, .flag = .auto, .want = on },
         .{ .kind = on, .flag = .off, .want = off },
         .{ .kind = on, .flag = .on, .want = on },
+        .{ .kind = .inkling, .flag = .auto, .want = .inkling },
+        .{ .kind = .inkling, .flag = .off, .want = .inkling },
+        .{ .kind = .inkling, .flag = .on, .want = null },
     };
     comptime std.debug.assert(cases.len == all_kinds.len * std.meta.fields(ThinkingFlag).len);
     for (cases) |c| {
@@ -928,4 +981,49 @@ test "every prompt form allocates its text at the exact size, so a general alloc
             gpa.free(p.text);
         }
     }
+}
+
+test "the inkling wraps equal a hand render of the model file template" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const effort = "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>";
+    try std.testing.expectEqualStrings(
+        effort ++ "<|message_user|><|content_text|>Hi<|end_message|>",
+        (try promptAlloc(arena, .inkling, "Hi")).text,
+    );
+
+    // The template writes the effort line after the system blocks, and the reply end after
+    // each assistant block. It writes no generation prompt.
+    const msgs = [_]Message{
+        .{ .role = .system, .content = "Be brief." },
+        .{ .role = .user, .content = "Hi" },
+        .{ .role = .assistant, .content = "Hello!" },
+        .{ .role = .user, .content = "What is 2+2?" },
+    };
+    const conversation = "<|message_system|><|content_text|>Be brief.<|end_message|>" ++ effort ++
+        "<|message_user|><|content_text|>Hi<|end_message|>" ++
+        "<|message_model|><|content_text|>Hello!<|end_message|><|content_model_end_sampling|>" ++
+        "<|message_user|><|content_text|>What is 2+2?<|end_message|>";
+    try std.testing.expectEqualStrings(
+        conversation,
+        (try promptMessagesAlloc(arena, .inkling, &msgs)).text,
+    );
+
+    // The turn forms join to the same text, so a session prefills the conversation in parts.
+    const parts = try std.mem.concat(arena, u8, &.{
+        (try promptSystemAlloc(arena, .inkling, "Be brief.")).text,
+        (try promptFirstTurnAlloc(arena, .inkling, "Hi")).text,
+        "<|message_model|><|content_text|>Hello!<|end_message|>",
+        (try promptContinuationAlloc(arena, .inkling, "What is 2+2?")).text,
+    });
+    try std.testing.expectEqualStrings(conversation, parts);
+
+    // A conversation of system messages alone ends with the effort line.
+    const only_system = [_]Message{.{ .role = .system, .content = "S" }};
+    try std.testing.expectEqualStrings(
+        "<|message_system|><|content_text|>S<|end_message|>" ++ effort,
+        (try promptMessagesAlloc(arena, .inkling, &only_system)).text,
+    );
 }

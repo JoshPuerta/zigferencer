@@ -16,18 +16,20 @@
 //! Decode. It concatenates the bytes of each token, walking codepoint by codepoint to undo the
 //! GPT-2 byte-level mapping.
 //!
-//! Pre-split path. A non-default tokenizer (llama3, smaug, qwen, smollm) splits the text on a
-//! GPT-2-family regex before BPE, so merges never cross a pre-token boundary. For example, llama3
-//! splits "2147" into "214" and "7" (digit runs of 1-3). The default path BPE-merges the whole
-//! inter-special span, and it stays byte-identical because `encodePromptAlloc` branches first.
-//! `preTokenLen` dispatches the per-family regex: `preSplitLlama` for llama3, smaug, and qwen,
-//! `preSplitGpt2` for smollm. `ignore_merges` (llama3 only) emits a whole pre-token directly when
-//! it is a vocab token. A special token is extracted before the regex runs, and `capAtSpecial`
-//! keeps a pre-token from swallowing the start of a special.
+//! Pre-split path. A non-default tokenizer (llama3, smaug, qwen, smollm, inkling2) splits the text
+//! on a GPT-2-family regex before BPE, so merges never cross a pre-token boundary. For example,
+//! llama3 splits "2147" into "214" and "7" (digit runs of 1-3). The default path BPE-merges the
+//! whole inter-special span, and it stays byte-identical because `encodePromptAlloc` branches
+//! first. `preTokenLen` dispatches the per-family regex: `preSplitLlama` for llama3, smaug, and
+//! qwen, `preSplitGpt2` for smollm, `preSplitGpt4o` for inkling2. `ignore_merges` (llama3 and
+//! inkling2) emits a whole pre-token directly when it is a vocab token. A special token is
+//! extracted before the regex runs, and `capAtSpecial` keeps a pre-token from swallowing the start
+//! of a special.
 //!
 //! Classification scope. It is ASCII-exact for \p{L}, \p{N}, and \s. Non-ASCII codepoints count as
 //! letters, which covers Latin and CJK words and the `\p{M}` marks of qwen. Non-ASCII digits and
-//! punctuation are a documented gap, because the full Unicode tables are absent.
+//! punctuation are a documented gap, because the full Unicode tables are absent. The inkling2 case
+//! classes are A-Z and a-z, and a non-ASCII codepoint belongs to both.
 //!
 //! Smollm regex. The `smollm` pre-tokenizer regex is `{ "\p{N}", "'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+|
 //!  ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)" }`. The leading `\p{N}` pass isolates every digit, so
@@ -35,6 +37,21 @@
 //! differs from llama3 and qwen in three ways: lowercase contractions, an optional leading char
 //! that is a literal space only, and no `[\r\n]*` after symbols. It has no `\s*[\r\n]+` and no
 //! final `\s+`, so an unmatched char falls back to one codepoint.
+//!
+//! Inkling2 regex. The `inkling2` pre-tokenizer uses the GPT-4o regex, in 7 alternatives:
+//!
+//!     1. [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+//!        (?i:'s|'t|'re|'ve|'m|'ll|'d)?
+//!     2. [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+//!        (?i:'s|'t|'re|'ve|'m|'ll|'d)?
+//!     3. \p{N}{1,3}
+//!     4.  ?[^\s\p{L}\p{N}]+[\r\n/]*
+//!     5. \s*[\r\n]+
+//!     6. \s+(?!\S)
+//!     7. \s+
+//!
+//! Call the first letter class "upper" and the second "lower". A word splits where a lower run
+//! ends, so "HelloWorld" gives "Hello" and "World". A contraction joins the word before it.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -81,6 +98,9 @@ const Specials = struct {
 const CpClass = struct { letter: bool, number: bool, whitespace: bool, cr_or_lf: bool };
 
 const Cp = struct { cp: u21, len: usize };
+
+/// The chars that can follow a symbol run: `[\r\n]*` or `[\r\n/]*`.
+const SymbolTail = enum { cr_lf, cr_lf_slash };
 
 // -- api --------------------------------------------------------------------
 
@@ -379,6 +399,7 @@ fn preTokenLen(vocab: *const Vocab, text: []const u8, from: usize) usize {
         .llama3, .smaug => preSplitLlama(text, from, 3),
         .qwen => preSplitLlama(text, from, 1),
         .smollm => preSplitGpt2(text, from),
+        .inkling2 => preSplitGpt4o(text, from),
         .default => unreachable,
     };
 }
@@ -392,29 +413,12 @@ fn preSplitLlama(text: []const u8, from: usize, digit_max: usize) usize {
     const fc = classify(first.cp);
 
     // 1. contractions: '(s|t|m|d) -> 2, '(re|ve|ll) -> 3  (ASCII, case-insensitive)
-    if (text[from] == '\'') {
-        if (from + 1 < len) {
-            const a = lowerAscii(text[from + 1]);
-            if (a == 's' or a == 't' or a == 'm' or a == 'd') return 2;
-            if (from + 2 < len) {
-                const b = lowerAscii(text[from + 2]);
-                if ((a == 'r' and b == 'e') or (a == 'v' and b == 'e') or (a == 'l' and b == 'l')) {
-                    return 3;
-                }
-            }
-        }
-    }
+    const contraction = contractionLen(text, from);
+    if (contraction > 0) return contraction;
 
     // 2. [^\r\n\p{L}\p{N}]? \p{L}+
-    if (fc.letter) {
-        return lettersRun(text, from + first.len) - from;
-    }
-
-    if (!fc.cr_or_lf and !fc.number) { // first is a valid optional leading char
-        const after = from + first.len;
-        if (after < len and classify(nextCp(text, after).cp).letter) {
-            return lettersRun(text, after) - from;
-        }
+    if (wordStart(text, from)) |at| {
+        return lettersRun(text, at) - from;
     }
 
     // 3. \p{N}{1,digit_max}
@@ -433,27 +437,153 @@ fn preSplitLlama(text: []const u8, from: usize, digit_max: usize) usize {
     }
 
     // 4.  ?[^\s\p{L}\p{N}]+[\r\n]*   (optional literal space, then symbols, then CR/LF)
-    {
-        var k = from;
-        if (first.cp == ' ' and from + 1 < len and isSymbol(nextCp(text, from + 1).cp)) {
-            k = from + 1; // the optional leading space, with symbols after it
+    if (symbolsEnd(text, from, .cr_lf)) |end| return end - from;
+
+    // 5/6/7. Whitespace tail. Only a whitespace `first` reaches it.
+    return whitespaceLen(text, from);
+}
+
+/// Byte length of the next inkling2 pre-token at `from`, always at least 1. The first of the 7
+/// alternatives of the GPT-4o regex that matches wins.
+fn preSplitGpt4o(text: []const u8, from: usize) usize {
+    const len = text.len;
+    const first = nextCp(text, from);
+    const fc = classify(first.cp);
+
+    // 1 and 2. A cased word, then an optional contraction. Only the case decides the end.
+    if (wordStart(text, from)) |at| {
+        const end = casedWordEnd(text, at);
+        std.debug.assert(end > at);
+
+        return end + contractionLen(text, end) - from;
+    }
+
+    // 3. \p{N}{1,3}
+    if (fc.number) {
+        var cnt: usize = 1;
+        var j = from + first.len;
+        while (cnt < 3 and j < len and classify(nextCp(text, j).cp).number) : (cnt += 1) {
+            j += nextCp(text, j).len;
         }
 
-        if (isSymbol(nextCp(text, k).cp)) {
-            var j = k;
-            while (j < len and isSymbol(nextCp(text, j).cp)) {
-                j += nextCp(text, j).len;
-            }
+        return j - from;
+    }
 
-            while (j < len and classify(nextCp(text, j).cp).cr_or_lf) {
-                j += nextCp(text, j).len;
-            }
+    // 4.  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    if (symbolsEnd(text, from, .cr_lf_slash)) |end| return end - from;
 
-            return j - from;
+    // 5/6/7. Whitespace tail, the same alternatives as llama3.
+    return whitespaceLen(text, from);
+}
+
+/// The end of the cased word at `at`, the match of alternative 1 or else 2 of `preSplitGpt4o`.
+/// `at` must hold a letter.
+fn casedWordEnd(text: []const u8, at: usize) usize {
+    std.debug.assert(at < text.len);
+    std.debug.assert(classify(nextCp(text, at).cp).letter);
+
+    // Alternative 1 is U*L+. The regex backtracks the greedy U* run to the first char that can
+    // start L+. Past the run that char is a-z. Inside the run, only a codepoint of both classes
+    // can start L+, and the next char is A-Z or the run end, so L+ takes that codepoint alone.
+    // Alternative 2 is U+L*, and its L* matches nothing after the run.
+
+    // Read the run of the upper class, and the end of its last codepoint of both classes.
+    var run_end = at;
+    var both_end: ?usize = null;
+    while (run_end < text.len) {
+        const nc = nextCp(text, run_end);
+        if (!isUpper(nc.cp)) break;
+
+        run_end += nc.len;
+        if (isLower(nc.cp)) {
+            both_end = run_end;
         }
     }
 
-    // 5/6/7. Whitespace tail. Only a whitespace `first` reaches it.
+    // 1. U*L+ with the whole run, then a lower run.
+    if (run_end < text.len and isLower(nextCp(text, run_end).cp)) {
+        var j = run_end;
+        while (j < text.len and isLower(nextCp(text, j).cp)) {
+            j += nextCp(text, j).len;
+        }
+
+        return j;
+    }
+
+    // 1. U*L+ with L+ on the last codepoint of both classes.
+    if (both_end) |end| return end;
+
+    // 2. U+L* with an empty L*.
+    std.debug.assert(run_end > at);
+    return run_end;
+}
+
+/// A-Z, or a non-ASCII codepoint.
+fn isUpper(cp: u21) bool {
+    return cp >= 128 or (cp >= 'A' and cp <= 'Z');
+}
+
+/// a-z, or a non-ASCII codepoint.
+fn isLower(cp: u21) bool {
+    return cp >= 128 or (cp >= 'a' and cp <= 'z');
+}
+
+/// The byte index where `[^\r\n\p{L}\p{N}]?\p{L}` starts its letters, or null when no letter
+/// follows the optional leading char.
+fn wordStart(text: []const u8, from: usize) ?usize {
+    const first = nextCp(text, from);
+    const fc = classify(first.cp);
+    if (fc.letter) return from;
+    if (fc.cr_or_lf or fc.number) return null;
+
+    const after = from + first.len;
+    if (after < text.len and classify(nextCp(text, after).cp).letter) return after;
+
+    return null;
+}
+
+/// The length of `(?i:'s|'t|'re|'ve|'m|'ll|'d)` at `at`, or 0 when none matches.
+fn contractionLen(text: []const u8, at: usize) usize {
+    if (at + 1 >= text.len or text[at] != '\'') return 0;
+
+    const a = lowerAscii(text[at + 1]);
+    if (a == 's' or a == 't' or a == 'm' or a == 'd') return 2;
+    if (at + 2 >= text.len) return 0;
+
+    const b = lowerAscii(text[at + 2]);
+    if ((a == 'r' and b == 'e') or (a == 'v' and b == 'e') or (a == 'l' and b == 'l')) return 3;
+
+    return 0;
+}
+
+/// The end of ` ?[^\s\p{L}\p{N}]+` at `from` and then its tail chars, or null when no symbol
+/// follows the optional space.
+fn symbolsEnd(text: []const u8, from: usize, tail: SymbolTail) ?usize {
+    const len = text.len;
+    var k = from;
+    if (text[from] == ' ' and from + 1 < len and isSymbol(nextCp(text, from + 1).cp)) {
+        k = from + 1; // the optional leading space, with symbols after it
+    }
+
+    if (!isSymbol(nextCp(text, k).cp)) return null;
+
+    var j = k;
+    while (j < len and isSymbol(nextCp(text, j).cp)) {
+        j += nextCp(text, j).len;
+    }
+
+    while (j < len and (classify(text[j]).cr_or_lf or (tail == .cr_lf_slash and text[j] == '/'))) {
+        j += 1;
+    }
+
+    std.debug.assert(j > from);
+    return j;
+}
+
+/// The length of `\s*[\r\n]+|\s+(?!\S)|\s+` at `from`, at least 1. The caller reaches it only
+/// after every other alternative failed, so `from` holds whitespace or an unmatched codepoint.
+fn whitespaceLen(text: []const u8, from: usize) usize {
+    const len = text.len;
     var j = from;
     var last_nl_end: usize = 0; // byte after the last CR/LF in the run (0 = none)
     var last_ws_start: usize = from;
@@ -469,7 +599,7 @@ fn preSplitLlama(text: []const u8, from: usize, digit_max: usize) usize {
         }
     }
 
-    if (j == from) return first.len; // safety: nothing classified (unreachable)
+    if (j == from) return nextCp(text, from).len; // safety: nothing classified (unreachable)
     if (last_nl_end > from) return last_nl_end - from; // 5. \s*[\r\n]+
     if (last_ws_start > from and j < len) return last_ws_start - from; // 6. \s+(?!\S)
 
@@ -640,12 +770,15 @@ fn testVocab(arena: Allocator, pre: []const u8) !Vocab {
     );
 }
 
-const TestVocabs = [5]Vocab;
+/// One `tokenizer.ggml.pre` name of each family, in the order of `PreType`.
+const test_pre_names = [_][]const u8{ "", "llama-bpe", "smaug-bpe", "qwen2", "smollm", "inkling2" };
+
+const TestVocabs = [test_pre_names.len]Vocab;
 
 /// The synthetic vocab under each pre-split family, in the order of `PreType`.
 fn testVocabs(arena: Allocator) !TestVocabs {
     var vocabs: TestVocabs = undefined;
-    for (&vocabs, [_][]const u8{ "", "llama-bpe", "smaug-bpe", "qwen2", "smollm" }) |*vocab, pre| {
+    for (&vocabs, test_pre_names) |*vocab, pre| {
         vocab.* = try testVocab(arena, pre);
     }
 
@@ -721,7 +854,7 @@ test "property: decode(encode(s)) == s over random byte strings for every pre-sp
 
     const vocabs = try testVocabs(arena_state.allocator());
 
-    for (vocabs, [_]vocab_mod.PreType{ .default, .llama3, .smaug, .qwen, .smollm }) |vocab, pre| {
+    for (vocabs, std.enums.values(vocab_mod.PreType)) |vocab, pre| {
         try std.testing.expectEqual(pre, vocab.pre);
         try std.testing.expectEqual(test_specials.len, vocab.specials_sorted.len);
         for (vocab.byte_to_id) |id| {
@@ -888,7 +1021,7 @@ test "each special piece encodes to its single id under every pre-split family" 
 
     const arena = arena_state.allocator();
     const gpa = std.testing.allocator;
-    for ([_][]const u8{ "", "llama-bpe", "smaug-bpe", "qwen2", "smollm" }) |pre| {
+    for (test_pre_names) |pre| {
         const vocab = try testVocab(arena, pre);
         for (test_specials, 0..) |special, i| {
             const id = testSpecialId(i);
@@ -939,7 +1072,7 @@ test "a special token that touches a plain range encodes as bytes" {
         .{ .plain = &.{.{ .start = 14, .end = 18 }}, .want = .{ 1, 1, 0, 1 } },
         .{ .plain = &.{.{ .start = 18, .end = 20 }}, .want = .{ 1, 1, 0, 1 } },
     };
-    for ([_][]const u8{ "", "llama-bpe", "smaug-bpe", "qwen2", "smollm" }) |pre| {
+    for (test_pre_names) |pre| {
         const vocab = try testVocab(arena, pre);
         for (cases) |c| {
             const ids = try encodePromptAlloc(&vocab, gpa, text, c.plain, false);
@@ -1103,4 +1236,94 @@ test "property: no special id comes from a plain range, and the ids decode to th
         prop.genSeed(*const TestVocabs),
         checkPromptPlainHoldsNoSpecial,
     );
+}
+
+const SplitCase = struct { text: []const u8, want: []const []const u8 };
+
+/// Each case names the regex alternative of `preSplitGpt4o` that it tests.
+const gpt4o_split_cases = [_]SplitCase{
+    // 1. U*L+: a word ends where a lower run ends, so a case change starts a new word.
+    .{ .text = "HelloWorld", .want = &.{ "Hello", "World" } },
+    .{ .text = "helloWorld", .want = &.{ "hello", "World" } },
+    .{ .text = "iPhone", .want = &.{ "i", "Phone" } },
+    .{ .text = "HELLOWorld", .want = &.{"HELLOWorld"} },
+    .{ .text = "CamelCaseXMLParser", .want = &.{ "Camel", "Case", "XMLParser" } },
+    // 1. The optional leading char is any char except CR, LF, a letter, or a digit.
+    .{ .text = " a", .want = &.{" a"} },
+    .{ .text = "\tHello", .want = &.{"\tHello"} },
+    .{ .text = "(Hello)", .want = &.{ "(Hello", ")" } },
+    .{ .text = "foo_bar", .want = &.{ "foo", "_bar" } },
+    .{ .text = "\nHello", .want = &.{ "\n", "Hello" } },
+    .{ .text = "x'y", .want = &.{ "x", "'y" } },
+    // 1 and 2. A contraction, any case, joins the word before it.
+    .{ .text = "it\'s", .want = &.{"it\'s"} },
+    .{ .text = "It\'S", .want = &.{"It\'S"} },
+    .{ .text = "they\'re", .want = &.{"they\'re"} },
+    .{ .text = "WE'LL", .want = &.{"WE'LL"} },
+    .{ .text = "I'm", .want = &.{"I'm"} },
+    .{ .text = "he'd", .want = &.{"he'd"} },
+    .{ .text = "we've", .want = &.{"we've"} },
+    // A quote at the end of the text has no letter after it, so it is a symbol of its own.
+    .{ .text = "x'", .want = &.{ "x", "'" } },
+    .{ .text = "DON\'T", .want = &.{"DON\'T"} },
+    // 2. U+L*: an all-caps word with no lower letter after it.
+    .{ .text = "ABC", .want = &.{"ABC"} },
+    .{ .text = "ABC's", .want = &.{"ABC's"} },
+    .{ .text = " ABC def", .want = &.{ " ABC", " def" } },
+    // 1. A non-ASCII codepoint is upper and lower case, so alternative 1 can end on it.
+    .{ .text = "\u{d1}and\u{fa}", .want = &.{"\u{d1}and\u{fa}"} },
+    .{ .text = "A\u{e9}B", .want = &.{ "A\u{e9}", "B" } },
+    .{ .text = "\u{65e5}\u{672c} text", .want = &.{ "\u{65e5}\u{672c}", " text" } },
+    // Two codepoints of both classes in the upper run: L+ takes the last one, and B starts a word.
+    .{ .text = "\u{e9}\u{e9}B", .want = &.{ "\u{e9}\u{e9}", "B" } },
+    // A truncated sequence is one codepoint of the byte value, 0xC3, and the class rule makes
+    // every non-ASCII codepoint a letter of both cases. So the byte joins the word before it.
+    .{ .text = "\xc3", .want = &.{"\xc3"} },
+    .{ .text = "x\xc3", .want = &.{"x\xc3"} },
+    // 3. Digit runs of 1 to 3.
+    .{ .text = "1", .want = &.{"1"} },
+    .{ .text = "123", .want = &.{"123"} },
+    .{ .text = "1234567", .want = &.{ "123", "456", "7" } },
+    .{ .text = "x1y", .want = &.{ "x", "1", "y" } },
+    .{ .text = "v2.0", .want = &.{ "v", "2", ".", "0" } },
+    // 4. Symbols, then any CR, LF, and slash chars.
+    .{ .text = "!!!", .want = &.{"!!!"} },
+    .{ .text = " !!", .want = &.{" !!"} },
+    .{ .text = " 's", .want = &.{ " '", "s" } },
+    .{ .text = "a!\n/b", .want = &.{ "a", "!\n/", "b" } },
+    .{ .text = "!\r\n/x", .want = &.{ "!\r\n/", "x" } },
+    .{ .text = "a//\n\nb", .want = &.{ "a", "//\n\n", "b" } },
+    .{ .text = "&&\r\r\nx", .want = &.{ "&&\r\r\n", "x" } },
+    // 5. Whitespace through the last CR or LF of the run.
+    .{ .text = "a\n\nb", .want = &.{ "a", "\n\n", "b" } },
+    .{ .text = "a \n b", .want = &.{ "a", " \n", " b" } },
+    .{ .text = " \n \nx", .want = &.{ " \n \n", "x" } },
+    .{ .text = " \t\n x", .want = &.{ " \t\n", " x" } },
+    .{ .text = "a\r\n\r\nb", .want = &.{ "a", "\r\n\r\n", "b" } },
+    // 6. Whitespace before a non-space gives its last char to the next pre-token.
+    .{ .text = "a   b", .want = &.{ "a", "  ", " b" } },
+    .{ .text = "a \tb", .want = &.{ "a", " ", "\tb" } },
+    // VT and FF are whitespace, so no symbol run takes them.
+    .{ .text = "a\x0bb", .want = &.{ "a", "\x0bb" } },
+    .{ .text = "\x0b!", .want = &.{ "\x0b", "!" } },
+    .{ .text = "\x0c!", .want = &.{ "\x0c", "!" } },
+    .{ .text = "\x0c", .want = &.{"\x0c"} },
+    // 6 at the end of the text, and 7 for one whitespace char before a non-space.
+    .{ .text = "x \t", .want = &.{ "x", " \t" } },
+    .{ .text = "1 2", .want = &.{ "1", " ", "2" } },
+};
+
+test "preSplitGpt4o splits each case at the bounds of its regex alternative" {
+    for (gpt4o_split_cases, 0..) |c, i| {
+        errdefer std.debug.print("split case {d} failed: {s}\n", .{ i, c.text });
+        var pos: usize = 0;
+        for (c.want) |want| {
+            try std.testing.expect(pos < c.text.len);
+            const n = preSplitGpt4o(c.text, pos);
+            try std.testing.expectEqualStrings(want, c.text[pos..][0..n]);
+            pos += n;
+        }
+
+        try std.testing.expectEqual(c.text.len, pos);
+    }
 }

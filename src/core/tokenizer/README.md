@@ -20,7 +20,7 @@ that `vocab.zig` chooses, so `bpe.zig` stays a small reader over them.
 | --- | --- | --- | --- | --- |
 | `Vocab` | `vocab.zig` | The token bytes, the merge maps, the byte lookup, the specials, BOS and EOS, and the `PreType` | `buildFromParsed` | `bpe`, `serve/event`, `serve/openai`, `cli/`, `dev/` |
 | `Special` | `vocab.zig` | The id and bytes of a control or added token such as `<think>` | `buildFromParsed`, sorted longest first | `bpe.matchSpecial`, through the `Specials` cursor |
-| `PreType` | `vocab.zig` | `default`, `llama3`, `qwen`, or `smollm`, the pre-split regime | `buildFromParsed`, from `tokenizer.ggml.pre` | `bpe.encodePromptAlloc` |
+| `PreType` | `vocab.zig` | `default`, `llama3`, `smaug`, `qwen`, `smollm`, or `inkling2`, the pre-split regime | `buildFromParsed`, from `tokenizer.ggml.pre` | `bpe.encodePromptAlloc` |
 | `PlainRange` | `bpe.zig` | A byte range of request text, where no special token matches | `core/chat.zig`, in a `Prompt` | `bpe.encodePromptAlloc` |
 | `Specials` | `bpe.zig` | The cursor of one encode over its plain ranges | each encode call | `encodePromptAlloc`, `capAtSpecial` |
 | BPE state | `bpe.zig` | A pending segment of ids that `flushSegment` merges by `merge_rank` | each encode call | `bpe` alone |
@@ -42,7 +42,7 @@ Inside encode, `vocab.pre` picks the path at the start:
 ```
   text --> Specials cursor, matchSpecial --> a special id, or the span between two specials
                                                           |
-             .default: the whole span is one segment      |  .llama3, .qwen, .smollm:
+             .default: the whole span is one segment      |  every other PreType:
                           |                               |  preTokenLen splits first
                           v                               v
                   flushSegment: byte_to_id, then merge_rank and merge_to_id --> ids

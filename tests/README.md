@@ -10,6 +10,7 @@ GPU skips the test, and the suite stays green.
 | `snapshot_smollm2_test.zig` | The first greedy token ids of a fixed prompt on SmolLM2, Q8_0 and Q4_0. |
 | `tokenizer_llama3_test.zig` | The `llama-bpe` ids against `llama-tokenize`. |
 | `tokenizer_qwen_test.zig` | The `qwen35` ids and the added tokens against `llama-tokenize`. |
+| `tokenizer_inkling_test.zig` | The `inkling2` ids and the `inkling` chat wraps against `llama-tokenize`. |
 | `gguf_smollm2_test.zig` | The `ModelCard` that `mmap`, the parser, and the loader build from SmolLM2. |
 | `tokenizer_smollm2_test.zig` | The encode and decode round trip on the SmolLM2 vocab. |
 | `chat_prompt_test.zig` | Request text that holds control strings, on the vocab of each chat family. |
@@ -47,7 +48,7 @@ The files group by the invariant each one pins.
 | Group | Files | Exercises | Needs |
 | --- | --- | --- | --- |
 | Load | `gguf_smollm2`, `tokenizer_smollm2` | `mmap`, the parser, the loader, `Vocab`, `bpe` | SmolLM2 |
-| Golden ids | `tokenizer_llama3`, `tokenizer_qwen` | `bpe` against llama.cpp | Llama-3.1-8B, Qwen3.5-2B |
+| Golden ids | `tokenizer_llama3`, `tokenizer_qwen`, `tokenizer_inkling` | `bpe` against llama.cpp | Llama-3.1-8B, Qwen3.5-2B, Inkling-2-Mini |
 | Snapshot | `snapshot_smollm2` | The whole stack, as a short list of token ids | SmolLM2 |
 | Runner boundary | `llama_prefix_runner`, `qwen_prefix_runner` | The runner over a layer span | the model of the runner |
 | Batched is solo, CPU | `llama_session_equivalence`, `qwen_session_equivalence`, `cpu_prefill_chunk` | `Sessions` over a CPU runner | the model of the runner |
