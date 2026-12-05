@@ -14,7 +14,7 @@ plain slice goes in, a caller-owned `[]f32` comes out, and no device handle esca
 | `kernels/memory.zig` | `HostBuffer`, `DeviceBuffer`, `KvStore`, and `VramArena`. |
 | `kernels/submit.zig` | `OneShot`, `submitOnce`, the staging copies, and `walkStage`. |
 | `kernels/weights.zig` | `Q80Weight`, `UploadStage`, and the repack of the GGUF blocks into planes. |
-| `kernels/elementwise.zig` | The adds, the output gate, the RMS norms, SwiGLU, and `QwenQkNorm`. |
+| `kernels/elementwise.zig` | The adds, the output gate, the RMS norms, SwiGLU, `QwenQkNorm`, and `HadamardRotate`. |
 | `kernels/rope.zig` | `Rope`, `RopeMulti`, and `RopeMultiBatch`. |
 | `kernels/attention.zig` | The attention kernels, `SplitAttnKernels`, and `KvCommitF16`. |
 | `kernels/linear.zig` | The Q8_0, Q4_0, Q2_0, and F32 linear kernels: `LinearReduce`, `LinearBatch`, and `LinearGemm`, with a `Quant` entry for each quant. |
@@ -88,8 +88,8 @@ command buffer of the `Context`.
 - **Kernels own pipelines, not data.** A kernel struct owns its `Pipeline`, its `OneShot`, and its
   grow-on-demand staging buffers. Activations and weights cross the edge as slices and `Tensor`
   values the caller keeps.
-- **Declared tolerance, never a guessed one.** `VecAdd`, `ResidualAdd`, `LinearQ80`, and
-  `KvCommitF16` declare `.bit_exact`. The rest declare a measured `.relative` value that
+- **Declared tolerance, never a guessed one.** `VecAdd`, `ResidualAdd`, `LinearQ80`,
+  `KvCommitF16`, and `HadamardRotate` declare `.bit_exact`. The rest declare a measured `.relative` value that
   `tools/bench.zig` checks per line. `QwenQkNorm` is the one kernel struct with no `requires`, and
   the token-hash gates cover it.
 - **`Pipeline.init` asserts its inputs.** The SPIR-V length must be a multiple of four. The binding

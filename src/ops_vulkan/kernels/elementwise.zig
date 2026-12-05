@@ -1,5 +1,5 @@
 //! The element-wise and per-row kernel wrappers: the adds, the output gate, the RMS norms, SwiGLU,
-//! and the QK norm of Qwen3.5 full attention.
+//! the QK norm of Qwen3.5 full attention, and the Hadamard rotation of a matmul input.
 
 const std = @import("std");
 const vk = @import("vulkan");
@@ -8,10 +8,16 @@ const op_requires = @import("../../core/op_requires.zig");
 const vulkan_ctx = @import("../vulkan_ctx.zig");
 
 const spirv = @import("spirv.zig");
+const max_workgroups_x = @import("pipeline.zig").max_workgroups_x;
 const Pipeline = @import("pipeline.zig").Pipeline;
 const updateStorageBindings = @import("pipeline.zig").updateStorageBindings;
+const createSingleSetPool = @import("pipeline.zig").createSingleSetPool;
+const allocateOneSet = @import("pipeline.zig").allocateOneSet;
 const HostBuffer = @import("memory.zig").HostBuffer;
 const OneShot = @import("submit.zig").OneShot;
+const Recorded = @import("submit.zig").Recorded;
+const submitOnce = @import("submit.zig").submitOnce;
+const drainStaging = @import("submit.zig").drainStaging;
 
 // -- types ------------------------------------------------------------------
 
@@ -912,3 +918,177 @@ pub const QwenQkNorm = struct {
         self.ctx.vkd.cmdDispatch(cb, n_heads, 1, 1);
     }
 };
+
+/// The Hadamard rotation of a matmul input: each block of `block` values of each source row
+/// becomes `H * (D * x)` in the destination row. The wrapper is record-only. The width of a row
+/// must be a multiple of `block`, and every sign must be +1 or -1.
+pub const HadamardRotate = struct {
+    /// HADAMARD_BLOCK of `hadamard_rotate.comp`: one workgroup of `block / 4` lanes owns one block.
+    pub const block: u32 = limits.hadamard_block;
+
+    ctx: *const vulkan_ctx.Context,
+    pipeline: Pipeline,
+
+    pub const requires: op_requires.OpRequires = .{
+        .arch = .any,
+        .runtime = .vulkan,
+        .tolerance = .bit_exact,
+    };
+
+    /// Where the rows of one dispatch sit. Each offset counts elements of its buffer.
+    pub const Rows = struct {
+        rows: u32,
+        width: u32,
+        /// The first element of row 0 in the source and in the destination.
+        src_off: u32 = 0,
+        dst_off: u32 = 0,
+        /// The first sign of the sign vector of `width`.
+        sign_off: u32,
+    };
+
+    const Push = extern struct { width: u32, src_off: u32, dst_off: u32, sign_off: u32 };
+    pub const InitError = Pipeline.InitError;
+
+    pub fn init(ctx: *const vulkan_ctx.Context) InitError!HadamardRotate {
+        const pipeline = try Pipeline.init(ctx, &spirv.hadamard_rotate_spv, 3, @sizeOf(Push));
+        return .{ .ctx = ctx, .pipeline = pipeline };
+    }
+
+    pub fn deinit(self: *HadamardRotate) void {
+        self.pipeline.deinit(self.ctx);
+    }
+
+    /// Record one rotate dispatch over `at`. The caller binds the descriptor set (source,
+    /// destination, signs). One buffer can be the source and the destination only at equal
+    /// offsets, where each workgroup writes the block that it read.
+    pub fn recordInto(
+        self: *const HadamardRotate,
+        cb: vk.CommandBuffer,
+        desc_set: vk.DescriptorSet,
+        at: Rows,
+    ) void {
+        std.debug.assert(at.rows >= 1);
+        std.debug.assert(at.rows <= max_workgroups_x);
+        std.debug.assert(at.width >= block);
+        std.debug.assert(at.width % block == 0);
+        std.debug.assert(at.width / block <= max_workgroups_x);
+        // The shader indexes its buffers with 32-bit values.
+        const elems = @as(u64, at.rows) * at.width;
+        std.debug.assert(at.src_off + elems <= std.math.maxInt(u32));
+        std.debug.assert(at.dst_off + elems <= std.math.maxInt(u32));
+        std.debug.assert(@as(u64, at.sign_off) + at.width <= std.math.maxInt(u32));
+
+        self.ctx.vkd.cmdBindPipeline(cb, .compute, self.pipeline.handle);
+        const sets = [_]vk.DescriptorSet{desc_set};
+        self.ctx.vkd.cmdBindDescriptorSets(
+            cb,
+            .compute,
+            self.pipeline.pipeline_layout,
+            0,
+            &sets,
+            null,
+        );
+
+        const push: Push = .{
+            .width = at.width,
+            .src_off = at.src_off,
+            .dst_off = at.dst_off,
+            .sign_off = at.sign_off,
+        };
+        self.ctx.vkd.cmdPushConstants(
+            cb,
+            self.pipeline.pipeline_layout,
+            .{ .compute_bit = true },
+            0,
+            @sizeOf(Push),
+            @ptrCast(&push),
+        );
+        self.ctx.vkd.cmdDispatch(cb, at.width / block, at.rows, 1);
+    }
+};
+
+// -- api --------------------------------------------------------------------
+
+/// The one-shot driver of the record-only `HadamardRotate`, for the bit gate alone. It uploads the
+/// whole of `dst`, `signs`, and `src`, rotates the rows of `at`, and reads the whole of `dst` back.
+/// With a null `src` the rows rotate in `dst`, which the set then binds as both buffers.
+pub fn hadamardRotateOneShot(
+    kernel: *const HadamardRotate,
+    src: ?[]const f32,
+    dst: []f32,
+    signs: []const f32,
+    at: HadamardRotate.Rows,
+) !void {
+    const elems = @as(u64, at.rows) * at.width;
+    std.debug.assert(at.dst_off + elems <= dst.len);
+    std.debug.assert(@as(u64, at.sign_off) + at.width <= signs.len);
+    if (src) |values| {
+        std.debug.assert(at.src_off + elems <= values.len);
+    } else {
+        std.debug.assert(at.src_off == at.dst_off);
+    }
+
+    for (signs[at.sign_off..][0..at.width]) |sign| {
+        std.debug.assert(sign == 1.0 or sign == -1.0);
+    }
+
+    // Stage the rows and the signs.
+    const ctx = kernel.ctx;
+    const dst_bytes: vk.DeviceSize = @intCast(dst.len * @sizeOf(f32));
+    const sign_bytes: vk.DeviceSize = @intCast(signs.len * @sizeOf(f32));
+
+    var buf_src: HostBuffer = .{ .ctx = ctx };
+    var buf_dst: HostBuffer = .{ .ctx = ctx };
+    var buf_signs: HostBuffer = .{ .ctx = ctx };
+    // A failed wait can leave the dispatch pending, so the buffers go only after a drain. An empty
+    // buffer frees nothing.
+    defer if (drainStaging(ctx)) {
+        buf_signs.deinit();
+        buf_dst.deinit();
+        buf_src.deinit();
+    };
+
+    try buf_dst.ensure(dst_bytes);
+    try buf_signs.ensure(sign_bytes);
+    @memcpy(buf_dst.sliceTyped(f32, dst.len), dst);
+    @memcpy(buf_signs.sliceTyped(f32, signs.len), signs);
+    var src_info: vk.DescriptorBufferInfo = .{
+        .buffer = buf_dst.buffer,
+        .offset = 0,
+        .range = dst_bytes,
+    };
+    if (src) |values| {
+        const src_bytes: vk.DeviceSize = @intCast(values.len * @sizeOf(f32));
+        try buf_src.ensure(src_bytes);
+        @memcpy(buf_src.sliceTyped(f32, values.len), values);
+        src_info = .{ .buffer = buf_src.buffer, .offset = 0, .range = src_bytes };
+    }
+
+    // Build a throwaway pool and set, and bind the three buffers.
+    const desc_pool = try createSingleSetPool(ctx, 3);
+    defer if (drainStaging(ctx)) ctx.vkd.destroyDescriptorPool(ctx.device, desc_pool, null);
+
+    const desc_set = try allocateOneSet(ctx, desc_pool, kernel.pipeline.set_layout);
+
+    const infos = [_]vk.DescriptorBufferInfo{
+        src_info,
+        .{ .buffer = buf_dst.buffer, .offset = 0, .range = dst_bytes },
+        .{ .buffer = buf_signs.buffer, .offset = 0, .range = sign_bytes },
+    };
+    updateStorageBindings(ctx, desc_set, &infos);
+
+    // Dispatch through `recordInto`, then read the destination back.
+    const Rec = struct {
+        kernel: *const HadamardRotate,
+        set: vk.DescriptorSet,
+        at: HadamardRotate.Rows,
+
+        pub fn record(r: @This(), cb: vk.CommandBuffer) Recorded {
+            r.kernel.recordInto(cb, r.set, r.at);
+            return .{};
+        }
+    };
+    try submitOnce(ctx, .dispatch, Rec{ .kernel = kernel, .set = desc_set, .at = at });
+
+    @memcpy(dst, buf_dst.sliceTyped(f32, dst.len));
+}

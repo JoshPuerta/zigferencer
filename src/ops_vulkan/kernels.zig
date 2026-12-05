@@ -91,6 +91,8 @@ pub const Rmsnorm = elementwise.Rmsnorm;
 pub const Swiglu = elementwise.Swiglu;
 pub const RmsnormBatch = elementwise.RmsnormBatch;
 pub const QwenQkNorm = elementwise.QwenQkNorm;
+pub const HadamardRotate = elementwise.HadamardRotate;
+pub const hadamardRotateOneShot = elementwise.hadamardRotateOneShot;
 
 // The rotary position kernels.
 pub const Rope = rope.Rope;

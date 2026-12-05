@@ -189,7 +189,7 @@ Every workgroup size is a multiple of 32, and each size has a reason:
 | 32 lanes | 1 | the decode matrix-vector kernels, the prefill batch kernels, the Gated-DeltaNet scan | All lanes are in one wave, so a barrier costs nothing and no wave waits for another. |
 | 64 lanes | 2 | attention, RoPE, the KV commit | Two resident waves hide the memory latency of the KV reads. |
 | 128 lanes | 4 | the Gated-DeltaNet decode step, convolution, and norm | One lane for each of the 128 dimensions of a head. |
-| 256 lanes | 8 | elementwise ops, norms, the prefill GEMM | For the elementwise ops, eight waves keep a WGP busy without so many registers that fewer waves fit. The GEMM is a 16 x 16 grid of lanes, one 4 x 4 output block for each lane. |
+| 256 lanes | 8 | elementwise ops, norms, the prefill GEMM, the Hadamard rotation | For the elementwise ops, eight waves keep a WGP busy without so many registers that fewer waves fit. The GEMM is a 16 x 16 grid of lanes, one 4 x 4 output block for each lane. The rotation gives each lane 4 of the 1024 values of a block. |
 
 ## 6. Occupancy: registers and LDS
 
@@ -220,7 +220,12 @@ How the kernels use this:
   (`limits.attn_split_queries`).
 - A per-lane array with an index that changes at run time goes to scratch memory,
   which is slow. The Gated-DeltaNet scan therefore fixes its head size at 128 and
-  unrolls the loop, so every index is a constant.
+  unrolls the loop, so every index is a constant. The Hadamard rotation keeps the 4
+  values of a lane in named scalars for the same reason.
+- The Hadamard rotation runs 10 butterfly passes on a block of 1024 values in 5
+  register stages of 2 passes. In each stage, the 4 values of a lane are the 4 values
+  that the 2 passes pair, so a stage needs no other lane. Between two stages the block
+  goes through 4 KiB of LDS and one barrier.
 
 ## 7. Coalescing: adjacent lanes, adjacent bytes
 
@@ -245,6 +250,8 @@ How the kernels use this:
   bytes of block `L` in one 16-byte load, so a wave reads 512 adjacent bytes.
   `linear_f32_reduce` gives lane `L` the elements `L`, `L + 32`, and so on, so a wave
   reads 128 adjacent bytes of the weight and of the input at each step.
+- The Hadamard rotation gives lane `t` the values `4t` to `4t + 3` of a block and their
+  signs, so a wave reads 128 adjacent values and 128 adjacent signs.
 - Split attention loads K in 16-byte vectors, eight loads for each 128-byte line.
 - One counter-example stays on purpose. The resident decode attention gives each
   lane its own K row, so the K reads do not coalesce across the wave. Its V pass

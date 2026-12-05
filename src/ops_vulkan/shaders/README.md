@@ -1,9 +1,11 @@
 # Shaders
 
 This directory holds the GLSL compute sources. Each one transforms activation and weight buffers and
-holds no host state. Each mirrors a scalar op in `ops/naive.zig` or `ops/gdn.zig`, and none calls
-another. The build compiles each source to a SPIR-V blob with `glslc` and embeds it with
-`@embedFile`. A `Pipeline` in [`../kernels/pipeline.zig`](../kernels/pipeline.zig) wraps each blob.
+holds no host state. Each mirrors a scalar op in `ops/naive.zig`, `ops/gdn.zig`, or
+`ops/hadamard.zig`, and none calls another. The build compiles each `.comp` source to a SPIR-V blob
+with `glslc` and embeds it with `@embedFile`. A `Pipeline` in
+[`../kernels/pipeline.zig`](../kernels/pipeline.zig) wraps each blob. A `.glsl` file holds a body
+that kernels include.
 
 ## Files
 
@@ -40,6 +42,8 @@ another. The build compiles each source to a SPIR-V blob with `glslc` and embeds
 | `gdn_chunk_scan.comp` | The chunked delta-rule scan. |
 | `gdn_chunk_norm.comp` | The gated RMSNorm of chunked GDN prefill. |
 | `memory_roof_read.comp` | The read roof: a read of a whole buffer, one word per lane per step. |
+| `hadamard_rotate.comp` | The Hadamard rotation of a matmul input, into a second buffer or in place. |
+| `hadamard_block.glsl` | The include file with the rotation of one block of 1024 values. |
 
 ## How the pieces fit
 
@@ -53,6 +57,7 @@ that a runner swaps by shape.
 | Batch matmul family | `linear_q8_0_batch.comp`, `linear_q8_0_gemm.comp`, `linear_q4_0_batch.comp`, `linear_q2_0_batch.comp` | The same matmul with a row count `b` | `build.zig` | `LinearBatch`, `LinearGemm` |
 | Attention family | `attention*.comp` | A resident pass, or a split pass and a merge | `build.zig` | `Attention`, `AttentionBatch`, `AttentionMultiStream`, `AttentionSplit` |
 | GDN family | `gdn_*.comp` | The decode step, or the three chunked prefill passes | `build.zig` | `GdnDecode`, `GdnChunkParallel` |
+| Rotation | `hadamard_rotate.comp`, `hadamard_block.glsl` | One pass after the op that writes the input of a folded weight | `build.zig` | `HadamardRotate` |
 
 A decode layer composes the families in this order.
 
@@ -90,14 +95,19 @@ rows share one cache and differ by causal `t_len`. In `attention_multi_stream` t
   `build.zig` reaches `glslc` as `-D<name>`. The attention shaders `attention`, `attention_batch`,
   `attention_multi_stream`, and `attention_split` use it to produce a KV-f32 blob and a KV-f16 blob
   each. `attention_merge` reads only f32 records, so it compiles once.
+- **An include file holds a body that kernels share.** `hadamard_block.glsl` is the rotation of one
+  block, so one source fixes the order of its operations. The `includes` column of the
+  `vulkan_shaders` table names the files that an entry includes, and the build compiles the entry
+  again when one of them changes. `tools/shader_lint.zig` reads a `.glsl` file with the rules of a
+  kernel.
 - **Bit-exact or a measured tolerance, and nothing between.** A bit-exact kernel keeps the CPU
   reduction order and marks every accumulator `precise`. Then the device compiler cannot fuse `a*b +
-  c` into an `fma`. The bit-exact kernels are `vec_add`, `residual_add`, `linear_q8_0`, and
-  `kv_commit_f16`. A kernel that reorders a reduction, or that reads a GPU transcendental, declares
-  a measured `.relative` value on its `Pipeline` wrapper in `../kernels/`. The `Numerics` section
-  of each header names the value its wrapper declares. `tools/bench.zig` prints the relative error
-  per variant and fails the line on drift. `qwen_qk_norm.comp` is the one kernel whose wrapper
-  declares no tolerance, and the token-hash gates cover it.
+  c` into an `fma`. The bit-exact kernels are `vec_add`, `residual_add`, `linear_q8_0`,
+  `kv_commit_f16`, and `hadamard_rotate`. A kernel that reorders a reduction, or that reads a GPU
+  transcendental, declares a measured `.relative` value on its `Pipeline` wrapper in `../kernels/`.
+  The `Numerics` section of each header names the value its wrapper declares. `tools/bench.zig`
+  prints the relative error per variant and fails the line on drift. `qwen_qk_norm.comp` is the one
+  kernel whose wrapper declares no tolerance, and the token-hash gates cover it.
 - **The split length bounds the resident attention shaders.** `attention.comp`,
   `attention_multi_stream.comp`, and `attention_batch.comp` hold every score of a row in shared
   memory. The row has `limits.attn_split_len` positions. That limit reaches `glslc` as `ATTN_SPLIT`.
@@ -122,9 +132,9 @@ rows share one cache and differ by causal `t_len`. In `attention_multi_stream` t
 - **Every workgroup size is a multiple of RDNA2 wave32.** The matvec and batch matmuls run 32 lanes,
   one wave. The attention, narrowing, and RoPE kernels run 64 lanes, two waves. The GDN decode,
   conv, and norm kernels run 128 lanes, one per head-dim index. The GDN scan runs 32 lanes, one per
-  state column of its block. The elementwise kernels, the norms, and the GEMM run 256 threads, eight
-  waves. In a kernel with a `barrier()`, a tail lane masks its write and never returns early. The
-  whole wave must reach every cooperative load and every `barrier()`.
+  state column of its block. The elementwise kernels, the norms, the GEMM, and the Hadamard rotation
+  run 256 threads, eight waves. In a kernel with a `barrier()`, a tail lane masks its write and
+  never returns early. The whole wave must reach every cooperative load and every `barrier()`.
 - **The f32 attention blobs are unchanged by the KV variants.** One source compiles twice. Only the
   storage type of the K and V bindings moves. The loads widen to `float` at the read, the score
   buffer stays `shared float`, the accumulators stay `precise float`, and the element indexing is

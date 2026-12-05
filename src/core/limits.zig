@@ -130,6 +130,10 @@ pub const gdn_head_dim: u32 = 128;
 /// The Qwen3.5-2B runs 1 and the Qwen3.5-9B runs 2.
 pub const gdn_max_v_per_k: u32 = 8;
 
+/// HADAMARD_BLOCK of `hadamard_block.glsl`: the values of one block of the Hadamard input rotation.
+/// The stages of that file cover 10 index bits, so the rotating kernels take this block only.
+pub const hadamard_block: u32 = 1024;
+
 /// The head_dim of `qwen_qk_norm.comp`, its `local_size_x`. One lane owns one head index, so the
 /// shader takes this width only. That constant must equal this one. Every Qwen3.5 model runs 256.
 pub const qwen_qk_head_dim: u32 = 256;

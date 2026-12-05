@@ -1,0 +1,113 @@
+// hadamard_rotate: dst = H * (D * src) on every block of 1024 values of every row.
+//
+// What
+//   The matmul of a folded weight reads its input rotated. This pass rotates the rows of an
+//   activation buffer, for a producer that writes the plain values. It writes them into a second
+//   buffer, or back where they sit. `hadamard_block.glsl` holds the math and the stages of one
+//   block.
+//
+// Math
+//   A row holds width / 1024 blocks. Block c of a row takes the signs of the columns of block c:
+//
+//     y[1024 c .. 1024 c + 1023] = H * (sign[1024 c .. 1024 c + 1023] * x[1024 c .. 1024 c + 1023])
+//
+//   The sign buffer holds the sign vector of each width end to end, and `sign_off` is the first
+//   sign of this width.
+//
+// Schedule
+//   grid       (width / 1024, rows, 1)
+//   workgroup  256 lanes. Workgroup (c, r) owns block c of row r.
+//   lane       Lane t loads x[4t .. 4t + 3] of the block and stores y[t + 256 i] for i < 4.
+//
+//     pass 1  load    each lane loads its 4 values and their 4 signs
+//     pass 2  rotate  `hadamardBlock`: 5 stages with 4 barriers
+//     pass 3  store   each lane stores its 4 results
+//
+//   Every load of a block comes before the first barrier, and every store comes after the last
+//   one. So one buffer can be both src and dst when `src_off` equals `dst_off`: a workgroup then
+//   writes only the block that it read.
+//
+// Memory
+//   The include file declares the one array.
+//
+//     hadamard_lds  [1024] f32  4 KiB  the values of the block at the indices of a stage
+//
+// Hardware
+//   Waves: 256 lanes are 8 wave32 waves.
+//   Tails: none. The grid covers whole blocks, and the host asserts that 1024 divides the width.
+//   Pass 1: a wave reads 128 adjacent values and 128 adjacent signs, so the loads coalesce.
+//   Pass 3: a wave writes 32 adjacent values in each quarter of the block.
+//
+// Numerics
+//   Bit-exact against `rotateInput` of `src/ops/hadamard.zig` with no regroup, while every value
+//   from the scale on is zero or normal: a nonzero input below 2^-121 has a subnormal scaled
+//   value, which a device can flush. A device can also choose the sign of a zero. The pass adds
+//   no arithmetic to `hadamardBlock`.
+//
+// Bindings
+//   0     readonly   f32  src[src_off + rows * width]
+//   1     writeonly  f32  dst[dst_off + rows * width], the buffer of binding 0 for a pass in place
+//   2     readonly   f32  signs[sign_off + width], each one +1 or -1
+//   push  uint width, uint src_off, uint dst_off, uint sign_off
+//
+// Defines
+//   HADAMARD_BLOCK  limits.hadamard_block, the values of one block.
+
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    float data[];
+} src_buf;
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    float data[];
+} dst_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer SignBuf {
+    float data[];
+} sign_buf;
+
+layout(push_constant) uniform Params {
+    uint width;
+    uint src_off;
+    uint dst_off;
+    uint sign_off;
+} params;
+
+// -- helpers ----------------------------------------------------------------
+#include "hadamard_block.glsl"
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint column = gl_WorkGroupID.x * uint(HADAMARD_BLOCK);
+    uint block_at = gl_WorkGroupID.y * params.width + column;
+
+    // Pass 1: each lane loads 4 adjacent values of the block and their signs.
+    uint at = params.src_off + block_at + 4u * lane;
+    uint sign_at = params.sign_off + column + 4u * lane;
+    vec4 x = vec4(
+        src_buf.data[at],
+        src_buf.data[at + 1u],
+        src_buf.data[at + 2u],
+        src_buf.data[at + 3u]);
+    vec4 signs = vec4(
+        sign_buf.data[sign_at],
+        sign_buf.data[sign_at + 1u],
+        sign_buf.data[sign_at + 2u],
+        sign_buf.data[sign_at + 3u]);
+
+    // Pass 2: the 5 stages of the block.
+    vec4 y;
+    hadamardBlock(lane, x, signs, y);
+
+    // Pass 3: component i of `y` is the result at index lane + 256 * i of the block.
+    uint out_at = params.dst_off + block_at + lane;
+    dst_buf.data[out_at] = y.x;
+    dst_buf.data[out_at + 256u] = y.y;
+    dst_buf.data[out_at + 512u] = y.z;
+    dst_buf.data[out_at + 768u] = y.w;
+}

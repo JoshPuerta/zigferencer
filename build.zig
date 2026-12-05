@@ -100,6 +100,12 @@ const reduce_defines = [_][]const u8{
     print("GRID_X={d}u", .{limits.reduce_grid_x}),
 };
 
+/// The include file tests the value in an `#if`, so the value takes no `u` suffix.
+const hadamard_defines = [_][]const u8{
+    print("HADAMARD_BLOCK={d}", .{limits.hadamard_block}),
+};
+const hadamard_includes = [_][]const u8{"hadamard_block.glsl"};
+
 /// The Q8_0 reduce shader sizes its arrays by OUTPUTS, so the value takes no `u` suffix.
 const q8_reduce_defines = reduce_defines ++ [_][]const u8{
     print("OUTPUTS={d}", .{limits.reduce_workgroup_outputs}),
@@ -107,8 +113,11 @@ const q8_reduce_defines = reduce_defines ++ [_][]const u8{
 
 // -- constants: shader table ------------------------------------------------
 
+const shader_dir = "src/ops_vulkan/shaders";
+
 /// The shaders that `-Druntime=vulkan` compiles. To add a kernel, add one entry and the `.comp`
-/// file. A variant compiles the source of another shader with other defines.
+/// file. A variant compiles the source of another shader with other defines. An entry names every
+/// file that its source includes.
 const vulkan_shaders = [_]Shader{
     .{ .name = "vec_add" },
     .{ .name = "linear_q8_0" },
@@ -146,6 +155,7 @@ const vulkan_shaders = [_]Shader{
     .variant("attention_split_f16", "attention_split", &attention_split_f16_defines),
     .{ .name = "attention_merge", .defines = &attention_defines },
     .{ .name = "memory_roof_read" },
+    .{ .name = "hadamard_rotate", .defines = &hadamard_defines, .includes = &hadamard_includes },
 };
 
 // -- constants: integration tests -------------------------------------------
@@ -180,6 +190,7 @@ const vulkan_integration_tests = [_][]const u8{
     "tests/vulkan_vec_add_test.zig",
     "tests/vulkan_kv_commit_f16_test.zig",
     "tests/vulkan_linear_q8_0_test.zig",
+    "tests/vulkan_hadamard_rotate_test.zig",
     "tests/vulkan_attention_test.zig",
     "tests/vulkan_prefill_kernels_test.zig",
 };
@@ -251,6 +262,9 @@ const Shader = struct {
     /// The `.comp` stem, when it differs from `name`.
     source: ?[]const u8 = null,
     defines: []const []const u8 = &.{},
+    /// The files of `src/ops_vulkan/shaders` that the source includes. `glslc` reports no include
+    /// to the build, so an edit of a file that this list lacks leaves a stale blob.
+    includes: []const []const u8 = &.{},
 
     fn variant(name: []const u8, source: []const u8, defines: []const []const u8) Shader {
         return .{ .name = name, .source = source, .defines = defines };
@@ -860,8 +874,13 @@ fn addGlslc(b: *std.Build, shader: Shader, strict: bool) std.Build.LazyPath {
         glslc.addArg(b.fmt("-D{s}", .{define}));
     }
 
+    glslc.addPrefixedDirectoryArg("-I", b.path(shader_dir));
+    for (shader.includes) |include| {
+        glslc.addFileInput(b.path(b.fmt("{s}/{s}", .{ shader_dir, include })));
+    }
+
     const source = shader.source orelse shader.name;
-    glslc.addFileArg(b.path(b.fmt("src/ops_vulkan/shaders/{s}.comp", .{source})));
+    glslc.addFileArg(b.path(b.fmt("{s}/{s}.comp", .{ shader_dir, source })));
     glslc.addArg("-o");
 
     return glslc.addOutputFileArg(b.fmt("{s}.spv", .{shader.name}));
@@ -896,7 +915,7 @@ fn addShaderLint(b: *std.Build, config: Config, test_step: *Step) void {
     });
 
     const run_lint = b.addRunArtifact(lint_exe);
-    run_lint.addDirectoryArg(b.path("src/ops_vulkan/shaders"));
+    run_lint.addDirectoryArg(b.path(shader_dir));
     run_lint.addDirectoryArg(b.path("src/ops_vulkan/kernels"));
     run_lint.expectExitCode(0);
     lint_step.dependOn(&run_lint.step);

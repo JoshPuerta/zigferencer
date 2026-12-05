@@ -34,6 +34,7 @@ GPU skips the test, and the suite stays green.
 | `vulkan_vec_add_test.zig` | `vec_add` on the GPU against the CPU. |
 | `vulkan_linear_q8_0_test.zig` | The Q8_0, Q4_0, Q2_0, and F32 matmul kernels on the GPU against `naive` or a lane-order twin. |
 | `vulkan_kv_commit_f16_test.zig` | The f16 rounding of the KV commit. |
+| `vulkan_hadamard_rotate_test.zig` | The Hadamard rotation on the GPU against the CPU rotation, bit for bit. |
 | `vulkan_attention_test.zig` | GPU attention against the CPU reference. |
 | `vulkan_prefill_kernels_test.zig` | The batched-prefill kernels at the Qwen shapes. |
 
@@ -50,7 +51,7 @@ The files group by the invariant each one pins.
 | Batched is solo, CPU | `llama_session_equivalence`, `qwen_session_equivalence`, `cpu_prefill_chunk` | `Sessions` over a CPU runner | the model of the runner |
 | Batched is solo, GPU | `llama_vulkan_serve_equivalence`, `qwen_vulkan_serve_equivalence`, `llama_hybrid_serve`, `llama_hybrid_residency` | The fused and hybrid runners | a GPU, the model |
 | Serve | `serve_integration`, `serve_resume`, `client_compaction`, `zmq_interop`, `openai_integration` | `Server`, `Client`, and the HTTP adapter | SmolLM2 or Qwen3.5-2B |
-| Kernel gates | the five `vulkan_*` files | One `ops_vulkan` kernel against its CPU op | a GPU, no GGUF |
+| Kernel gates | the six `vulkan_*` files | One `ops_vulkan` kernel against its CPU op | a GPU, no GGUF |
 | Repo rules | `tidy_test` | The source tree, the scripts, and the `Makefile` | none |
 
 Three build arrays register the files, and the fixture is the shared dependency. The CPU files
@@ -95,7 +96,7 @@ gates skip the model and build synthetic inputs.
 - **Each gate declares its tolerance.** Some gates are bit-exact. The code keeps the
   reduction order there: `snapshot`, `llama_session_equivalence`,
   `qwen_session_equivalence`, both prefix boundaries, `vulkan_linear_q8_0`,
-  `vec_add`, and `kv_commit_f16`. Some gates are greedy-tokens-exact across backends.
+  `vec_add`, `kv_commit_f16`, and `vulkan_hadamard_rotate`. Some gates are greedy-tokens-exact across backends.
   The per-op numerics there live under the declared tolerance of each kernel:
   `llama_vulkan_serve`, `qwen_vulkan_serve`, and `llama_hybrid_serve`. `vulkan_attention` is
   the one gate that states a relative tolerance of its own, `2e-3`, the same

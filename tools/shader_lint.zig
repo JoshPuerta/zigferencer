@@ -4,6 +4,12 @@
 //! the header, the comments, the blank lines, and the claims a header states about the code. It
 //! reads text line by line and runs no compiler, so it needs no Vulkan SDK.
 //!
+//! Include files. A `.glsl` file holds code that kernels include. It has a header and no `#version`
+//! line, and its header ends at the first blank line. It has no `main`, so the rules of `main` read
+//! its whole body. A kernel takes two facts from each file that it includes: the functions that
+//! reach a barrier, and whether the file declares shared memory. A call of such a function counts
+//! as a barrier of the kernel.
+//!
 //! Findings go to stderr, one per line, in the shape of a `glslc` diagnostic, so one problem
 //! matcher reads both:
 //!
@@ -12,7 +18,8 @@
 //! A count follows the last finding. A passing run prints nothing.
 //!
 //! Usage: `shader_lint <shader dir> <kernel wrapper dir>`. The exit code is 1 when a finding
-//! exists. The tool reads every `.zig` file of the wrapper directory as one text.
+//! exists. The tool reads every `.comp` and `.glsl` file of the shader directory, and every `.zig`
+//! file of the wrapper directory as one text.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -81,6 +88,7 @@ const Rule = enum {
     tolerance,
     uniform_guard,
     binding_entry,
+    nested_include,
 };
 
 const TextCheck = struct {
@@ -111,11 +119,28 @@ const Line = struct {
 
 const Finding = struct { rule: Rule, line: usize, column: usize, message: []const u8 };
 
-/// One shader and the host file that its header makes a claim about.
+/// One shader file and the host file that its header makes a claim about.
 const Input = struct {
     stem: []const u8,
     source: []const u8,
     kernels_zig: []const u8,
+    /// True for a `.glsl` file, which holds no `#version` line and no `main`.
+    is_include: bool = false,
+    included: Included = .{},
+};
+
+/// What the include files of one kernel add to the kernel.
+const Included = struct {
+    /// The functions that reach a barrier. A call of one is a barrier of the caller.
+    barrier_calls: []const []const u8 = &.{},
+    /// True when an include file declares shared memory.
+    shared: bool = false,
+};
+
+/// One include file of the shader directory and the facts that its kernels take from it.
+const IncludeFile = struct {
+    name: []const u8,
+    facts: Included,
 };
 
 const Report = struct {
@@ -154,7 +179,8 @@ const Report = struct {
 const Shader = struct {
     input: Input,
     lines: []const Line,
-    /// Index of the `#version` line. The header is every line before it.
+    /// Index of the `#version` line, or of the first body line of an include file. The header is
+    /// every line before it.
     version: usize,
     sections: [section_count]?Span,
     main_first: usize,
@@ -167,6 +193,22 @@ const Shader = struct {
     fn has(self: *const Shader, needle: []const u8) bool {
         for (self.lines[self.version..]) |line| {
             if (line.kind == .code and containsWord(line.code, needle)) return true;
+        }
+
+        return false;
+    }
+
+    /// True when `code` passes a barrier: the builtin, or a call that reaches one.
+    fn passesBarrier(self: *const Shader, code: []const u8) bool {
+        if (containsWord(code, "barrier")) return true;
+
+        return mentions(code, self.input.included.barrier_calls);
+    }
+
+    /// True when the lanes of a workgroup meet at a barrier.
+    fn cooperates(self: *const Shader) bool {
+        for (self.lines[self.version..]) |line| {
+            if (line.kind == .code and self.passesBarrier(line.code)) return true;
         }
 
         return false;
@@ -191,6 +233,7 @@ pub fn lint(arena: Allocator, input: Input) ![]const Finding {
     try numericRules(arena, &shader, &report);
     try uniformRules(arena, &shader, &report);
     try bindingEntries(&shader, &report);
+    try includeRules(&shader, &report);
 
     std.mem.sort(Finding, report.findings.items, {}, Report.lessThan);
 
@@ -221,19 +264,36 @@ pub fn main(init: std.process.Init) !void {
 
     var iterator = dir.iterate();
     while (try iterator.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".comp")) continue;
+        if (entry.kind != .file) continue;
+        if (!isKernelName(entry.name) and !isIncludeName(entry.name)) continue;
 
         try names.append(gpa, try arena.dupe(u8, entry.name));
     }
 
     std.mem.sort([]const u8, names.items, {}, nameLessThan);
 
-    // Lint each shader and print its findings.
+    // Read the files, and take the facts of each include file.
+    const sources = try arena.alloc([]const u8, names.items.len);
+    var include_files: std.ArrayList(IncludeFile) = .empty;
+    for (names.items, sources) |name, *source| {
+        source.* = try dir.readFileAlloc(io, name, arena, .limited(file_bytes_max));
+        if (!isIncludeName(name)) continue;
+
+        const facts = try includeFacts(arena, source.*);
+        try include_files.append(arena, .{ .name = name, .facts = facts });
+    }
+
+    // Lint each file and print its findings.
     var total: usize = 0;
-    for (names.items) |name| {
-        const source = try dir.readFileAlloc(io, name, arena, .limited(file_bytes_max));
-        const stem = name[0 .. name.len - ".comp".len];
-        const input: Input = .{ .stem = stem, .source = source, .kernels_zig = kernels_zig };
+    for (names.items, sources) |name, source| {
+        const is_include = isIncludeName(name);
+        const input: Input = .{
+            .stem = std.fs.path.stem(name),
+            .source = source,
+            .kernels_zig = kernels_zig,
+            .is_include = is_include,
+            .included = if (is_include) .{} else try includedBy(arena, source, include_files.items),
+        };
         const findings = try lint(arena, input);
         for (findings) |f| {
             const fmt = "{s}/{s}:{d}:{d}: error: {s}: {s}\n";
@@ -258,6 +318,83 @@ pub fn main(init: std.process.Init) !void {
 
 fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
+}
+
+fn isKernelName(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".comp");
+}
+
+fn isIncludeName(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".glsl");
+}
+
+/// The file name of an `#include "name"` line, or null for any other line.
+fn includeName(code: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, code, "#include")) return null;
+
+    const open = std.mem.indexOfScalar(u8, code, '"') orelse return null;
+    const close = std.mem.indexOfScalarPos(u8, code, open + 1, '"') orelse return null;
+
+    return code[open + 1 .. close];
+}
+
+/// The name of the function that a line at column 1 starts to define, or null.
+fn functionName(line: Line) ?[]const u8 {
+    if (line.kind != .code or !std.ascii.isAlphabetic(line.raw[0])) return null;
+    if (std.mem.startsWith(u8, line.code, "layout")) return null;
+
+    const paren = std.mem.indexOfScalar(u8, line.code, '(') orelse return null;
+    const head = std.mem.trimEnd(u8, line.code[0..paren], " ");
+    const start = if (std.mem.lastIndexOfScalar(u8, head, ' ')) |space| space + 1 else return null;
+
+    return head[start..];
+}
+
+/// The facts that a kernel takes from one include file. GLSL defines a function before its first
+/// call, so one walk also finds a function that reaches a barrier through another one.
+fn includeFacts(arena: Allocator, source: []const u8) !Included {
+    var barrier_calls: std.ArrayList([]const u8) = .empty;
+    var shared = false;
+    var function: ?[]const u8 = null;
+    for (try classify(arena, source)) |line| {
+        if (line.kind != .code) continue;
+
+        shared = shared or std.mem.startsWith(u8, line.code, "shared ");
+        if (functionName(line)) |name| {
+            function = name;
+            continue;
+        }
+        if (std.mem.eql(u8, line.raw, "}")) {
+            function = null;
+        }
+
+        const name = function orelse continue;
+        const calls = mentions(line.code, barrier_calls.items);
+        const reaches = calls or containsWord(line.code, "barrier");
+        if (reaches and !mentions(name, barrier_calls.items)) {
+            try barrier_calls.append(arena, name);
+        }
+    }
+
+    return .{ .barrier_calls = barrier_calls.items, .shared = shared };
+}
+
+/// Join the facts of every file that the kernel `source` includes.
+fn includedBy(arena: Allocator, source: []const u8, files: []const IncludeFile) !Included {
+    var barrier_calls: std.ArrayList([]const u8) = .empty;
+    var shared = false;
+    var it = std.mem.splitScalar(u8, source, '\n');
+    while (it.next()) |raw| {
+        const name = includeName(std.mem.trim(u8, raw, " ")) orelse continue;
+        for (files) |file| {
+            if (!std.mem.eql(u8, file.name, name)) continue;
+
+            try barrier_calls.appendSlice(arena, file.facts.barrier_calls);
+            shared = shared or file.facts.shared;
+        }
+    }
+
+    return .{ .barrier_calls = barrier_calls.items, .shared = shared };
 }
 
 /// Join the `.zig` files of the wrapper directory in name order, so a run reads the same text.
@@ -312,7 +449,28 @@ fn classify(arena: Allocator, source: []const u8) ![]const Line {
     return lines.toOwnedSlice(arena);
 }
 
+/// The header of an include file ends at its first blank line, and the lines after it take the
+/// place of `main`.
+fn indexInclude(input: Input, lines: []const Line) Shader {
+    const last = lines.len - 1;
+    const blank = for (lines, 0..) |line, i| {
+        if (line.kind == .blank) break i;
+    } else last;
+    const body = @min(blank + 1, last);
+
+    return .{
+        .input = input,
+        .lines = lines,
+        .version = body,
+        .sections = @splat(null),
+        .main_first = body -| 1,
+        .main_end = last,
+    };
+}
+
 fn indexShader(input: Input, lines: []const Line) Shader {
+    if (input.is_include) return indexInclude(input, lines);
+
     var version: usize = 0;
     var main_first: usize = lines.len;
     var main_end: usize = lines.len;
@@ -507,14 +665,20 @@ fn headerRules(arena: Allocator, shader: *const Shader, report: *Report) !void {
 }
 
 fn requiredSections(shader: *const Shader, report: *Report) !void {
-    const always = [_]Section{ .What, .Hardware, .Numerics, .Bindings };
+    const always = [_]Section{ .What, .Hardware, .Numerics };
     for (always) |section| {
         if (shader.span(section) == null) {
             try report.add(.section_missing, 1, "the header needs {s}", .{@tagName(section)});
         }
     }
 
-    const cooperates = shader.has("barrier");
+    // An include file can leave every binding to its kernels.
+    const binds = !shader.input.is_include or shader.has("binding");
+    if (binds and shader.span(.Bindings) == null) {
+        try report.add(.section_missing, 1, "the header needs Bindings", .{});
+    }
+
+    const cooperates = shader.cooperates();
     if (cooperates and shader.span(.Math) == null) {
         try report.add(.section_missing, 1, "a kernel with a barrier needs Math", .{});
     }
@@ -524,14 +688,11 @@ fn requiredSections(shader: *const Shader, report: *Report) !void {
         try report.add(.section_missing, 1, "a kernel with a grid needs Schedule", .{});
     }
 
-    for (shader.lines[shader.version..]) |line| {
-        if (!std.mem.startsWith(u8, line.code, "shared ")) continue;
-
-        if (shader.span(.Memory) == null) {
-            try report.add(.section_missing, 1, "a kernel with shared memory needs Memory", .{});
-        }
-
-        break;
+    const shares = shader.input.included.shared or for (shader.lines[shader.version..]) |line| {
+        if (std.mem.startsWith(u8, line.code, "shared ")) break true;
+    } else false;
+    if (shares and shader.span(.Memory) == null) {
+        try report.add(.section_missing, 1, "a kernel with shared memory needs Memory", .{});
     }
 }
 
@@ -592,7 +753,7 @@ fn bannerRules(shader: *const Shader, report: *Report) !void {
         seen_main = seen_main or rank == 3;
     }
 
-    if (!seen_main) {
+    if (!seen_main and !shader.input.is_include) {
         try report.add(.banner_order, shader.version + 1, "the file needs a main banner", .{});
     }
 }
@@ -815,7 +976,7 @@ fn declarationAt(arena: Allocator, kernels: []const u8, path: []const u8) !?usiz
 /// A barrier needs uniform control flow, so a lane must not skip one. The rule marks every name
 /// that derives from a lane builtin, then walks the blocks of `main`.
 fn uniformRules(arena: Allocator, shader: *const Shader, report: *Report) !void {
-    if (!shader.has("barrier")) return;
+    if (!shader.cooperates()) return;
 
     const lines = shader.lines[shader.main_first..shader.main_end];
     var varying: std.ArrayList([]const u8) = .empty;
@@ -832,7 +993,7 @@ fn uniformRules(arena: Allocator, shader: *const Shader, report: *Report) !void 
 
     var last_barrier: usize = 0;
     for (lines, 0..) |line, i| {
-        if (std.mem.eql(u8, line.code, "barrier();")) {
+        if (line.kind == .code and shader.passesBarrier(line.code)) {
             last_barrier = i;
         }
     }
@@ -844,7 +1005,7 @@ fn uniformRules(arena: Allocator, shader: *const Shader, report: *Report) !void 
         if (line.kind != .code) continue;
 
         const inside = std.mem.indexOfScalar(bool, stack.items, true) != null;
-        if (inside and containsWord(line.code, "barrier")) {
+        if (inside and shader.passesBarrier(line.code)) {
             try report.add(.uniform_guard, n, "a barrier sits under a lane condition", .{});
         }
 
@@ -936,6 +1097,18 @@ fn bindingEntries(shader: *const Shader, report: *Report) !void {
     }
 }
 
+/// A kernel takes the facts of the files that it names, and no further. A chain of include files
+/// can hide a barrier from the kernel, so an include file includes no file.
+fn includeRules(shader: *const Shader, report: *Report) !void {
+    if (!shader.input.is_include) return;
+
+    for (shader.lines, 1..) |line, n| {
+        if (includeName(line.code) != null) {
+            try report.add(.nested_include, n, "an include file includes no file", .{});
+        }
+    }
+}
+
 // -- tests ------------------------------------------------------------------
 
 const clean_prefix =
@@ -977,8 +1150,58 @@ const demo_kernels = "pub const Demo = struct {\n.tolerance = .{ .relative = 1e-
     "pub const a: Quant = .{ .tolerance = .{ .relative = 1e-3 } };\n" ++
     "pub const b: Quant = .{ .tolerance = .{ .relative = 2e-4 } };\n};\n};\n";
 
+/// An include file of the tests. `demoMeet` reaches the barrier of `demoStore`.
+const demo_include =
+    \\// demo: a body of the tests.
+    \\//
+    \\// What
+    \\//   It proves the rules of an include file.
+    \\//
+    \\// Math
+    \\//   s = a + b
+    \\//
+    \\// Schedule
+    \\//   pass 1  meet  every lane stores its sum and passes one barrier
+    \\//
+    \\// Memory
+    \\//   cell  [256] f32  1 KiB  the sum of each lane
+    \\//
+    \\// Hardware
+    \\//   Every lane of the workgroup calls `demoMeet`.
+    \\//
+    \\// Numerics
+    \\//   Bit-exact: the body does one add per lane.
+    \\
+    \\// -- bindings ---------------------------------------------------------------
+    \\shared float cell[256];
+    \\
+    \\// -- helpers ----------------------------------------------------------------
+    \\void demoStore(uint lane, float v) {
+    \\    cell[lane] = v;
+    \\    barrier();
+    \\}
+    \\
+    \\void demoMeet(uint lane, float a, float b) {
+    \\    precise float s = a + b;
+    \\    demoStore(lane, s);
+    \\}
+    \\
+;
+
 fn rulesOfSource(arena: Allocator, source: []const u8) ![]Rule {
-    const input: Input = .{ .stem = "demo", .source = source, .kernels_zig = demo_kernels };
+    return rulesOfInput(arena, .{ .stem = "demo", .source = source, .kernels_zig = demo_kernels });
+}
+
+fn rulesOfInclude(arena: Allocator, source: []const u8) ![]Rule {
+    return rulesOfInput(arena, .{
+        .stem = "demo",
+        .source = source,
+        .kernels_zig = demo_kernels,
+        .is_include = true,
+    });
+}
+
+fn rulesOfInput(arena: Allocator, input: Input) ![]Rule {
     const findings = try lint(arena, input);
     const rules = try arena.alloc(Rule, findings.len);
     for (findings, rules) |f, *rule| {
@@ -1146,4 +1369,64 @@ test "a header that lies about a binding or a tolerance fails" {
         const got = try rulesOfSource(arena, edited);
         try std.testing.expect(std.mem.indexOfScalar(Rule, got, c.want) != null);
     }
+}
+
+test "a clean include file holds no finding" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const got = try rulesOfInclude(arena_state.allocator(), demo_include);
+    try std.testing.expectEqualSlices(Rule, &.{}, got);
+}
+
+test "the rules of main read every function of an include file" {
+    const Case = struct { from: []const u8, to: []const u8, want: Rule };
+    const cases = [_]Case{
+        .{ .from = "    precise float s", .to = "    float s", .want = .bit_exact_precise },
+        .{ .from = "barrier();\n", .to = "barrier();\n    v;\n", .want = .blank_after_barrier },
+        .{ .from = "// Memory\n", .to = "// Memo\n", .want = .section_missing },
+        .{ .from = "shared", .to = "#include \"x.glsl\"\nshared", .want = .nested_include },
+    };
+    for (cases) |c| {
+        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena_state.deinit();
+
+        const arena = arena_state.allocator();
+        const edited = try std.mem.replaceOwned(u8, arena, demo_include, c.from, c.to);
+        const got = try rulesOfInclude(arena, edited);
+        try std.testing.expect(std.mem.indexOfScalar(Rule, got, c.want) != null);
+    }
+}
+
+test "a kernel takes the barriers and the shared memory of its include file" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const facts = try includeFacts(arena, demo_include);
+    try std.testing.expect(facts.shared);
+    try std.testing.expectEqual(2, facts.barrier_calls.len);
+    try std.testing.expectEqualStrings("demoStore", facts.barrier_calls[0]);
+    try std.testing.expectEqualStrings("demoMeet", facts.barrier_calls[1]);
+
+    const files = [_]IncludeFile{.{ .name = "demo.glsl", .facts = facts }};
+    const included = try includedBy(arena, "#version 450\n#include \"demo.glsl\"\n", &files);
+    try std.testing.expectEqual(2, included.barrier_calls.len);
+    try std.testing.expect(included.shared);
+
+    // The lane exit comes before the call that reaches the barrier.
+    const body = "    uint l = gl_LocalInvocationID.x;\n    if (l >= 4u) return;\n\n" ++
+        "    demoMeet(l, 1.0, 2.0);\n}\n";
+    const source = try std.mem.concat(arena, u8, &.{ clean_prefix, body });
+    const got = try rulesOfInput(arena, .{
+        .stem = "demo",
+        .source = source,
+        .kernels_zig = demo_kernels,
+        .included = included,
+    });
+    try std.testing.expect(std.mem.indexOfScalar(Rule, got, .uniform_guard) != null);
+    try std.testing.expect(std.mem.indexOfScalar(Rule, got, .section_missing) != null);
+
+    // The same kernel holds neither finding without the facts of the file.
+    try std.testing.expectEqualSlices(Rule, &.{}, try rulesOfSource(arena, source));
 }

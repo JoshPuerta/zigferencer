@@ -233,7 +233,7 @@ Because each op module declares its hardware requirements (`pub const requires: 
 
 ### Shared Host/Shader Geometry
 
-A common source of GPU bugs is mismatching tile sizes between host dispatch grids and shader code. Zigferencer keeps all tile values in one place: `src/core/limits.zig`. `build.zig` passes these constants to `glslc` as `-D` preprocessor defines (`ATTN_SPLIT`, `ATTN_D_MAX`, `ATTN_QUERIES`, `BM`, `BN`, `B_TILE`, `N_TILE`, `GRID_X`, `CSUB`, `W`, `DH`, `LDS_CAPACITY`, `OUTPUTS`), and the host kernel wrappers read the exact same Zig constants. A shader fails compilation if a required define is missing (most through `#error`). Attention shaders that read KV cache compile twice from one source file (once for `f32` and once with `-DKV_F16`), so both precisions share identical arithmetic structure.
+A common source of GPU bugs is mismatching tile sizes between host dispatch grids and shader code. Zigferencer keeps all tile values in one place: `src/core/limits.zig`. `build.zig` passes these constants to `glslc` as `-D` preprocessor defines (`ATTN_SPLIT`, `ATTN_D_MAX`, `ATTN_QUERIES`, `BM`, `BN`, `B_TILE`, `N_TILE`, `GRID_X`, `CSUB`, `W`, `DH`, `LDS_CAPACITY`, `OUTPUTS`, `HADAMARD_BLOCK`), and the host kernel wrappers read the exact same Zig constants. A shader fails compilation if a required define is missing (most through `#error`). Attention shaders that read KV cache compile twice from one source file (once for `f32` and once with `-DKV_F16`), so both precisions share identical arithmetic structure.
 
 ### Additional Build Flags
 
