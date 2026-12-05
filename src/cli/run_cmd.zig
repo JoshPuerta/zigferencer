@@ -377,6 +377,10 @@ fn attemptDevice(comptime Family: type, t: *const Turn, pin: ?u32) !boot_resourc
         }
     }
 
+    if (layer_choice.all_host) {
+        boot_lines.logAllHost();
+    }
+
     // Run the placement that the split selects.
     const placement = switch (dev.placement) {
         .ok => |v| v,

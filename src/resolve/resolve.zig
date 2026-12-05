@@ -162,6 +162,9 @@ pub const Refusal = union(enum) {
     /// The pin of a bench split that keeps the whole model on one tier. Null
     /// is the auto pin.
     whole_model_split: ?u32,
+    /// A split of a model with folded weights. The GPU layers of a split apply no input
+    /// rotation, so such a model runs on the device alone or on the host alone.
+    rotation_split: struct { kind: Kind, host_layers: u32, n_layers: u32 },
     kv_vram_ceiling: struct { window: u32, ceiling: u32 },
     kv_vram_small: struct {
         x_bytes: u64,
@@ -1383,6 +1386,118 @@ test "resolve: the device oracle cases resolve to their logged split, window, sl
             try std.testing.expectEqual(case.clamp_window, c.window);
         }
     }
+}
+
+/// The device placement of a SmolLM2 boot. With `rotated`, the card holds a rotation, as the card
+/// of a file with folded weights does.
+fn placeSmollm2(kind: Kind, input: Input, rotated: bool) !device_placement.DevicePlacement {
+    return placeSmollm2At(kind, input, rotated, capture_device.vram);
+}
+
+/// `placeSmollm2` on a device with `vram` bytes of live budget.
+fn placeSmollm2At(
+    kind: Kind,
+    input: Input,
+    rotated: bool,
+    vram: u64,
+) !device_placement.DevicePlacement {
+    var card = smollm2Card();
+    if (rotated) {
+        card.hadamard_rotation = .{
+            .block = limits.hadamard_block,
+            .sign_widths = &.{},
+            .sign_values = &.{},
+            .weight_names = &.{},
+            .head_regroup = null,
+        };
+    }
+
+    var device = capture_device;
+    device.vram = vram;
+    const resources: Resources = .{
+        .ram_free = 64 << 30,
+        .model = smollm2Model(),
+        .device = device,
+    };
+    const pre = early(kind, input, smollm2_entry).ok;
+    const ram: Resources = .{ .ram_free = resources.ram_free };
+    const base = switch (resolve(kind, input, smollm2_entry, card, ram)) {
+        .ok => |r| r.window,
+        .refused => return error.TestUnexpectedResult,
+    };
+    return device_placement.choosePlacement(kind, input, card, pre.kv_dtype, base, resources);
+}
+
+test "choosePlacement: a pinned split of a model with folded weights refuses" {
+    const split_inputs = [_]struct { kind: Kind, input: Input }{
+        .{ .kind = .run, .input = .{ .engine = gl6 } },
+        .{ .kind = .bench, .input = .{ .engine = gl6 } },
+        .{ .kind = .serve, .input = gpu4(.{ .engine = gl6 }) },
+    };
+    for (split_inputs) |c| {
+        // The same boot takes the hybrid placement when the card holds no rotation.
+        const plain = try placeSmollm2(c.kind, c.input, false);
+        try std.testing.expect(plain.placement.ok == .hybrid);
+
+        const rotated = try placeSmollm2(c.kind, c.input, true);
+        const refusal = rotated.placement.refused.rotation_split;
+        try std.testing.expectEqual(@as(u32, 24), refusal.host_layers);
+        try std.testing.expectEqual(@as(u32, 30), refusal.n_layers);
+        // The lines before the split still name it.
+        try std.testing.expectEqual(@as(u32, 24), rotated.layer_choice.?.layer_split.?.host_layers);
+    }
+
+    // A whole-model placement applies the rotation, so the resolver takes it.
+    const whole = [_]struct { kind: Kind, input: Input }{
+        .{ .kind = .run, .input = .{} },
+        .{ .kind = .run, .input = auto_in },
+        .{ .kind = .serve, .input = gpu4(.{}) },
+    };
+    for (whole) |c| {
+        const rotated = try placeSmollm2(c.kind, c.input, true);
+        try std.testing.expect(rotated.placement.ok == .fused);
+    }
+}
+
+test "choosePlacement: an auto split of a model with folded weights takes the host" {
+    // The budget holds some layers of the model and not all of them.
+    const small_vram: u64 = 400 * mib;
+    const kinds = [_]struct { kind: Kind, input: Input }{
+        .{ .kind = .run, .input = auto_in },
+        .{ .kind = .serve, .input = gpu4(.{ .engine = auto }) },
+    };
+    for (kinds) |c| {
+        const plain = try placeSmollm2At(c.kind, c.input, false, small_vram);
+        try std.testing.expect(plain.placement.ok == .hybrid);
+        try std.testing.expect(!plain.layer_choice.?.all_host);
+        const interior = plain.layer_choice.?.layer_split.?.host_layers;
+        try std.testing.expect(interior > 0 and interior < 30);
+
+        // With a rotation, the same boot runs every layer on the host and states it.
+        const rotated = try placeSmollm2At(c.kind, c.input, true, small_vram);
+        try std.testing.expect(rotated.placement.ok == .cpu);
+        try std.testing.expect(rotated.placement.ok.cpu == .ok);
+        try std.testing.expect(rotated.layer_choice.?.all_host);
+        try std.testing.expectEqual(@as(u32, 30), rotated.layer_choice.?.layer_split.?.host_layers);
+        try std.testing.expect(rotated.layer_choice.?.selects.? == .cpu);
+    }
+
+    // A pinned count on the same card still refuses, and a card that holds the model stays fused.
+    const pinned = try placeSmollm2At(.run, .{ .engine = gl6 }, true, 12 << 30);
+    try std.testing.expect(pinned.placement.refused == .rotation_split);
+    const fits = try placeSmollm2At(.run, auto_in, true, 12 << 30);
+    try std.testing.expect(fits.placement.ok == .fused);
+    try std.testing.expect(!fits.layer_choice.?.all_host);
+
+    // A bench measures the budget split, so its auto split keeps the layers on both and refuses.
+    const bench = try placeSmollm2At(.bench, auto_in, true, small_vram);
+    try std.testing.expect(bench.placement.refused == .rotation_split);
+    try std.testing.expectEqual(Kind.bench, bench.placement.refused.rotation_split.kind);
+    try std.testing.expect(!bench.layer_choice.?.all_host);
+    const interior = bench.layer_choice.?.layer_split.?.host_layers;
+    try std.testing.expect(interior > 0 and interior < 30);
+    const bench_plain = try placeSmollm2At(.bench, auto_in, false, small_vram);
+    try std.testing.expect(bench_plain.placement.ok == .hybrid);
 }
 
 test {

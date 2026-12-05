@@ -16,6 +16,7 @@ const dtype = @import("../../core/dtype.zig");
 const kv_budget = @import("../../core/kv_budget.zig");
 const limits = @import("../../core/limits.zig");
 const loader = @import("../../io/gguf/loader.zig");
+const rotation_plan = @import("../../runtime/gpu/rotation_plan.zig");
 const tensor_lookup = @import("../../runtime/tensor_lookup.zig");
 
 const log = std.log.scoped(.serve);
@@ -98,6 +99,19 @@ pub fn refuse(io: Io, name: []const u8, r: resolve_mod.Refusal) anyerror {
             .{n_gpu},
         ),
         .whole_model_split => |pin| return refuseWholeModelSplit(io, pin),
+        .rotation_split => |s| return args.fail(
+            io,
+            "--gpu-layers splits this model into {d} CPU layers and {d} GPU layers. The model " ++
+                "rotates the input of its folded matrices, and a split applies no rotation on " ++
+                "the GPU. Put every layer on the GPU: drop --gpu-layers, and lower --max-seq " ++
+                "when the model and its KV do not fit. Or put every layer on the CPU: {s}",
+            .{
+                s.host_layers,
+                s.n_layers - s.host_layers,
+                // A bench refuses a zero count, so only a CPU build measures the host placement.
+                if (s.kind == .bench) "a CPU build" else rotation_plan.cpu_advice,
+            },
+        ),
         .kv_vram_ceiling => |k| {
             log.err("kv budget: --max-seq {d} is past the model ceiling of {d} positions", .{
                 k.window, k.ceiling,
@@ -300,9 +314,20 @@ pub fn logLayerChoice(p: device_placement.LayerChoice, n_layers: u32) void {
         }
     }
 
+    if (p.all_host) {
+        logAllHost();
+    }
+
     if (p.selects == .fused) {
         logFusedPlacement(p.pin);
     }
+}
+
+/// The line of an auto split that took every layer of a model with folded weights to the CPU.
+pub fn logAllHost() void {
+    log.info("--gpu-layers auto: the model rotates the input of its folded matrices, and a " ++
+        "split applies no rotation on the GPU. Not every layer fits on the GPU, so every " ++
+        "layer runs on the CPU", .{});
 }
 
 /// The line of the prefix cache default that zero-config serve keeps without `--kv-ram`.

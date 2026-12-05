@@ -315,7 +315,7 @@ Combining the two model families with three execution placements yields six runn
 | **Fused GPU** | `FusedRunner(Family)` | Device-local VRAM arenas | VRAM regions (`KvStore`) + VRAM GDN slabs |
 | **Hybrid** | `HybridRunner(Family)` | Layers `0..host_layers-1` mmap'd on host; layers `host_layers..L-1` + head in VRAM | Each tier stores KV/GDN state for its own layers |
 
-On a `vulkan_fused` build, `--gpu-layers` selects the placement: omitted runs all layers on the GPU (`FusedRunner`), `0` runs purely on the CPU without opening Vulkan, `N` puts the last `N` layers (plus final norm and `lm_head`) on the GPU, and `auto` places as many top layers on the GPU as free VRAM permits.
+On a `vulkan_fused` build, `--gpu-layers` selects the placement: omitted runs all layers on the GPU (`FusedRunner`), `0` runs purely on the CPU without opening Vulkan, `N` puts the last `N` layers (plus final norm and `lm_head`) on the GPU, and `auto` places as many top layers on the GPU as free VRAM permits. A model with a Hadamard rotation runs on one tier only, because the GPU layers of a hybrid apply no rotation: a pinned split refuses at boot, and an `auto` split that does not hold the whole model on the GPU runs every layer on the CPU and logs one line.
 
 ```text
   Hybrid placement (example: host_layers = 10 of 24)
@@ -336,7 +336,7 @@ Recording every command of a step on the CPU still leaves the GPU idle if record
 | Execution Path | Families | Supported Weight Quantizations | KV Cache Dtypes |
 | --- | --- | --- | --- |
 | CPU (`naive`, `simd`, `simd_pf`) | Llama 3, Qwen3.5 | `Q8_0`, `Q4_0`, `Q4_1`, `Q6_K`, `Q2_0` *(note: `simd`/`simd_pf` accelerate `Q8_0`, `Q2_0`, and `f32`; `Q4_*` and `Q6_K` fall back to `naive` kernels parallelized across outputs)*. A file with a Hadamard rotation (`prism.hadamard.*` keys) runs here and on the fused GPU path | `f32`, `f16` |
-| Fused GPU & Hybrid (`vulkan_fused`) | Llama 3, Qwen3.5 | Llama: `Q8_0`, `Q4_0`. Qwen3.5: `Q8_0`, `Q2_0`, and `f32` for `ssm_alpha` and `ssm_beta` only. The runner detects the quant of each matrix, so one model can mix the quants of its family. A Qwen3.5 file with a Hadamard rotation runs on the fused runner. A hybrid split of such a file refuses | `f32`, `f16` |
+| Fused GPU & Hybrid (`vulkan_fused`) | Llama 3, Qwen3.5 | Llama: `Q8_0`, `Q4_0`. Qwen3.5: `Q8_0`, `Q2_0`, and `f32` for `ssm_alpha` and `ssm_beta` only. The runner detects the quant of each matrix, so one model can mix the quants of its family. A Qwen3.5 file with a Hadamard rotation runs on the fused runner. A hybrid split of such a file refuses, and `--gpu-layers auto` runs it on the CPU when the whole model does not fit the VRAM | `f32`, `f16` |
 
 Activations are `f32` across all paths, and GDN recurrent states remain `f32` regardless of `--kv-dtype`.
 

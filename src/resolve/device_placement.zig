@@ -29,6 +29,13 @@
 //!
 //! Family. A placement reads the values of the family entry of the card, never the layer shape.
 //!
+//! Rotation. A model with folded weights runs on the device alone or on the host alone: the fused
+//! runner rotates on the device, the CPU runner rotates on the host, and the GPU layers of a
+//! hybrid apply no rotation. An auto split of a run or a serve boot that the budget puts on both
+//! becomes the all-host split, and the boot states it in one line. A pinned count that puts the
+//! model on both refuses here, before the load of the runner, and so does an auto split of a bench.
+//! The refusal names the placements that run the model.
+//!
 //! Per-kind rules.
 //!
 //!   rule                          run               serve                     bench
@@ -180,6 +187,9 @@ pub const LayerChoice = struct {
     prefix_default: bool = false,
     /// The layer split, or null when the planner refused the pin.
     layer_split: ?kv_budget.LayerSplit = null,
+    /// True when the auto split took every layer to the host because the model has folded
+    /// weights and its layers do not all fit on the device.
+    all_host: bool = false,
     /// The placement the split selects. Null when the split refused.
     selects: ?PlacementKind = null,
 };
@@ -458,7 +468,8 @@ fn servePlacement(
     };
     const host: kv_budget.HostRequest = .{ .ram_split = plan.ram, .residency = true };
     // Only a pinned count is refused: the auto rule leaves every layer on the host instead.
-    const split = kv_budget.planLayerSplit(c, m.layers(), m.head_weights, kv, host, pin) catch |err|
+    const head = m.head_weights;
+    const budget_split = kv_budget.planLayerSplit(c, m.layers(), head, kv, host, pin) catch |err|
         return .{
             .layer_choice = layer_choice,
             .placement = .{ .refused = switch (err) {
@@ -466,6 +477,8 @@ fn servePlacement(
                 error.NoKvLayerInRange => .{ .layer_split_no_kv = pin.? },
             } },
         };
+    const split = allHostSplit(&card, pin, c, m, kv, host, budget_split);
+    layer_choice.all_host = split.host_layers != budget_split.host_layers;
     layer_choice.layer_split = split;
 
     // Build the placement that the split selects.
@@ -481,6 +494,9 @@ fn servePlacement(
         .hybrid => blk: {
             std.debug.assert(split.host_layers > 0);
             std.debug.assert(split.host_layers < n_layers);
+            if (rotationSplitRefusal(.serve, &card, split.host_layers)) |refusal| {
+                break :blk .{ .refused = refusal };
+            }
 
             const q = ramPlanOf(
                 kv,
@@ -653,7 +669,8 @@ fn sessionPlacement(
         .window = clamped.window,
     };
     // Only a pinned count is refused: the auto rule leaves every layer on the host instead.
-    const split = kv_budget.planLayerSplit(c, m.layers(), m.head_weights, kv, host, pin) catch |err|
+    const head = m.head_weights;
+    const budget_split = kv_budget.planLayerSplit(c, m.layers(), head, kv, host, pin) catch |err|
         return .{
             .layer_choice = layer_choice,
             .placement = .{ .refused = switch (err) {
@@ -661,6 +678,13 @@ fn sessionPlacement(
                 error.NoKvLayerInRange => .{ .layer_split_no_kv = pin.? },
             } },
         };
+    // A bench measures the split that the budget gives, so it keeps that split and refuses it
+    // below when the model has folded weights.
+    const split = if (kind == .bench)
+        budget_split
+    else
+        allHostSplit(&card, pin, c, m, kv, host, budget_split);
+    layer_choice.all_host = split.host_layers != budget_split.host_layers;
     layer_choice.layer_split = split;
 
     // Select the placement.
@@ -712,6 +736,10 @@ fn sessionPlacement(
             },
             .hybrid => {},
         }
+    }
+
+    if (rotationSplitRefusal(kind, &card, split.host_layers)) |refusal| {
+        return .{ .layer_choice = layer_choice, .placement = .{ .refused = refusal } };
     }
 
     // Plan the RAM of the hybrid.
@@ -1027,6 +1055,43 @@ fn layerSplitRefusal(
             .usable = q.usable,
         },
     };
+}
+
+/// The split of a boot on a card that can hold a rotation. A model with folded weights runs on
+/// the device alone or on the host alone, so an auto split with layers on both becomes the
+/// all-host split. A pinned count and a card without a rotation keep `split`.
+fn allHostSplit(
+    card: *const loader.ModelCard,
+    pin: ?u32,
+    c: kv_budget.Caps,
+    m: ModelNeeds,
+    kv: kv_budget.KvStructure,
+    host: kv_budget.HostRequest,
+    split: kv_budget.LayerSplit,
+) kv_budget.LayerSplit {
+    const on_both = split.host_layers > 0 and split.host_layers < card.n_layers;
+    if (pin != null or card.hadamard_rotation == null or !on_both) return split;
+
+    // The all-host split holds no device suffix, so no budget refuses it.
+    const all_host = kv_budget.planLayerSplit(c, m.layers(), m.head_weights, kv, host, 0) catch
+        unreachable;
+    std.debug.assert(all_host.host_layers == card.n_layers);
+    return all_host;
+}
+
+/// The refusal of a split with `host_layers` host layers when the card holds a rotation, or null
+/// for a card that a split can run.
+fn rotationSplitRefusal(kind: Kind, card: *const loader.ModelCard, host_layers: u32) ?Refusal {
+    std.debug.assert(host_layers >= 1);
+    std.debug.assert(host_layers < card.n_layers);
+
+    if (card.hadamard_rotation == null) return null;
+
+    return .{ .rotation_split = .{
+        .kind = kind,
+        .host_layers = host_layers,
+        .n_layers = card.n_layers,
+    } };
 }
 
 /// The values of the family entry of `card`.
