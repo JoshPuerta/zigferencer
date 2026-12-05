@@ -13,6 +13,9 @@
 //! `LinearReduce.laneOrderOutput`, the f32 order of the shader on the CPU. The kernel must give
 //! those bits.
 //!
+//! Q4_0 rows. The Q4_0 form of `LinearReduce` fuses no `precise` chain, so its oracle is
+//! `linearF32Q40` within the declared relative tolerance. Its row offsets must place each row.
+//!
 //! Faults. A divergence names one of three faults. The reduction order does not match, the f16 to
 //! f32 decode of the scale differs, or the i8 byte decode differs. A tolerance absorbs all three.
 //!
@@ -68,6 +71,24 @@ fn buildScaledWeight(weight_data: []u8, in_features: usize, out_features: usize)
             const scale: u16 = @intCast(0x3000 + (j * 7 + blk * 13) % 0x400);
             const at = j * output_bytes + blk * q8_0_block_bytes;
             std.mem.writeInt(u16, weight_data[at..][0..2], scale, .little);
+        }
+    }
+}
+
+/// Fill `weight_data` with a synthetic Q4_0 weight: 18-byte blocks of an f16 scale that is no
+/// power of two and 16 bytes of nibbles that differ by output, block, and byte.
+fn buildQ40Weight(weight_data: []u8, in_features: usize, out_features: usize) void {
+    const blocks = in_features / q8_0_block_elems;
+    const block_bytes = kernels.q4_0_block_bytes;
+    std.debug.assert(weight_data.len == out_features * blocks * block_bytes);
+    for (0..out_features) |j| {
+        for (0..blocks) |blk| {
+            const at = (j * blocks + blk) * block_bytes;
+            const scale: u16 = @intCast(0x3000 + (j * 7 + blk * 13) % 0x400);
+            std.mem.writeInt(u16, weight_data[at..][0..2], scale, .little);
+            for (weight_data[at + 2 ..][0 .. block_bytes - 2], 0..) |*b, i| {
+                b.* = @intCast((j * 5 + blk * 3 + i * 17) % 256);
+            }
         }
     }
 }
@@ -270,6 +291,73 @@ fn runReduceRowsCheck(
     }
 }
 
+/// Run the Q4_0 form of `LinearReduce.recordRows` over `rows` distinct input rows. Each output row
+/// must stay within the declared tolerance of `linearF32Q40` on its own input row, and the guard
+/// outputs after the last row must stay NaN.
+fn runQ40RowsCheck(
+    allocator: std.mem.Allocator,
+    in_features: usize,
+    out_features: usize,
+    rows: u32,
+) !void {
+    const runner = try openRunner(allocator);
+    defer runner.deinit();
+
+    const output_bytes = in_features / q8_0_block_elems * kernels.q4_0_block_bytes;
+    const weight_bytes = try allocator.alloc(u8, out_features * output_bytes);
+    defer allocator.free(weight_bytes);
+    buildQ40Weight(weight_bytes, in_features, out_features);
+    const w_tensor: Tensor = .{
+        .dtype = .q4_0,
+        .n_dims = 2,
+        .shape = .{ @intCast(in_features), @intCast(out_features), 0, 0 },
+        .byte_stride = .{ @intCast(output_bytes), 0, 0, 0 },
+        .data = weight_bytes,
+    };
+
+    const input = try allocator.alloc(f32, rows * in_features);
+    defer allocator.free(input);
+    for (input, 0..) |*v, i| {
+        v.* = @sin(@as(f32, @floatFromInt(i)));
+    }
+
+    // One guard block of `out_features` outputs follows the last row.
+    const out = try allocator.alloc(f32, (rows + 1) * out_features);
+    defer allocator.free(out);
+    @memset(out, std.math.nan(f32));
+
+    const ctx = &runner.ctx;
+    var weight = try kernels.Q80Weight.initQ40(ctx, weight_bytes, in_features, out_features);
+    defer weight.deinit();
+
+    var kernel = try kernels.LinearReduce.init(&runner.ctx, .q4_0);
+    defer kernel.deinit();
+
+    try kernel.dispatchRows(&weight, input, rows, out);
+    const want = try allocator.alloc(f32, out_features);
+    defer allocator.free(want);
+    const tolerance = kernels.LinearReduce.Quant.q4_0.tolerance.relative;
+    for (0..rows) |r| {
+        cpu_ops.linearF32Q40(input[r * in_features ..][0..in_features], w_tensor, want);
+        var scale_max: f32 = 0;
+        for (want) |v| {
+            scale_max = @max(scale_max, @abs(v));
+        }
+
+        for (out[r * out_features ..][0..out_features], want, 0..) |got, v, j| {
+            if (!(@abs(got - v) <= tolerance * scale_max)) {
+                const args = .{ rows, r, j, got, v };
+                std.debug.print("rows={d} row={d} j={d} gpu={e} cpu={e}\n", args);
+                return error.Q40RowDivergesFromCpu;
+            }
+        }
+    }
+
+    for (out[rows * out_features ..]) |guard| {
+        try std.testing.expect(std.math.isNan(guard));
+    }
+}
+
 // -- tests ------------------------------------------------------------------
 
 test "linearF32Q80: GPU bit-exact to CPU naive, k=64 n=32" {
@@ -310,4 +398,14 @@ test "LinearReduce: each row of `recordRows` gives the lane-order bits, none pas
 test "LinearReduce: a row offset on a grid that folds onto y, k=32 n=65537 rows=2" {
     // Row 1 writes at the offset 65537 through a grid whose last line holds groups past n.
     try runReduceRowsCheck(std.testing.allocator, 32, 65537, 2);
+}
+
+test "LinearReduce Q4_0: each row of `recordRows` stays within the tolerance, none past the last" {
+    // The fused runners record one Q4_0 row, and the offsets of rows past it must also hold.
+    for ([_]u32{ 1, 2, 7 }) |rows| {
+        try runQ40RowsCheck(std.testing.allocator, 1056, 49, rows);
+    }
+
+    // Row 1 writes at the offset 65537 through a grid whose last line holds groups past n.
+    try runQ40RowsCheck(std.testing.allocator, 32, 65537, 2);
 }

@@ -4,20 +4,31 @@
 //! narrowing kernels of one runner. It builds them in a fixed order, so the order of the pipeline
 //! creation does not change between runs.
 //!
-//! Kernels. A kernel exists only where the family can record it: the Q4_0 kernels for a family
-//! with Q4_0 weights, the GEMM by `fused_gemm`, and the narrowing at a narrow KV dtype. The
+//! Kernels. A kernel exists only where the family can record it: the matmul kernels of each quant
+//! in `fused_quants`, the GEMM by `fused_gemm`, and the narrowing at a narrow KV dtype. The
 //! `OpResources` of the layer kernel set build the kernels of the ops that a family can lack, and
 //! `Family.fusedGuard` refuses a shape past their shader arrays.
 //!
-//! Comptime. A build gate refuses non-Vulkan builds, and `optional` is comptime so that a family
-//! without a kernel builds no code for it.
+//! Matmul. `MatmulKernels` holds the reduce, the batch, and the GEMM kernel of one quant, and the
+//! `Forms` that `matmulKernel` reads. Every linear pipeline binds the same four storage buffers, so
+//! one set serves each kernel of each quant.
+//!
+//! Comptime. A build gate refuses non-Vulkan builds, and the quants are comptime so that a family
+//! without a quant builds no code for it.
 
+const std = @import("std");
 const build_options = @import("build_options");
+const vk = @import("vulkan");
 
 const vulkan_ctx = @import("../../ops_vulkan/vulkan_ctx.zig");
 const kernels = @import("../../ops_vulkan/kernels.zig");
 const dtype = @import("../../core/dtype.zig");
 const gpu_profile = @import("../../ops_vulkan/gpu_profile.zig");
+const layer_kernels = @import("../layer_kernels.zig");
+const matmul_kernel = @import("matmul_kernel.zig");
+
+const WeightQuant = layer_kernels.WeightQuant;
+const assert = std.debug.assert;
 
 comptime {
     if (!build_options.use_vulkan) {
@@ -27,17 +38,62 @@ comptime {
 
 // -- types ------------------------------------------------------------------
 
-/// Which optional kernels a family records.
-pub const OptionalKernels = struct { q4: bool, gemm: bool };
+/// The matmul kernels of one quant, and what they record on the device of the runner.
+pub const MatmulKernels = struct {
+    reduce: kernels.LinearReduce,
+    batch: kernels.LinearBatch,
+    /// Null: the family records no GEMM, or the quant has no GEMM form.
+    gemm: ?kernels.LinearGemm,
+    forms: Forms,
+
+    pub const Forms = matmul_kernel.Forms;
+
+    /// The kernels of `quant` with `forms`. Null: no fused kernel reads the quant.
+    fn init(
+        ctx: *const vulkan_ctx.Context,
+        quant: WeightQuant,
+        forms: Forms,
+    ) kernels.LinearReduce.InitError!?MatmulKernels {
+        const Reduce = kernels.LinearReduce.Quant;
+        const Batch = kernels.LinearBatch.Quant;
+        const Gemm = kernels.LinearGemm.Quant;
+        const sources: struct { reduce: Reduce, batch: Batch, gemm: ?Gemm } =
+            switch (quant) {
+                .q8_0 => .{ .reduce = .q8_0, .batch = .q8_0, .gemm = Gemm.q8_0 },
+                .q4_0 => .{ .reduce = .q4_0, .batch = .q4_0, .gemm = null },
+                .q2_0, .f32 => return null,
+            };
+        // A quant with no GEMM form has no GEMM in its forms.
+        if (forms.gemm) assert(sources.gemm != null);
+
+        var reduce: kernels.LinearReduce = try .init(ctx, sources.reduce);
+        errdefer reduce.deinit();
+
+        var batch: kernels.LinearBatch = try .init(ctx, sources.batch);
+        errdefer batch.deinit();
+
+        var gemm: ?kernels.LinearGemm = null;
+        if (forms.gemm) {
+            gemm = try kernels.LinearGemm.init(ctx, sources.gemm.?);
+        }
+        return .{ .reduce = reduce, .batch = batch, .gemm = gemm, .forms = forms };
+    }
+
+    fn deinit(self: *MatmulKernels) void {
+        if (self.gemm) |*k| {
+            k.deinit();
+        }
+
+        self.batch.deinit();
+        self.reduce.deinit();
+    }
+};
 
 /// The kernels of a runner, each with its pipeline and its set layout. Null: the family records no
 /// such kernel, or the KV dtype needs no narrowing.
 pub const Pipelines = struct {
-    linear: kernels.LinearReduce,
-    linear_batch: kernels.LinearBatch,
-    linear_q4: ?kernels.LinearReduce,
-    linear_batch_q4: ?kernels.LinearBatch,
-    linear_gemm: ?kernels.LinearGemm,
+    /// The matmul kernels of each quant. Null: the family reads no such quant.
+    linear: std.EnumArray(WeightQuant, ?MatmulKernels),
     rmsnorm: kernels.Rmsnorm,
     rmsnorm_batch: kernels.RmsnormBatch,
     rope: kernels.RopeMulti,
@@ -66,20 +122,16 @@ pub const Pipelines = struct {
         self.rope.deinit();
         self.rmsnorm_batch.deinit();
         self.rmsnorm.deinit();
-        if (self.linear_gemm) |*k| {
-            k.deinit();
+        deinitLinear(&self.linear);
+    }
+
+    /// The set layout that every linear pipeline shares: the layout of the first reduce kernel.
+    pub fn linearSetLayout(self: *const Pipelines) vk.DescriptorSetLayout {
+        for (&self.linear.values) |*entry| {
+            if (entry.*) |*m| return m.reduce.pipeline.set_layout;
         }
 
-        if (self.linear_batch_q4) |*k| {
-            k.deinit();
-        }
-
-        if (self.linear_q4) |*k| {
-            k.deinit();
-        }
-
-        self.linear_batch.deinit();
-        self.linear.deinit();
+        unreachable; // A family lists at least one quant with kernels.
     }
 
     /// The attention kernel set over the attention pipelines. It marks its passes in `prof`, and
@@ -97,30 +149,28 @@ pub const Pipelines = struct {
     pub const InitError = kernels.LinearReduce.InitError || kernels.Attention.InitError ||
         kernels.KvCommitF16.InitError;
 
-    /// Build the kernels. The two optional kernel sets follow `optional`, and the narrowing follows
-    /// `kv_dtype`.
+    /// Build the kernels. The matmul kernels follow `quants` and `gemm`, with at most
+    /// `row_matvec_max` rows of one reduce dispatch per row. The narrowing follows `kv_dtype`.
     pub fn init(
         ctx: *const vulkan_ctx.Context,
         kv_dtype: dtype.KvDtype,
-        comptime optional: OptionalKernels,
+        comptime quants: []const WeightQuant,
+        comptime gemm: bool,
+        row_matvec_max: u32,
     ) InitError!Pipelines {
+        comptime assert(quants.len >= 1);
         var p: Pipelines = undefined;
 
-        // Build the matmul kernels.
-        p.linear = try kernels.LinearReduce.init(ctx, .q8_0);
-        errdefer p.linear.deinit();
+        // Build the matmul kernels of each quant of the family, in the order of the enum.
+        p.linear = .initFill(null);
+        errdefer deinitLinear(&p.linear);
 
-        p.linear_batch = try kernels.LinearBatch.init(ctx, .q8_0);
-        errdefer p.linear_batch.deinit();
+        for (std.enums.values(WeightQuant)) |quant| {
+            if (std.mem.indexOfScalar(WeightQuant, quants, quant) == null) continue;
 
-        p.linear_q4 = if (optional.q4) try kernels.LinearReduce.init(ctx, .q4_0) else null;
-        errdefer if (p.linear_q4) |*k| k.deinit();
-
-        p.linear_batch_q4 = if (optional.q4) try kernels.LinearBatch.init(ctx, .q4_0) else null;
-        errdefer if (p.linear_batch_q4) |*k| k.deinit();
-
-        p.linear_gemm = if (optional.gemm) try kernels.LinearGemm.init(ctx, .q8_0) else null;
-        errdefer if (p.linear_gemm) |*k| k.deinit();
+            const forms = matmul_kernel.quantForms(quant, row_matvec_max, gemm) orelse continue;
+            p.linear.set(quant, try MatmulKernels.init(ctx, quant, forms));
+        }
 
         // Build the norm, rope, and elementwise kernels.
         p.rmsnorm = try kernels.Rmsnorm.init(ctx);
@@ -159,3 +209,18 @@ pub const Pipelines = struct {
         return p;
     }
 };
+
+// -- helpers ----------------------------------------------------------------
+
+/// Free the matmul kernels of each quant, in reverse enum order.
+fn deinitLinear(linear: *std.EnumArray(WeightQuant, ?MatmulKernels)) void {
+    var i = linear.values.len;
+    while (i > 0) {
+        i -= 1;
+        if (linear.values[i]) |*m| {
+            m.deinit();
+        }
+
+        linear.values[i] = null;
+    }
+}

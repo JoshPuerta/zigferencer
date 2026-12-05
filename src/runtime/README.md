@@ -45,6 +45,7 @@ comes in, and token ids go out.
 | `gpu/attn_record.zig` | The attention recorder of the fused and hybrid runners. |
 | `gpu/dispatch_guard.zig` | The gate of the head counts that a fused kernel dispatches. |
 | `gpu/qwen_gpu_guard.zig` | The load gate of the Qwen3.5 GPU kernels. |
+| `gpu/matmul_kernel.zig` | The matmul rules of the fused runners: the quant of each weight, the forms of each quant, and the kernel of each matmul. |
 
 ### Conversation
 

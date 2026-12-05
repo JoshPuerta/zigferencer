@@ -84,6 +84,7 @@ const fused_pipelines = @import("fused_pipelines.zig");
 const kv_cost = @import("../kv_cost.zig");
 const layer_kernels = @import("../layer_kernels.zig");
 const linear_dispatch = @import("../linear_dispatch.zig");
+const matmul_kernel = @import("matmul_kernel.zig");
 const weight_check = @import("../weight_check.zig");
 const step_row = @import("../step_row.zig");
 const tensor_lookup = @import("../tensor_lookup.zig");
@@ -110,6 +111,8 @@ const barrierShaderToTransfer = fused_commands.barrierShaderToTransfer;
 const Pipelines = fused_pipelines.Pipelines;
 const findOptional = tensor_lookup.find;
 const findTensor = tensor_lookup.findRequired;
+/// The one record helper of the layer matmuls and the lm_head, so both take one kernel choice.
+const recordMatmul = fused_layer_kernels.recordMatmul;
 
 const log = std.log.scoped(.runner);
 const log_kv = std.log.scoped(.kv);
@@ -120,11 +123,6 @@ comptime {
         @compileError("runtime/gpu/fused_runner.zig was included in a non-vulkan build.");
     }
 }
-
-// -- constants --------------------------------------------------------------
-
-/// The kernel choice of the layer kernel set. The lm_head takes the same choice by its rows.
-const matmulKernel = fused_layer_kernels.matmulKernel;
 
 // -- types ------------------------------------------------------------------
 
@@ -262,8 +260,11 @@ pub fn FusedRunner(comptime Family: type) type {
         kv_dtype: dtype.KvDtype,
         /// The embedding table, which the host reads for the lookup of each token.
         embed: *const Tensor,
-        /// The quant of every matmul weight. It picks the kernel form at every record site.
+        /// The quant of the first matrix of model layer 0. The hybrid tag names it, so a file of
+        /// mixed quants shares the blob tag of a uniform file with that first quant.
         quant: WeightQuant,
+        /// The quant of the lm_head. It picks the head matmul kernels and the head upload.
+        head_quant: WeightQuant,
         /// The most rows of a step that take one Q8_0 matvec per row on the driver of the device.
         row_matvec_max: u32,
 
@@ -291,6 +292,8 @@ pub fn FusedRunner(comptime Family: type) type {
         bindings: []layer_kernels.LayerBinding,
         /// The KV region of each layer. Null: a recurrent layer.
         kv_index: []?u32,
+        /// The quant of each matrix of each layer. It picks the matmul kernels and the upload.
+        quants: []layer_kernels.LayerQuants,
         /// The elements of each activation buffer in one step row.
         activation_widths: std.EnumArray(Activation, u32),
         /// True after init binds the last set. A ring recording stays valid only while no set
@@ -335,13 +338,15 @@ pub fn FusedRunner(comptime Family: type) type {
             @typeInfo(@TypeOf(Family.fusedGuard)).@"fn".return_type.?,
         ).error_union.error_set;
 
-        /// The family holds Q4_0 weights, so the runner builds the Q4_0 matmul kernels.
-        const has_q4 = std.mem.indexOfScalar(WeightQuant, Family.fused_quants, .q4_0) != null;
-
         comptime {
             layer_kernels.assertFamily(Family);
             layer_kernels.assertFusedFamily(Family);
             assert(Family.fused_quants.len >= 1);
+            // Every quant of the family has kernels, so a record site finds the kernels of each
+            // quant that detect accepts.
+            for (Family.fused_quants) |q| {
+                assert(matmul_kernel.quantForms(q, 1, true) != null);
+            }
             assert(prefill_rows_max >= 1);
             assert(prefill_rows_max <= limits.max_prefill_chunk);
         }
@@ -486,7 +491,7 @@ pub fn FusedRunner(comptime Family: type) type {
         ) InitError!*Self {
             // Refuse a model that the kernels cannot run, then a plan past the device.
             const refs = range.loaded.tensors;
-            const quant = try checkModel(range.loaded);
+            const quant = try checkModel(range.loaded, range.first);
             const kv_layout = try checkPlan(ctx, range, plan, kv_dtype);
 
             // Reserve the runner, and fill the fields that need no device allocation.
@@ -501,7 +506,9 @@ pub fn FusedRunner(comptime Family: type) type {
             errdefer if (kernels.drainStaging(ctx)) self.memory.deinit();
 
             // Build the kernels, the op resources, the device scratch, and the KV store.
-            self.pipelines = try .init(ctx, kv_dtype, .{ .q4 = has_q4, .gemm = Family.fused_gemm });
+            const quants = Family.fused_quants;
+            const gemm = Family.fused_gemm;
+            self.pipelines = try .init(ctx, kv_dtype, quants, gemm, self.row_matvec_max);
             errdefer self.pipelines.deinit();
 
             self.op_resources = try .init(Family, ctx, &self.card, self.prefill_batch_max);
@@ -515,7 +522,7 @@ pub fn FusedRunner(comptime Family: type) type {
 
             // Allocate the host stages, the host logits, and the tables of the range.
             errdefer self.freeHost();
-            try self.allocHost();
+            try self.allocHost(range.loaded);
 
             // Upload the weights of each layer and of the head, then zero the recurrent slabs.
             errdefer if (kernels.drainStaging(ctx)) self.freeSlabs();
@@ -1163,9 +1170,9 @@ pub fn FusedRunner(comptime Family: type) type {
         // -- helpers: init --------------------------------------------------
 
         /// Refuse a card of another family, a weight that no kernel reads or that the card does
-        /// not describe, and a shape past the shader arrays. Returns the quant of the matmul
-        /// weights.
-        fn checkModel(loaded: *const loader.Loaded) InitError!WeightQuant {
+        /// not describe, and a shape past the shader arrays. Returns the quant of the first matrix
+        /// of model layer 0.
+        fn checkModel(loaded: *const loader.Loaded, first: u32) InitError!WeightQuant {
             const card = &loaded.card;
             try weight_check.requireFamily(Family, card);
             try linear_dispatch.requireWeights(loaded.tensors, card.n_layers);
@@ -1174,34 +1181,79 @@ pub fn FusedRunner(comptime Family: type) type {
             try kernels.AttentionSplit.guardHeadDim(card.head_dim);
             try Family.fusedGuard(card);
             try dispatch_guard.requireNoRotation(card);
-            return detectQuant(loaded);
+
+            // Refuse a matrix of the range or a head that no kernel of the family reads.
+            var layer = first;
+            while (layer < card.n_layers) : (layer += 1) {
+                _ = try layerQuants(loaded, layer);
+            }
+
+            _ = try headQuant(loaded, first);
+            return modelQuant(loaded);
         }
 
-        /// The quant of the matmul weights: the dtype of the first matrix of model layer 0. Each
-        /// upload checks its tensor against it, so one model holds one quant.
-        fn detectQuant(loaded: *const loader.Loaded) InitError!WeightQuant {
+        /// The quant of the first matrix of model layer 0. A hybrid runner runs that layer on the
+        /// host, so its quant is a name of the model and not a kernel choice.
+        fn modelQuant(loaded: *const loader.Loaded) InitError!WeightQuant {
             for (Family.layerWeights(&loaded.card, 0)) |role| {
                 if (!role.isMatrix()) continue;
 
                 const ref = try tensor_lookup.findRole(Family, loaded.tensors, role, 0);
-                const quant: WeightQuant = switch (ref.tensor.dtype) {
-                    .q8_0 => .q8_0,
-                    .q4_0 => .q4_0,
-                    else => {
-                        refuseDtype(ref.name, ref.tensor.dtype);
-                        return error.UnsupportedWeightDtype;
-                    },
-                };
-                const known = std.mem.indexOfScalar(WeightQuant, Family.fused_quants, quant);
-                if (known == null) {
-                    refuseDtype(ref.name, ref.tensor.dtype);
-                    return error.UnsupportedWeightDtype;
-                }
-
-                return quant;
+                return matrixQuant(ref.name, role, ref.tensor.dtype);
             }
 
             unreachable; // Every layer of a family holds a matrix.
+        }
+
+        /// The quant of each matrix of model layer `layer`.
+        fn layerQuants(
+            loaded: *const loader.Loaded,
+            layer: u32,
+        ) InitError!layer_kernels.LayerQuants {
+            assert(layer < loaded.card.n_layers);
+
+            var quants: layer_kernels.LayerQuants = .initFill(null);
+            for (Family.layerWeights(&loaded.card, layer)) |role| {
+                if (!role.isMatrix()) continue;
+
+                const ref = try tensor_lookup.findRole(Family, loaded.tensors, role, layer);
+                quants.set(role, try matrixQuant(ref.name, role, ref.tensor.dtype));
+            }
+
+            return quants;
+        }
+
+        /// The quant of the lm_head of a range from model layer `first`. A Q6_K head converts to
+        /// Q4_0 only next to Q4_0 layers, because the conversion loses precision.
+        fn headQuant(loaded: *const loader.Loaded, first: u32) InitError!WeightQuant {
+            assert(first < loaded.card.n_layers);
+
+            // A tied model reuses the embedding table as the lm_head.
+            const refs = loaded.tensors;
+            const output = findOptional(refs, loader.head_tensor);
+            const name = if (output == null) loader.embed_tensor else loader.head_tensor;
+            const head = output orelse try findTensor(refs, loader.embed_tensor);
+            if (head.dtype != .q6_k) return matrixQuant(name, null, head.dtype);
+
+            var layer = first;
+            while (layer < loaded.card.n_layers) : (layer += 1) {
+                const quants = try layerQuants(loaded, layer);
+                for (quants.values) |quant| {
+                    if (quant == .q4_0) return .q4_0;
+                }
+            }
+
+            refuseDtype(name, head.dtype);
+            return error.UnsupportedWeightDtype;
+        }
+
+        /// The quant of the matrix `name` of `dtype` in `role`, or a refusal when no kernel of the
+        /// family reads it. A null `role` is the lm_head.
+        fn matrixQuant(name: []const u8, role: ?Weight, d: dtype.GgmlType) InitError!WeightQuant {
+            return matmul_kernel.weightQuant(Family.fused_quants, role, d) orelse {
+                refuseDtype(name, d);
+                return error.UnsupportedWeightDtype;
+            };
         }
 
         /// Check the plan, and refuse a KV layout, a record box, or a plan past the device before
@@ -1337,6 +1389,7 @@ pub fn FusedRunner(comptime Family: type) type {
                 .kv_dtype = kv_dtype,
                 .embed = embed,
                 .quant = quant,
+                .head_quant = try headQuant(range.loaded, range.first),
                 .row_matvec_max = limits.rowMatvecMax(ctx.driver),
                 .pipelines = undefined, // built by `initRange` right after this value
                 .op_resources = undefined, // built by `initRange` after the pipelines
@@ -1353,6 +1406,7 @@ pub fn FusedRunner(comptime Family: type) type {
                 .set_kv_commit = .null_handle,
                 .bindings = &.{},
                 .kv_index = &.{},
+                .quants = &.{},
                 .activation_widths = activationWidths(&card),
                 .sets_fixed = false,
                 .logits = &.{},
@@ -1401,8 +1455,9 @@ pub fn FusedRunner(comptime Family: type) type {
         }
 
         /// Allocate the host stages, the host logits, and the tables of the range: an empty store,
-        /// a binding, and a KV index for each layer. The caller frees a partial allocation.
-        fn allocHost(self: *Self) InitError!void {
+        /// a binding, a KV index, and the matrix quants of each layer. The caller frees a partial
+        /// allocation.
+        fn allocHost(self: *Self, loaded: *const loader.Loaded) InitError!void {
             // The input stage holds one row per step row, and the output stage the logits rows.
             const rows: u64 = self.prefill_batch_max;
             const logits_elems = @as(usize, self.logit_rows_max) * self.card.vocab_size;
@@ -1415,6 +1470,7 @@ pub fn FusedRunner(comptime Family: type) type {
             @memset(self.layers, .empty(self.commands.ctx));
             self.bindings = try self.gpa.alloc(layer_kernels.LayerBinding, self.n_layers);
             self.kv_index = try self.gpa.alloc(?u32, self.n_layers);
+            self.quants = try self.gpa.alloc(layer_kernels.LayerQuants, self.n_layers);
 
             // Give each layer its KV index. The rule counts what the walk counts, and the walk
             // fills the KV height of the store.
@@ -1429,11 +1485,18 @@ pub fn FusedRunner(comptime Family: type) type {
             }
 
             assert(n_kv == self.kv.layout.n_layers);
+
+            // Give each layer the quant of each matrix, which `checkModel` accepted.
+            for (self.quants, 0..) |*quants, j| {
+                const layer = self.first_layer + @as(u32, @intCast(j));
+                quants.* = try layerQuants(loaded, layer);
+            }
         }
 
         /// Free the host logits and the tables of `allocHost`. An empty slice frees nothing, and
         /// `commands` frees the stages.
         fn freeHost(self: *Self) void {
+            self.gpa.free(self.quants);
             self.gpa.free(self.kv_index);
             self.gpa.free(self.bindings);
             self.gpa.free(self.layers);
@@ -1447,7 +1510,7 @@ pub fn FusedRunner(comptime Family: type) type {
             const uploads = try self.uploadOrder(refs);
             defer self.gpa.free(uploads);
 
-            const largest = try self.memory.plan(uploads, self.quant);
+            const largest = try self.memory.plan(uploads);
             const bytes = fused_weights.stageBytes(largest, self.commands.swap_chunk_bytes);
             fused_weights.logHeaps(self.commands.ctx, "before");
             var stage: kernels.UploadStage = .init(self.commands.ctx);
@@ -1490,10 +1553,13 @@ pub fn FusedRunner(comptime Family: type) type {
                         if (role.isMatrix() != matrices) continue;
 
                         const ref = try tensor_lookup.findRole(Family, refs, role, layer);
+                        const quant = self.quants[index].get(role);
+                        assert((quant != null) == matrices);
                         list.appendAssumeCapacity(.{
                             .site = .{ .layer = .{ .index = index, .role = role } },
                             .name = ref.name,
                             .tensor = &ref.tensor,
+                            .quant = quant,
                         });
                     }
                 }
@@ -1503,11 +1569,17 @@ pub fn FusedRunner(comptime Family: type) type {
             const output = findOptional(refs, loader.head_tensor);
             const norm_name = loader.output_norm_tensor;
             const norm = try findTensor(refs, norm_name);
-            list.appendAssumeCapacity(.{ .site = .output_norm, .name = norm_name, .tensor = norm });
+            list.appendAssumeCapacity(.{
+                .site = .output_norm,
+                .name = norm_name,
+                .tensor = norm,
+                .quant = null,
+            });
             list.appendAssumeCapacity(.{
                 .site = .lm_head,
                 .name = if (output == null) loader.embed_tensor else loader.head_tensor,
                 .tensor = output orelse self.embed,
+                .quant = self.head_quant,
             });
             return list.toOwnedSlice(self.gpa);
         }
@@ -1515,7 +1587,7 @@ pub fn FusedRunner(comptime Family: type) type {
         /// Upload one weight, and keep its view where the sets of its layer or of the head find
         /// it. Each view holds the bytes that the dry run of `WeightMemory.plan` placed for it.
         fn upload(self: *Self, stage: *kernels.UploadStage, u: Upload) InitError!void {
-            const bytes = u.arenaBytes(self.quant);
+            const bytes = u.arenaBytes();
             if (!u.isMatrix()) {
                 const view = try self.memory.vector(stage, u.name, u.tensor);
                 assert(view.range == bytes.small);
@@ -1527,9 +1599,10 @@ pub fn FusedRunner(comptime Family: type) type {
                 return;
             }
 
+            const quant = u.quant.?;
             const weight = switch (u.site) {
-                .lm_head => try self.memory.lmHead(stage, self.gpa, self.quant, u.name, u.tensor),
-                else => try self.memory.matrix(stage, self.quant, u.name, u.tensor),
+                .lm_head => try self.memory.lmHead(stage, self.gpa, quant, u.name, u.tensor),
+                else => try self.memory.matrix(stage, quant, u.name, u.tensor),
             };
             assert(weight.scales.range == bytes.small);
             assert(weight.quants.range == bytes.quants);
@@ -1664,7 +1737,7 @@ pub fn FusedRunner(comptime Family: type) type {
             // Make the head sets, then the layer sets, which equal the count of the count pass.
             const p = &self.pipelines;
             self.set_output_norm = try self.mkSet(p.rmsnorm.pipeline.set_layout, &norm_infos);
-            self.set_lm_head = try self.mkSet(p.linear.pipeline.set_layout, &lm_head_infos);
+            self.set_lm_head = try self.mkSet(p.linearSetLayout(), &lm_head_infos);
             const merge_layout = p.attention_split.merge.set_layout;
             self.set_attention_merge = try self.mkSet(merge_layout, &merge_infos);
             if (p.kv_commit) |*k| {
@@ -1757,7 +1830,7 @@ pub fn FusedRunner(comptime Family: type) type {
                 .rope_freqs = bi(b.rope_factors),
                 .attn_records = bi(b.attn_records),
                 .kv = &self.kv,
-                .k_linear = &p.linear,
+                .linear_set_layout = p.linearSetLayout(),
                 .k_rmsnorm = &p.rmsnorm,
                 .k_rope = &p.rope,
                 .k_swiglu = &p.swiglu,
@@ -1814,13 +1887,8 @@ pub fn FusedRunner(comptime Family: type) type {
                 .kv_index = self.kv_index,
                 .widths = &self.activation_widths,
                 .recurrent = Family.recurrentElems(&self.card),
-                .quant = self.quant,
-                .k_linear = &p.linear,
-                .k_linear_batch = &p.linear_batch,
-                .k_linear_q4 = if (p.linear_q4) |*k| k else null,
-                .k_linear_batch_q4 = if (p.linear_batch_q4) |*k| k else null,
-                .k_linear_gemm = self.gemmKernel(),
-                .row_matvec_max = self.row_matvec_max,
+                .quants = self.quants,
+                .linear = &p.linear,
                 .k_rmsnorm = &p.rmsnorm,
                 .k_rmsnorm_batch = &p.rmsnorm_batch,
                 .k_rope = &p.rope,
@@ -1836,14 +1904,6 @@ pub fn FusedRunner(comptime Family: type) type {
                 .attn_shape = self.attnShape(stride),
                 .step = input,
             };
-        }
-
-        /// The GEMM of the runner at its quant. Null: the family records no GEMM, or the weights
-        /// are Q4_0, because the GEMM has no Q4_0 form.
-        fn gemmKernel(self: *Self) ?*kernels.LinearGemm {
-            if (self.quant != .q8_0) return null;
-
-            return if (self.pipelines.linear_gemm) |*k| k else null;
         }
 
         /// The commit kernel, its set, and the two scratch pairs, for `recordKvCommit`.
@@ -1918,7 +1978,9 @@ pub fn FusedRunner(comptime Family: type) type {
             self.pipelines.rmsnorm.recordInto(cb, set, card.embedding_length, card.rms_norm_eps);
             barrierShader(vkd, cb);
             prof.mark(cb, .initOne(.final_norm), null);
-            self.recordHeadMatmul(cb, 1);
+            const linear = &self.pipelines.linear;
+            const shape = self.headShape(1);
+            recordMatmul(cb, linear, self.head_quant, self.set_lm_head, "lm_head", shape);
             barrierShaderToTransfer(vkd, cb);
             prof.mark(cb, .initOne(.lm_head), null);
             self.recordReadback(cb, prof, 1);
@@ -1961,45 +2023,24 @@ pub fn FusedRunner(comptime Family: type) type {
 
             // Run the lm_head over the suffix, and read the logits back.
             prof.mark(cb, .initOne(.final_norm), null);
-            self.recordHeadMatmul(cb, n_logits);
+            const linear = &self.pipelines.linear;
+            const shape = self.headShape(n_logits);
+            recordMatmul(cb, linear, self.head_quant, self.set_lm_head, "lm_head", shape);
             barrierShaderToTransfer(vkd, cb);
             prof.mark(cb, .initOne(.lm_head), null);
             self.recordReadback(cb, prof, n_logits);
         }
 
-        /// Record the lm_head over `rows` rows. `matmulKernel` picks the kernel and the quant picks
-        /// its form, as in the layer kernel set.
-        fn recordHeadMatmul(self: *Self, cb: vk.CommandBuffer, rows: u32) void {
-            const p = &self.pipelines;
-            const set = self.set_lm_head;
+        /// The shape of the lm_head over `rows` rows. The lm_head set binds the whole `x_norm` and
+        /// logits buffers, so each row must fit in them.
+        fn headShape(self: *const Self, rows: u32) fused_layer_kernels.MatmulShape {
             const k = self.card.embedding_length;
             const n = self.card.vocab_size;
-            // The set binds the whole `x_norm` and logits buffers, so each row must fit in them.
+            assert(rows >= 1);
             assert(rows <= self.logit_rows_max);
             assert(@as(u64, rows) * n * @sizeOf(f32) <= self.buffers.logits.capacity);
             assert(@as(u64, rows) * k * @sizeOf(f32) <= self.buffers.acts.get(.x_norm).capacity);
-
-            const gemm = self.gemmKernel();
-            const choice = matmulKernel(rows, self.quant, gemm != null, self.row_matvec_max);
-            if (comptime core_log.hot) {
-                const args = .{ choice, self.quant, rows, k, n };
-                log_dispatch.debug("  matmul lm_head {t} ({t}): b {d} k {d} n {d}", args);
-            }
-
-            switch (choice) {
-                .reduce => switch (self.quant) {
-                    .q8_0 => p.linear.recordRows(cb, set, k, n, rows),
-                    .q4_0 => {
-                        assert(rows == 1);
-                        p.linear_q4.?.recordInto(cb, set, k, n);
-                    },
-                },
-                .gemm => gemm.?.recordInto(cb, set, rows, k, n),
-                .batch => switch (self.quant) {
-                    .q8_0 => p.linear_batch.recordInto(cb, set, rows, k, n),
-                    .q4_0 => p.linear_batch_q4.?.recordInto(cb, set, rows, k, n),
-                },
-            }
+            return .{ .rows = rows, .k = k, .n = n };
         }
 
         /// Copy `n_logits` logits rows to `stage_out`. The caller recorded the barrier.

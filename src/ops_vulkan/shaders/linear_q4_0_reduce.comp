@@ -51,11 +51,14 @@
 //   and i ascending, with element i before element i + 16, and lane 0 adds L ascending.
 //
 // Bindings
-//   0     readonly   f32   input[k]
+//   0     readonly   f32   input[in_off + k]
 //   1     readonly   f16   scales[(k / 32) * n]
 //   2     readonly   uint  quants_packed[(k / 8) * n]
-//   3     writeonly  f32   out[n]
-//   push  uint k, uint n
+//   3     writeonly  f32   out[out_off + n]
+//   push  uint k, uint n, uint in_off, uint out_off
+//
+//   The push constants match `linear_q8_0_reduce.comp`, so one host wrapper records both. The
+//   offsets count elements. They change only the indices, and the float operations stay the same.
 //
 // Defines
 //   GRID_X  workgroups on the x axis, from `limits.reduce_grid_x`
@@ -92,6 +95,8 @@ layout(std430, set = 0, binding = 3) writeonly buffer OutBuf {
 layout(push_constant) uniform Params {
     uint k;
     uint n;
+    uint in_off;
+    uint out_off;
 } params;
 
 shared float lds_partials[32];
@@ -121,8 +126,8 @@ void main() {
             uint shift = (i & 3u) * 8u;
             int lo = int((word >> shift) & 0xFu) - 8;
             int hi = int((word >> (shift + 4u)) & 0xFu) - 8;
-            partial += input_buf.data[blk * 32u + i] * scale * float(lo);
-            partial += input_buf.data[blk * 32u + 16u + i] * scale * float(hi);
+            partial += input_buf.data[params.in_off + blk * 32u + i] * scale * float(lo);
+            partial += input_buf.data[params.in_off + blk * 32u + 16u + i] * scale * float(hi);
         }
     }
 
@@ -136,6 +141,6 @@ void main() {
             sum += lds_partials[i];
         }
 
-        out_buf.data[j] = sum;
+        out_buf.data[params.out_off + j] = sum;
     }
 }

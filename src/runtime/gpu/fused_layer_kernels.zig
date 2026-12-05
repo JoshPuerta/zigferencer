@@ -26,11 +26,10 @@
 //! `attention`. So those three switch on the kind, and `gdn` and `kvCommit` switch for a prefill
 //! chunk alone. The other methods loop over the step rows.
 //!
-//! Matmul. `matmulKernel` of `matmul_kernel.zig` picks the kernel from the row count, and the
-//! lm_head of the runner takes the same choice. A Q8_0 matmul of 2 to `row_matvec_max` rows takes
-//! the reduce kernel once per row, so each row gets the bits of a one-row step. The weight quant
-//! picks the Q8_0 or the Q4_0 form of the reduce and the batch kernel. The GEMM has no Q4_0 form,
-//! so a Q4_0 value holds no GEMM.
+//! Matmul. `quants` holds the quant of each matrix of each layer of the range, beside `bindings`.
+//! The quant picks the `MatmulKernels` of the matmul, and `matmulKernel` of `matmul_kernel.zig`
+//! picks the kernel from the row count and the `Forms` of those kernels. `recordMatmul` records
+//! every matmul of a layer and the lm_head of the runner, so one choice serves both.
 //!
 //! Bind pass. The bind half of this set lives in `fused_layer_bind.zig`. Each record method here
 //! has a bind method of the same name there, and the two pair up through `assertSets`: the bind
@@ -54,6 +53,7 @@ const matmul_kernel = @import("matmul_kernel.zig");
 const attn_record = @import("attn_record.zig");
 const gpu_profile = @import("../../ops_vulkan/gpu_profile.zig");
 const fused_commands = @import("fused_commands.zig");
+const fused_pipelines = @import("fused_pipelines.zig");
 const layer_kernels = @import("../layer_kernels.zig");
 const layer_op = @import("../../core/layer_op.zig");
 const core_log = @import("../../core/utils/log.zig");
@@ -63,6 +63,8 @@ const KvKind = @import("../../core/kv_index.zig").KvKind;
 const Activation = layer_kernels.Activation;
 const LayerBinding = layer_kernels.LayerBinding;
 const LayerOp = layer_kernels.LayerOp;
+const LayerQuants = layer_kernels.LayerQuants;
+const MatmulKernels = fused_pipelines.MatmulKernels;
 const OpPart = layer_op.OpPart;
 const Projection = layer_kernels.Projection;
 const StepKind = layer_kernels.StepKind;
@@ -92,6 +94,9 @@ comptime {
 
 pub const MatmulKernel = matmul_kernel.MatmulKernel;
 
+/// The rows of one matmul and the input and output widths of its weight.
+pub const MatmulShape = struct { rows: u32, k: u32, n: u32 };
+
 /// The layer kernel set of the step entry `kind`.
 pub fn FusedLayerKernels(comptime kind: StepKind) type {
     return struct {
@@ -119,17 +124,10 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
         /// The state and conv elements of one slot of a recurrent layer.
         recurrent: layer_kernels.RecurrentElems,
 
-        /// The quant of every matmul weight of the range.
-        quant: WeightQuant,
-        k_linear: *kernels.LinearReduce,
-        k_linear_batch: *kernels.LinearBatch,
-        /// Null in a family without Q4_0 weights.
-        k_linear_q4: ?*kernels.LinearReduce,
-        k_linear_batch_q4: ?*kernels.LinearBatch,
-        /// Null: the batch kernel serves every row count past the per-row reduce counts.
-        k_linear_gemm: ?*kernels.LinearGemm,
-        /// The most rows that take one Q8_0 matvec per row, from `limits.rowMatvecMax`.
-        row_matvec_max: u32,
+        /// The quant of each matrix of each layer of the range.
+        quants: []const LayerQuants,
+        /// The matmul kernels of each quant of the family.
+        linear: *std.EnumArray(WeightQuant, ?MatmulKernels),
         k_rmsnorm: *kernels.Rmsnorm,
         k_rmsnorm_batch: *kernels.RmsnormBatch,
         k_rope: *kernels.RopeMulti,
@@ -181,8 +179,13 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
             assert(outs.len <= layer_kernels.projections_max);
 
             const sets = self.opSets(layer, op, outs.len);
+            const quants = &self.quants[self.rangeIndex(layer)];
+            const rows = self.rowCount();
+            const k = self.width(in);
             for (outs, sets[0..outs.len]) |p, set| {
-                self.recordMatmul(p.weight, set, self.width(in), self.width(p.out));
+                const quant = quants.get(p.weight).?;
+                const shape: MatmulShape = .{ .rows = rows, .k = k, .n = self.width(p.out) };
+                recordMatmul(self.cb, self.linear, quant, set, @tagName(p.weight), shape);
             }
 
             self.closeShader(op, null);
@@ -552,34 +555,6 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
             return w;
         }
 
-        /// Record one matmul over the step rows. `matmulKernel` picks the kernel, and the quant
-        /// picks its form.
-        fn recordMatmul(self: *Self, weight: Weight, set: vk.DescriptorSet, k: u32, n: u32) void {
-            const rows = self.rowCount();
-            if (self.quant == .q4_0) assert(self.k_linear_gemm == null);
-            const has_gemm = self.k_linear_gemm != null;
-            const choice = matmulKernel(rows, self.quant, has_gemm, self.row_matvec_max);
-            if (comptime core_log.hot) {
-                const args = .{ weight, choice, self.quant, rows, k, n };
-                log_dispatch.debug("  matmul {t} {t} ({t}): b {d} k {d} n {d}", args);
-            }
-
-            switch (choice) {
-                .reduce => switch (self.quant) {
-                    .q8_0 => self.k_linear.recordRows(self.cb, set, k, n, rows),
-                    .q4_0 => {
-                        assert(rows == 1);
-                        self.k_linear_q4.?.recordInto(self.cb, set, k, n);
-                    },
-                },
-                .gemm => self.k_linear_gemm.?.recordInto(self.cb, set, rows, k, n),
-                .batch => switch (self.quant) {
-                    .q8_0 => self.k_linear_batch.recordInto(self.cb, set, rows, k, n),
-                    .q4_0 => self.k_linear_batch_q4.?.recordInto(self.cb, set, rows, k, n),
-                },
-            }
-        }
-
         /// Copy row `i` of `src` to the row of step row `i` in the KV region `(index, t)`, with one
         /// copy command that holds one region per step row.
         fn scatterRows(self: *Self, src: vk.Buffer, index: u32, t: KvKind) void {
@@ -764,6 +739,34 @@ pub fn assertSets(sets: *const [op_sets_max]vk.DescriptorSet, count: usize) void
 }
 
 pub const matmulKernel = matmul_kernel.matmulKernel;
+
+/// Record one matmul of `shape.rows` rows with the kernels of `quant` into `cb`. `matmulKernel`
+/// picks the kernel from the forms of the kernels. `name` names the weight in the dispatch log.
+pub fn recordMatmul(
+    cb: vk.CommandBuffer,
+    linear: *std.EnumArray(WeightQuant, ?MatmulKernels),
+    quant: WeightQuant,
+    set: vk.DescriptorSet,
+    name: []const u8,
+    shape: MatmulShape,
+) void {
+    assert(shape.k >= 1);
+    assert(shape.n >= 1);
+
+    // The runner builds the kernels of every quant of the family, and detect accepts no other.
+    const m = &linear.getPtr(quant).*.?;
+    const choice = matmulKernel(shape.rows, m.forms);
+    if (comptime core_log.hot) {
+        const args = .{ name, choice, quant, shape.rows, shape.k, shape.n };
+        log_dispatch.debug("  matmul {s} {t} ({t}): b {d} k {d} n {d}", args);
+    }
+
+    switch (choice) {
+        .reduce => m.reduce.recordRows(cb, set, shape.k, shape.n, shape.rows),
+        .batch => m.batch.recordInto(cb, set, shape.rows, shape.k, shape.n),
+        .gemm => m.gemm.?.recordInto(cb, set, shape.rows, shape.k, shape.n),
+    }
+}
 
 // -- helpers ----------------------------------------------------------------
 

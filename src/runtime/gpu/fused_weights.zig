@@ -14,7 +14,9 @@
 //! Heaps. The `runner` debug log prints the usage and the budget of each memory heap before and
 //! after the upload. A device loss during the upload then has the heap state of its run beside it.
 //!
-//! Head. A Q6_K lm_head of a Q4_0 model converts to Q4_0, because no Q6_K kernel exists.
+//! Quants. Each matrix uploads in the form of its own quant, which the runner detects per weight.
+//!
+//! Head. A Q6_K lm_head next to Q4_0 layers converts to Q4_0, because no Q6_K kernel exists.
 //!
 //! Q2_0. No fused kernel reads Q2_0, so `requireGpuDtypes` refuses a Q2_0 tensor before the first
 //! upload.
@@ -53,6 +55,8 @@ pub const Upload = struct {
     /// The GGUF name of the tensor, for the refusal line.
     name: []const u8,
     tensor: *const Tensor,
+    /// The quant of a matrix. Null: a vector.
+    quant: ?WeightQuant,
 
     pub const Site = union(enum) {
         /// A weight of the layer at range index `index`.
@@ -70,13 +74,16 @@ pub const Upload = struct {
     }
 
     /// The bytes of the view in each arena. A matrix keeps the f16 scale of each block in the
-    /// small arena and the quants in the quants arena, both in the form of `quant`.
-    pub fn arenaBytes(self: Upload, quant: WeightQuant) ArenaBytes {
-        if (!self.isMatrix()) return .{ .small = self.tensor.data.len, .quants = 0 };
+    /// small arena and the quants in the quants arena, both in the form of its quant.
+    pub fn arenaBytes(self: Upload) ArenaBytes {
+        assert(self.isMatrix() == (self.quant != null));
+        const quant = self.quant orelse return .{ .small = self.tensor.data.len, .quants = 0 };
 
         const form: dtype.GgmlType = switch (quant) {
             .q8_0 => .q8_0,
             .q4_0 => .q4_0,
+            .q2_0 => .q2_0,
+            .f32 => unreachable, // The detect refuses a quant with no kernel, and F32 has none.
         };
         const n_in: u64 = self.tensor.shape[0];
         const n_out: u64 = self.tensor.shape[1];
@@ -122,11 +129,7 @@ pub const WeightMemory = struct {
     /// Size each segment of both arenas to its fill in a dry run of `uploads`, before the first
     /// upload. The dry run places each view as `alloc` does, so the upload fills every segment.
     /// Returns the largest view of each arena, which sizes the upload stage.
-    pub fn plan(
-        self: *WeightMemory,
-        uploads: []const Upload,
-        quant: WeightQuant,
-    ) Allocator.Error!ArenaBytes {
+    pub fn plan(self: *WeightMemory, uploads: []const Upload) Allocator.Error!ArenaBytes {
         const Packing = kernels.VramArena.Packing;
         const gpa = self.small.gpa;
         var small: Packing = .init(self.small.packing.seg_capacity, self.small.packing.align_bytes);
@@ -140,7 +143,7 @@ pub const WeightMemory = struct {
 
         var largest: ArenaBytes = .{ .small = 0, .quants = 0 };
         for (uploads) |u| {
-            const bytes = u.arenaBytes(quant);
+            const bytes = u.arenaBytes();
             largest.small = @max(largest.small, bytes.small);
             largest.quants = @max(largest.quants, bytes.quants);
             _ = try small.place(gpa, bytes.small);
@@ -181,7 +184,8 @@ pub const WeightMemory = struct {
         assert(self.heldBytes() <= planned + self.paddingBound());
     }
 
-    /// Upload one matmul weight in the form of `quant`. A weight of another dtype is refused.
+    /// Upload one matmul weight in the form of `quant`, the quant of its tensor. A quant that no
+    /// upload form reads is refused.
     pub fn matrix(
         self: *WeightMemory,
         stage: *kernels.UploadStage,
@@ -189,21 +193,15 @@ pub const WeightMemory = struct {
         name: []const u8,
         t: *const Tensor,
     ) !kernels.Q80Weight {
-        const held: WeightQuant = switch (t.dtype) {
+        const held: dtype.GgmlType = switch (quant) {
             .q8_0 => .q8_0,
             .q4_0 => .q4_0,
-            else => {
+            .q2_0, .f32 => {
                 refuseDtype(name, t.dtype);
                 return error.UnsupportedWeightDtype;
             },
         };
-        if (held != quant) {
-            log.err(
-                "tensor {s}: dtype {t} differs from the dtype {t} of the other matrices",
-                .{ name, t.dtype, quant },
-            );
-            return error.UnsupportedWeightDtype;
-        }
+        assert(t.dtype == held);
 
         // The first dimension is the input features, and the second the output features.
         const n_in: usize = @intCast(t.shape[0]);
@@ -215,6 +213,7 @@ pub const WeightMemory = struct {
         const weight = switch (quant) {
             .q8_0 => try Q80Weight.initInArenas(ctx, stage, small, quants, t.data, n_in, n_out),
             .q4_0 => try Q80Weight.initInArenasQ40(ctx, stage, small, quants, t.data, n_in, n_out),
+            .q2_0, .f32 => unreachable, // The switch above refused them.
         };
         assert(weight.owned == null);
         return weight;
@@ -245,7 +244,8 @@ pub const WeightMemory = struct {
         return view;
     }
 
-    /// Upload the lm_head: `output.weight`, or the embedding table that a tied model reuses.
+    /// Upload the lm_head in the form of `quant`: `output.weight`, or the embedding table that a
+    /// tied model reuses. A Q6_K head converts to Q4_0.
     pub fn lmHead(
         self: *WeightMemory,
         stage: *kernels.UploadStage,
@@ -254,9 +254,11 @@ pub const WeightMemory = struct {
         name: []const u8,
         output: *const Tensor,
     ) !kernels.Q80Weight {
-        if (output.dtype != .q6_k or quant != .q4_0) {
+        if (output.dtype != .q6_k) {
             return self.matrix(stage, quant, name, output);
         }
+
+        assert(quant == .q4_0);
 
         // The lm_head is a small part of the weight stream of a step, so a throughput run
         // accepts the loss of the requantization.

@@ -132,9 +132,9 @@ pub const Weight = enum {
     }
 };
 
-/// The quantization of the matmul weights of a model. A fused runner detects it once, because the
-/// matmuls of every layer are uniform. It picks the matmul kernels and the weight upload.
-pub const WeightQuant = enum { q8_0, q4_0 };
+/// The quantization of one matmul weight on a fused runner. It picks the matmul kernels of the
+/// weight and its upload. A family lists the quants its fused runner reads in `fused_quants`.
+pub const WeightQuant = enum { q8_0, q4_0, q2_0, f32 };
 
 /// One weight of a `project` call and the activation it writes.
 pub const Projection = struct { weight: Weight, out: Activation };
@@ -144,6 +144,9 @@ pub const RecurrentElems = struct { state: u32, conv: u32 };
 
 /// The descriptor sets of each op of one layer, in the order of the header.
 pub const LayerBinding = std.EnumArray(LayerOp, [op_sets_max]DescriptorSet);
+
+/// The quant of each matrix of one layer, keyed by role. Null: the layer holds no such matrix.
+pub const LayerQuants = std.EnumArray(Weight, ?WeightQuant);
 
 /// A kernel set that computes nothing. It logs each call of one layer, with the weights and the
 /// activations that the call touches. A fixed-operand method logs the operands that its fused and

@@ -82,7 +82,8 @@ pub const BindInput = struct {
     attn_records: vk.DescriptorBufferInfo,
     kv: *const kernels.KvStore,
 
-    k_linear: *const kernels.LinearReduce,
+    /// The set layout that every linear pipeline of every quant shares.
+    linear_set_layout: vk.DescriptorSetLayout,
     k_rmsnorm: *const kernels.Rmsnorm,
     k_rope: *const kernels.RopeMulti,
     k_swiglu: *const kernels.Swiglu,
@@ -139,7 +140,7 @@ const BindKernels = struct {
         assert(outs.len <= layer_kernels.projections_max);
 
         // The record pass reads the matmul shape from the widths, so each weight must hold it.
-        const layout = self.input.k_linear.pipeline.set_layout;
+        const layout = self.input.linear_set_layout;
         var sets: [layer_kernels.projections_max]vk.DescriptorSet = undefined;
         for (outs, sets[0..outs.len]) |p, *set| {
             // No barrier sits between the per-row matvecs of one weight.
