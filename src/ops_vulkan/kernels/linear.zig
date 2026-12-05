@@ -1,10 +1,15 @@
 //! The linear kernel wrappers over the resident Q8_0 and Q4_0 weights: the decode forms of one
 //! input row and the batch forms of a prefill chunk.
+//!
+//! Forms. The fused runners record three forms: `LinearReduce`, `LinearBatch`, and `LinearGemm`.
+//! The quants of one form share its bindings and its push constants, so a quant is a `Quant` entry
+//! of the form, with its SPIR-V and its measured tolerance, and not a type of its own.
 
 const std = @import("std");
 const vk = @import("vulkan");
 const limits = @import("../../core/limits.zig");
 const op_requires = @import("../../core/op_requires.zig");
+const GgmlType = @import("../../core/dtype.zig").GgmlType;
 const vulkan_ctx = @import("../vulkan_ctx.zig");
 
 const spirv = @import("spirv.zig");
@@ -167,24 +172,42 @@ pub const LinearQ80 = struct {
     }
 };
 
-/// Workgroup-cooperative Q8_0 matvec, with the shape and the storage layout of `LinearQ80`. The
-/// caller builds the weight once, and `k` must be a multiple of 32. One workgroup owns one output
-/// and gives the bits of `laneOrderOutput`.
-pub const LinearQ80Reduce = struct {
+/// Workgroup-cooperative matvec over a resident quant weight, with the shape and the storage layout
+/// of `LinearQ80`. The caller builds the weight once, and `k` must be a multiple of 32. One
+/// workgroup owns one output. The Q8_0 form gives the bits of `laneOrderOutput`.
+pub const LinearReduce = struct {
     ctx: *const vulkan_ctx.Context,
     pipeline: Pipeline,
+    quant: Quant,
     /// Always `workgroup_outputs`. The grid divides `n` by it.
     outputs: u32,
     oneshot: OneShot,
     buf_in: HostBuffer,
     buf_out: HostBuffer,
 
-    pub const requires: op_requires.OpRequires = .{
-        .arch = .any,
-        .runtime = .vulkan,
-        // The drift grows with k: 8.5e-5 at k=576 and about 1e-4 at k=14336. 2e-4 leaves headroom
-        // through the widest Llama-8B shape, ffn_down at k=14336.
-        .tolerance = .{ .relative = 2e-4 },
+    /// The SPIR-V of one weight quant of the reduce form, and the bound it keeps against the CPU
+    /// reference of its quant.
+    pub const Quant = struct {
+        /// The weight dtype that the SPIR-V reads.
+        dtype: GgmlType,
+        spv: []align(@alignOf(u32)) const u8,
+        tolerance: op_requires.Tolerance,
+
+        pub const q8_0: Quant = .{
+            .dtype = .q8_0,
+            .spv = &spirv.linear_q8_0_reduce_spv,
+            // The drift grows with k: 8.5e-5 at k=576 and about 1e-4 at k=14336. 2e-4 leaves
+            // headroom through the widest Llama-8B shape, ffn_down at k=14336.
+            .tolerance = .{ .relative = 2e-4 },
+        };
+
+        pub const q4_0: Quant = .{
+            .dtype = .q4_0,
+            .spv = &spirv.linear_q4_0_reduce_spv,
+            // The Q4 quantization error belongs to the data. The bench measures against the Q4_0
+            // CPU reference, so the cross-lane reduce drift is the only error the kernel adds.
+            .tolerance = .{ .relative = 2e-4 },
+        };
     };
 
     /// The OUTPUTS of `linear_q8_0_reduce.comp`. A form of 2 outputs gave the same bits, and it
@@ -193,28 +216,31 @@ pub const LinearQ80Reduce = struct {
 
     comptime {
         std.debug.assert(workgroup_outputs == limits.reduce_workgroup_outputs);
+        // `linear_q4_0_reduce.comp` gives each workgroup one output, and `groups` sizes the grid of
+        // every quant from this one value.
+        std.debug.assert(workgroup_outputs == 1);
     }
 
     const PushConsts = extern struct { k: u32, n: u32, in_off: u32, out_off: u32 };
 
     pub const InitError = LinearQ80.InitError;
 
-    pub fn init(ctx: *const vulkan_ctx.Context) InitError!LinearQ80Reduce {
-        return initFlags(ctx, .{});
+    /// The target needs of the form at `quant`.
+    pub fn requires(quant: Quant) op_requires.OpRequires {
+        return .{ .arch = .any, .runtime = .vulkan, .tolerance = quant.tolerance };
+    }
+
+    pub fn init(ctx: *const vulkan_ctx.Context, quant: Quant) InitError!LinearReduce {
+        return initFlags(ctx, quant, .{});
     }
 
     /// The kernel with the pipeline create `flags`, which a statistics read of the pipeline needs.
     pub fn initFlags(
         ctx: *const vulkan_ctx.Context,
+        quant: Quant,
         flags: vk.PipelineCreateFlags,
-    ) InitError!LinearQ80Reduce {
-        const pipeline = try Pipeline.initFlags(
-            ctx,
-            &spirv.linear_q8_0_reduce_spv,
-            4,
-            @sizeOf(PushConsts),
-            flags,
-        );
+    ) InitError!LinearReduce {
+        const pipeline = try Pipeline.initFlags(ctx, quant.spv, 4, @sizeOf(PushConsts), flags);
         errdefer pipeline.deinit(ctx);
 
         const oneshot = try OneShot.init(ctx, pipeline.set_layout, 4);
@@ -222,6 +248,7 @@ pub const LinearQ80Reduce = struct {
         return .{
             .ctx = ctx,
             .pipeline = pipeline,
+            .quant = quant,
             .outputs = workgroup_outputs,
             .oneshot = oneshot,
             .buf_in = .{ .ctx = ctx },
@@ -229,7 +256,7 @@ pub const LinearQ80Reduce = struct {
         };
     }
 
-    pub fn deinit(self: *LinearQ80Reduce) void {
+    pub fn deinit(self: *LinearReduce) void {
         self.buf_in.deinit();
         self.buf_out.deinit();
         self.oneshot.deinit(self.ctx);
@@ -273,11 +300,11 @@ pub const LinearQ80Reduce = struct {
 
     pub const DispatchError = LinearQ80.DispatchError;
 
-    /// Record one Q8_0 matmul into a command buffer the caller owns. Before the submit, the caller
+    /// Record one matmul into a command buffer the caller owns. Before the submit, the caller
     /// points `desc_set` at (input, scales, quants, output), and it inserts the barriers. The fused
     /// runners chain many such dispatches, and they run the submit and wait-idle once.
     pub fn recordInto(
-        self: *LinearQ80Reduce,
+        self: *LinearReduce,
         cb: vk.CommandBuffer,
         desc_set: vk.DescriptorSet,
         k: u32,
@@ -290,7 +317,7 @@ pub const LinearQ80Reduce = struct {
     /// The bound buffers hold `rows` rows of each width, and the input and the output are different
     /// buffers, because no barrier sits between the rows.
     pub fn recordRows(
-        self: *LinearQ80Reduce,
+        self: *LinearReduce,
         cb: vk.CommandBuffer,
         desc_set: vk.DescriptorSet,
         k: u32,
@@ -326,7 +353,7 @@ pub const LinearQ80Reduce = struct {
     }
 
     /// Push the offsets of `row` and record its grid. The caller bound the pipeline and the set.
-    fn recordRow(self: *LinearQ80Reduce, cb: vk.CommandBuffer, k: u32, n: u32, row: u32) void {
+    fn recordRow(self: *LinearReduce, cb: vk.CommandBuffer, k: u32, n: u32, row: u32) void {
         const pc: PushConsts = .{ .k = k, .n = n, .in_off = row * k, .out_off = row * n };
         self.ctx.vkd.cmdPushConstants(
             cb,
@@ -340,7 +367,7 @@ pub const LinearQ80Reduce = struct {
     }
 
     pub fn dispatch(
-        self: *LinearQ80Reduce,
+        self: *LinearReduce,
         weight: *const Q80Weight,
         input: []const f32,
         out: []f32,
@@ -352,7 +379,7 @@ pub const LinearQ80Reduce = struct {
     /// Run `recordRows` over `rows` input rows once and wait. `out` holds at least `rows` output
     /// rows. Only the tail past those rows goes to the stage, so the tail keeps its values.
     pub fn dispatchRows(
-        self: *LinearQ80Reduce,
+        self: *LinearReduce,
         weight: *const Q80Weight,
         input: []const f32,
         rows: u32,
@@ -403,153 +430,8 @@ pub const LinearQ80Reduce = struct {
     }
 };
 
-/// Q4_0 decode matvec. The weight comes from `Q80Weight.initQ40`, and `k` must be a multiple of 32.
-pub const LinearQ40Reduce = struct {
-    ctx: *const vulkan_ctx.Context,
-    pipeline: Pipeline,
-    oneshot: OneShot,
-    buf_in: HostBuffer,
-    buf_out: HostBuffer,
-
-    pub const requires: op_requires.OpRequires = .{
-        .arch = .any,
-        .runtime = .vulkan,
-        // The Q4 quantization error belongs to the data. The bench measures against the Q4_0 CPU
-        // reference, so the cross-lane reduce drift is the only error the kernel adds.
-        .tolerance = .{ .relative = 2e-4 },
-    };
-
-    const PushConsts = extern struct { k: u32, n: u32 };
-    pub const InitError = LinearQ80.InitError;
-
-    pub fn init(ctx: *const vulkan_ctx.Context) InitError!LinearQ40Reduce {
-        const pipeline = try Pipeline.init(
-            ctx,
-            &spirv.linear_q4_0_reduce_spv,
-            4,
-            @sizeOf(PushConsts),
-        );
-        errdefer pipeline.deinit(ctx);
-
-        const oneshot = try OneShot.init(ctx, pipeline.set_layout, 4);
-
-        return .{
-            .ctx = ctx,
-            .pipeline = pipeline,
-            .oneshot = oneshot,
-            .buf_in = .{ .ctx = ctx },
-            .buf_out = .{ .ctx = ctx },
-        };
-    }
-
-    pub fn deinit(self: *LinearQ40Reduce) void {
-        self.buf_in.deinit();
-        self.buf_out.deinit();
-        self.oneshot.deinit(self.ctx);
-        self.pipeline.deinit(self.ctx);
-    }
-
-    pub const DispatchError = LinearQ80.DispatchError;
-
-    /// Record one Q4_0 matvec into a command buffer the caller owns. The caller
-    /// binds the descriptor set and inserts the barriers.
-    pub fn recordInto(
-        self: *LinearQ40Reduce,
-        cb: vk.CommandBuffer,
-        desc_set: vk.DescriptorSet,
-        k: u32,
-        n: u32,
-    ) void {
-        self.ctx.vkd.cmdBindPipeline(cb, .compute, self.pipeline.handle);
-        const desc_sets = [_]vk.DescriptorSet{desc_set};
-        self.ctx.vkd.cmdBindDescriptorSets(
-            cb,
-            .compute,
-            self.pipeline.pipeline_layout,
-            0,
-            &desc_sets,
-            null,
-        );
-
-        const pc: PushConsts = .{ .k = k, .n = n };
-        self.ctx.vkd.cmdPushConstants(
-            cb,
-            self.pipeline.pipeline_layout,
-            .{ .compute_bit = true },
-            0,
-            @sizeOf(PushConsts),
-            @ptrCast(&pc),
-        );
-        recordReduceGrid(self.ctx, cb, n);
-    }
-
-    pub fn dispatch(
-        self: *LinearQ40Reduce,
-        weight: *const Q80Weight,
-        input: []const f32,
-        out: []f32,
-    ) DispatchError!void {
-        if (input.len != weight.in_features) return error.InputShapeMismatch;
-        if (out.len != weight.out_features) return error.OutputShapeMismatch;
-
-        // Stage the inputs in host-visible memory.
-        const in_bytes: vk.DeviceSize = @intCast(input.len * @sizeOf(f32));
-        const out_bytes: vk.DeviceSize = @intCast(out.len * @sizeOf(f32));
-
-        try self.buf_in.ensure(in_bytes);
-        try self.buf_out.ensure(out_bytes);
-
-        @memcpy(self.buf_in.sliceTyped(f32, input.len), input);
-
-        // Bind the input, the weight, and the output.
-        const buf_infos = [_]vk.DescriptorBufferInfo{
-            .{ .buffer = self.buf_in.buffer, .offset = 0, .range = in_bytes },
-            weight.scales,
-            weight.quants,
-            .{ .buffer = self.buf_out.buffer, .offset = 0, .range = out_bytes },
-        };
-        updateStorageBindings(self.ctx, self.oneshot.desc_set, &buf_infos);
-
-        // Record the dispatch.
-        try self.ctx.vkd.resetCommandBuffer(self.oneshot.cmd_buffer, .{});
-        const begin: vk.CommandBufferBeginInfo = .{ .flags = .{ .one_time_submit_bit = true } };
-        try self.ctx.vkd.beginCommandBuffer(self.oneshot.cmd_buffer, &begin);
-        self.ctx.vkd.cmdBindPipeline(self.oneshot.cmd_buffer, .compute, self.pipeline.handle);
-        const desc_sets = [_]vk.DescriptorSet{self.oneshot.desc_set};
-        self.ctx.vkd.cmdBindDescriptorSets(
-            self.oneshot.cmd_buffer,
-            .compute,
-            self.pipeline.pipeline_layout,
-            0,
-            &desc_sets,
-            null,
-        );
-        const pc: PushConsts = .{ .k = weight.in_features, .n = weight.out_features };
-        self.ctx.vkd.cmdPushConstants(
-            self.oneshot.cmd_buffer,
-            self.pipeline.pipeline_layout,
-            .{ .compute_bit = true },
-            0,
-            @sizeOf(PushConsts),
-            @ptrCast(&pc),
-        );
-        recordReduceGrid(self.ctx, self.oneshot.cmd_buffer, weight.out_features);
-        try self.ctx.vkd.endCommandBuffer(self.oneshot.cmd_buffer);
-
-        // Submit, wait, and read the result back.
-        const cmds = [_]vk.CommandBuffer{self.oneshot.cmd_buffer};
-        const submits = [_]vk.SubmitInfo{
-            .{ .command_buffer_count = 1, .p_command_buffers = &cmds },
-        };
-        try self.ctx.vkd.queueSubmit(self.ctx.queue, &submits, .null_handle);
-        try self.ctx.vkd.queueWaitIdle(self.ctx.queue);
-
-        @memcpy(out, self.buf_out.sliceTyped(f32, out.len));
-    }
-};
-
 /// Q8_0 matvec with staged input and a `subgroupAdd` reduction, with the shape of
-/// `LinearQ80Reduce`. `weight.in_features` must be at most `lds_capacity`, and `dispatch` refuses a
+/// `LinearReduce`. `weight.in_features` must be at most `lds_capacity`, and `dispatch` refuses a
 /// wider weight.
 pub const LinearQ80Subgroup = struct {
     ctx: *const vulkan_ctx.Context,
@@ -669,48 +551,67 @@ pub const LinearQ80Subgroup = struct {
     }
 };
 
-/// Batched Q8_0 matmul, a `(B, K)` input against an `(N, K)` weight into a `(B, N)` output. `k`
-/// must be a multiple of 32. This is the prefill kernel, where B is large. Decode keeps
-/// `LinearQ80Reduce`, because per-call overhead dominates at B = 1.
-pub const LinearQ80Batch = struct {
-    /// The B_TILE and N_TILE defines of `linear_q8_0_batch.comp`.
-    const batch_tile: u32 = limits.q8_batch_b_tile;
-    const output_tile: u32 = limits.q8_batch_n_tile;
-
+/// Batched matmul over a resident quant weight, a `(B, K)` input against an `(N, K)` weight into a
+/// `(B, N)` output. `k` must be a multiple of 32. This is the prefill kernel, where B is large.
+/// Decode keeps `LinearReduce`, because per-call overhead dominates at B = 1.
+pub const LinearBatch = struct {
     ctx: *const vulkan_ctx.Context,
     pipeline: Pipeline,
+    quant: Quant,
 
-    pub const requires: op_requires.OpRequires = .{
-        .arch = .any,
-        .runtime = .vulkan,
-        .tolerance = .{ .relative = 2e-4 },
+    /// The SPIR-V of one weight quant of the batch form, its B_TILE and N_TILE defines, and the
+    /// bound it keeps against the CPU reference of its quant.
+    pub const Quant = struct {
+        /// The weight dtype that the SPIR-V reads.
+        dtype: GgmlType,
+        spv: []align(@alignOf(u32)) const u8,
+        batch_tile: u32,
+        output_tile: u32,
+        tolerance: op_requires.Tolerance,
+
+        pub const q8_0: Quant = .{
+            .dtype = .q8_0,
+            .spv = &spirv.linear_q8_0_batch_spv,
+            .batch_tile = limits.q8_batch_b_tile,
+            .output_tile = limits.q8_batch_n_tile,
+            .tolerance = .{ .relative = 2e-4 },
+        };
+
+        pub const q4_0: Quant = .{
+            .dtype = .q4_0,
+            .spv = &spirv.linear_q4_0_batch_spv,
+            .batch_tile = limits.q4_batch_b_tile,
+            .output_tile = limits.q4_batch_n_tile,
+            .tolerance = .{ .relative = 2e-4 },
+        };
     };
 
     const PushConsts = extern struct { b: u32, k: u32, n: u32 };
     pub const InitError = LinearQ80.InitError;
 
-    pub fn init(ctx: *const vulkan_ctx.Context) InitError!LinearQ80Batch {
-        const pipeline = try Pipeline.init(
-            ctx,
-            &spirv.linear_q8_0_batch_spv,
-            4,
-            @sizeOf(PushConsts),
-        );
+    /// The target needs of the form at `quant`.
+    pub fn requires(quant: Quant) op_requires.OpRequires {
+        return .{ .arch = .any, .runtime = .vulkan, .tolerance = quant.tolerance };
+    }
+
+    pub fn init(ctx: *const vulkan_ctx.Context, quant: Quant) InitError!LinearBatch {
+        const pipeline = try Pipeline.init(ctx, quant.spv, 4, @sizeOf(PushConsts));
 
         return .{
             .ctx = ctx,
             .pipeline = pipeline,
+            .quant = quant,
         };
     }
 
-    pub fn deinit(self: *LinearQ80Batch) void {
+    pub fn deinit(self: *LinearBatch) void {
         self.pipeline.deinit(self.ctx);
     }
 
-    /// Record one batched Q8_0 matmul. The caller binds the set (input, scales, quants, output).
-    /// `b` is the batch size of this dispatch, and the kernel covers a tail tile.
+    /// Record one batched matmul. The caller binds the set (input, scales, quants, output). `b` is
+    /// the batch size of this dispatch, and the kernel covers a tail tile.
     pub fn recordInto(
-        self: *LinearQ80Batch,
+        self: *LinearBatch,
         cb: vk.CommandBuffer,
         desc_set: vk.DescriptorSet,
         b: u32,
@@ -737,6 +638,8 @@ pub const LinearQ80Batch = struct {
             @sizeOf(PushConsts),
             @ptrCast(&pc),
         );
+        const output_tile = self.quant.output_tile;
+        const batch_tile = self.quant.batch_tile;
         const wg_n: u32 = (n + output_tile - 1) / output_tile;
         const wg_b: u32 = (b + batch_tile - 1) / batch_tile;
         std.debug.assert(wg_n <= max_workgroups_x);
@@ -744,10 +647,10 @@ pub const LinearQ80Batch = struct {
         self.ctx.vkd.cmdDispatch(cb, wg_n, wg_b, 1);
     }
 
-    /// One-shot batched matmul for the correctness gate and the bench, through `matmulOneShot`.
-    /// `input` is `[b, in_features]` row-major and `out` is `[b, out_features]`.
+    /// One-shot batched Q8_0 matmul for the correctness gate and the bench, through
+    /// `matmulOneShot`. `input` is `[b, in_features]` row-major and `out` is `[b, out_features]`.
     pub fn runOneShot(
-        self: *LinearQ80Batch,
+        self: *LinearBatch,
         input: []const f32,
         weight_bytes: []const u8,
         b: usize,
@@ -755,53 +658,66 @@ pub const LinearQ80Batch = struct {
         out_features: usize,
         out: []f32,
     ) !void {
+        // The one-shot weight reads a Q8_0 image.
+        std.debug.assert(self.quant.dtype == .q8_0);
         return matmulOneShot(self, input, weight_bytes, b, in_features, out_features, out);
     }
 };
 
-/// Register-blocked, LDS-staged Q8_0 GEMM, the wide prefill matmul. It takes the bindings and the
-/// push constants of `LinearQ80Batch`, so the runner swaps one for the other at `recordInto`. `k`
-/// must be a multiple of 32.
-pub const LinearQ80Gemm = struct {
+/// Register-blocked, LDS-staged GEMM, the wide prefill matmul. It takes the bindings and the push
+/// constants of `LinearBatch`, so the runner swaps one for the other at `recordInto`. `k` must be
+/// a multiple of 32.
+pub const LinearGemm = struct {
     /// The BM and BN defines of `linear_q8_0_gemm.comp`.
     const tile_m: u32 = limits.gemm_m_tile;
     const tile_n: u32 = limits.gemm_n_tile;
 
     ctx: *const vulkan_ctx.Context,
     pipeline: Pipeline,
+    quant: Quant,
 
-    pub const requires: op_requires.OpRequires = .{
-        .arch = .any,
-        .runtime = .vulkan,
-        .tolerance = .{ .relative = 2e-4 },
+    /// The SPIR-V of one weight quant of the GEMM form, and the bound it keeps against the CPU
+    /// reference of its quant.
+    pub const Quant = struct {
+        /// The weight dtype that the SPIR-V reads.
+        dtype: GgmlType,
+        spv: []align(@alignOf(u32)) const u8,
+        tolerance: op_requires.Tolerance,
+
+        pub const q8_0: Quant = .{
+            .dtype = .q8_0,
+            .spv = &spirv.linear_q8_0_gemm_spv,
+            .tolerance = .{ .relative = 2e-4 },
+        };
     };
 
     const PushConsts = extern struct { b: u32, k: u32, n: u32 };
     pub const InitError = LinearQ80.InitError;
 
-    pub fn init(ctx: *const vulkan_ctx.Context) InitError!LinearQ80Gemm {
-        const pipeline = try Pipeline.init(
-            ctx,
-            &spirv.linear_q8_0_gemm_spv,
-            4,
-            @sizeOf(PushConsts),
-        );
+    /// The target needs of the form at `quant`.
+    pub fn requires(quant: Quant) op_requires.OpRequires {
+        return .{ .arch = .any, .runtime = .vulkan, .tolerance = quant.tolerance };
+    }
+
+    pub fn init(ctx: *const vulkan_ctx.Context, quant: Quant) InitError!LinearGemm {
+        const pipeline = try Pipeline.init(ctx, quant.spv, 4, @sizeOf(PushConsts));
 
         return .{
             .ctx = ctx,
             .pipeline = pipeline,
+            .quant = quant,
         };
     }
 
-    pub fn deinit(self: *LinearQ80Gemm) void {
+    pub fn deinit(self: *LinearGemm) void {
         self.pipeline.deinit(self.ctx);
     }
 
-    /// Record one tiled Q8_0 matmul. The caller binds the descriptor set
-    /// (input, scales, quants, output). `b` is the batch size of this dispatch.
-    /// The kernel zero-fills or skips a partial tile.
+    /// Record one tiled matmul. The caller binds the descriptor set (input, scales, quants,
+    /// output). `b` is the batch size of this dispatch. The kernel zero-fills or skips a partial
+    /// tile.
     pub fn recordInto(
-        self: *LinearQ80Gemm,
+        self: *LinearGemm,
         cb: vk.CommandBuffer,
         desc_set: vk.DescriptorSet,
         b: u32,
@@ -835,8 +751,9 @@ pub const LinearQ80Gemm = struct {
         self.ctx.vkd.cmdDispatch(cb, wg_n, wg_m, 1);
     }
 
+    /// One-shot Q8_0 GEMM for the correctness gate and the bench, through `matmulOneShot`.
     pub fn runOneShot(
-        self: *LinearQ80Gemm,
+        self: *LinearGemm,
         input: []const f32,
         weight_bytes: []const u8,
         b: usize,
@@ -844,80 +761,9 @@ pub const LinearQ80Gemm = struct {
         out_features: usize,
         out: []f32,
     ) !void {
+        // The one-shot weight reads a Q8_0 image.
+        std.debug.assert(self.quant.dtype == .q8_0);
         return matmulOneShot(self, input, weight_bytes, b, in_features, out_features, out);
-    }
-};
-
-/// Q4_0 prefill matmul, with the bindings and the push constants of `LinearQ80Batch`. The weight
-/// comes from `Q80Weight.initQ40`, and `k` must be a multiple of 32.
-pub const LinearQ40Batch = struct {
-    /// The B_TILE and N_TILE defines of `linear_q4_0_batch.comp`.
-    const batch_tile: u32 = limits.q4_batch_b_tile;
-    const output_tile: u32 = limits.q4_batch_n_tile;
-
-    ctx: *const vulkan_ctx.Context,
-    pipeline: Pipeline,
-
-    pub const requires: op_requires.OpRequires = .{
-        .arch = .any,
-        .runtime = .vulkan,
-        .tolerance = .{ .relative = 2e-4 },
-    };
-
-    const PushConsts = extern struct { b: u32, k: u32, n: u32 };
-    pub const InitError = LinearQ80.InitError;
-
-    pub fn init(ctx: *const vulkan_ctx.Context) InitError!LinearQ40Batch {
-        const pipeline = try Pipeline.init(
-            ctx,
-            &spirv.linear_q4_0_batch_spv,
-            4,
-            @sizeOf(PushConsts),
-        );
-
-        return .{
-            .ctx = ctx,
-            .pipeline = pipeline,
-        };
-    }
-
-    pub fn deinit(self: *LinearQ40Batch) void {
-        self.pipeline.deinit(self.ctx);
-    }
-
-    pub fn recordInto(
-        self: *LinearQ40Batch,
-        cb: vk.CommandBuffer,
-        desc_set: vk.DescriptorSet,
-        b: u32,
-        k: u32,
-        n: u32,
-    ) void {
-        self.ctx.vkd.cmdBindPipeline(cb, .compute, self.pipeline.handle);
-        const desc_sets = [_]vk.DescriptorSet{desc_set};
-        self.ctx.vkd.cmdBindDescriptorSets(
-            cb,
-            .compute,
-            self.pipeline.pipeline_layout,
-            0,
-            &desc_sets,
-            null,
-        );
-
-        const pc: PushConsts = .{ .b = b, .k = k, .n = n };
-        self.ctx.vkd.cmdPushConstants(
-            cb,
-            self.pipeline.pipeline_layout,
-            .{ .compute_bit = true },
-            0,
-            @sizeOf(PushConsts),
-            @ptrCast(&pc),
-        );
-        const wg_n: u32 = (n + output_tile - 1) / output_tile;
-        const wg_b: u32 = (b + batch_tile - 1) / batch_tile;
-        std.debug.assert(wg_n <= max_workgroups_x);
-        std.debug.assert(wg_b <= max_workgroups_x);
-        self.ctx.vkd.cmdDispatch(cb, wg_n, wg_b, 1);
     }
 };
 
@@ -932,7 +778,7 @@ fn recordReduceGrid(ctx: *const vulkan_ctx.Context, cb: vk.CommandBuffer, groups
     ctx.vkd.cmdDispatch(cb, grid.x, grid.y, 1);
 }
 
-/// The shared one-shot driver of `LinearQ80Batch` and `LinearQ80Gemm`, for tests and the bench.
+/// The shared one-shot driver of `LinearBatch` and `LinearGemm`, for tests and the bench.
 /// `kernel` points at a kernel that exposes `.ctx`, `.pipeline`, and `recordInto(cb, set, b, k,
 /// n)`.
 fn matmulOneShot(

@@ -57,7 +57,7 @@ const f32_flops_per_mac = bench_util.f32_flops_per_mac;
 const Kernel = union(enum) {
     cpu: *const fn ([]const f32, Tensor, []f32) void,
     gpu_q8_0: if (build_options.use_vulkan) *ops_vulkan.LinearQ80 else void,
-    gpu_q8_0_reduce: if (build_options.use_vulkan) *ops_vulkan.LinearQ80Reduce else void,
+    gpu_q8_0_reduce: if (build_options.use_vulkan) *ops_vulkan.LinearReduce else void,
     gpu_q8_0_subgroup: if (build_options.use_vulkan) *ops_vulkan.LinearQ80Subgroup else void,
 };
 
@@ -132,7 +132,7 @@ pub fn runQ80(gpa: std.mem.Allocator, io: std.Io, runner: anytype) !void {
             variants_buf[n] = .{
                 .name = "vk_q8_0_re",
                 .desc = "GPU: workgroup-per-output LDS reduce",
-                .requires = zigferencer.ops_vulkan.LinearQ80Reduce.requires,
+                .requires = zigferencer.ops_vulkan.LinearReduce.requires(.q8_0),
                 .kernel = .{ .gpu_q8_0_reduce = &r.linear_q8_0_reduce },
             };
             n += 1;
@@ -336,7 +336,7 @@ pub fn benchQ40(gpa: std.mem.Allocator, io: std.Io, runner: anytype) !void {
                 const gpu_out = try gpa.alignedAlloc(f32, .of(f32), c.out);
                 defer gpa.free(gpu_out);
 
-                const tol = zigferencer.ops_vulkan.LinearQ40Reduce.requires.tolerance;
+                const tol = zigferencer.ops_vulkan.LinearReduce.Quant.q4_0.tolerance;
                 const GpuQ4 = struct {
                     r: *zigferencer.vulkan_runner.Runner,
                     w: *const zigferencer.ops_vulkan.Q80Weight,
@@ -379,10 +379,10 @@ pub fn benchBatchedMatmul(
         .{ .label = "attn_q    4096 -> 4096", .in = 4096, .out = 4096 },
         .{ .label = "ffn_down  14336 -> 4096", .in = 14336, .out = 4096 },
     };
-    var batch = try zigferencer.ops_vulkan.LinearQ80Batch.init(&runner.ctx);
+    var batch = try zigferencer.ops_vulkan.LinearBatch.init(&runner.ctx, .q8_0);
     defer batch.deinit();
 
-    var gemm = try zigferencer.ops_vulkan.LinearQ80Gemm.init(&runner.ctx);
+    var gemm = try zigferencer.ops_vulkan.LinearGemm.init(&runner.ctx, .q8_0);
     defer gemm.deinit();
 
     for (cases) |c| {
@@ -434,7 +434,7 @@ pub fn benchBatchedMatmul(
 
         // Time the batch kernel.
         const Batch = struct {
-            k: *zigferencer.ops_vulkan.LinearQ80Batch,
+            k: *zigferencer.ops_vulkan.LinearBatch,
             input: []const f32,
             w: []const u8,
             b: usize,
@@ -469,7 +469,7 @@ pub fn benchBatchedMatmul(
 
         // Time the gemm kernel.
         const Gemm = struct {
-            k: *zigferencer.ops_vulkan.LinearQ80Gemm,
+            k: *zigferencer.ops_vulkan.LinearGemm,
             input: []const f32,
             w: []const u8,
             b: usize,

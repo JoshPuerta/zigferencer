@@ -136,8 +136,8 @@ pub const Q80Weight = struct {
     }
 
     /// The Q4_0 form of `init`. The quants buffer holds 16 bytes of 4-bit nibbles per block, half
-    /// the Q8_0 size. `weight_bytes` is a Q4_0 tensor, and the LinearQ40 kernels extract the
-    /// nibbles.
+    /// the Q8_0 size. `weight_bytes` is a Q4_0 tensor, and the Q4_0 forms of `LinearReduce` and
+    /// `LinearBatch` extract the nibbles.
     pub fn initQ40(
         ctx: *const vulkan_ctx.Context,
         weight_bytes: []const u8,

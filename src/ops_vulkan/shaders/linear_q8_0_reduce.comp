@@ -45,10 +45,10 @@
 //   n inside a group reads the weights of output n - 1, and pass 2 writes no value for it.
 //
 // Numerics
-//   Tolerance: `LinearQ80Reduce` declares `.relative = 2e-4` against the CPU reference, because
-//   f32 add is not associative. Each term is `in_v * scale * q`. A lane adds blk and i ascending,
-//   and pass 2 adds L ascending. Every add of both passes is `precise`, so no multiply and add
-//   fuse, and the bits follow from the order alone. The spirv-opt loop unroller drops
+//   Tolerance: `LinearReduce.Quant.q8_0` declares `.relative = 2e-4` against the CPU reference,
+//   because f32 add is not associative. Each term is `in_v * scale * q`. A lane adds blk and i
+//   ascending, and pass 2 adds L ascending. Every add of both passes is `precise`, so no multiply
+//   and add fuse, and the bits follow from the order alone. The spirv-opt loop unroller drops
 //   NoContraction from the copies it makes, so the source unrolls the block and the inliner keeps
 //   the marks.
 //
@@ -78,7 +78,7 @@
 #error "GRID_X must come from the build (the vulkan_shaders table)"
 #endif
 
-// The host kernel `LinearQ80Reduce` sizes its grid from the same group size.
+// The host kernel `LinearReduce` sizes its grid from the same group size.
 #ifndef OUTPUTS
 #error "OUTPUTS must come from the build (the vulkan_shaders table)"
 #endif

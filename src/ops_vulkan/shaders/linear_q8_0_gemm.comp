@@ -69,9 +69,9 @@
 //   Tails: every lane reaches each barrier, because a row or column past the tail zero-fills.
 //
 // Numerics
-//   Tolerance: `LinearQ80Gemm` declares `.relative = 2e-4`. The micro-tile accumulation reorders
-//   the reduction, and no `precise` marks it, so the device compiler can fuse a multiply and an
-//   add into an FMA.
+//   Tolerance: `LinearGemm.Quant.q8_0` declares `.relative = 2e-4`. The micro-tile accumulation
+//   reorders the reduction, and no `precise` marks it, so the device compiler can fuse a multiply
+//   and an add into an FMA.
 //   Order: each output has one accumulator, k ascends, and each term adds as `acc + a * b`. The
 //   LDS layout and the lane map move values between words and lanes, and change no term.
 //

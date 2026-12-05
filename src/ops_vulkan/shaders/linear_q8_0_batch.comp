@@ -63,9 +63,10 @@
 //   `lane_active` gates the weight read, the accumulate, and the store, and b < B gates a row.
 //
 // Numerics
-//   Tolerance: `LinearQ80Batch` declares `.relative = 2e-4`. The per-row accumulation reorders the
-//   reduction, and no `precise` marks it, so the device compiler can fuse a multiply and an add
-//   into an FMA. A row adds one dot product per block, blk ascending, and i ascending inside it.
+//   Tolerance: `LinearBatch.Quant.q8_0` declares `.relative = 2e-4`. The per-row accumulation
+//   reorders the reduction, and no `precise` marks it, so the device compiler can fuse a multiply
+//   and an add into an FMA. A row adds one dot product per block, blk ascending, and i ascending
+//   inside it.
 //
 // Bindings
 //   0     readonly   f32   input[B * k]

@@ -121,13 +121,13 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
 
         /// The quant of every matmul weight of the range.
         quant: WeightQuant,
-        k_linear: *kernels.LinearQ80Reduce,
-        k_linear_batch: *kernels.LinearQ80Batch,
+        k_linear: *kernels.LinearReduce,
+        k_linear_batch: *kernels.LinearBatch,
         /// Null in a family without Q4_0 weights.
-        k_linear_q4: ?*kernels.LinearQ40Reduce,
-        k_linear_batch_q4: ?*kernels.LinearQ40Batch,
+        k_linear_q4: ?*kernels.LinearReduce,
+        k_linear_batch_q4: ?*kernels.LinearBatch,
         /// Null: the batch kernel serves every row count past the per-row reduce counts.
-        k_linear_gemm: ?*kernels.LinearQ80Gemm,
+        k_linear_gemm: ?*kernels.LinearGemm,
         /// The most rows that take one Q8_0 matvec per row, from `limits.rowMatvecMax`.
         row_matvec_max: u32,
         k_rmsnorm: *kernels.Rmsnorm,

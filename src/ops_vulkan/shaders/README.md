@@ -46,8 +46,8 @@ that a runner swaps by shape.
 
 | Value | File | Holds | Made by | Read by |
 | --- | --- | --- | --- | --- |
-| Matvec family | `linear_q8_0.comp`, `_reduce`, `_subgroup`, `linear_q4_0_reduce.comp` | One matmul over one storage-buffer surface | `build.zig` | `LinearQ80`, `LinearQ80Reduce`, `LinearQ80Subgroup`, `LinearQ40Reduce` |
-| Batch matmul family | `linear_q8_0_batch.comp`, `linear_q8_0_gemm.comp`, `linear_q4_0_batch.comp` | The same matmul with a row count `b` | `build.zig` | `LinearQ80Batch`, `LinearQ80Gemm`, `LinearQ40Batch` |
+| Matvec family | `linear_q8_0.comp`, `_reduce`, `_subgroup`, `linear_q4_0_reduce.comp` | One matmul over one storage-buffer surface | `build.zig` | `LinearQ80`, `LinearReduce`, `LinearQ80Subgroup` |
+| Batch matmul family | `linear_q8_0_batch.comp`, `linear_q8_0_gemm.comp`, `linear_q4_0_batch.comp` | The same matmul with a row count `b` | `build.zig` | `LinearBatch`, `LinearGemm` |
 | Attention family | `attention*.comp` | A resident pass, or a split pass and a merge | `build.zig` | `Attention`, `AttentionBatch`, `AttentionMultiStream`, `AttentionSplit` |
 | GDN family | `gdn_*.comp` | The decode step, or the three chunked prefill passes | `build.zig` | `GdnDecode`, `GdnChunkParallel` |
 

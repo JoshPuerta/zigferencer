@@ -50,9 +50,9 @@
 //   store gate on `lane_active` instead.
 //
 // Numerics
-//   Tolerance: `LinearQ40Batch` declares `.relative = 2e-4`. The reduction order and the FMA fusion
-//   match `linear_q8_0_batch.comp`, so the result is not bit-exact. A row adds one dot product per
-//   block, blk ascending, and i ascending inside it.
+//   Tolerance: `LinearBatch.Quant.q4_0` declares `.relative = 2e-4`. The reduction order and the
+//   FMA fusion match `linear_q8_0_batch.comp`, so the result is not bit-exact. A row adds one dot
+//   product per block, blk ascending, and i ascending inside it.
 //
 // Bindings
 //   0     readonly   f32   input[B * k]

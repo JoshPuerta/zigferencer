@@ -82,7 +82,7 @@ pub const BindInput = struct {
     attn_records: vk.DescriptorBufferInfo,
     kv: *const kernels.KvStore,
 
-    k_linear: *const kernels.LinearQ80Reduce,
+    k_linear: *const kernels.LinearReduce,
     k_rmsnorm: *const kernels.Rmsnorm,
     k_rope: *const kernels.RopeMulti,
     k_swiglu: *const kernels.Swiglu,

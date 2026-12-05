@@ -12,7 +12,7 @@
 //! weight copies that together hold at least `rotate_bytes`, one copy after the other. A GPU with a
 //! 128 MiB last-level cache keeps one copy of a 53 MB weight in it between runs. A
 //! `hot` line runs copy 0 alone and shows the cached rate. Every line reports the median of
-//! `--repeat` runs after `warm_runs` untimed runs. Each shape runs one line of `LinearQ80Reduce`.
+//! `--repeat` runs after `warm_runs` untimed runs. Each shape runs one line of `LinearReduce`.
 //!
 //! Memory. The check prints each memory type and heap, and the type that each buffer kind of the
 //! engine takes: the device buffers of the kernels and the weight arenas of the fused runners.
@@ -24,7 +24,7 @@
 //! Check. `--seed` seeds a random fill of the quants, the scales, and the input. `max_rel` is the
 //! larger error of the first and the last output against an f64 CPU sum, over the sum of the
 //! absolute terms. `bits_vs_ref` counts the outputs whose f32 bits differ from
-//! `LinearQ80Reduce.laneOrderOutput`, the CPU sum in the order of the shader. A fused multiply and
+//! `LinearReduce.laneOrderOutput`, the CPU sum in the order of the shader. A fused multiply and
 //! add of the device compiler makes it nonzero, and a nonzero count fails the check. `bits_hash` is
 //! a hash of all output bits, so a run on another driver with the same seed can compare them.
 
@@ -167,7 +167,7 @@ pub fn roofCheck(ctx: context.Context, opts: Options) !void {
     roof.* = try kernels.MemoryRoof.init(ctxp, bytes, false);
     defer roof.deinit();
 
-    const matvec = try ctx.arena.create(kernels.LinearQ80Reduce);
+    const matvec = try ctx.arena.create(kernels.LinearReduce);
     matvec.* = try buildMatvec(ctxp, false);
     defer matvec.deinit();
 
@@ -384,7 +384,7 @@ fn dumpIsa(ctx: context.Context, ctxp: *const vulkan_ctx.Context, dir_path: []co
     roof.* = try kernels.MemoryRoof.init(ctxp, dump_buffer_bytes, true);
     defer roof.deinit();
 
-    const matvec = try ctx.arena.create(kernels.LinearQ80Reduce);
+    const matvec = try ctx.arena.create(kernels.LinearReduce);
     matvec.* = try buildMatvec(ctxp, true);
     defer matvec.deinit();
 
@@ -440,9 +440,9 @@ fn dumpKernel(
 fn buildMatvec(
     ctxp: *const vulkan_ctx.Context,
     internal: bool,
-) kernels.LinearQ80Reduce.InitError!kernels.LinearQ80Reduce {
+) kernels.LinearReduce.InitError!kernels.LinearReduce {
     const flags = kernels.pipeline_stats.captureFlags(ctxp, internal);
-    return kernels.LinearQ80Reduce.initFlags(ctxp, flags);
+    return kernels.LinearReduce.initFlags(ctxp, .q8_0, flags);
 }
 
 /// Print each heap and memory type, and the type that each buffer kind of the engine takes.
@@ -606,7 +606,7 @@ fn runShape(
     ctx: context.Context,
     ctxp: *const vulkan_ctx.Context,
     rate: *rate_mod.Rate,
-    matvec: *kernels.LinearQ80Reduce,
+    matvec: *kernels.LinearReduce,
     run: ShapeRun,
 ) !u32 {
     const w = &ctx.stdout.interface;
@@ -670,7 +670,7 @@ fn runShape(
     const ref_bits = try ctx.gpa.alloc(u32, shape.n);
     defer ctx.gpa.free(ref_bits);
     for (ref_bits, 0..) |*bits, j| {
-        const ref = kernels.LinearQ80Reduce.laneOrderOutput(gguf, input, @intCast(j));
+        const ref = kernels.LinearReduce.laneOrderOutput(gguf, input, @intCast(j));
         bits.* = @bitCast(ref);
     }
 
@@ -695,7 +695,7 @@ fn runShape(
             "weight_MiB={d:.1} copies={d} median_us={d:.1} GBps={d:.1} best_GBps={d:.1} " ++
             "hot_GBps={d:.1} bits_vs_ref={d} bits_hash=0x{x:0>16} max_rel={e:.2} check={s}\n",
         .{
-            kernels.LinearQ80Reduce.workgroup_outputs,
+            kernels.LinearReduce.workgroup_outputs,
             shape.name,
             shape.k,
             shape.n,
@@ -714,7 +714,7 @@ fn runShape(
     if (diff.count > 0) {
         try w.print("roof matvec outputs={d} shape={s} first_diff={d} bits=0x{x:0>8} " ++
             "ref_bits=0x{x:0>8}\n", .{
-            kernels.LinearQ80Reduce.workgroup_outputs,
+            kernels.LinearReduce.workgroup_outputs,
             shape.name,
             diff.first,
             @as(u32, @bitCast(outputs[diff.first])),

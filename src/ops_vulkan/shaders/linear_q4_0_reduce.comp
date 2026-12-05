@@ -45,10 +45,10 @@
 //   stores a zero partial and reaches the barrier, so every lane leaves through the same barrier.
 //
 // Numerics
-//   Tolerance: `LinearQ40Reduce` declares `.relative = 2e-4`. The lane partials accumulate in lane
-//   order and lane 0 then sums them, so the result is not bit-exact. No `precise` marks the inner
-//   chain, so the device compiler can fuse a multiply and an add into an FMA. A lane adds blk and
-//   i ascending, with element i before element i + 16, and lane 0 adds L ascending.
+//   Tolerance: `LinearReduce.Quant.q4_0` declares `.relative = 2e-4`. The lane partials accumulate
+//   in lane order and lane 0 then sums them, so the result is not bit-exact. No `precise` marks the
+//   inner chain, so the device compiler can fuse a multiply and an add into an FMA. A lane adds blk
+//   and i ascending, with element i before element i + 16, and lane 0 adds L ascending.
 //
 // Bindings
 //   0     readonly   f32   input[k]

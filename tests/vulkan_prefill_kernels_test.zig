@@ -343,10 +343,10 @@ fn runGemmDigests() !void {
     const runner = try openRunner(allocator);
     defer runner.deinit();
 
-    var gemm = try zigferencer.ops_vulkan.LinearQ80Gemm.init(&runner.ctx);
+    var gemm = try zigferencer.ops_vulkan.LinearGemm.init(&runner.ctx, .q8_0);
     defer gemm.deinit();
 
-    var batch = try zigferencer.ops_vulkan.LinearQ80Batch.init(&runner.ctx);
+    var batch = try zigferencer.ops_vulkan.LinearBatch.init(&runner.ctx, .q8_0);
     defer batch.deinit();
 
     var got: [gemm_cases.len][1]u64 = undefined;
@@ -382,7 +382,7 @@ fn runGemmCutTile() !void {
     const runner = try openRunner(allocator);
     defer runner.deinit();
 
-    var gemm = try zigferencer.ops_vulkan.LinearQ80Gemm.init(&runner.ctx);
+    var gemm = try zigferencer.ops_vulkan.LinearGemm.init(&runner.ctx, .q8_0);
     defer gemm.deinit();
 
     const k = full_case.k;

@@ -36,9 +36,9 @@ pub const Runner = struct {
     gpa: std.mem.Allocator,
     ctx: vulkan_ctx.Context,
     linear_q8_0: kernels.LinearQ80,
-    linear_q8_0_reduce: kernels.LinearQ80Reduce,
+    linear_q8_0_reduce: kernels.LinearReduce,
     linear_q8_0_subgroup: kernels.LinearQ80Subgroup,
-    linear_q4_0_reduce: kernels.LinearQ40Reduce,
+    linear_q4_0_reduce: kernels.LinearReduce,
     residual_add: kernels.ResidualAdd,
     swiglu: kernels.Swiglu,
     rmsnorm: kernels.Rmsnorm,
@@ -48,9 +48,9 @@ pub const Runner = struct {
 
     pub const InitError = vulkan_ctx.InitError ||
         kernels.LinearQ80.InitError ||
-        kernels.LinearQ80Reduce.InitError ||
+        kernels.LinearReduce.InitError ||
         kernels.LinearQ80Subgroup.InitError ||
-        kernels.LinearQ40Reduce.InitError ||
+        kernels.LinearReduce.InitError ||
         kernels.ResidualAdd.InitError ||
         kernels.Swiglu.InitError ||
         kernels.Rmsnorm.InitError ||
@@ -97,13 +97,13 @@ pub const Runner = struct {
         self.linear_q8_0 = try kernels.LinearQ80.init(&self.ctx);
         errdefer self.linear_q8_0.deinit();
 
-        self.linear_q8_0_reduce = try kernels.LinearQ80Reduce.init(&self.ctx);
+        self.linear_q8_0_reduce = try kernels.LinearReduce.init(&self.ctx, .q8_0);
         errdefer self.linear_q8_0_reduce.deinit();
 
         self.linear_q8_0_subgroup = try kernels.LinearQ80Subgroup.init(&self.ctx);
         errdefer self.linear_q8_0_subgroup.deinit();
 
-        self.linear_q4_0_reduce = try kernels.LinearQ40Reduce.init(&self.ctx);
+        self.linear_q4_0_reduce = try kernels.LinearReduce.init(&self.ctx, .q4_0);
         return self;
     }
 

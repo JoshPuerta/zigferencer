@@ -321,7 +321,7 @@ pub fn FusedRunner(comptime Family: type) type {
         } || tensor_lookup.Error || GuardError || OpResources.InitError ||
             vulkan_ctx.InitError ||
             Pipelines.InitError ||
-            kernels.LinearQ80Reduce.InitError ||
+            kernels.LinearReduce.InitError ||
             kernels.Q80Weight.InitError ||
             kernels.VramArena.AllocError ||
             kernels.KvStore.InitError ||
@@ -1840,7 +1840,7 @@ pub fn FusedRunner(comptime Family: type) type {
 
         /// The GEMM of the runner at its quant. Null: the family records no GEMM, or the weights
         /// are Q4_0, because the GEMM has no Q4_0 form.
-        fn gemmKernel(self: *Self) ?*kernels.LinearQ80Gemm {
+        fn gemmKernel(self: *Self) ?*kernels.LinearGemm {
             if (self.quant != .q8_0) return null;
 
             return if (self.pipelines.linear_gemm) |*k| k else null;

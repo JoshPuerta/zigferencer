@@ -9,8 +9,8 @@
 //! one invocation per output. Vulkan mandates IEEE 754 single precision for f32 multiply and
 //! add without FMA contraction unless `precise` is set.
 //!
-//! Lane order. The decode matvec `LinearQ80Reduce` sums in another order, so its oracle is
-//! `LinearQ80Reduce.laneOrderOutput`, the f32 order of the shader on the CPU. The kernel must give
+//! Lane order. The decode matvec `LinearReduce` sums in another order, so its oracle is
+//! `LinearReduce.laneOrderOutput`, the f32 order of the shader on the CPU. The kernel must give
 //! those bits.
 //!
 //! Faults. A divergence names one of three faults. The reduction order does not match, the f16 to
@@ -147,7 +147,7 @@ fn runLinearQ80Check(
     }
 }
 
-/// Run `LinearQ80Reduce` and compare each output to the lane-order reference.
+/// Run `LinearReduce` and compare each output to the lane-order reference.
 fn runReduceCheck(
     allocator: std.mem.Allocator,
     in_features: usize,
@@ -182,26 +182,26 @@ fn runReduceCheck(
         .data = weight_bytes,
     };
     cpu_ops.linearF32Q80(input, w_tensor, naive);
-    const tolerance = kernels.LinearQ80Reduce.requires.tolerance.relative;
+    const tolerance = kernels.LinearReduce.Quant.q8_0.tolerance.relative;
     var scale_max: f32 = 0;
     for (naive) |v| {
         scale_max = @max(scale_max, @abs(v));
     }
     for (naive, 0..) |v, j| {
-        const want = kernels.LinearQ80Reduce.laneOrderOutput(weight_bytes, input, @intCast(j));
+        const want = kernels.LinearReduce.laneOrderOutput(weight_bytes, input, @intCast(j));
         try std.testing.expect(@abs(want - v) <= tolerance * scale_max);
     }
 
     var weight = try kernels.Q80Weight.init(&runner.ctx, weight_bytes, in_features, out_features);
     defer weight.deinit();
 
-    var kernel = try kernels.LinearQ80Reduce.init(&runner.ctx);
+    var kernel = try kernels.LinearReduce.init(&runner.ctx, .q8_0);
     defer kernel.deinit();
 
     @memset(out, std.math.nan(f32));
     try kernel.dispatch(&weight, input, out);
     for (out, 0..) |got, j| {
-        const want = kernels.LinearQ80Reduce.laneOrderOutput(weight_bytes, input, @intCast(j));
+        const want = kernels.LinearReduce.laneOrderOutput(weight_bytes, input, @intCast(j));
         if (@as(u32, @bitCast(got)) != @as(u32, @bitCast(want))) {
             std.debug.print("j={d} gpu={x:0>8} lane_order={x:0>8}\n", .{
                 j,
@@ -213,7 +213,7 @@ fn runReduceCheck(
     }
 }
 
-/// Run `LinearQ80Reduce.recordRows` over `rows` distinct input rows. Each output row must hold the
+/// Run `LinearReduce.recordRows` over `rows` distinct input rows. Each output row must hold the
 /// lane-order bits of its own input row, and the guard outputs after the last row must stay NaN.
 fn runReduceRowsCheck(
     allocator: std.mem.Allocator,
@@ -244,14 +244,14 @@ fn runReduceRowsCheck(
     var weight = try kernels.Q80Weight.init(&runner.ctx, weight_bytes, in_features, out_features);
     defer weight.deinit();
 
-    var kernel = try kernels.LinearQ80Reduce.init(&runner.ctx);
+    var kernel = try kernels.LinearReduce.init(&runner.ctx, .q8_0);
     defer kernel.deinit();
 
     try kernel.dispatchRows(&weight, input, rows, out);
     for (0..rows) |r| {
         const row_in = input[r * in_features ..][0..in_features];
         for (out[r * out_features ..][0..out_features], 0..) |got, j| {
-            const want = kernels.LinearQ80Reduce.laneOrderOutput(weight_bytes, row_in, @intCast(j));
+            const want = kernels.LinearReduce.laneOrderOutput(weight_bytes, row_in, @intCast(j));
             if (@as(u32, @bitCast(got)) != @as(u32, @bitCast(want))) {
                 std.debug.print("rows={d} row={d} j={d} gpu={x:0>8} lane_order={x:0>8}\n", .{
                     rows,
@@ -289,25 +289,25 @@ test "linearF32Q80: GPU bit-exact to CPU naive, k=576 n=49" {
     try runLinearQ80Check(std.testing.allocator, 576, 49);
 }
 
-test "LinearQ80Reduce: the kernel gives the lane-order bits, k=1056 n=49" {
+test "LinearReduce: the kernel gives the lane-order bits, k=1056 n=49" {
     // k=1056 is 33 blocks, so lane 0 owns 2 blocks and the other lanes 1.
     try runReduceCheck(std.testing.allocator, 1056, 49);
 }
 
-test "LinearQ80Reduce: the grid folds onto y, k=32 n=65537" {
+test "LinearReduce: the grid folds onto y, k=32 n=65537" {
     // 65537 outputs need 65537 groups, so the grid folds onto y, and its last line holds groups
     // past n.
     try runReduceCheck(std.testing.allocator, 32, 65537);
 }
 
-test "LinearQ80Reduce: each row of `recordRows` gives the lane-order bits, none past the last row" {
+test "LinearReduce: each row of `recordRows` gives the lane-order bits, none past the last row" {
     // The counts hold the widest per-row step of the fused runners and one row past it.
     for ([_]u32{ 1, 2, 7, 8, 9 }) |rows| {
         try runReduceRowsCheck(std.testing.allocator, 1056, 49, rows);
     }
 }
 
-test "LinearQ80Reduce: a row offset on a grid that folds onto y, k=32 n=65537 rows=2" {
+test "LinearReduce: a row offset on a grid that folds onto y, k=32 n=65537 rows=2" {
     // Row 1 writes at the offset 65537 through a grid whose last line holds groups past n.
     try runReduceRowsCheck(std.testing.allocator, 32, 65537, 2);
 }

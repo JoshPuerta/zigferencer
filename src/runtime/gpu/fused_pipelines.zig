@@ -33,11 +33,11 @@ pub const OptionalKernels = struct { q4: bool, gemm: bool };
 /// The kernels of a runner, each with its pipeline and its set layout. Null: the family records no
 /// such kernel, or the KV dtype needs no narrowing.
 pub const Pipelines = struct {
-    linear: kernels.LinearQ80Reduce,
-    linear_batch: kernels.LinearQ80Batch,
-    linear_q4: ?kernels.LinearQ40Reduce,
-    linear_batch_q4: ?kernels.LinearQ40Batch,
-    linear_gemm: ?kernels.LinearQ80Gemm,
+    linear: kernels.LinearReduce,
+    linear_batch: kernels.LinearBatch,
+    linear_q4: ?kernels.LinearReduce,
+    linear_batch_q4: ?kernels.LinearBatch,
+    linear_gemm: ?kernels.LinearGemm,
     rmsnorm: kernels.Rmsnorm,
     rmsnorm_batch: kernels.RmsnormBatch,
     rope: kernels.RopeMulti,
@@ -94,7 +94,7 @@ pub const Pipelines = struct {
         };
     }
 
-    pub const InitError = kernels.LinearQ80Reduce.InitError || kernels.Attention.InitError ||
+    pub const InitError = kernels.LinearReduce.InitError || kernels.Attention.InitError ||
         kernels.KvCommitF16.InitError;
 
     /// Build the kernels. The two optional kernel sets follow `optional`, and the narrowing follows
@@ -107,19 +107,19 @@ pub const Pipelines = struct {
         var p: Pipelines = undefined;
 
         // Build the matmul kernels.
-        p.linear = try kernels.LinearQ80Reduce.init(ctx);
+        p.linear = try kernels.LinearReduce.init(ctx, .q8_0);
         errdefer p.linear.deinit();
 
-        p.linear_batch = try kernels.LinearQ80Batch.init(ctx);
+        p.linear_batch = try kernels.LinearBatch.init(ctx, .q8_0);
         errdefer p.linear_batch.deinit();
 
-        p.linear_q4 = if (optional.q4) try kernels.LinearQ40Reduce.init(ctx) else null;
+        p.linear_q4 = if (optional.q4) try kernels.LinearReduce.init(ctx, .q4_0) else null;
         errdefer if (p.linear_q4) |*k| k.deinit();
 
-        p.linear_batch_q4 = if (optional.q4) try kernels.LinearQ40Batch.init(ctx) else null;
+        p.linear_batch_q4 = if (optional.q4) try kernels.LinearBatch.init(ctx, .q4_0) else null;
         errdefer if (p.linear_batch_q4) |*k| k.deinit();
 
-        p.linear_gemm = if (optional.gemm) try kernels.LinearQ80Gemm.init(ctx) else null;
+        p.linear_gemm = if (optional.gemm) try kernels.LinearGemm.init(ctx, .q8_0) else null;
         errdefer if (p.linear_gemm) |*k| k.deinit();
 
         // Build the norm, rope, and elementwise kernels.

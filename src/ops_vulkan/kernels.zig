@@ -8,8 +8,7 @@
 //!
 //! Shader headers. The header of each file in `shaders/` owns the math, the schedule, the memory
 //! table, and the bindings of its kernel. A wrapper here states what the host must supply: a
-//! precondition or a tolerance. See `docs/gpu-rdna2.md` section 5 for the wave32 pin of every
-//! pipeline.
+//! precondition or a tolerance. `Pipeline` pins every pipeline to a subgroup size of 32.
 //!
 //! Two paths. The per-op set of the Runner serves the benches and the GPU tests. It uses
 //! host-visible coherent memory, one descriptor set per kernel, and queue-wait-idle as the only
@@ -110,12 +109,10 @@ pub const kvCommitF16OneShot = attention.kvCommitF16OneShot;
 
 // The linear kernels.
 pub const LinearQ80 = linear.LinearQ80;
-pub const LinearQ80Reduce = linear.LinearQ80Reduce;
-pub const LinearQ40Reduce = linear.LinearQ40Reduce;
+pub const LinearReduce = linear.LinearReduce;
 pub const LinearQ80Subgroup = linear.LinearQ80Subgroup;
-pub const LinearQ80Batch = linear.LinearQ80Batch;
-pub const LinearQ80Gemm = linear.LinearQ80Gemm;
-pub const LinearQ40Batch = linear.LinearQ40Batch;
+pub const LinearBatch = linear.LinearBatch;
+pub const LinearGemm = linear.LinearGemm;
 
 // The Gated DeltaNet kernels.
 pub const GdnDecode = gdn.GdnDecode;

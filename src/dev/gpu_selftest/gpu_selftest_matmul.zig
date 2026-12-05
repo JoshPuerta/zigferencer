@@ -47,10 +47,10 @@ pub fn matmulCheck(ctx: context.Context) !void {
     ctxp.* = try vulkan_ctx.Context.init(ctx.arena, ctx.vk_options);
     defer ctxp.deinit();
 
-    var k_batch = try kernels.LinearQ80Batch.init(ctxp);
+    var k_batch = try kernels.LinearBatch.init(ctxp, .q8_0);
     defer k_batch.deinit();
 
-    var k_gemm = try kernels.LinearQ80Gemm.init(ctxp);
+    var k_gemm = try kernels.LinearGemm.init(ctxp, .q8_0);
     defer k_gemm.deinit();
 
     var all_ok = true;

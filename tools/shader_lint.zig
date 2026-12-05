@@ -774,9 +774,8 @@ fn toleranceRule(arena: Allocator, shader: *const Shader, flat: []const u8, repo
     const name_start = std.mem.lastIndexOfScalar(u8, flat[0..name_end], '`') orelse return;
     const wrapper = flat[name_start + 1 .. name_end];
 
-    const needle = try std.fmt.allocPrint(arena, "pub const {s} = struct", .{wrapper});
     const kernels = shader.input.kernels_zig;
-    const struct_at = std.mem.indexOf(u8, kernels, needle) orelse {
+    const struct_at = try declarationAt(arena, kernels, wrapper) orelse {
         try report.add(.tolerance, 1, "no wrapper `{s}` in the kernel files", .{wrapper});
         return;
     };
@@ -789,6 +788,26 @@ fn toleranceRule(arena: Allocator, shader: *const Shader, flat: []const u8, repo
         const fmt = "header says {s}, `{s}` declares {s}";
         try report.add(.tolerance, 1, fmt, .{ value, wrapper, declared });
     }
+}
+
+/// The offset in `kernels` of the declaration that `path` names: a wrapper type `A`, or the
+/// entry `A.Quant.q8_0` of a quant table, which a wrapper of several quants declares in `Quant`.
+fn declarationAt(arena: Allocator, kernels: []const u8, path: []const u8) !?usize {
+    var names = std.mem.splitScalar(u8, path, '.');
+    var at: usize = 0;
+    var parent: ?[]const u8 = null;
+    // The loop takes one step for each name of the path.
+    while (names.next()) |name| {
+        const entry = names.peek() == null and parent != null;
+        const needle = if (entry)
+            try std.fmt.allocPrint(arena, "pub const {s}: {s} = ", .{ name, parent.? })
+        else
+            try std.fmt.allocPrint(arena, "pub const {s} = struct", .{name});
+        at = std.mem.indexOfPos(u8, kernels, at, needle) orelse return null;
+        parent = name;
+    }
+
+    return at;
 }
 
 // -- helpers: uniform control flow ------------------------------------------
@@ -953,7 +972,10 @@ const clean_prefix =
     \\
 ;
 
-const demo_kernels = "pub const Demo = struct {\n.tolerance = .{ .relative = 1e-3 },\n};\n";
+const demo_kernels = "pub const Demo = struct {\n.tolerance = .{ .relative = 1e-3 },\n};\n" ++
+    "pub const Form = struct {\npub const Quant = struct {\n" ++
+    "pub const a: Quant = .{ .tolerance = .{ .relative = 1e-3 } };\n" ++
+    "pub const b: Quant = .{ .tolerance = .{ .relative = 2e-4 } };\n};\n};\n";
 
 fn rulesOfSource(arena: Allocator, source: []const u8) ![]Rule {
     const input: Input = .{ .stem = "demo", .source = source, .kernels_zig = demo_kernels };
@@ -1091,11 +1113,26 @@ test "a banned call fails and a longer name does not" {
     try expectNoRule("    float length_of = 1.0;\n", .banned_call);
 }
 
+test "a header that names a quant table entry with its tolerance passes" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const tail = "    x_buf.data[0] = 0.0;\n}\n";
+    const whole = try std.mem.concat(arena, u8, &.{ clean_prefix, tail });
+    const entry = "`Form.Quant.a` declares";
+    const edited = try std.mem.replaceOwned(u8, arena, whole, "`Demo` declares", entry);
+    const got = try rulesOfSource(arena, edited);
+    try std.testing.expect(std.mem.indexOfScalar(Rule, got, .tolerance) == null);
+}
+
 test "a header that lies about a binding or a tolerance fails" {
     const Case = struct { from: []const u8, to: []const u8, want: Rule };
     const cases = [_]Case{
         .{ .from = "//   0     readonly", .to = "//   1     readonly", .want = .binding_entry },
         .{ .from = "`.relative = 1e-3`", .to = "`.relative = 1e-4`", .want = .tolerance },
+        .{ .from = "`Demo` declares", .to = "`Form.Quant.b` declares", .want = .tolerance },
+        .{ .from = "`Demo` declares", .to = "`Form.Quant.c` declares", .want = .tolerance },
         .{ .from = "// demo: ", .to = "// other: ", .want = .title },
     };
     for (cases) |c| {
