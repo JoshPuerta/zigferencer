@@ -1,4 +1,4 @@
-//! Lean per-run timers for the decode step. Values only.
+//! Lean per-run timers and counts for the decode step. Values only.
 //!
 //! Stat. It folds one timed host step into a sum, a max, a min, and a count, so a run keeps its
 //! summary in fixed space and the hot path allocates nothing.
@@ -13,6 +13,7 @@
 //! discards it.
 
 const std = @import("std");
+const limits = @import("limits.zig");
 const nsToMs = @import("utils/time.zig").nsToMs;
 
 // -- types ------------------------------------------------------------------
@@ -92,6 +93,41 @@ pub const DecodeHost = struct {
     /// True when a fused runner timed at least one step.
     pub fn hasDevice(self: DecodeHost) bool {
         return self.record.count > 0;
+    }
+};
+
+/// The counts of the draft rounds of a decode. `matched_at[i]` counts the draft rounds whose draft
+/// `i` matched. A match of draft `i` needs a match of every draft before it, so the entries do not
+/// ascend.
+pub const DraftCounts = struct {
+    draft_rounds: u64 = 0,
+    drafts: u64 = 0,
+    matched: u64 = 0,
+    matched_at: [limits.max_draft_rows]u64 = @splat(0),
+
+    /// Fold one draft round of `drafts` drafts, of which the first `matched` matched.
+    pub fn add(self: *DraftCounts, drafts: u32, matched: u32) void {
+        std.debug.assert(drafts <= limits.max_draft_rows);
+        std.debug.assert(matched <= drafts);
+
+        self.draft_rounds += 1;
+        self.drafts += drafts;
+        self.matched += matched;
+        for (self.matched_at[0..matched]) |*m| {
+            m.* += 1;
+        }
+
+        std.debug.assert(self.matched <= self.drafts);
+        std.debug.assert(self.matched_at[0] <= self.draft_rounds);
+    }
+
+    pub fn merge(self: *DraftCounts, other: DraftCounts) void {
+        self.draft_rounds += other.draft_rounds;
+        self.drafts += other.drafts;
+        self.matched += other.matched;
+        for (&self.matched_at, other.matched_at) |*m, o| {
+            m.* += o;
+        }
     }
 };
 

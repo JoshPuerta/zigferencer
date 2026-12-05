@@ -183,6 +183,14 @@ pub const window_granule: u32 = 256;
 /// comptime check of `row_matvec_max_by_driver`, because the per-row bound needs a new reading.
 pub const max_batch: u32 = 8;
 
+/// Ceiling on the draft rows of one verify run. The pending row and its drafts step as one run of
+/// one slot, so `1 + max_draft_rows` must stay inside the per-row matmul bound `max_batch`.
+pub const max_draft_rows: u32 = 7;
+
+/// The draft count of a file with a next-token block when no flag sets it. A third draft pays only
+/// when the second draft matches often, and prose seldom gives that match.
+pub const draft_rows_default: u32 = 2;
+
 /// Ceiling on physical VRAM KV slots, the conversations a device holds resident at once. 128 is the
 /// largest slot count a 16 GB card holds at f16 KV for the 9B model. A raise lands in two places:
 /// this constant and the clamp anchors in `core/kv_budget.zig`.
@@ -746,6 +754,11 @@ comptime {
         std.debug.assert(rows <= max_batch);
         std.debug.assert(rows <= 8);
     }
+
+    // A verify run is one step of one slot, so it obeys the per-row bound of every step.
+    std.debug.assert(1 + max_draft_rows <= max_batch);
+    std.debug.assert(draft_rows_default >= 1);
+    std.debug.assert(draft_rows_default <= max_draft_rows);
 
     // A default window floors at `min_kv_window` and otherwise lands on a
     // granule, so the floor must sit inside the first granule.
