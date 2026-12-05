@@ -1,9 +1,9 @@
 //! Scalar f32 reference ops, the full set a Llama or Qwen3.5 forward pass needs. That set is
 //! matmul, embed lookup, RMSNorm, SwiGLU/SiLU, residual add, RoPE, decode attention as row parts
-//! with an ordered merge, and the key-head unit of the GDN step. Every other backend re-exports
-//! the remaining ops from here. It overrides the linear kernels, and the SIMD backends also
-//! override the attention part kernel, the serial row, the elementwise ops, and the GDN key-head
-//! unit.
+//! with an ordered merge, the key-head unit of the GDN step, and the Hadamard rotation. Every other
+//! backend re-exports the remaining ops from here. It overrides the linear kernels, and the SIMD
+//! backends also override the attention part kernel, the serial row, the elementwise ops, the GDN
+//! key-head unit, and the Hadamard rotation.
 //!
 //! Reference. This file is the correctness reference. Every other variant must match its output
 //! inside a stated tolerance. No fusion, no shortcuts. Each op asserts its shape preconditions and,
@@ -50,6 +50,7 @@
 const std = @import("std");
 const attention_naive = @import("attention_naive.zig");
 const gdn = @import("gdn.zig");
+const hadamard = @import("hadamard.zig");
 const limits = @import("../core/limits.zig");
 const op_requires = @import("../core/op_requires.zig");
 const Tensor = @import("../core/tensor.zig").Tensor;
@@ -67,6 +68,10 @@ pub const requires: op_requires.OpRequires = .{ .arch = .any };
 /// sweep. One scalar element takes as long as this many FLOPs of that matmul. The `linearF32Q80`
 /// and `swiglu` lines of `zig build bench` give both rates.
 pub const swiglu_flops_per_element: u64 = 176;
+
+/// The weight of one rotated element at block 1024 in FLOPs of the `simd_pf` Q8_0 matmul. The
+/// `linearF32Q80` and `rotate` lines of `zig build bench` give both rates.
+pub const hadamard_flops_per_element: u64 = 70;
 
 // -- types ------------------------------------------------------------------
 
@@ -91,6 +96,13 @@ pub const RopeTable = struct {
 
 /// The key-head unit of the GDN step, the scalar reference of `gdn.zig`.
 pub const gdnStepKeyHead = gdn.stepKeyHead;
+
+// -- api: hadamard ------------------------------------------------------------
+
+/// The input rotation of a folded weight and its inverse for an embedding row, the scalar
+/// reference of `hadamard.zig`.
+pub const hadamardRotateBlocks = hadamard.rotateBlocks;
+pub const hadamardUnrotateEmbedding = hadamard.unrotateEmbedding;
 
 // -- api: linear --------------------------------------------------------------
 

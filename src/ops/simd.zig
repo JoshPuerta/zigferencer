@@ -2,8 +2,8 @@
 //! so the runner selects this backend by swapping one import. It takes the f32 linears from
 //! `linear_simd` and the Q8_0 and Q2_0 linears from `linear_simd.plain`, the attention part kernel
 //! and the serial row from `attention_simd.zig`, `residualAdd`, `rmsnorm`, `swiglu`, and
-//! `sigmoidGate` from `elementwise_simd.zig`, and the GDN key-head unit from `gdn_simd.zig`. It
-//! re-exports every other op from naive unchanged.
+//! `sigmoidGate` from `elementwise_simd.zig`, the GDN key-head unit from `gdn_simd.zig`, and the
+//! Hadamard rotation from `hadamard_simd.zig`. It re-exports every other op from naive unchanged.
 //!
 //! Width. Width 8 matches the 256-bit AVX2 ymm register, and Zig lowers it to a NEON 4+4 pair.
 //!
@@ -11,7 +11,8 @@
 //! elementwise ops take the vector sigmoid. The f32, Q8_0, and Q2_0 linears add each product with
 //! one fused multiply-add and add the lanes in the lane tree order of `lane_tree_simd`. The GDN
 //! step takes the readout form and the lane arithmetic of `gdn_simd`. So the output differs bit
-//! for bit from naive but stays inside the declared tolerance. naive stays the reference.
+//! for bit from naive but stays inside the declared tolerance. naive stays the reference. The
+//! Hadamard rotation keeps the order of the scalar form, so it gives the bits of naive.
 //!
 //! Requirements. Every AVX2 target also carries F16C. Without F16C the f16 widening stays
 //! correct and runs scalar, so `requires` does not list it.
@@ -29,6 +30,7 @@ const std = @import("std");
 const attention_simd = @import("attention_simd.zig");
 const elementwise_simd = @import("elementwise_simd.zig");
 const gdn_simd = @import("gdn_simd.zig");
+const hadamard_simd = @import("hadamard_simd.zig");
 const linear_simd = @import("linear_simd.zig");
 const naive = @import("naive.zig");
 const op_requires = @import("../core/op_requires.zig");
@@ -46,6 +48,7 @@ pub const requires: op_requires.OpRequires = .{
 };
 
 pub const swiglu_flops_per_element = elementwise_simd.swiglu_flops_per_element;
+pub const hadamard_flops_per_element = hadamard_simd.flops_per_element;
 
 // -- api --------------------------------------------------------------------
 
@@ -63,6 +66,8 @@ pub const attentionPartTyped = attention_simd.plain.attentionPartTyped;
 pub const attentionMerge = attention_simd.plain.attentionMerge;
 pub const attentionRowTyped = attention_simd.plain.attentionRowTyped;
 pub const gdnStepKeyHead = gdn_simd.kernels.stepKeyHead;
+pub const hadamardRotateBlocks = hadamard_simd.rotateBlocks;
+pub const hadamardUnrotateEmbedding = hadamard_simd.unrotateEmbedding;
 
 pub const linearF32Q40 = naive.linearF32Q40;
 pub const linearF32Q40Batch = naive.linearF32Q40Batch;

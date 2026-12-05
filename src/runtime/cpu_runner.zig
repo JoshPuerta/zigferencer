@@ -431,6 +431,8 @@ pub fn CpuRunner(comptime Family: type) type {
             const lm_in = switch (output.input_rotation) {
                 .none => head_in,
                 .hadamard => cpu_layer_kernels.rotateRows(
+                    self.pool,
+                    self.policy,
                     self.card.hadamard_rotation.?,
                     .hadamard,
                     head_in,

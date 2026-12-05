@@ -13,7 +13,8 @@
 //! Rotation. A folded weight reads its input in the rotated basis of the file. `project` rotates
 //! the input rows once into `rotated` for every folded weight of the call, and an unfolded weight
 //! of the same call reads the primal rows. No `scratch` buffer ever holds a rotated row.
-//! `unrotateEmbeddings` turns the latent embedding rows of a runner into primal rows.
+//! `unrotateEmbeddings` turns the latent embedding rows of a runner into primal rows. Both run the
+//! rotation of the op backend, and `rotateRows` spreads its blocks over the pool.
 //!
 //! Pool. `project` calls the matmul dispatch once per weight. `gdn`, `attention`, and `swiglu` call
 //! their pool function once per step. Every other op takes no pool.
@@ -355,7 +356,8 @@ pub const CpuLayerKernels = struct {
         const sp = span.begin(.ofOps(.initOne(op)));
         defer sp.end();
 
-        return rotateRows(self.card.hadamard_rotation.?, mark, inputs, in_width, self.rotated);
+        const rot = self.card.hadamard_rotation.?;
+        return rotateRows(self.pool, self.policy, rot, mark, inputs, in_width, self.rotated);
     }
 
     /// Attend every row at the KV element type `E`, in one call of `parallel.attentionRowsTyped`.
@@ -443,6 +445,8 @@ pub const CpuLayerKernels = struct {
 /// Rotate each row of `inputs`, `width` elements each, into `scratch`, and return the rotated
 /// rows. The loader proved a sign vector of `width` for every marked weight.
 pub fn rotateRows(
+    pool: *Pool,
+    policy: thread_policy.Policy,
     rot: loader.HadamardRotation,
     mark: InputRotation,
     inputs: []const f32,
@@ -465,11 +469,7 @@ pub fn rotateRows(
         },
     };
     const out = scratch[0..inputs.len];
-    var i: usize = 0;
-    while (i < inputs.len) : (i += width) {
-        hadamard.rotateInput(inputs[i..][0..width], out[i..][0..width], signs, rot.block, regroup);
-    }
-
+    parallel.rotateInputBatch(ops, pool, policy, inputs, out, signs, rot.block, regroup);
     return out;
 }
 
@@ -483,7 +483,7 @@ pub fn unrotateEmbeddings(card: *const loader.ModelCard, x: []f32, width: usize)
     const signs = rot.signs(width).?;
     var i: usize = 0;
     while (i < x.len) : (i += width) {
-        hadamard.unrotateEmbedding(x[i..][0..width], signs, rot.block);
+        ops.hadamardUnrotateEmbedding(x[i..][0..width], signs, rot.block);
     }
 }
 

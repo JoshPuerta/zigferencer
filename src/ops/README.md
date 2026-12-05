@@ -23,6 +23,7 @@ on no backend.
 | `gdn.zig` | The control flow of the Gated DeltaNet step of the Qwen layers, and its scalar reference. |
 | `gdn_simd.zig` | The lane arithmetic of the GDN step that both SIMD backends share. |
 | `hadamard.zig` | The Hadamard input rotation of a folded weight, its inverse for an embedding row, and the GDN head regroup. |
+| `hadamard_simd.zig` | The vector form of the Hadamard rotation that both SIMD backends share, with the bits of `hadamard.zig`. |
 
 ## How the pieces fit
 
@@ -51,6 +52,10 @@ fallback, never a gap.
 | `gdn.stepKeyHead` | `gdn.zig` | The same recurrence for one key head, so disjoint key heads can run at once | the file itself | `naive` |
 | `gdn_simd.kernels` | `gdn_simd.zig` | `gdn.Kernels` over the lane arithmetic | the file itself | `simd`, `simd_pf`, `tools/bench_gdn`, `tools/simd_probe` |
 | `gdnStepKeyHead` | each backend | The key-head unit of the GDN step | `gdn.zig` or `gdn_simd.zig` | `runtime/parallel` |
+| `hadamard.rotateBlocks`, `hadamard.unrotateEmbedding` | `hadamard.zig` | The sign and transform of a rotated input, and the transform and sign of an embedding row, in scalar order | the file itself | `naive`, `hadamard_simd`, the tests |
+| `hadamard.regroupRange` | `hadamard.zig` | One range of the grouped head order, so a block unit gathers its own values | the file itself | `runtime/parallel` |
+| `hadamard_simd` | `hadamard_simd.zig` | The same functions over the lanes, with the same bits | the file itself | `simd`, `simd_pf`, `tools/simd_probe`, `tools/bench_layer` |
+| `hadamardRotateBlocks`, `hadamardUnrotateEmbedding`, `hadamard_flops_per_element` | each backend | The rotation of a block range, the inverse of an embedding row, and the FLOP weight of one element | `hadamard.zig` or `hadamard_simd.zig` | `runtime/parallel`, `runtime/cpu_layer_kernels` |
 | `gdn.chunkScan` | `gdn.zig` | The chunked matrix form of the same recurrence | the file itself | `tools/simd_probe`, the tests |
 
 A runner picks the backend once, at compile time. The `ops` constant of `runtime/cpu_runner`,
@@ -79,7 +84,15 @@ GDN step:
   both         --> gdn_simd.kernels.stepKeyHead
                        --> gdn.Kernels, gdn.convStep, lane_tree_simd.dot, sumSquares,
                            exp_simd.sigmoid
+  both         --> hadamard_simd.rotateBlocks, unrotateEmbedding
+                       --> hadamard.regroupHeads, the scalar form under a block of 8
 ```
+
+The rotation joins the op set through `hadamardRotateBlocks` and `hadamardUnrotateEmbedding`.
+`naive` exports the scalar functions of `hadamard.zig`, and the SIMD backends export the vector
+functions of `hadamard_simd.zig`. The vector form runs the same operations on the same operands
+in the same order, so every backend gives the same bits. `runtime/parallel.rotateInputBatch`
+runs one unit per (row, block).
 
 The GDN step joins the op set through one op, `gdnStepKeyHead`. `naive` exports
 `gdn.stepKeyHead`, and the SIMD backends export `gdn_simd.kernels.stepKeyHead`. The runner passes
@@ -117,6 +130,7 @@ serial reference. `ops_vulkan/shaders/gdn_chunk_scan.comp` follows the
    - The GDN conv, `gdn.convStep`: 4 scalar taps per channel, shared with the reference.
    - The GDN per-head scalars (`sigmoid(b)`, `softplus`, the decay): scalar `@exp` and `@log`.
    - The Q4_0, Q4_1, and Q6_K linears, `dequantQ80`, and `embedLookup`: naive.
+   - The Hadamard rotation under a block of 8 values: `hadamard.zig`.
 6. **Build mirror.** `resolveOpsBackend` in `build.zig` does not read `requires`.
    `simdBackendSupportedBy` mirrors what the two SIMD backends declare, and the two must agree.
 7. **RoPE style.** `naive.RopeStyle` must match the layout of the GGUF Q and K weights: `norm`

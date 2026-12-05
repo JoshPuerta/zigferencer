@@ -8,6 +8,10 @@
 //! op. Its rel_err column holds the error against the naive line, because the vector sigmoid and
 //! the fixed-order sum change the bits.
 //!
+//! Rotation lines. The section times the CPU Hadamard rotation of a folded file alone. Its
+//! `simd_pf` line and its threaded `simd_pf_mt` line must give the bits of the naive line, because
+//! the vector form keeps the scalar order and a unit is one block.
+//!
 //! Comptime. `build_options.use_vulkan` gates the GPU lines, so a CPU build never reads them. The
 //! element type and kernel set are parameters.
 //!
@@ -287,6 +291,50 @@ const GridStep = struct {
     }
 };
 
+/// One rotation line: `parallel.rotateInputBatch` of the backend `Kernels` over every row.
+fn RotateCpu(comptime Kernels: type) type {
+    return struct {
+        pool: *zigferencer.pool.Pool,
+        policy: zigferencer.thread_policy.Policy,
+        inputs: []const f32,
+        signs: []const i32,
+        block: u32,
+        regroup: ?zigferencer.hadamard.HeadRegroup,
+        out: []f32,
+
+        pub fn run(self: @This()) !void {
+            zigferencer.parallel.rotateInputBatch(
+                Kernels,
+                self.pool,
+                self.policy,
+                self.inputs,
+                self.out,
+                self.signs,
+                self.block,
+                self.regroup,
+            );
+        }
+
+        pub fn over(
+            self: @This(),
+            comptime K: type,
+            pool: *zigferencer.pool.Pool,
+            policy: zigferencer.thread_policy.Policy,
+            out: []f32,
+        ) RotateCpu(K) {
+            return .{
+                .pool = pool,
+                .policy = policy,
+                .inputs = self.inputs,
+                .signs = self.signs,
+                .block = self.block,
+                .regroup = self.regroup,
+                .out = out,
+            };
+        }
+    };
+}
+
 // -- api --------------------------------------------------------------------
 
 /// The elementwise sections and the attention sections, in print order. Each section prints a
@@ -294,6 +342,7 @@ const GridStep = struct {
 pub fn benchElementwise(gpa: std.mem.Allocator, io: std.Io, runner: anytype) !void {
     try benchResidualAdd(gpa, io, runner);
     try benchSwiglu(gpa, io, runner);
+    try benchRotation(gpa, io);
     try benchRmsnorm(gpa, io, runner);
     try benchSigmoidGateCpu(gpa, io);
     try benchRope(gpa, io, runner);
@@ -623,6 +672,89 @@ fn benchSwiglu(gpa: std.mem.Allocator, io: std.Io, runner: anytype) !void {
             }
         }
 
+        flush();
+    }
+}
+
+/// The Hadamard input rotation at block 1024 over the rotated widths of a folded 27B file: the
+/// hidden vector, the GDN output in the grouped head order, and the FFN hidden vector.
+fn benchRotation(gpa: std.mem.Allocator, io: std.Io) !void {
+    printSectionHeader("rotate");
+    const block = 1024;
+    const Regroup = zigferencer.hadamard.HeadRegroup;
+    const cases = [_]struct { label: []const u8, width: usize, rows: usize, regroup: ?Regroup }{
+        .{ .label = "rotate w=5120  rows=1", .width = 5120, .rows = 1, .regroup = null },
+        .{ .label = "rotate w=5120  rows=64", .width = 5120, .rows = 64, .regroup = null },
+        .{
+            .label = "rotate w=6144  rows=1 (regroup)",
+            .width = 6144,
+            .rows = 1,
+            .regroup = .{ .head_dim = 128, .key_heads = 16, .repeat = 3 },
+        },
+        .{
+            .label = "rotate w=6144  rows=64 (regroup)",
+            .width = 6144,
+            .rows = 64,
+            .regroup = .{ .head_dim = 128, .key_heads = 16, .repeat = 3 },
+        },
+        .{ .label = "rotate w=17408 rows=1", .width = 17408, .rows = 1, .regroup = null },
+        .{ .label = "rotate w=17408 rows=64", .width = 17408, .rows = 64, .regroup = null },
+    };
+
+    // The serial lines take a pool of one thread, so they run the units in order on the caller.
+    var serial: zigferencer.pool.Pool = undefined;
+    try zigferencer.thread_policy.initPool(&serial, io, .{ .n_threads = 1 });
+    defer serial.deinit();
+
+    var threaded: zigferencer.pool.Pool = undefined;
+    try zigferencer.thread_policy.initPool(&threaded, io, bench_threaded);
+    defer threaded.deinit();
+
+    for (cases) |c| {
+        // Allocate and fill the inputs.
+        const n = c.width * c.rows;
+        const inputs = try gpa.alignedAlloc(f32, .of(f32), n);
+        defer gpa.free(inputs);
+
+        const signs = try gpa.alloc(i32, c.width);
+        defer gpa.free(signs);
+
+        const out_ref = try gpa.alignedAlloc(f32, .of(f32), n);
+        defer gpa.free(out_ref);
+
+        const out = try gpa.alignedAlloc(f32, .of(f32), n);
+        defer gpa.free(out);
+
+        for (inputs, 0..) |*v, i| {
+            v.* = @sin(@as(f32, @floatFromInt(i)));
+        }
+
+        for (signs, 0..) |*v, i| {
+            v.* = if (@cos(@as(f32, @floatFromInt(i))) < 0) -1 else 1;
+        }
+
+        // Time the naive line, which sets the hash.
+        const serial_policy: zigferencer.thread_policy.Policy = .{ .n_threads = 1 };
+        const naive_ctx: RotateCpu(zigferencer.ops) = .{
+            .pool = &serial,
+            .policy = serial_policy,
+            .inputs = inputs,
+            .signs = signs,
+            .block = block,
+            .regroup = c.regroup,
+            .out = out_ref,
+        };
+        try naive_ctx.run();
+        const ref_hash = hashOut(out_ref);
+        const work: f64 = @floatFromInt(n);
+        try cpuLine(io, n, c.label, "naive", work, ref_hash, naive_ctx);
+
+        // Time the vector lines. Both must give the bits of the naive line.
+        var simd_ctx = naive_ctx.over(zigferencer.ops_simd_pf, &serial, serial_policy, out);
+        _ = try cpuCheckedLine(io, n, c.label, "simd_pf", work, out_ref, ref_hash, simd_ctx);
+        simd_ctx.pool = &threaded;
+        simd_ctx.policy = bench_threaded;
+        _ = try cpuCheckedLine(io, n, c.label, "simd_pf_mt", work, out_ref, ref_hash, simd_ctx);
         flush();
     }
 }

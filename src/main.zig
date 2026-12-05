@@ -61,6 +61,7 @@ pub const parser = @import("io/gguf/parser.zig");
 pub const exp_simd = @import("ops/exp_simd.zig");
 pub const gdn = @import("ops/gdn.zig");
 pub const gdn_simd = @import("ops/gdn_simd.zig");
+pub const hadamard = @import("ops/hadamard.zig");
 pub const lane_tree_simd = @import("ops/lane_tree_simd.zig");
 pub const ops = @import("ops/naive.zig");
 pub const ops_simd = @import("ops/simd.zig");
@@ -442,6 +443,7 @@ test {
     _ = gdn_simd;
     _ = @import("ops/linear_simd.zig");
     _ = @import("ops/hadamard.zig");
+    _ = @import("ops/hadamard_simd.zig");
     _ = @import("ops/elementwise_simd.zig");
     if (build_options.use_vulkan and log.hot) {
         _ = dispatch_list;

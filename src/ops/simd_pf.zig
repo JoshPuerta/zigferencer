@@ -1,8 +1,9 @@
 //! The backend that prefetches. It takes the Q8_0 and Q2_0 linears from `linear_simd.prefetched`,
 //! the f32 linears from `linear_simd`, the attention kernels from `attention_simd.prefetched`,
 //! `residualAdd`, `rmsnorm`, `swiglu`, and `sigmoidGate` from `elementwise_simd`, the GDN key-head
-//! unit from `gdn_simd`, and every other op from `naive`. The f32 linears are the ones of `simd`,
-//! with no prefetch. This is the auto default on x86_64 with AVX2 and FMA and on aarch64 with NEON.
+//! unit from `gdn_simd`, the Hadamard rotation from `hadamard_simd`, and every other op from
+//! `naive`. The f32 linears are the ones of `simd`, with no prefetch. This is the auto default on
+//! x86_64 with AVX2 and FMA and on aarch64 with NEON.
 //!
 //! Requirements. Every AVX2 target also carries F16C. Without F16C the f16 widening stays
 //! correct and runs scalar, so `requires` does not list it.
@@ -16,6 +17,7 @@ const std = @import("std");
 const attention_simd = @import("attention_simd.zig");
 const elementwise_simd = @import("elementwise_simd.zig");
 const gdn_simd = @import("gdn_simd.zig");
+const hadamard_simd = @import("hadamard_simd.zig");
 const linear_simd = @import("linear_simd.zig");
 const naive = @import("naive.zig");
 const op_requires = @import("../core/op_requires.zig");
@@ -32,6 +34,7 @@ pub const requires: op_requires.OpRequires = .{
 };
 
 pub const swiglu_flops_per_element = elementwise_simd.swiglu_flops_per_element;
+pub const hadamard_flops_per_element = hadamard_simd.flops_per_element;
 
 // -- api --------------------------------------------------------------------
 
@@ -49,6 +52,8 @@ pub const attentionPartTyped = attention_simd.prefetched.attentionPartTyped;
 pub const attentionMerge = attention_simd.prefetched.attentionMerge;
 pub const attentionRowTyped = attention_simd.prefetched.attentionRowTyped;
 pub const gdnStepKeyHead = gdn_simd.kernels.stepKeyHead;
+pub const hadamardRotateBlocks = hadamard_simd.rotateBlocks;
+pub const hadamardUnrotateEmbedding = hadamard_simd.unrotateEmbedding;
 
 pub const linearF32Q40 = naive.linearF32Q40;
 pub const linearF32Q40Batch = naive.linearF32Q40Batch;

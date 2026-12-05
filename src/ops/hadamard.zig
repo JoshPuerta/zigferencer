@@ -83,6 +83,20 @@ pub fn rotateInput(
         @memcpy(dst, src);
     }
 
+    rotateBlocks(dst, dst, signs, block);
+}
+
+/// Write `H * (D * src)` into `dst`, where D holds `signs`. `src` and `dst` are the same slice or
+/// disjoint, so a unit of a batch rotation can gather its block into `dst` first.
+pub fn rotateBlocks(src: []const f32, dst: []f32, signs: []const i32, block: u32) void {
+    assert(src.len == dst.len);
+    assert(signs.len == dst.len);
+    assert(src.ptr == dst.ptr or disjoint(src, dst));
+
+    if (src.ptr != dst.ptr) {
+        @memcpy(dst, src);
+    }
+
     applySigns(dst, signs);
     fwhtBlocks(dst, block);
 }
@@ -115,6 +129,33 @@ pub fn regroupHeads(src: []const f32, dst: []f32, shape: HeadRegroup) void {
         for (0..rep) |r| {
             @memcpy(dst[hd * (rep * k + r) ..][0..hd], src[hd * (k + nk * r) ..][0..hd]);
         }
+    }
+}
+
+/// Write the values `first .. first + dst.len` of the grouped order of the tiled row `src` into
+/// `dst`, by the map of `regroupHeads`. A unit of a batch rotation gathers its own block with it.
+pub fn regroupRange(src: []const f32, dst: []f32, shape: HeadRegroup, first: usize) void {
+    assert(shape.head_dim >= 1);
+    assert(shape.key_heads >= 1);
+    assert(shape.repeat >= 1);
+    assert(src.len == shape.width());
+    assert(first + dst.len <= shape.width());
+    assert(disjoint(src, dst));
+
+    const hd: usize = shape.head_dim;
+    const nk: usize = shape.key_heads;
+    const rep: usize = shape.repeat;
+    // Each pass copies the rest of one grouped head, so the loop runs at most
+    // `dst.len / hd + 2` times.
+    var done: usize = 0;
+    while (done < dst.len) {
+        const head = (first + done) / hd;
+        const d = (first + done) % hd;
+        const k = head / rep;
+        const r = head % rep;
+        const n = @min(hd - d, dst.len - done);
+        @memcpy(dst[done..][0..n], src[d + hd * (k + nk * r) ..][0..n]);
+        done += n;
     }
 }
 
@@ -301,6 +342,24 @@ test "regroupHeads: a bijection that follows its formula" {
     try expectRegroup(.{ .head_dim = 128, .key_heads = 16, .repeat = 3 });
     try expectRegroup(.{ .head_dim = 2, .key_heads = 3, .repeat = 4 });
     try expectRegroup(.{ .head_dim = 4, .key_heads = 5, .repeat = 1 });
+}
+
+test "regroupRange: every range equals the same range of regroupHeads" {
+    const shape: HeadRegroup = .{ .head_dim = 4, .key_heads = 3, .repeat = 2 };
+    var src: [24]f32 = undefined;
+    for (&src, 0..) |*v, i| {
+        v.* = @floatFromInt(i);
+    }
+
+    var whole: [24]f32 = undefined;
+    regroupHeads(&src, &whole, shape);
+    for (0..src.len) |first| {
+        for (0..src.len - first + 1) |len| {
+            var part: [24]f32 = undefined;
+            regroupRange(&src, part[0..len], shape, first);
+            try testing.expectEqualSlices(f32, whole[first..][0..len], part[0..len]);
+        }
+    }
 }
 
 test "rotateInput: the regroup comes before the signs and the transform" {

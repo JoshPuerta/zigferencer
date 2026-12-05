@@ -47,6 +47,11 @@
 //! Swiglu units. The op is elementwise, so a unit is a range of `elementwiseUnitLen` elements of
 //! the flat gate buffer. Any partition gives the bits of the serial op.
 //!
+//! Rotation units. `rotateInputBatch` makes one unit for each (row, block) pair. A unit with a head
+//! regroup gathers the values of its own block by the map of the regroup, so no unit reads the
+//! output of another. The rotation of a block reads only that block, so any partition gives the
+//! bits of the serial rotation.
+//!
 //! Weight slices. `Tensor.byte_stride` carries per-axis strides, but the kernels compute the bytes
 //! of one output as the data length divided by the output count (`shape[1]`). The slice math
 //! uses the same rule, so it works for f32, Q8_0, and any dtype added later.
@@ -64,6 +69,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const attn_cpu = @import("../core/attn_cpu.zig");
 const gdn = @import("../ops/gdn.zig");
+const hadamard = @import("../ops/hadamard.zig");
 const limits = @import("../core/limits.zig");
 const Tensor = @import("../core/tensor.zig").Tensor;
 const pool_mod = @import("pool.zig");
@@ -124,6 +130,38 @@ fn SwigluUnits(comptime Kernels: type) type {
             std.debug.assert(start < self.n);
             const end = @min(self.n, start + self.len);
             Kernels.swiglu(self.gate[start..end], self.up[start..end], self.dst[start..end]);
+        }
+    };
+}
+
+/// The inputs of one `rotateInputBatch` call. Unit `u` rotates block `u % blocks_per_row` of
+/// row `u / blocks_per_row`.
+fn RotateUnits(comptime Kernels: type) type {
+    return struct {
+        inputs: []const f32,
+        out: []f32,
+        signs: []const i32,
+        block: u32,
+        regroup: ?hadamard.HeadRegroup,
+        blocks_per_row: usize,
+
+        const Self = @This();
+
+        fn unit(self: *const Self, u: u32) void {
+            const width = self.signs.len;
+            const row = u / self.blocks_per_row;
+            const first = (u % self.blocks_per_row) * self.block;
+            std.debug.assert((row + 1) * width <= self.inputs.len);
+
+            const src = self.inputs[row * width ..][0..width];
+            const dst = self.out[row * width + first ..][0..self.block];
+            const signs = self.signs[first..][0..self.block];
+            if (self.regroup) |shape| {
+                hadamard.regroupRange(src, dst, shape, first);
+                Kernels.hadamardRotateBlocks(dst, dst, signs, self.block);
+            } else {
+                Kernels.hadamardRotateBlocks(src[first..][0..self.block], dst, signs, self.block);
+            }
         }
     };
 }
@@ -520,6 +558,63 @@ pub fn swiglu(
     pool.run(Ctx, &ctx, Ctx.unit, @intCast(n_units), parts);
 }
 
+/// Rotate each row of `inputs` into `out` by `hadamard.rotateInput`, one unit per (row, block), on
+/// the pool when the work is large enough. The width of a row is `signs.len`. `Kernels` declares
+/// `hadamardRotateBlocks` and `hadamard_flops_per_element`.
+pub fn rotateInputBatch(
+    comptime Kernels: type,
+    pool: *Pool,
+    policy: Policy,
+    inputs: []const f32,
+    out: []f32,
+    signs: []const i32,
+    block: u32,
+    regroup: ?hadamard.HeadRegroup,
+) void {
+    const width = signs.len;
+    std.debug.assert(width >= 1);
+    std.debug.assert(std.math.isPowerOfTwo(block));
+    std.debug.assert(width % block == 0);
+    std.debug.assert(inputs.len % width == 0);
+    std.debug.assert(out.len == inputs.len);
+    std.debug.assert(disjoint(inputs, out));
+    if (regroup) |shape| std.debug.assert(shape.width() == width);
+    const threads = pool.threads();
+    std.debug.assert(@max(policy.n_threads, 1) == threads);
+
+    // Size the units and pick the participants.
+    const blocks_per_row = width / block;
+    const n_units = (inputs.len / width) * blocks_per_row;
+    const flops: u64 = @as(u64, inputs.len) * Kernels.hadamard_flops_per_element;
+    const parts = policy.parts(threads, n_units, flops);
+    const Ctx = RotateUnits(Kernels);
+    const ctx: Ctx = .{
+        .inputs = inputs,
+        .out = out,
+        .signs = signs,
+        .block = block,
+        .regroup = regroup,
+        .blocks_per_row = blocks_per_row,
+    };
+    if (parts == 1) {
+        log.debug(
+            "rotate serial: flops {d}, floor {d}, n {d}",
+            .{ flops, policy.min_parallel_flops, inputs.len },
+        );
+        for (0..n_units) |u| {
+            ctx.unit(@intCast(u));
+        }
+
+        return;
+    }
+
+    log.debug(
+        "rotate fanout: {d} parts, {d} units of {d} elements over n {d}",
+        .{ parts, n_units, block, inputs.len },
+    );
+    pool.run(Ctx, &ctx, Ctx.unit, @intCast(n_units), parts);
+}
+
 /// One fork over the key heads of the GDN rows of a step, each head over every row in row order.
 /// Each row gets the bits of the serial step of the backend. Each row holds the slabs of its own
 /// slot, and the rows of one slot must be in time order.
@@ -580,6 +675,14 @@ pub fn gdnRows(
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/// A unit reads a whole input row but writes one block, so the input and the output must not
+/// overlap.
+fn disjoint(a: []const f32, b: []const f32) bool {
+    const a_lo = @intFromPtr(a.ptr);
+    const b_lo = @intFromPtr(b.ptr);
+    return a_lo + a.len * @sizeOf(f32) <= b_lo or b_lo + b.len * @sizeOf(f32) <= a_lo;
+}
 
 /// Build a Tensor view of `weight` over the outputs `[start, end)` (`shape[1]` in GGUF
 /// reversed-shape order).
@@ -939,6 +1042,79 @@ fn checkSwigluFanout(comptime Kernels: type) !void {
                 std.mem.sliceAsBytes(want),
                 std.mem.sliceAsBytes(in_place),
             );
+        }
+    }
+}
+
+test "rotateInputBatch: forced fan-out at 1, 2, 3, 4, and 16 threads gives the scalar bits" {
+    // Both backends give the bits of the scalar `hadamard.rotateInput` of each row.
+    inline for (.{ @import("../ops/naive.zig"), @import("../ops/simd_pf.zig") }) |Kernels| {
+        try checkRotateFanout(Kernels);
+    }
+}
+
+test "rotateInputBatch: one row of the widest rotated input runs serial on the vector backend" {
+    // 17 blocks of 1024 take a few microseconds, under the cost of one fork.
+    const Kernels = @import("../ops/simd_pf.zig");
+    const flops = 17408 * Kernels.hadamard_flops_per_element;
+    const policy: Policy = .{ .n_threads = 8 };
+    try std.testing.expectEqual(@as(u32, 1), policy.parts(8, 17, flops));
+    try std.testing.expect(policy.parts(8, 2 * 17, 2 * flops) > 1);
+}
+
+fn checkRotateFanout(comptime Kernels: type) !void {
+    const gpa = std.testing.allocator;
+    const block = 1024;
+    const cases = [_]struct { width: usize, regroup: ?hadamard.HeadRegroup }{
+        .{ .width = 5120, .regroup = null },
+        .{ .width = 6144, .regroup = .{ .head_dim = 128, .key_heads = 16, .repeat = 3 } },
+        .{ .width = 17408, .regroup = null },
+    };
+    var prng = std.Random.DefaultPrng.init(0x4AD5_0003);
+    const r = prng.random();
+    for (cases) |c| {
+        for ([_]usize{ 1, 3 }) |n_rows| {
+            const n = n_rows * c.width;
+            const inputs = try gpa.alloc(f32, n);
+            defer gpa.free(inputs);
+
+            const signs = try gpa.alloc(i32, c.width);
+            defer gpa.free(signs);
+
+            const want = try gpa.alloc(f32, n);
+            defer gpa.free(want);
+
+            const got = try gpa.alloc(f32, n);
+            defer gpa.free(got);
+
+            for (inputs) |*v| {
+                v.* = r.float(f32) * 2 - 1;
+            }
+
+            for (signs) |*v| {
+                v.* = if (r.boolean()) 1 else -1;
+            }
+
+            for (0..n_rows) |i| {
+                const row = inputs[i * c.width ..][0..c.width];
+                const dst = want[i * c.width ..][0..c.width];
+                hadamard.rotateInput(row, dst, signs, block, c.regroup);
+            }
+
+            for ([_]u32{ 1, 2, 3, 4, 16 }) |n_threads| {
+                var pool: Pool = undefined;
+                try pool.init(std.testing.io, n_threads, 50_000);
+                defer pool.deinit();
+
+                const policy: Policy = .{ .n_threads = n_threads, .min_parallel_flops = 0 };
+                @memset(got, std.math.nan(f32));
+                rotateInputBatch(Kernels, &pool, policy, inputs, got, signs, block, c.regroup);
+                try std.testing.expectEqualSlices(
+                    u8,
+                    std.mem.sliceAsBytes(want),
+                    std.mem.sliceAsBytes(got),
+                );
+            }
         }
     }
 }

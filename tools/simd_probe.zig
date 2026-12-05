@@ -27,8 +27,9 @@
 //! each, because naive has no such op and both SIMD backends share the one source. The
 //! elementwise ops `rmsnorm`, `swiglu`, `sigmoidGate`, and `residualAdd` are plain functions of
 //! `elementwise_simd` that both SIMD backends export, so the list names the naive op and the
-//! `simd_pf` op of each. The GDN step is a member of a `gdn.Kernels` type, so `gdnStep` pins the
-//! reference and `gdnStepSimd` the lane step that both SIMD backends share.
+//! `simd_pf` op of each. The Hadamard rotation follows the same rule. The GDN step is a member of
+//! a `gdn.Kernels` type, so `gdnStep` pins the reference and `gdnStepSimd` the lane step that both
+//! SIMD backends share.
 //!
 //! Shared ops. Every other op in the list is naive code that each backend re-exports unchanged.
 //! Its width is whatever the compiler auto-vectorizes for the target, which is the same width
@@ -77,6 +78,10 @@ const probed_ops = .{
     &zigferencer.ops_simd_pf.sigmoidGate, // simd and simd_pf: @Vector(8), sigmoid
     &zigferencer.ops.residualAdd, // naive: scalar reference
     &zigferencer.ops_simd_pf.residualAdd, // simd and simd_pf: @Vector(8)
+    // The Hadamard rotation of `hadamard_simd`, one symbol for both SIMD backends.
+    &zigferencer.ops.hadamardRotateBlocks, // naive: scalar reference
+    &zigferencer.ops_simd_pf.hadamardRotateBlocks, // simd and simd_pf: @Vector(8), same bits
+    &zigferencer.ops_simd_pf.hadamardUnrotateEmbedding, // simd and simd_pf: @Vector(8), same bits
     // Shared: defined once in naive, re-exported by every backend.
     &zigferencer.ops.linearF32Q40,
     &zigferencer.ops.ropeInplace,
