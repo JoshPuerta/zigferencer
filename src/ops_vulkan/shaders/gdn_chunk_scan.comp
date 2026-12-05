@@ -88,6 +88,8 @@
 //   CSUB  tokens of one sub-chunk, from `limits.gdn_scan_sub`
 //   W     state columns and lanes of one workgroup, from `limits.gdn_scan_cols`
 //   DH    head width, from `limits.gdn_head_dim`. The U128 expansion needs DH = 128.
+//   GROUPED_HEADS  o_out holds the value heads in the grouped order: value head vh is head
+//         (vh % n_k) * (n_v / n_k) + vh / n_k of o_out. Without it, o_out holds the tiled order.
 
 #version 450
 
@@ -97,6 +99,13 @@
 #define U16(M, b) U4(M, (b)) U4(M, (b) + 4u) U4(M, (b) + 8u) U4(M, (b) + 12u)
 #define U128(M) U16(M, 0u) U16(M, 16u) U16(M, 32u) U16(M, 48u) \
                 U16(M, 64u) U16(M, 80u) U16(M, 96u) U16(M, 112u)
+
+// The head of `o_out` that value head `vh` of key head `ki` writes.
+#ifdef GROUPED_HEADS
+#define OUT_HEAD (ki * (nv / nk) + vh / nk)
+#else
+#define OUT_HEAD vh
+#endif
 
 layout(local_size_x = W, local_size_y = 1, local_size_z = 1) in;
 
@@ -229,7 +238,7 @@ void main() {
                 orj += exp(Psh[r] - Psh[s]) * KQ[r * C + s] * dlt[s * W + l];
             }
 
-            o_out[(t0 + r) * value_dim + vh * DH + j] = orj;
+            o_out[(t0 + r) * value_dim + OUT_HEAD * DH + j] = orj;
         }
 
         // Pass 6: S_out[i, j] = P[C-1] S_in[i, j] + sum_s (P[C-1]/P[s]) k_s[i] dlt[s, l].

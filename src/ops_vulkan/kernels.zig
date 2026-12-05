@@ -119,6 +119,7 @@ pub const LinearBatch = linear.LinearBatch;
 pub const LinearGemm = linear.LinearGemm;
 
 // The Gated DeltaNet kernels.
+pub const GdnHeadOrder = gdn.GdnHeadOrder;
 pub const GdnDecode = gdn.GdnDecode;
 pub const GdnChunkParallel = gdn.GdnChunkParallel;
 

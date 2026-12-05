@@ -19,6 +19,12 @@ const OneShot = @import("submit.zig").OneShot;
 
 // -- types ------------------------------------------------------------------
 
+/// The order of the value heads in the output of a GDN kernel. The tiled order holds head
+/// `k + n_k * r`, and the grouped order holds head `v_per_k * k + r`, for key head `k` and repeat
+/// `r`. A folded `ssm_out` with a head regroup reads the grouped order. Every input keeps the
+/// tiled order.
+pub const GdnHeadOrder = enum { tiled, grouped };
+
 /// Gated-DeltaNet decode kernel for one Qwen3.5 GDN layer. It mirrors `step()` in
 /// `src/ops/gdn.zig`, and `run` is the standalone form of the self-test. `head_dim` must be
 /// `limits.gdn_head_dim`, and `n_v_heads` must be at most `limits.gdn_max_v_per_k` whole multiples
@@ -57,7 +63,16 @@ pub const GdnDecode = struct {
         Pipeline.InitError || OneShot.InitError;
 
     pub fn init(ctx: *const vulkan_ctx.Context) InitError!GdnDecode {
-        const pipeline = try Pipeline.init(ctx, &spirv.gdn_decode_spv, n_bindings, @sizeOf(Push));
+        return initWith(ctx, .tiled);
+    }
+
+    /// The kernel that writes its output in `order`.
+    pub fn initWith(ctx: *const vulkan_ctx.Context, order: GdnHeadOrder) InitError!GdnDecode {
+        const spv: []align(@alignOf(u32)) const u8 = switch (order) {
+            .tiled => &spirv.gdn_decode_spv,
+            .grouped => &spirv.gdn_decode_grouped_spv,
+        };
+        const pipeline = try Pipeline.init(ctx, spv, n_bindings, @sizeOf(Push));
         errdefer pipeline.deinit(ctx);
 
         const oneshot = try OneShot.init(ctx, pipeline.set_layout, n_bindings);
@@ -445,6 +460,23 @@ pub const GdnChunkParallel = struct {
     pub const InitError = GdnDecode.InitError;
 
     pub fn init(ctx: *const vulkan_ctx.Context) InitError!GdnChunkParallel {
+        return initWith(ctx, .tiled);
+    }
+
+    /// The kernels whose scan and norm hold the output in `order`.
+    pub fn initWith(
+        ctx: *const vulkan_ctx.Context,
+        order: GdnHeadOrder,
+    ) InitError!GdnChunkParallel {
+        const scan_spv: []align(@alignOf(u32)) const u8 = switch (order) {
+            .tiled => &spirv.gdn_chunk_scan_spv,
+            .grouped => &spirv.gdn_chunk_scan_grouped_spv,
+        };
+        const norm_spv: []align(@alignOf(u32)) const u8 = switch (order) {
+            .tiled => &spirv.gdn_chunk_norm_spv,
+            .grouped => &spirv.gdn_chunk_norm_grouped_spv,
+        };
+
         // Build the conv and scan pipelines.
         const pipeline_conv = try Pipeline.init(
             ctx,
@@ -456,7 +488,7 @@ pub const GdnChunkParallel = struct {
 
         const pipeline_scan = try Pipeline.init(
             ctx,
-            &spirv.gdn_chunk_scan_spv,
+            scan_spv,
             scan_bindings,
             @sizeOf(ScanPush),
         );
@@ -464,8 +496,8 @@ pub const GdnChunkParallel = struct {
 
         // Build the norm pipeline on the scan layout.
         const norm_info: vk.ShaderModuleCreateInfo = .{
-            .code_size = spirv.gdn_chunk_norm_spv.len,
-            .p_code = @ptrCast(&spirv.gdn_chunk_norm_spv),
+            .code_size = norm_spv.len,
+            .p_code = @ptrCast(norm_spv.ptr),
         };
         const norm_module = try ctx.vkd.createShaderModule(ctx.device, &norm_info, null);
         errdefer ctx.vkd.destroyShaderModule(ctx.device, norm_module, null);

@@ -94,7 +94,9 @@ rows share one cache and differ by causal `t_len`. In `attention_multi_stream` t
 - **One source can compile more than once.** The `defines` column of the `vulkan_shaders` table in
   `build.zig` reaches `glslc` as `-D<name>`. The attention shaders `attention`, `attention_batch`,
   `attention_multi_stream`, and `attention_split` use it to produce a KV-f32 blob and a KV-f16 blob
-  each. `attention_merge` reads only f32 records, so it compiles once.
+  each. `attention_merge` reads only f32 records, so it compiles once. `gdn_decode`,
+  `gdn_chunk_scan`, and `gdn_chunk_norm` compile a second time with `GROUPED_HEADS`, for a model
+  whose folded `ssm_out` reads the value heads in the grouped order.
 - **An include file holds a body that kernels share.** `hadamard_block.glsl` is the rotation of one
   block, so one source fixes the order of its operations. The `includes` column of the
   `vulkan_shaders` table names the files that an entry includes, and the build compiles the entry

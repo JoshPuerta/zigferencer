@@ -100,6 +100,11 @@ const reduce_defines = [_][]const u8{
     print("GRID_X={d}u", .{limits.reduce_grid_x}),
 };
 
+/// The GDN kernels of a file that folds `ssm_out` in the grouped head order.
+const grouped_heads_define = "GROUPED_HEADS";
+const gdn_grouped_defines = [_][]const u8{grouped_heads_define};
+const gdn_scan_grouped_defines = gdn_scan_defines ++ gdn_grouped_defines;
+
 /// The include file tests the value in an `#if`, so the value takes no `u` suffix.
 const hadamard_defines = [_][]const u8{
     print("HADAMARD_BLOCK={d}", .{limits.hadamard_block}),
@@ -156,6 +161,9 @@ const vulkan_shaders = [_]Shader{
     .{ .name = "attention_merge", .defines = &attention_defines },
     .{ .name = "memory_roof_read" },
     .{ .name = "hadamard_rotate", .defines = &hadamard_defines, .includes = &hadamard_includes },
+    .variant("gdn_decode_grouped", "gdn_decode", &gdn_grouped_defines),
+    .variant("gdn_chunk_scan_grouped", "gdn_chunk_scan", &gdn_scan_grouped_defines),
+    .variant("gdn_chunk_norm_grouped", "gdn_chunk_norm", &gdn_grouped_defines),
 };
 
 // -- constants: integration tests -------------------------------------------
@@ -191,6 +199,7 @@ const vulkan_integration_tests = [_][]const u8{
     "tests/vulkan_kv_commit_f16_test.zig",
     "tests/vulkan_linear_q8_0_test.zig",
     "tests/vulkan_hadamard_rotate_test.zig",
+    "tests/vulkan_gdn_head_order_test.zig",
     "tests/vulkan_attention_test.zig",
     "tests/vulkan_prefill_kernels_test.zig",
 };

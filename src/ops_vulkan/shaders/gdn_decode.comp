@@ -83,6 +83,11 @@
 //   n_v / n_k, at most 8. D must be 128. n_tokens is 1 for decode and the run length for a batch.
 //   rows reaches row0 + n_tokens. state_off and conv_off are element offsets of the slot region.
 //   row0, state_off, and conv_off at zero address the first slot, the single-slot case.
+//
+// Defines
+//   GROUPED_HEADS  o_out holds the value heads in the grouped order: value head ki + vk * n_k is
+//                  head ki * v_per_k + vk of o_out. Without the define, o_out holds the tiled
+//                  order, head vh at head vh. Every other buffer holds the tiled order.
 
 #version 450
 
@@ -114,6 +119,13 @@ layout(push_constant) uniform Params {
 } p;
 
 const uint MAX_V_PER_K = 8u;
+
+// The head of `o_out` that value head vh = ki + vk * n_k writes.
+#ifdef GROUPED_HEADS
+#define OUT_HEAD(ki, vk, vh) ((ki) * v_per_k + (vk))
+#else
+#define OUT_HEAD(ki, vk, vh) (vh)
+#endif
 
 shared float qsh[128];
 shared float ksh[128];
@@ -222,7 +234,8 @@ void main() {
             }
 
             float invo = inversesqrt(sso / float(D) + eps);
-            o_out[v_off + vh * D + j] = oj * invo * ssm_norm[j] * silu(z[v_off + vh * D + j]);
+            o_out[v_off + OUT_HEAD(ki, vk, vh) * D + j] =
+                oj * invo * ssm_norm[j] * silu(z[v_off + vh * D + j]);
             barrier();  // every lane is done with `osh` before the next head or token reuses it
         }
     }

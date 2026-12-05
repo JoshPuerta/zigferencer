@@ -228,6 +228,24 @@ pub const hadamard_rotate_spv: [
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("hadamard_rotate.spv").*;
 
+pub const gdn_decode_grouped_spv: [
+    @embedFile(
+        "gdn_decode_grouped.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("gdn_decode_grouped.spv").*;
+
+pub const gdn_chunk_scan_grouped_spv: [
+    @embedFile(
+        "gdn_chunk_scan_grouped.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("gdn_chunk_scan_grouped.spv").*;
+
+pub const gdn_chunk_norm_grouped_spv: [
+    @embedFile(
+        "gdn_chunk_norm_grouped.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("gdn_chunk_norm_grouped.spv").*;
+
 /// The name of each SPIR-V blob, keyed by its address. A trace build reads it to name the shader
 /// of a recorded dispatch, and a build without trace holds an empty table.
 pub const spv_names: []const SpvName = if (core_log.hot) &.{
@@ -268,6 +286,9 @@ pub const spv_names: []const SpvName = if (core_log.hot) &.{
     .{ .code = &qwen_qk_norm_spv, .name = "qwen_qk_norm" },
     .{ .code = &memory_roof_read_spv, .name = "memory_roof_read" },
     .{ .code = &hadamard_rotate_spv, .name = "hadamard_rotate" },
+    .{ .code = &gdn_decode_grouped_spv, .name = "gdn_decode_grouped" },
+    .{ .code = &gdn_chunk_scan_grouped_spv, .name = "gdn_chunk_scan_grouped" },
+    .{ .code = &gdn_chunk_norm_grouped_spv, .name = "gdn_chunk_norm_grouped" },
 } else &.{};
 
 // -- types ------------------------------------------------------------------

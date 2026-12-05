@@ -49,6 +49,11 @@
 //   push  uint D, n_k, n_v, n_tokens, float eps
 //   The pipeline uses the descriptor set layout of the scan, so the caller binds one set for
 //   both dispatches. T = n_tokens and value_dim = n_v * D.
+//
+// Defines
+//   GROUPED_HEADS  o_out holds the value heads in the grouped order of the scan with the same
+//                  define: value head vh is head (vh % n_k) * (n_v / n_k) + vh / n_k of o_out.
+//                  z keeps the tiled order.
 
 #version 450
 
@@ -69,6 +74,13 @@ layout(push_constant) uniform Params {
 
 shared float osh[128];  // the raw readout row of this (head, token)
 
+// The index in `o_out` of the element whose tiled index is `idx`.
+#ifdef GROUPED_HEADS
+#define OUT_IDX (t * value_dim + ((vh % p.n_k) * (p.n_v / p.n_k) + vh / p.n_k) * D + j)
+#else
+#define OUT_IDX idx
+#endif
+
 // -- helpers ----------------------------------------------------------------
 float silu(float x) { return x / (1.0 + exp(-x)); }
 
@@ -82,7 +94,7 @@ void main() {
     uint idx = t * value_dim + vh * D + j;
 
     // Pass 1: stage the raw readout row in LDS.
-    float orj = o_out[idx];
+    float orj = o_out[OUT_IDX];
     osh[j] = orj;
     barrier();
 
@@ -94,5 +106,5 @@ void main() {
 
     float inv = inversesqrt(sso / float(D) + p.eps);
     float zr = z[idx];
-    o_out[idx] = orj * inv * ssm_norm[j] * silu(zr);
+    o_out[OUT_IDX] = orj * inv * ssm_norm[j] * silu(zr);
 }
