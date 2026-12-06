@@ -189,6 +189,7 @@ fn runFused(ctx: context.Context, pub_name: ?[]const u8, opt: Opt) !void {
 
     var loaded = try loader.load(ctx.io, ctx.arena, path);
     defer loaded.close();
+    try family.checkEntry(loaded.card.arch);
 
     const ceiling = limits.contextCeiling(loaded.card.context_length, model.context_limit);
     const window = windowFor(opt.pos, opt.reps);
@@ -217,6 +218,7 @@ fn runFused(ctx: context.Context, pub_name: ?[]const u8, opt: Opt) !void {
         .w = &ctx.stdout.interface,
     };
     switch (loaded.card.arch) {
+        .inkling2_loop => |arch| return family.refuseNoEntry(arch),
         inline else => |arch| return benchFamily(family.Of(arch), &bench),
     }
 }

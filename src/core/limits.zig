@@ -158,6 +158,32 @@ pub const reduce_workgroup_outputs: u32 = 1;
 /// so a next-token block past the trunk does not count.
 pub const max_layers: u32 = 64;
 
+/// The most layer visits of one token. A looped family runs its core layers more than once, and
+/// Inkling-2-Mini runs 24 layers in 48 visits. The runner keeps one KV region per visit.
+pub const max_layer_visits: u32 = 128;
+
+/// The most experts of one MoE layer. The router keeps one probability per expert on the stack.
+/// Inkling-2-Mini has 128.
+pub const moe_experts_max: u32 = 256;
+
+/// The most experts one MoE row selects. The top-k keeps one id per pick on the stack.
+/// Inkling-2-Mini selects 8.
+pub const moe_used_max: u32 = 16;
+
+/// The widest expert of one MoE layer. A row keeps a gate-up output of twice this width for each
+/// selected expert, so with `moe_used_max` one row holds at most 2^19 values.
+/// Inkling-2-Mini has 1152.
+pub const moe_expert_ffn_max: u32 = 16_384;
+
+/// The highest rank of a relative attention bias. The bias table of a layer holds rank times extent
+/// values, so with an extent at `max_model_ctx` one table holds at most 2^24 values.
+/// Inkling-2-Mini has rank 16.
+pub const rel_bias_rank_max: u32 = 64;
+
+/// The widest inner width of a loop controller. A controller maps the embedding through this
+/// width, and the runner keeps one value of it per row. Inkling-2-Mini has 64.
+pub const loop_gate_rank_max: u32 = 1024;
+
 /// Largest vocab the engine allocates token tables for. Llama-3.1 uses 128k, SmolLM2 uses 49k, and
 /// Qwen3.5 uses 248k. 262144 clears every one of them.
 pub const max_vocab: u32 = 262_144;

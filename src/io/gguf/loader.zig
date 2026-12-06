@@ -17,6 +17,13 @@
 //! the trunk alone. The loader binds the tensors of the blocks. The CPU runner reads them when
 //! drafting is on, and the other runners skip them.
 //!
+//! Per-layer arrays. A file can hold a head count as an array of one value per layer. The runners
+//! size every layer alike, so the loader reads one value and refuses an array of unequal values.
+//!
+//! Inkling-2. The card counts the physical layers in `n_layers`, and `InklingParams.loop`
+//! gives the visits. `vocab_size` counts the tokens, and `InklingParams.vocab_rows` counts the
+//! padded rows of the embedding and head tables.
+//!
 //! Rotation. A file with `prism.hadamard.*` keys gets a `HadamardRotation` on its card. The loader
 //! marks each folded matrix with its `input_rotation`, and it refuses a list that does not match
 //! the tensors.
@@ -70,6 +77,14 @@ const llama_foldable = [_][]const u8{
 };
 const qwen35_foldable = llama_foldable ++ [_][]const u8{ "attn_qkv", "attn_gate", "ssm_out" };
 
+/// The short-conv taps that the Inkling-2 ops read. A test pairs it with `inkling.conv_taps`,
+/// because the loader sits below the ops.
+const inkling_conv_taps = 4;
+
+/// The most blocks of one file: `limits.max_layers` trunk layers and as many next-token blocks.
+/// The per-layer arrays hold one value per block, so the read checks this bound first.
+const block_count_max = 2 * limits.max_layers;
+
 // -- types ------------------------------------------------------------------
 
 pub const Error = error{
@@ -95,7 +110,7 @@ pub const LoadError = Error || Allocator.Error || mmap.OpenError;
 
 /// Architectures the engine understands. The `general.architecture` string is the metadata key
 /// prefix.
-pub const Arch = enum { llama, qwen35 };
+pub const Arch = enum { llama, qwen35, inkling2_loop };
 
 /// Gated-DeltaNet (linear-attention) parameters, under `qwen35.ssm.*`. Present only for `.qwen35`.
 pub const GdnParams = struct {
@@ -118,6 +133,75 @@ pub const GdnParams = struct {
     /// trunk layers only, and the card counts no next-token block in `n_layers`.
     pub fn isFullAttention(self: GdnParams, layer: u32) bool {
         return (layer + 1) % self.full_attention_interval == 0;
+    }
+};
+
+/// The mixture-of-experts values of an Inkling-2 card.
+pub const MoeParams = struct {
+    /// Experts of each layer, `expert_count`.
+    experts: u32,
+    /// Experts that one row selects, `expert_used_count`.
+    experts_used: u32,
+    /// Outputs of the gate half and of the up half of one expert, `expert_feed_forward_length`.
+    expert_ffn: u32,
+    /// The factor of the route weights, `expert_weights_scale`.
+    weights_scale: f32,
+    /// The tanh clip of the gate half in the SiTU activation, `activation.situ_beta`.
+    situ_beta: f32,
+    /// The tanh clip of the up half in the SiTU activation, `activation.situ_linear_beta`.
+    situ_linear_beta: f32,
+};
+
+/// The loop of an Inkling-2 card. The core layers `[start, stop)` run `laps` times per token.
+pub const LoopParams = struct {
+    /// The first core layer, `loop.start`.
+    start: u32,
+    /// The first layer after the core, `loop.end`.
+    stop: u32,
+    /// The runs of the core per token, `loop.count`.
+    laps: u32,
+    /// The inner width of the loop controllers, `loop.gate_rank`.
+    gate_rank: u32,
+    /// The depth-mix block size, `attn_res.block_size`. It divides `start` and `stop`.
+    block: u32,
+
+    /// The layer visits of one token: every layer once, and the core `laps - 1` more times.
+    /// The card check refuses a loop past `limits.max_layer_visits` first, so the sum fits.
+    pub fn visits(self: LoopParams, n_layers: u32) u32 {
+        assert(self.start < self.stop);
+        assert(self.stop <= n_layers);
+
+        return n_layers + (self.laps - 1) * (self.stop - self.start);
+    }
+};
+
+/// The values of an Inkling-2 card past the shared ones. Present only for `.inkling2_loop`.
+pub const InklingParams = struct {
+    /// The rows of `token_embd` and `output`, `vocab_size`. The rows past the token count pad
+    /// the tables, and the head computes no logit for them.
+    vocab_rows: u32,
+    sliding_window: u32,
+    /// Bit l set: layer l attends over the window. Bit l clear: layer l is a global layer.
+    window_layers: std.bit_set.IntegerBitSet(limits.max_layers),
+    /// The taps of the short convolution, `shortconv.l_cache`.
+    conv_taps: u32,
+    /// The rank and the distance extent of the relative bias.
+    rel_rank: u32,
+    rel_extent: u32,
+    qk_clip: f32,
+    rel_clip: f32,
+    log_scale_floor: u32,
+    log_scale_alpha: f32,
+    /// The logit softcap, `final_logit_softcapping`.
+    softcap: f32,
+    moe: MoeParams,
+    loop: LoopParams,
+
+    /// True for the global layers, false for the window layers. The argument is a physical
+    /// layer, so the runner maps a visit to its layer first.
+    pub fn isGlobal(self: InklingParams, layer: u32) bool {
+        assert(layer < limits.max_layers);
+        return !self.window_layers.isSet(layer);
     }
 };
 
@@ -211,10 +295,14 @@ pub const ModelCard = struct {
     /// Gated-DeltaNet params. Null for Llama.
     gdn: ?GdnParams = null,
 
+    /// The loop, MoE, and attention values of Inkling-2. Null for the other families.
+    inkling: ?InklingParams = null,
+
     /// The rotation of the folded matrices. Null: the file folds no matrix.
     hadamard_rotation: ?HadamardRotation = null,
 
-    /// The dimensions that size the KV, as a plain value for the planner.
+    /// The dimensions that size the KV, as a plain value for the planner. The shape counts layers
+    /// and not visits, so every caller refuses an Inkling-2 card first.
     pub fn kvShape(self: ModelCard) kv_budget.KvShape {
         return .{
             .n_layers = self.n_layers,
@@ -310,6 +398,68 @@ const MetadataReader = struct {
                 else => self.wrongType(key, v),
             },
             else => self.wrongType(key, v),
+        };
+    }
+
+    /// The values of a key that holds an array of bools.
+    fn bools(self: MetadataReader, key: []const u8) Error![]const bool {
+        const v = try self.value(key);
+        return switch (v.*) {
+            .array => |a| switch (a) {
+                .bools => |s| s,
+                else => self.wrongType(key, v),
+            },
+            else => self.wrongType(key, v),
+        };
+    }
+
+    /// A count that the file holds as one value, or as an array of one value per layer. The
+    /// runners size every layer alike, so an array of unequal values fails with its key.
+    fn uniformInt(self: MetadataReader, key: []const u8, n_layers: u32) Error!u32 {
+        const v = try self.value(key);
+        const arr = switch (v.*) {
+            .array => |a| a,
+            else => return self.int(key),
+        };
+
+        return switch (arr) {
+            inline .u32s, .i32s => |s| self.uniformOf(key, s, n_layers),
+            else => self.wrongType(key, v),
+        };
+    }
+
+    /// The value of an optional key. Only an absent key takes `default`. A bad value fails.
+    fn uniformIntOr(self: MetadataReader, key: []const u8, n_layers: u32, default: u32) Error!u32 {
+        if (findMetadata(self.parsed, key) == null) return default;
+        return self.uniformInt(key, n_layers);
+    }
+
+    /// The one value of the per-layer array `s` of `key`. The array holds one value for each of
+    /// the `n_layers` layers, and every value fits a `u32`.
+    fn uniformOf(self: MetadataReader, key: []const u8, s: anytype, n_layers: u32) Error!u32 {
+        if (s.len != n_layers) {
+            self.fail("the key {s} holds {d} values, and the file holds {d} layers", .{
+                key, s.len, n_layers,
+            });
+            return error.BadKeyValue;
+        }
+        if (s.len == 0) {
+            self.fail("the key {s} is an array that holds no values", .{key});
+            return error.BadKeyValue;
+        }
+
+        assert(s.len >= 1);
+        for (s) |x| {
+            if (x == s[0]) continue;
+
+            self.fail("the key {s} holds {d} and {d}, and the engine reads one value for " ++
+                "every layer", .{ key, s[0], x });
+            return error.BadKeyValue;
+        }
+
+        return std.math.cast(u32, s[0]) orelse {
+            self.fail("the key {s} holds {d}, which is not a 32-bit count", .{ key, s[0] });
+            return error.BadKeyValue;
         };
     }
 
@@ -479,11 +629,8 @@ pub fn cardFromParsed(
 
     // Read the architecture and the shape keys.
     const arch_str = try meta.string("general.architecture");
-    const arch: Arch = if (std.mem.eql(u8, arch_str, "llama"))
-        .llama
-    else if (std.mem.eql(u8, arch_str, "qwen35"))
-        .qwen35
-    else {
+    // Each tag name is the architecture string of the format.
+    const arch = std.meta.stringToEnum(Arch, arch_str) orelse {
         meta.fail("the architecture {s} is not supported", .{arch_str});
         return error.UnsupportedArchitecture;
     };
@@ -491,6 +638,11 @@ pub fn cardFromParsed(
     // One key buffer is safe because each lookup consumes its key before the next write.
     var kb: [96]u8 = undefined;
     const block_count = try meta.int(pk(&kb, arch_str, ".block_count"));
+    if (block_count > block_count_max) {
+        meta.fail("{d} blocks pass the limit of {d}", .{ block_count, block_count_max });
+        return error.TooManyLayers;
+    }
+
     const nextn_layers = try meta.intOr(pk(&kb, arch_str, ".nextn_predict_layers"), 0);
     // The next-token blocks follow the trunk, so the trunk keeps at least one layer.
     if (nextn_layers > 0 and nextn_layers >= block_count) {
@@ -500,15 +652,31 @@ pub fn cardFromParsed(
         return error.BadKeyValue;
     }
 
+    // The window pattern of Inkling-2 holds one bit per block, and its runner reads no draft block.
+    if (arch == .inkling2_loop and nextn_layers != 0) {
+        meta.fail("Inkling-2 holds no next-token block, and the file holds {d}", .{nextn_layers});
+        return error.BadKeyValue;
+    }
+
     const n_layers = block_count - nextn_layers;
-    const n_heads = try meta.int(pk(&kb, arch_str, ".attention.head_count"));
+    // Check the trunk bound before a per-layer read. The trunk sizes the scratch of `limits`.
+    if (n_layers > limits.max_layers) {
+        meta.fail("{d} trunk layers pass the limit of {d}", .{ n_layers, limits.max_layers });
+        return error.TooManyLayers;
+    }
+
+    const n_heads = try meta.uniformInt(pk(&kb, arch_str, ".attention.head_count"), block_count);
     // The head count divides the embedding width below.
     if (n_heads == 0) {
         meta.fail("the card value attention.head_count is 0", .{});
         return error.BadKeyValue;
     }
 
-    const n_kv_heads = try meta.intOr(pk(&kb, arch_str, ".attention.head_count_kv"), n_heads);
+    const n_kv_heads = try meta.uniformIntOr(
+        pk(&kb, arch_str, ".attention.head_count_kv"),
+        block_count,
+        n_heads,
+    );
     const embedding_length = try meta.int(pk(&kb, arch_str, ".embedding_length"));
     const ffn_length = try meta.int(pk(&kb, arch_str, ".feed_forward_length"));
     const ctx_declared = try meta.int(pk(&kb, arch_str, ".context_length"));
@@ -520,10 +688,11 @@ pub fn cardFromParsed(
         "attention.key_length"
     else
         "embedding_length / attention.head_count";
-    const head_dim_explicit = try meta.intOr(
-        pk(&kb, arch_str, ".attention.key_length"),
-        embedding_length / n_heads,
-    );
+    // The Inkling-2 heads are wider than the embedding share, so its file states the width.
+    const head_dim_explicit = if (arch == .inkling2_loop)
+        try meta.int(key_length_key)
+    else
+        try meta.intOr(key_length_key, embedding_length / n_heads);
     const rope_dim_count = try meta.intOr(
         pk(&kb, arch_str, ".rope.dimension_count"),
         head_dim_explicit,
@@ -545,10 +714,6 @@ pub fn cardFromParsed(
     const tokens = try meta.strings("tokenizer.ggml.tokens");
 
     // Check the bounds. A typed error here keeps a file from sizing past `core/limits.zig`.
-    if (n_layers > limits.max_layers) {
-        meta.fail("{d} trunk layers pass the limit of {d}", .{ n_layers, limits.max_layers });
-        return error.TooManyLayers;
-    }
     if (tokens.len > limits.max_vocab) {
         meta.fail("{d} tokens pass the limit of {d}", .{ tokens.len, limits.max_vocab });
         return error.VocabTooLarge;
@@ -616,6 +781,12 @@ pub fn cardFromParsed(
         return error.UnsupportedRopeScaling;
     }
 
+    // The layer bound holds, so the window pattern fits its bit set.
+    const inkling: ?InklingParams = if (arch == .inkling2_loop)
+        try readInkling(meta, arch_str, block_count, head_dim_explicit, vocab_size)
+    else
+        null;
+
     // Read the special tokens and build the card. BOS is optional: ChatML models omit it.
     const bos = try meta.intOr("tokenizer.ggml.bos_token_id", 0);
     const eos = try meta.int("tokenizer.ggml.eos_token_id");
@@ -643,6 +814,7 @@ pub fn cardFromParsed(
         .eos_token_id = eos,
         .chat_template = chat,
         .gdn = gdn,
+        .inkling = inkling,
         .hadamard_rotation = hadamard_rotation,
     };
     try checkCard(card, file, refusal_level);
@@ -883,11 +1055,14 @@ pub fn ropeScalingSupported(scaling_type: ?[]const u8, has_rope_freqs: bool) boo
 fn checkCard(card: ModelCard, file: []const u8, comptime refusal_level: std.log.Level) Error!void {
     std.debug.assert(card.n_heads >= 1);
     std.debug.assert(card.n_kv_heads >= 1);
+    std.debug.assert(card.gdn == null or card.inkling == null);
 
     // RoPE rotates pairs of the first `rope_dim_count` lanes of each head. The GPU binds a
-    // factor buffer of one entry per pair, so the count holds one pair at least.
+    // factor buffer of one entry per pair, so the count holds one pair at least. Inkling-2 has
+    // no RoPE, and its own rules refuse a count other than 0.
     const rope = card.rope_dim_count;
-    if (rope < 2 or rope % 2 != 0 or rope > card.head_dim) {
+    const rope_bad = rope < 2 or rope % 2 != 0 or rope > card.head_dim;
+    if (card.inkling == null and rope_bad) {
         refuse(
             refusal_level,
             "{s}: the RoPE dimension count {d} is not an even count in 2..{d}, the head width",
@@ -942,8 +1117,308 @@ fn checkCard(card: ModelCard, file: []const u8, comptime refusal_level: std.log.
         return error.BadKeyValue;
     }
 
-    const g = card.gdn orelse return;
-    try checkGdn(card, g, q_dim, file, refusal_level);
+    if (card.gdn) |g| {
+        try checkGdn(card, g, q_dim, file, refusal_level);
+    }
+    if (card.inkling) |k| {
+        try checkInkling(card, k, file, refusal_level);
+    }
+}
+
+/// The Inkling-2 values of the file. The read refuses a per-layer array of unequal values, a
+/// token count other than `vocab_size_unpadded`, and a value width other than the key width.
+fn readInkling(
+    meta: MetadataReader,
+    arch_str: []const u8,
+    block_count: u32,
+    head_dim: u32,
+    n_tokens: u32,
+) Error!InklingParams {
+    assert(block_count <= limits.max_layers);
+    assert(head_dim >= 1);
+
+    var kb: [96]u8 = undefined;
+    const pattern_key = pk(&kb, arch_str, ".attention.sliding_window_pattern");
+    const pattern = try meta.bools(pattern_key);
+    if (pattern.len != block_count) {
+        meta.fail("the key {s} holds {d} values, and the file holds {d} layers", .{
+            pattern_key, pattern.len, block_count,
+        });
+        return error.BadKeyValue;
+    }
+
+    var window_layers: std.bit_set.IntegerBitSet(limits.max_layers) = .initEmpty();
+    for (pattern, 0..) |is_window, layer| {
+        window_layers.setValue(layer, is_window);
+    }
+
+    // The tokenizer and the head agree on one token count, and the padded rows add none.
+    const unpadded_key = pk(&kb, arch_str, ".vocab_size_unpadded");
+    const unpadded = try meta.int(unpadded_key);
+    if (unpadded != n_tokens) {
+        meta.fail("the key {s} holds {d}, and the token list holds {d} tokens", .{
+            unpadded_key, unpadded, n_tokens,
+        });
+        return error.BadKeyValue;
+    }
+
+    // The attention reads one width for the K and V heads of every layer.
+    const widths = [_][]const u8{
+        ".attention.value_length", ".attention.key_length_swa", ".attention.value_length_swa",
+    };
+    inline for (widths) |suffix| {
+        const key = pk(&kb, arch_str, suffix);
+        const width = try meta.intOr(key, head_dim);
+        if (width != head_dim) {
+            meta.fail("the key {s} holds {d}, and the key width is {d}", .{
+                key, width, head_dim,
+            });
+            return error.BadKeyValue;
+        }
+    }
+
+    const moe: MoeParams = .{
+        .experts = try meta.int(pk(&kb, arch_str, ".expert_count")),
+        .experts_used = try meta.int(pk(&kb, arch_str, ".expert_used_count")),
+        .expert_ffn = try meta.uniformInt(
+            pk(&kb, arch_str, ".expert_feed_forward_length"),
+            block_count,
+        ),
+        .weights_scale = try meta.float(pk(&kb, arch_str, ".expert_weights_scale")),
+        .situ_beta = try meta.float(pk(&kb, arch_str, ".activation.situ_beta")),
+        .situ_linear_beta = try meta.float(pk(&kb, arch_str, ".activation.situ_linear_beta")),
+    };
+    // A varying loop runs a variable count of laps. The visit plan of the runner is fixed.
+    const varying_key = pk(&kb, arch_str, ".loop.varying");
+    if (try meta.boolOr(varying_key, false)) {
+        meta.fail("the key {s} is true, and the engine runs a fixed count of laps", .{
+            varying_key,
+        });
+        return error.BadKeyValue;
+    }
+
+    const loop: LoopParams = .{
+        .start = try meta.int(pk(&kb, arch_str, ".loop.start")),
+        .stop = try meta.int(pk(&kb, arch_str, ".loop.end")),
+        .laps = try meta.int(pk(&kb, arch_str, ".loop.count")),
+        .gate_rank = try meta.int(pk(&kb, arch_str, ".loop.gate_rank")),
+        .block = try meta.int(pk(&kb, arch_str, ".attn_res.block_size")),
+    };
+
+    return .{
+        .vocab_rows = try meta.int(pk(&kb, arch_str, ".vocab_size")),
+        .sliding_window = try meta.int(pk(&kb, arch_str, ".attention.sliding_window")),
+        .window_layers = window_layers,
+        .conv_taps = try meta.int(pk(&kb, arch_str, ".shortconv.l_cache")),
+        .rel_rank = try meta.int(pk(&kb, arch_str, ".attention.relative_length")),
+        .rel_extent = try meta.int(pk(&kb, arch_str, ".attention.relative_extent")),
+        .qk_clip = try meta.float(pk(&kb, arch_str, ".attention.qk_clip")),
+        .rel_clip = try meta.float(pk(&kb, arch_str, ".attention.relative_clip")),
+        .log_scale_floor = try meta.int(pk(&kb, arch_str, ".attention.log_scale_floor")),
+        .log_scale_alpha = try meta.float(pk(&kb, arch_str, ".attention.log_scale_alpha")),
+        .softcap = try meta.float(pk(&kb, arch_str, ".final_logit_softcapping")),
+        .moe = moe,
+        .loop = loop,
+    };
+}
+
+/// The Inkling-2 rules: no RoPE and no next-token block, the table rows cover the tokens, the
+/// short conv has the taps of `inkling.shortConv`, the MoE fits the stack bounds of the router,
+/// and the loop core is a run of whole blocks that runs twice or more.
+fn checkInkling(
+    card: ModelCard,
+    k: InklingParams,
+    file: []const u8,
+    comptime refusal_level: std.log.Level,
+) Error!void {
+    assert(card.arch == .inkling2_loop);
+    assert(card.gdn == null);
+    assert(card.nextn_layers == 0);
+
+    if (card.rope_dim_count != 0) {
+        refuse(refusal_level, "{s}: the RoPE dimension count is {d}, and Inkling-2 has no RoPE", .{
+            file, card.rope_dim_count,
+        });
+        return error.BadKeyValue;
+    }
+
+    // Each count sizes a table or divides an index.
+    const counts = [_]Dim{
+        .{ .key = "attention.sliding_window", .value = k.sliding_window },
+        .{ .key = "attention.relative_length", .value = k.rel_rank },
+        .{ .key = "attention.relative_extent", .value = k.rel_extent },
+        .{ .key = "attention.log_scale_floor", .value = k.log_scale_floor },
+        .{ .key = "expert_count", .value = k.moe.experts },
+        .{ .key = "expert_used_count", .value = k.moe.experts_used },
+        .{ .key = "expert_feed_forward_length", .value = k.moe.expert_ffn },
+        .{ .key = "loop.gate_rank", .value = k.loop.gate_rank },
+        .{ .key = "attn_res.block_size", .value = k.loop.block },
+        .{ .key = "loop.start", .value = k.loop.start },
+    };
+    for (counts) |c| {
+        if (c.value != 0) continue;
+
+        refuse(refusal_level, "{s}: the card value {s} is 0", .{ file, c.key });
+        return error.BadKeyValue;
+    }
+
+    // The ops divide by the clips and the betas, and take tanh of a value over the softcap.
+    const floats = [_]struct { key: []const u8, value: f32 }{
+        .{ .key = "attention.qk_clip", .value = k.qk_clip },
+        .{ .key = "attention.relative_clip", .value = k.rel_clip },
+        .{ .key = "final_logit_softcapping", .value = k.softcap },
+        .{ .key = "expert_weights_scale", .value = k.moe.weights_scale },
+        .{ .key = "activation.situ_beta", .value = k.moe.situ_beta },
+        .{ .key = "activation.situ_linear_beta", .value = k.moe.situ_linear_beta },
+    };
+    for (floats) |f| {
+        if (std.math.isFinite(f.value) and f.value > 0) continue;
+
+        refuse(
+            refusal_level,
+            "{s}: the card value {s} is {d}, and it must be finite and above 0",
+            .{ file, f.key, f.value },
+        );
+        return error.BadKeyValue;
+    }
+    if (!std.math.isFinite(k.log_scale_alpha) or k.log_scale_alpha < 0) {
+        refuse(
+            refusal_level,
+            "{s}: the card value attention.log_scale_alpha is {d}, and it must be finite and 0 " ++
+                "or above",
+            .{ file, k.log_scale_alpha },
+        );
+        return error.BadKeyValue;
+    }
+
+    try checkInklingTables(card, k, file, refusal_level);
+    try checkInklingLoop(card, k.loop, file, refusal_level);
+}
+
+/// The Inkling-2 table rules: the embedding rows, the window, the bias table, the conv taps, and
+/// the expert counts.
+fn checkInklingTables(
+    card: ModelCard,
+    k: InklingParams,
+    file: []const u8,
+    comptime refusal_level: std.log.Level,
+) Error!void {
+    assert(card.vocab_size >= 1);
+    assert(k.moe.experts >= 1);
+
+    if (k.vocab_rows < card.vocab_size or k.vocab_rows > limits.max_vocab) {
+        refuse(
+            refusal_level,
+            "{s}: the card value vocab_size {d} is not in {d}..{d}, the token count and the limit",
+            .{ file, k.vocab_rows, card.vocab_size, limits.max_vocab },
+        );
+        return error.BadKeyValue;
+    }
+
+    // A window or a bias extent past the longest context holds entries no position reads. A scale
+    // floor past it leaves the factor of every position at 1.
+    const spans = [_]Dim{
+        .{ .key = "attention.sliding_window", .value = k.sliding_window },
+        .{ .key = "attention.relative_extent", .value = k.rel_extent },
+        .{ .key = "attention.log_scale_floor", .value = k.log_scale_floor },
+    };
+    for (spans) |s| {
+        if (s.value <= limits.max_model_ctx) continue;
+
+        refuse(refusal_level, "{s}: the card value {s} is {d}, past the context limit of {d}", .{
+            file, s.key, s.value, limits.max_model_ctx,
+        });
+        return error.BadKeyValue;
+    }
+
+    const rel_rank_max = limits.rel_bias_rank_max;
+    const ffn_max = limits.moe_expert_ffn_max;
+    const caps = [_]struct { key: []const u8, value: u32, max: u32 }{
+        .{ .key = "attention.relative_length", .value = k.rel_rank, .max = rel_rank_max },
+        .{ .key = "loop.gate_rank", .value = k.loop.gate_rank, .max = limits.loop_gate_rank_max },
+        .{ .key = "expert_feed_forward_length", .value = k.moe.expert_ffn, .max = ffn_max },
+        .{ .key = "attn_res.block_size", .value = k.loop.block, .max = limits.max_layers },
+    };
+    for (caps) |c| {
+        if (c.value <= c.max) continue;
+
+        refuse(refusal_level, "{s}: the card value {s} is {d}, past the limit of {d}", .{
+            file, c.key, c.value, c.max,
+        });
+        return error.BadKeyValue;
+    }
+
+    if (k.conv_taps != inkling_conv_taps) {
+        refuse(
+            refusal_level,
+            "{s}: the card value shortconv.l_cache is {d}, and the short conv reads {d} taps",
+            .{ file, k.conv_taps, inkling_conv_taps },
+        );
+        return error.BadKeyValue;
+    }
+
+    if (k.moe.experts > limits.moe_experts_max) {
+        refuse(refusal_level, "{s}: the card value expert_count {d} passes the limit of {d}", .{
+            file, k.moe.experts, limits.moe_experts_max,
+        });
+        return error.BadKeyValue;
+    }
+
+    const used = k.moe.experts_used;
+    if (used > k.moe.experts or used > limits.moe_used_max) {
+        refuse(
+            refusal_level,
+            "{s}: the card value expert_used_count {d} passes expert_count {d} or the limit of {d}",
+            .{ file, used, k.moe.experts, limits.moe_used_max },
+        );
+        return error.BadKeyValue;
+    }
+}
+
+/// The loop rules: the core `[start, stop)` lies inside the layers, starts and stops on a block
+/// boundary, and runs at least twice. The visits fit `limits.max_layer_visits`.
+fn checkInklingLoop(
+    card: ModelCard,
+    l: LoopParams,
+    file: []const u8,
+    comptime refusal_level: std.log.Level,
+) Error!void {
+    assert(l.block >= 1);
+    assert(l.start >= 1);
+
+    if (l.start >= l.stop or l.stop > card.n_layers) {
+        refuse(refusal_level, "{s}: the loop core {d}..{d} is not a run inside the {d} layers", .{
+            file, l.start, l.stop, card.n_layers,
+        });
+        return error.BadKeyValue;
+    }
+    if (l.start % l.block != 0 or l.stop % l.block != 0) {
+        refuse(
+            refusal_level,
+            "{s}: the loop core {d}..{d} does not start and stop on a block of {d} layers",
+            .{ file, l.start, l.stop, l.block },
+        );
+        return error.BadKeyValue;
+    }
+    // The visit plan of the runner counts whole blocks of layers.
+    if (card.n_layers % l.block != 0) {
+        refuse(refusal_level, "{s}: the {d} layers do not split into blocks of {d} layers", .{
+            file, card.n_layers, l.block,
+        });
+        return error.BadKeyValue;
+    }
+
+    const visits_wide = card.n_layers + (@as(u64, l.laps) -| 1) * (l.stop - l.start);
+    if (l.laps < 2 or visits_wide > limits.max_layer_visits) {
+        refuse(
+            refusal_level,
+            "{s}: the loop count {d} is below 2, or its {d} layer visits pass the limit of {d}",
+            .{ file, l.laps, visits_wide, limits.max_layer_visits },
+        );
+        return error.BadKeyValue;
+    }
+
+    assert(l.visits(card.n_layers) == visits_wide);
 }
 
 /// The Qwen3.5 rules: the GDN state fits the scratch of the kernels, the conv ring holds at least
@@ -1046,6 +1521,14 @@ fn checkGdn(
 fn readHadamard(meta: MetadataReader, arch: Arch, gdn: ?GdnParams) Error!?HadamardRotation {
     const version_key = hadamard_prefix ++ "version";
     if (findMetadata(meta.parsed, version_key) == null) return null;
+
+    // The Inkling-2 runner applies no rotation, so a folded matrix gives wrong outputs.
+    if (arch == .inkling2_loop) {
+        meta.fail("the key {s} names a rotation, and Inkling-2 reads no folded matrix", .{
+            version_key,
+        });
+        return error.BadKeyValue;
+    }
 
     const version = try meta.int(version_key);
     if (version != 1) {
@@ -1244,6 +1727,7 @@ fn foldable(arch: Arch, name: []const u8) bool {
     const kinds: []const []const u8 = switch (arch) {
         .llama => &llama_foldable,
         .qwen35 => &qwen35_foldable,
+        .inkling2_loop => &.{},
     };
     for (kinds) |k| {
         if (std.mem.eql(u8, k, kind)) return true;
@@ -1344,6 +1828,12 @@ fn zeroDim(dims: []const Dim, gdn: ?GdnParams) ?[]const u8 {
 }
 
 // -- tests ------------------------------------------------------------------
+
+const inkling_ops = @import("../../ops/inkling.zig");
+
+test "the loader takes the short-conv tap count of the Inkling-2 op" {
+    comptime assert(inkling_conv_taps == inkling_ops.conv_taps);
+}
 
 test "zeroDim: the first zero card dimension or GDN parameter, else null" {
     const good = [_]Dim{ .{ .key = "a", .value = 1 }, .{ .key = "b", .value = 7 } };
@@ -1452,21 +1942,62 @@ fn smallCard(comptime arch: Arch) ModelCard {
             .full_attention_interval = 4,
         };
     }
+    if (arch == .inkling2_loop) {
+        card.rope_dim_count = 0;
+        var window_layers: std.bit_set.IntegerBitSet(limits.max_layers) = .initEmpty();
+        window_layers.set(0);
+        window_layers.set(2);
+        card.inkling = .{
+            .vocab_rows = 2 * card_tokens.len,
+            .sliding_window = 8,
+            .window_layers = window_layers,
+            .conv_taps = inkling_conv_taps,
+            .rel_rank = 4,
+            .rel_extent = 8,
+            .qk_clip = 4.0,
+            .rel_clip = 8.0,
+            .log_scale_floor = 16,
+            .log_scale_alpha = 0.1,
+            .softcap = 30.0,
+            .moe = .{
+                .experts = 8,
+                .experts_used = 2,
+                .expert_ffn = 16,
+                .weights_scale = 8.0,
+                .situ_beta = 4.0,
+                .situ_linear_beta = 25.0,
+            },
+            .loop = .{ .start = 2, .stop = 4, .laps = 2, .gate_rank = 4, .block = 2 },
+        };
+    }
 
     return card;
 }
 
 const card_tokens = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h" };
 
+/// The most metadata pairs of one test card.
+const card_pairs_max = 48;
+
+/// The storage of the metadata of one test card. The pairs borrow the per-layer arrays.
+const CardBuf = struct {
+    pairs: [card_pairs_max]parser.MetadataPair = undefined,
+    heads: [limits.max_layers + 1]i32 = undefined,
+    kv_heads: [limits.max_layers + 1]i32 = undefined,
+    window_pattern: [limits.max_layers + 1]bool = undefined,
+};
+
 /// The metadata pairs of `card` as a file holds them. The token list sets the vocab size. The
 /// block count holds the next-token blocks, and their key is written only when the card has one.
+/// An Inkling-2 card holds its head counts as per-layer arrays, as its file does.
 fn cardMetadata(
     comptime arch: Arch,
     card: ModelCard,
-    out: *[24]parser.MetadataPair,
+    buf: *CardBuf,
 ) []const parser.MetadataPair {
     std.debug.assert(card.arch == arch);
     std.debug.assert(card.vocab_size <= card_tokens.len);
+    const out = &buf.pairs;
 
     const p = @tagName(arch);
     const u = struct {
@@ -1474,11 +2005,22 @@ fn cardMetadata(
             return .{ .u32_val = x };
         }
     }.of;
+    const block_count = card.n_layers + card.nextn_layers;
+    var heads = u(card.n_heads);
+    var kv_heads = u(card.n_kv_heads);
+    if (arch == .inkling2_loop) {
+        std.debug.assert(block_count <= buf.heads.len);
+        @memset(buf.heads[0..block_count], @intCast(card.n_heads));
+        @memset(buf.kv_heads[0..block_count], @intCast(card.n_kv_heads));
+        heads = .{ .array = .{ .i32s = buf.heads[0..block_count] } };
+        kv_heads = .{ .array = .{ .i32s = buf.kv_heads[0..block_count] } };
+    }
+
     const common = [_]parser.MetadataPair{
         .{ .key = "general.architecture", .value = .{ .string = p } },
-        .{ .key = p ++ ".block_count", .value = u(card.n_layers + card.nextn_layers) },
-        .{ .key = p ++ ".attention.head_count", .value = u(card.n_heads) },
-        .{ .key = p ++ ".attention.head_count_kv", .value = u(card.n_kv_heads) },
+        .{ .key = p ++ ".block_count", .value = u(block_count) },
+        .{ .key = p ++ ".attention.head_count", .value = heads },
+        .{ .key = p ++ ".attention.head_count_kv", .value = kv_heads },
         .{ .key = p ++ ".embedding_length", .value = u(card.embedding_length) },
         .{ .key = p ++ ".feed_forward_length", .value = u(card.feed_forward_length) },
         .{ .key = p ++ ".context_length", .value = u(card.context_length) },
@@ -1503,6 +2045,8 @@ fn cardMetadata(
         n += 1;
     }
 
+    if (card.inkling) |k| return out[0 .. n + inklingMetadata(card, k, buf, out[n..])];
+
     const g = card.gdn orelse return out[0..n];
     const ssm = [_]parser.MetadataPair{
         .{ .key = p ++ ".ssm.conv_kernel", .value = u(g.conv_kernel) },
@@ -1514,6 +2058,64 @@ fn cardMetadata(
     };
     @memcpy(out[n..][0..ssm.len], &ssm);
     return out[0 .. n + ssm.len];
+}
+
+/// Write the Inkling-2 keys of `card` into `out`, and return their count.
+fn inklingMetadata(
+    card: ModelCard,
+    k: InklingParams,
+    buf: *CardBuf,
+    out: []parser.MetadataPair,
+) usize {
+    const p = "inkling2_loop";
+    const u = struct {
+        fn of(x: u32) parser.Value {
+            return .{ .u32_val = x };
+        }
+    }.of;
+    const f = struct {
+        fn of(x: f32) parser.Value {
+            return .{ .f32_val = x };
+        }
+    }.of;
+    const block_count = card.n_layers + card.nextn_layers;
+    for (buf.window_pattern[0..block_count], 0..) |*w, layer| {
+        w.* = layer < limits.max_layers and k.window_layers.isSet(layer);
+    }
+
+    const keys = [_]parser.MetadataPair{
+        .{ .key = p ++ ".vocab_size", .value = u(k.vocab_rows) },
+        .{ .key = p ++ ".vocab_size_unpadded", .value = u(card.vocab_size) },
+        .{ .key = p ++ ".attention.sliding_window", .value = u(k.sliding_window) },
+        .{
+            .key = p ++ ".attention.sliding_window_pattern",
+            .value = .{ .array = .{ .bools = buf.window_pattern[0..block_count] } },
+        },
+        .{ .key = p ++ ".attention.value_length", .value = u(card.head_dim) },
+        .{ .key = p ++ ".attention.key_length_swa", .value = u(card.head_dim) },
+        .{ .key = p ++ ".attention.value_length_swa", .value = u(card.head_dim) },
+        .{ .key = p ++ ".shortconv.l_cache", .value = u(k.conv_taps) },
+        .{ .key = p ++ ".attention.relative_length", .value = u(k.rel_rank) },
+        .{ .key = p ++ ".attention.relative_extent", .value = u(k.rel_extent) },
+        .{ .key = p ++ ".attention.qk_clip", .value = f(k.qk_clip) },
+        .{ .key = p ++ ".attention.relative_clip", .value = f(k.rel_clip) },
+        .{ .key = p ++ ".attention.log_scale_floor", .value = u(k.log_scale_floor) },
+        .{ .key = p ++ ".attention.log_scale_alpha", .value = f(k.log_scale_alpha) },
+        .{ .key = p ++ ".final_logit_softcapping", .value = f(k.softcap) },
+        .{ .key = p ++ ".expert_count", .value = u(k.moe.experts) },
+        .{ .key = p ++ ".expert_used_count", .value = u(k.moe.experts_used) },
+        .{ .key = p ++ ".expert_feed_forward_length", .value = u(k.moe.expert_ffn) },
+        .{ .key = p ++ ".expert_weights_scale", .value = f(k.moe.weights_scale) },
+        .{ .key = p ++ ".activation.situ_beta", .value = f(k.moe.situ_beta) },
+        .{ .key = p ++ ".activation.situ_linear_beta", .value = f(k.moe.situ_linear_beta) },
+        .{ .key = p ++ ".loop.start", .value = u(k.loop.start) },
+        .{ .key = p ++ ".loop.end", .value = u(k.loop.stop) },
+        .{ .key = p ++ ".loop.count", .value = u(k.loop.laps) },
+        .{ .key = p ++ ".loop.gate_rank", .value = u(k.loop.gate_rank) },
+        .{ .key = p ++ ".attn_res.block_size", .value = u(k.loop.block) },
+    };
+    @memcpy(out[0..keys.len], &keys);
+    return keys.len;
 }
 
 /// Keep the GDN inner size equal to the value width after a change of its factors.
@@ -1534,7 +2136,7 @@ fn expectCardCase(c: CardCase) !void {
         inline else => |a| smallCard(a),
     };
     c.edit(&card);
-    var buf: [24]parser.MetadataPair = undefined;
+    var buf: CardBuf = .{};
     const metadata = switch (c.arch) {
         inline else => |a| cardMetadata(a, card, &buf),
     };
@@ -1554,6 +2156,7 @@ fn expectCardCase(c: CardCase) !void {
     try std.testing.expectEqual(card.vocab_size, loaded.vocab_size);
     try std.testing.expectEqual(card.n_layers, loaded.n_layers);
     try std.testing.expectEqual(card.nextn_layers, loaded.nextn_layers);
+    try std.testing.expectEqual(card.inkling, loaded.inkling);
 }
 
 test "cardFromParsed: each card rule refuses a file value that breaks it" {
@@ -1664,6 +2267,14 @@ test "cardFromParsed: each card rule refuses a file value that breaks it" {
         fn trunkPastLimit(c: *ModelCard) void {
             c.n_layers = limits.max_layers + 1;
         }
+        fn blocksAtLimit(c: *ModelCard) void {
+            c.n_layers = limits.max_layers;
+            c.nextn_layers = limits.max_layers;
+        }
+        fn blocksPastLimit(c: *ModelCard) void {
+            c.n_layers = 1;
+            c.nextn_layers = block_count_max;
+        }
         fn nextnPastTrunk(c: *ModelCard) void {
             c.nextn_layers = c.n_layers;
             c.n_layers = 0;
@@ -1679,11 +2290,13 @@ test "cardFromParsed: each card rule refuses a file value that breaks it" {
     const cases = [_]CardCase{
         .{ .arch = .llama, .edit = &E.none, .want = null },
         .{ .arch = .qwen35, .edit = &E.none, .want = null },
+        .{ .arch = .inkling2_loop, .edit = &E.none, .want = null },
         .{ .arch = .llama, .edit = &E.ropeOdd, .want = bad },
         .{ .arch = .llama, .edit = &E.ropePastHead, .want = bad },
         .{ .arch = .llama, .edit = &E.vocabEmpty, .want = bad },
         .{ .arch = .llama, .edit = &E.bosPastVocab, .want = bad },
         .{ .arch = .qwen35, .edit = &E.eosPastVocab, .want = bad },
+        .{ .arch = .inkling2_loop, .edit = &E.eosPastVocab, .want = bad },
         .{ .arch = .llama, .edit = &E.kvRowPastLimit, .want = bad },
         .{ .arch = .llama, .edit = &E.qWidthPast32Bits, .want = bad },
         .{ .arch = .qwen35, .edit = &E.qGatePast32Bits, .want = bad },
@@ -1700,7 +2313,7 @@ test "cardFromParsed: each card rule refuses a file value that breaks it" {
         .{ .arch = .llama, .edit = &E.epsZero, .want = bad },
         .{ .arch = .qwen35, .edit = &E.epsNegative, .want = bad },
         .{ .arch = .llama, .edit = &E.epsNan, .want = bad },
-        .{ .arch = .llama, .edit = &E.epsInf, .want = bad },
+        .{ .arch = .inkling2_loop, .edit = &E.epsInf, .want = bad },
         .{ .arch = .llama, .edit = &E.freqBaseZero, .want = bad },
         .{ .arch = .qwen35, .edit = &E.freqBaseNegative, .want = bad },
         .{ .arch = .llama, .edit = &E.freqBaseNan, .want = bad },
@@ -1711,7 +2324,11 @@ test "cardFromParsed: each card rule refuses a file value that breaks it" {
         .{ .arch = .qwen35, .edit = &E.trunkAtLimitNextnPast, .want = null },
         .{ .arch = .qwen35, .edit = &E.trunkPastLimit, .want = error.TooManyLayers },
         .{ .arch = .qwen35, .edit = &E.nextnPastTrunk, .want = bad },
-    };
+        .{ .arch = .llama, .edit = &E.blocksAtLimit, .want = null },
+        .{ .arch = .llama, .edit = &E.blocksPastLimit, .want = error.TooManyLayers },
+        .{ .arch = .inkling2_loop, .edit = &E.nextnOne, .want = bad },
+        .{ .arch = .inkling2_loop, .edit = &E.ropeOdd, .want = bad },
+    } ++ inklingCardCases();
     // Every case runs, so one failure does not hide the next.
     var failed: u32 = 0;
     for (cases, 0..) |c, i| {
@@ -1722,6 +2339,486 @@ test "cardFromParsed: each card rule refuses a file value that breaks it" {
     }
 
     try std.testing.expectEqual(@as(u32, 0), failed);
+}
+
+/// One case for each Inkling-2 card rule, and the bounds that a rule keeps.
+fn inklingCardCases() [55]CardCase {
+    const E = struct {
+        fn ropeEight(c: *ModelCard) void {
+            c.rope_dim_count = 8;
+        }
+        fn rowsBelowTokens(c: *ModelCard) void {
+            c.inkling.?.vocab_rows = c.vocab_size - 1;
+        }
+        fn rowsAtTokens(c: *ModelCard) void {
+            c.inkling.?.vocab_rows = c.vocab_size;
+        }
+        fn rowsPastLimit(c: *ModelCard) void {
+            c.inkling.?.vocab_rows = limits.max_vocab + 1;
+        }
+        fn windowZero(c: *ModelCard) void {
+            c.inkling.?.sliding_window = 0;
+        }
+        fn windowPastContext(c: *ModelCard) void {
+            c.inkling.?.sliding_window = limits.max_model_ctx + 1;
+        }
+        fn rankZero(c: *ModelCard) void {
+            c.inkling.?.rel_rank = 0;
+        }
+        fn extentZero(c: *ModelCard) void {
+            c.inkling.?.rel_extent = 0;
+        }
+        fn extentPastContext(c: *ModelCard) void {
+            c.inkling.?.rel_extent = limits.max_model_ctx + 1;
+        }
+        fn floorZero(c: *ModelCard) void {
+            c.inkling.?.log_scale_floor = 0;
+        }
+        fn tapsThree(c: *ModelCard) void {
+            c.inkling.?.conv_taps = inkling_conv_taps - 1;
+        }
+        fn tapsFive(c: *ModelCard) void {
+            c.inkling.?.conv_taps = inkling_conv_taps + 1;
+        }
+        fn expertsZero(c: *ModelCard) void {
+            c.inkling.?.moe.experts = 0;
+        }
+        fn expertsPastLimit(c: *ModelCard) void {
+            c.inkling.?.moe.experts = limits.moe_experts_max + 1;
+        }
+        fn expertsAtLimit(c: *ModelCard) void {
+            c.inkling.?.moe.experts = limits.moe_experts_max;
+            c.inkling.?.moe.experts_used = limits.moe_used_max;
+        }
+        fn usedZero(c: *ModelCard) void {
+            c.inkling.?.moe.experts_used = 0;
+        }
+        fn usedPastExperts(c: *ModelCard) void {
+            c.inkling.?.moe.experts_used = c.inkling.?.moe.experts + 1;
+        }
+        fn usedPastLimit(c: *ModelCard) void {
+            c.inkling.?.moe.experts = limits.moe_experts_max;
+            c.inkling.?.moe.experts_used = limits.moe_used_max + 1;
+        }
+        fn expertFfnZero(c: *ModelCard) void {
+            c.inkling.?.moe.expert_ffn = 0;
+        }
+        fn gateRankZero(c: *ModelCard) void {
+            c.inkling.?.loop.gate_rank = 0;
+        }
+        fn blockZero(c: *ModelCard) void {
+            c.inkling.?.loop.block = 0;
+        }
+        fn startZero(c: *ModelCard) void {
+            c.inkling.?.loop.start = 0;
+        }
+        fn startAtStop(c: *ModelCard) void {
+            c.inkling.?.loop.start = c.inkling.?.loop.stop;
+        }
+        fn stopPastLayers(c: *ModelCard) void {
+            c.inkling.?.loop.stop = c.n_layers + 2;
+        }
+        fn startOffBlock(c: *ModelCard) void {
+            c.inkling.?.loop.start = 1;
+        }
+        fn stopOffBlock(c: *ModelCard) void {
+            c.inkling.?.loop.stop = 3;
+        }
+        fn lapsOne(c: *ModelCard) void {
+            c.inkling.?.loop.laps = 1;
+        }
+        fn visitsPastLimit(c: *ModelCard) void {
+            c.inkling.?.loop.laps = limits.max_layer_visits;
+        }
+        fn visitsAtLimit(c: *ModelCard) void {
+            // 4 layers and a core of 2 layers: 4 + 2 * 62 = 128 visits.
+            c.inkling.?.loop.laps = (limits.max_layer_visits - c.n_layers) / 2 + 1;
+        }
+        fn lapsPast32Bits(c: *ModelCard) void {
+            c.inkling.?.loop.laps = std.math.maxInt(u32);
+        }
+        fn qkClipZero(c: *ModelCard) void {
+            c.inkling.?.qk_clip = 0;
+        }
+        fn relClipNan(c: *ModelCard) void {
+            c.inkling.?.rel_clip = std.math.nan(f32);
+        }
+        fn softcapZero(c: *ModelCard) void {
+            c.inkling.?.softcap = 0;
+        }
+        fn scaleNegative(c: *ModelCard) void {
+            c.inkling.?.moe.weights_scale = -8.0;
+        }
+        fn betaInf(c: *ModelCard) void {
+            c.inkling.?.moe.situ_beta = std.math.inf(f32);
+        }
+        fn linearBetaZero(c: *ModelCard) void {
+            c.inkling.?.moe.situ_linear_beta = 0;
+        }
+        fn alphaNegative(c: *ModelCard) void {
+            c.inkling.?.log_scale_alpha = -0.1;
+        }
+        fn alphaNan(c: *ModelCard) void {
+            c.inkling.?.log_scale_alpha = std.math.nan(f32);
+        }
+        fn alphaZero(c: *ModelCard) void {
+            c.inkling.?.log_scale_alpha = 0;
+        }
+        fn kvHeadsOffGroups(c: *ModelCard) void {
+            c.n_kv_heads = 3;
+        }
+        fn rowsAtLimit(c: *ModelCard) void {
+            c.inkling.?.vocab_rows = limits.max_vocab;
+        }
+        fn windowAtContext(c: *ModelCard) void {
+            c.inkling.?.sliding_window = limits.max_model_ctx;
+        }
+        fn floorAtContext(c: *ModelCard) void {
+            c.inkling.?.log_scale_floor = limits.max_model_ctx;
+        }
+        fn floorPastContext(c: *ModelCard) void {
+            c.inkling.?.log_scale_floor = limits.max_model_ctx + 1;
+        }
+        fn rankAtLimit(c: *ModelCard) void {
+            c.inkling.?.rel_rank = limits.rel_bias_rank_max;
+        }
+        fn rankPastLimit(c: *ModelCard) void {
+            c.inkling.?.rel_rank = limits.rel_bias_rank_max + 1;
+        }
+        fn gateRankAtLimit(c: *ModelCard) void {
+            c.inkling.?.loop.gate_rank = limits.loop_gate_rank_max;
+        }
+        fn gateRankPastLimit(c: *ModelCard) void {
+            c.inkling.?.loop.gate_rank = limits.loop_gate_rank_max + 1;
+        }
+        fn expertFfnAtLimit(c: *ModelCard) void {
+            c.inkling.?.moe.expert_ffn = limits.moe_expert_ffn_max;
+        }
+        fn expertFfnPastLimit(c: *ModelCard) void {
+            c.inkling.?.moe.expert_ffn = limits.moe_expert_ffn_max + 1;
+        }
+        fn blockPastLimit(c: *ModelCard) void {
+            c.inkling.?.loop.block = limits.max_layers + 1;
+        }
+        fn layersOffBlock(c: *ModelCard) void {
+            c.n_layers = 5;
+        }
+        fn layersAtLimit(c: *ModelCard) void {
+            c.n_layers = limits.max_layers;
+        }
+        fn layersAtLimitNextn(c: *ModelCard) void {
+            c.n_layers = limits.max_layers;
+            c.nextn_layers = 1;
+        }
+        fn allWindow(c: *ModelCard) void {
+            c.inkling.?.window_layers = .initFull();
+            const pad: std.bit_set.Range = .{ .start = 4, .end = limits.max_layers };
+            c.inkling.?.window_layers.setRangeValue(pad, false);
+        }
+    };
+    const bad = error.BadKeyValue;
+    const ink = Arch.inkling2_loop;
+    return .{
+        .{ .arch = ink, .edit = &E.ropeEight, .want = bad },
+        .{ .arch = ink, .edit = &E.rowsBelowTokens, .want = bad },
+        .{ .arch = ink, .edit = &E.rowsAtTokens, .want = null },
+        .{ .arch = ink, .edit = &E.rowsPastLimit, .want = bad },
+        .{ .arch = ink, .edit = &E.windowZero, .want = bad },
+        .{ .arch = ink, .edit = &E.windowPastContext, .want = bad },
+        .{ .arch = ink, .edit = &E.rankZero, .want = bad },
+        .{ .arch = ink, .edit = &E.extentZero, .want = bad },
+        .{ .arch = ink, .edit = &E.extentPastContext, .want = bad },
+        .{ .arch = ink, .edit = &E.floorZero, .want = bad },
+        .{ .arch = ink, .edit = &E.tapsThree, .want = bad },
+        .{ .arch = ink, .edit = &E.tapsFive, .want = bad },
+        .{ .arch = ink, .edit = &E.expertsZero, .want = bad },
+        .{ .arch = ink, .edit = &E.expertsPastLimit, .want = bad },
+        .{ .arch = ink, .edit = &E.expertsAtLimit, .want = null },
+        .{ .arch = ink, .edit = &E.usedZero, .want = bad },
+        .{ .arch = ink, .edit = &E.usedPastExperts, .want = bad },
+        .{ .arch = ink, .edit = &E.usedPastLimit, .want = bad },
+        .{ .arch = ink, .edit = &E.expertFfnZero, .want = bad },
+        .{ .arch = ink, .edit = &E.gateRankZero, .want = bad },
+        .{ .arch = ink, .edit = &E.blockZero, .want = bad },
+        .{ .arch = ink, .edit = &E.startZero, .want = bad },
+        .{ .arch = ink, .edit = &E.startAtStop, .want = bad },
+        .{ .arch = ink, .edit = &E.stopPastLayers, .want = bad },
+        .{ .arch = ink, .edit = &E.startOffBlock, .want = bad },
+        .{ .arch = ink, .edit = &E.stopOffBlock, .want = bad },
+        .{ .arch = ink, .edit = &E.lapsOne, .want = bad },
+        .{ .arch = ink, .edit = &E.visitsPastLimit, .want = bad },
+        .{ .arch = ink, .edit = &E.visitsAtLimit, .want = null },
+        .{ .arch = ink, .edit = &E.lapsPast32Bits, .want = bad },
+        .{ .arch = ink, .edit = &E.qkClipZero, .want = bad },
+        .{ .arch = ink, .edit = &E.relClipNan, .want = bad },
+        .{ .arch = ink, .edit = &E.softcapZero, .want = bad },
+        .{ .arch = ink, .edit = &E.scaleNegative, .want = bad },
+        .{ .arch = ink, .edit = &E.betaInf, .want = bad },
+        .{ .arch = ink, .edit = &E.linearBetaZero, .want = bad },
+        .{ .arch = ink, .edit = &E.alphaNegative, .want = bad },
+        .{ .arch = ink, .edit = &E.alphaNan, .want = bad },
+        .{ .arch = ink, .edit = &E.alphaZero, .want = null },
+        .{ .arch = ink, .edit = &E.kvHeadsOffGroups, .want = bad },
+        .{ .arch = ink, .edit = &E.allWindow, .want = null },
+        .{ .arch = ink, .edit = &E.rowsAtLimit, .want = null },
+        .{ .arch = ink, .edit = &E.windowAtContext, .want = null },
+        .{ .arch = ink, .edit = &E.floorAtContext, .want = null },
+        .{ .arch = ink, .edit = &E.floorPastContext, .want = bad },
+        .{ .arch = ink, .edit = &E.rankAtLimit, .want = null },
+        .{ .arch = ink, .edit = &E.rankPastLimit, .want = bad },
+        .{ .arch = ink, .edit = &E.gateRankAtLimit, .want = null },
+        .{ .arch = ink, .edit = &E.gateRankPastLimit, .want = bad },
+        .{ .arch = ink, .edit = &E.expertFfnAtLimit, .want = null },
+        .{ .arch = ink, .edit = &E.expertFfnPastLimit, .want = bad },
+        .{ .arch = ink, .edit = &E.blockPastLimit, .want = bad },
+        .{ .arch = ink, .edit = &E.layersOffBlock, .want = bad },
+        .{ .arch = ink, .edit = &E.layersAtLimit, .want = null },
+        .{ .arch = ink, .edit = &E.layersAtLimitNextn, .want = bad },
+    };
+}
+
+/// One metadata edit of a test file: `key` gets `value`, or leaves the file when `value` is null.
+/// A key that the file does not hold is added.
+const KeyEdit = struct { key: []const u8, value: ?parser.Value };
+
+/// The most edits of one test file.
+const key_edits_max = 4;
+
+/// The card of the test file of `card` after `edits`.
+fn cardWith(comptime arch: Arch, card: ModelCard, edits: []const KeyEdit) Error!ModelCard {
+    assert(edits.len <= key_edits_max);
+    var buf: CardBuf = .{};
+    const base = cardMetadata(arch, card, &buf);
+    var pairs: [card_pairs_max + key_edits_max]parser.MetadataPair = undefined;
+    var n: usize = 0;
+    next_pair: for (base) |pair| {
+        for (edits) |e| {
+            if (!std.mem.eql(u8, pair.key, e.key)) continue;
+
+            if (e.value) |v| {
+                pairs[n] = .{ .key = pair.key, .value = v };
+                n += 1;
+            }
+            continue :next_pair;
+        }
+
+        pairs[n] = pair;
+        n += 1;
+    }
+
+    next_edit: for (edits) |e| {
+        for (base) |pair| {
+            if (std.mem.eql(u8, pair.key, e.key)) continue :next_edit;
+        }
+
+        pairs[n] = .{ .key = e.key, .value = e.value.? };
+        n += 1;
+    }
+
+    const parsed: parser.Parsed = .{
+        .header = undefined,
+        .metadata = pairs[0..n],
+        .tensors = &.{},
+        .data_offset = 0,
+        .alignment = 1,
+    };
+    return cardFromParsed(parsed, "case.gguf", .debug);
+}
+
+/// The card of the small Inkling-2 test file after one edit.
+fn inklingCardWith(key: []const u8, value: ?parser.Value) Error!ModelCard {
+    const edits = [_]KeyEdit{.{ .key = key, .value = value }};
+    return cardWith(.inkling2_loop, smallCard(.inkling2_loop), &edits);
+}
+
+test "cardFromParsed: the Inkling-2 read takes uniform per-layer arrays and refuses the rest" {
+    const card = try inklingCardWith("general.name", .{ .string = "small" });
+    const k = card.inkling.?;
+    try std.testing.expectEqual(@as(u32, 4), card.n_heads);
+    try std.testing.expectEqual(@as(u32, 2), card.n_kv_heads);
+    try std.testing.expect(!k.isGlobal(0));
+    try std.testing.expect(k.isGlobal(1));
+    try std.testing.expect(!k.isGlobal(2));
+    try std.testing.expect(k.isGlobal(3));
+    try std.testing.expectEqual(@as(u32, 6), k.loop.visits(card.n_layers));
+
+    const p = "inkling2_loop.";
+    const ffn_key = p ++ "expert_feed_forward_length";
+    const wrong = error.WrongKeyType;
+    const Case = struct { key: []const u8, value: ?parser.Value, want: ?Error };
+    const bad = error.BadKeyValue;
+    const ints = struct {
+        fn of(comptime xs: []const i32) parser.Value {
+            return .{ .array = .{ .i32s = xs } };
+        }
+    }.of;
+    const cases = [_]Case{
+        .{ .key = p ++ "attention.head_count", .value = .{ .u32_val = 4 }, .want = null },
+        .{
+            .key = p ++ "attention.head_count",
+            .value = .{ .array = .{ .u32s = &.{ 4, 4, 4, 4 } } },
+            .want = null,
+        },
+        .{ .key = p ++ "attention.head_count", .value = ints(&.{ 4, 4, 2, 4 }), .want = bad },
+        .{ .key = p ++ "attention.head_count", .value = ints(&.{ 4, 4, 4 }), .want = bad },
+        .{ .key = p ++ "attention.head_count", .value = ints(&.{ 4, 4, 4, 4, 4 }), .want = bad },
+        .{ .key = p ++ "attention.head_count", .value = ints(&.{ -4, -4, -4, -4 }), .want = bad },
+        .{
+            .key = p ++ "attention.head_count",
+            .value = .{ .array = .{ .strings = &.{ "4", "4", "4", "4" } } },
+            .want = error.WrongKeyType,
+        },
+        .{ .key = p ++ "attention.head_count_kv", .value = ints(&.{ 2, 2, 1, 2 }), .want = bad },
+        .{ .key = p ++ "attention.head_count_kv", .value = null, .want = null },
+        .{ .key = ffn_key, .value = ints(&.{ 16, 16, 16, 16 }), .want = null },
+        .{ .key = ffn_key, .value = ints(&.{ 16, 8, 16, 16 }), .want = bad },
+        .{
+            .key = p ++ "attention.sliding_window_pattern",
+            .value = .{ .array = .{ .bools = &.{ true, false, true } } },
+            .want = bad,
+        },
+        .{
+            .key = p ++ "attention.sliding_window_pattern",
+            .value = ints(&.{ 1, 0, 1, 0 }),
+            .want = error.WrongKeyType,
+        },
+        .{ .key = p ++ "vocab_size_unpadded", .value = .{ .u32_val = 7 }, .want = bad },
+        .{ .key = p ++ "attention.value_length", .value = .{ .u32_val = 8 }, .want = bad },
+        .{ .key = p ++ "attention.key_length_swa", .value = .{ .u32_val = 8 }, .want = bad },
+        .{ .key = p ++ "attention.value_length_swa", .value = .{ .u32_val = 8 }, .want = bad },
+        .{ .key = p ++ "attention.value_length", .value = null, .want = null },
+        .{ .key = p ++ "loop.start", .value = null, .want = error.MissingKey },
+        .{ .key = p ++ "vocab_size", .value = null, .want = error.MissingKey },
+        .{ .key = p ++ "final_logit_softcapping", .value = null, .want = error.MissingKey },
+        .{ .key = p ++ "attention.qk_clip", .value = .{ .string = "4" }, .want = wrong },
+        .{ .key = hadamard_prefix ++ "version", .value = .{ .u32_val = 1 }, .want = bad },
+        .{ .key = p ++ "attention.key_length", .value = null, .want = error.MissingKey },
+        .{ .key = p ++ "rope.dimension_count", .value = null, .want = bad },
+        .{ .key = p ++ "loop.varying", .value = .{ .bool_val = true }, .want = bad },
+        .{ .key = p ++ "loop.varying", .value = .{ .bool_val = false }, .want = null },
+        .{ .key = p ++ "loop.varying", .value = .{ .u32_val = 0 }, .want = wrong },
+    };
+    var failed: u32 = 0;
+    for (cases, 0..) |c, i| {
+        const got = inklingCardWith(c.key, c.value);
+        const ok = if (c.want) |err| got == err else if (got) |_| true else |_| false;
+        if (!ok) {
+            std.debug.print("inkling read case {d} ({s}) failed\n", .{ i, c.key });
+            failed += 1;
+        }
+    }
+
+    try std.testing.expectEqual(@as(u32, 0), failed);
+}
+
+test "cardFromParsed: the Inkling-2 read refuses a file without each required key" {
+    var buf: CardBuf = .{};
+    const base = cardMetadata(.inkling2_loop, smallCard(.inkling2_loop), &buf);
+    // The widths take the key width by default, and the KV heads take the head count. The rope
+    // count gets its own case, because its default breaks the rule of the family.
+    const optional = [_][]const u8{
+        "attention.value_length",  "attention.key_length_swa", "attention.value_length_swa",
+        "attention.head_count_kv", "rope.freq_base",           "rope.dimension_count",
+    };
+    var checked: u32 = 0;
+    next_key: for (base) |pair| {
+        const prefix = "inkling2_loop.";
+        if (!std.mem.startsWith(u8, pair.key, prefix)) continue;
+        for (optional) |o| {
+            if (std.mem.eql(u8, pair.key[prefix.len..], o)) continue :next_key;
+        }
+
+        std.testing.expectError(error.MissingKey, inklingCardWith(pair.key, null)) catch |err| {
+            std.debug.print("missing key {s}\n", .{pair.key});
+            return err;
+        };
+        checked += 1;
+    }
+
+    // 7 shared keys and 23 Inkling-2 keys of `cardMetadata` are required.
+    try std.testing.expectEqual(@as(u32, 30), checked);
+}
+
+test "cardFromParsed: per-layer arrays on every family, and an empty array" {
+    const Case = struct { arch: Arch, nextn: u32, heads: parser.Value, want: ?Error };
+    const bad = error.BadKeyValue;
+    const u32s = struct {
+        fn of(comptime xs: []const u32) parser.Value {
+            return .{ .array = .{ .u32s = xs } };
+        }
+    }.of;
+    const i32s = struct {
+        fn of(comptime xs: []const i32) parser.Value {
+            return .{ .array = .{ .i32s = xs } };
+        }
+    }.of;
+    const cases = [_]Case{
+        .{ .arch = .llama, .nextn = 0, .heads = u32s(&.{ 4, 4, 4, 4 }), .want = null },
+        .{ .arch = .llama, .nextn = 0, .heads = u32s(&.{ 4, 2, 4, 4 }), .want = bad },
+        .{ .arch = .llama, .nextn = 0, .heads = u32s(&.{ 4, 4, 4, 4, 4 }), .want = bad },
+        // The array holds one value for each block, the next-token block too.
+        .{ .arch = .qwen35, .nextn = 1, .heads = i32s(&.{ 4, 4, 4, 4, 4 }), .want = null },
+        .{ .arch = .qwen35, .nextn = 1, .heads = i32s(&.{ 4, 4, 4, 4, 8 }), .want = bad },
+    };
+    for (cases) |c| {
+        const got = switch (c.arch) {
+            inline else => |a| arrayCard(a, c.nextn, c.heads, null),
+        };
+        if (c.want) |err| {
+            try std.testing.expectError(err, got);
+        } else {
+            try std.testing.expectEqual(@as(u32, 4), (try got).n_heads);
+        }
+    }
+
+    // A file of no blocks with an empty head array gets a refusal, not an assert.
+    const empty: parser.Value = .{ .array = .{ .u32s = &.{} } };
+    inline for (.{ Arch.llama, Arch.qwen35, Arch.inkling2_loop }) |a| {
+        try std.testing.expectError(bad, arrayCard(a, 0, empty, 0));
+    }
+}
+
+/// The card of the small test file of `arch` with `heads` as its head count. A non-null
+/// `block_count` replaces the block count of the file.
+fn arrayCard(
+    comptime arch: Arch,
+    nextn: u32,
+    heads: parser.Value,
+    block_count: ?u32,
+) Error!ModelCard {
+    var card = smallCard(arch);
+    card.nextn_layers = nextn;
+    const p = @tagName(arch);
+    const edits = [_]KeyEdit{
+        .{ .key = p ++ ".attention.head_count", .value = heads },
+        .{ .key = p ++ ".block_count", .value = .{ .u32_val = block_count orelse 0 } },
+    };
+    const n_edits: usize = if (block_count == null) 1 else 2;
+    return cardWith(arch, card, edits[0..n_edits]);
+}
+
+test "uniformInt: a per-layer array of one 32-bit value gives that value" {
+    const big: u32 = @as(u32, std.math.maxInt(i32)) + 1;
+    const pairs = [_]parser.MetadataPair{
+        .{ .key = "big", .value = .{ .array = .{ .u32s = &.{ big, big } } } },
+        .{ .key = "negative", .value = .{ .array = .{ .i32s = &.{ -1, -1 } } } },
+        .{ .key = "scalar", .value = .{ .u32_val = 7 } },
+    };
+    const meta: MetadataReader = .{
+        .parsed = .{
+            .header = undefined,
+            .metadata = &pairs,
+            .tensors = &.{},
+            .data_offset = 0,
+            .alignment = 1,
+        },
+        .file = "case.gguf",
+        .level = .debug,
+    };
+    try std.testing.expectEqual(big, try meta.uniformInt("big", 2));
+    try std.testing.expectError(error.BadKeyValue, meta.uniformInt("negative", 2));
+    try std.testing.expectEqual(@as(u32, 7), try meta.uniformInt("scalar", 2));
+    try std.testing.expectEqual(@as(u32, 7), try meta.uniformIntOr("missing", 2, 7));
 }
 
 const BindCase = struct {
@@ -1958,9 +3055,10 @@ fn rotationCard(comptime arch: Arch) ModelCard {
 
 /// The card of a test file that holds the keys of `keys`.
 fn rotationCardOf(comptime arch: Arch, keys: HadamardKeys) Error!ModelCard {
-    var base: [24]parser.MetadataPair = undefined;
+    var base: CardBuf = .{};
     const common = cardMetadata(arch, rotationCard(arch), &base);
-    var pairs: [24 + @typeInfo(HadamardKeys).@"struct".fields.len]parser.MetadataPair = undefined;
+    const n_keys = @typeInfo(HadamardKeys).@"struct".fields.len;
+    var pairs: [card_pairs_max + n_keys]parser.MetadataPair = undefined;
     @memcpy(pairs[0..common.len], common);
     var len = common.len;
     inline for (@typeInfo(HadamardKeys).@"struct".fields) |f| {

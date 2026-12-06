@@ -66,6 +66,8 @@ pub fn hasNextTokenBlock(card: loader.ModelCard) bool {
     return switch (card.arch) {
         .llama => layer_kernels.hasNextTokenBlock(llama_layer, &card),
         .qwen35 => layer_kernels.hasNextTokenBlock(qwen_layer, &card),
+        // The loader refuses an Inkling-2 file with a next-token block.
+        .inkling2_loop => false,
     };
 }
 

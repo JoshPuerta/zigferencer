@@ -304,6 +304,7 @@ fn stageBound(
     const chat_kind: chat.Kind = switch (Family.arch) {
         .llama => .chatml_smollm2,
         .qwen35 => .{ .chatml_qwen = .off },
+        .inkling2_loop => .inkling,
     };
     const entry: resolve.Entry = .{
         .pub_name = "test",

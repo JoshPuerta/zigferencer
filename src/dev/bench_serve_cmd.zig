@@ -248,6 +248,7 @@ pub fn run(ctx: context.Context) !void {
         .max_tokens = flags.max_tokens,
     };
     switch (loaded.card.arch) {
+        .inkling2_loop => |arch| return family.refuseNoEntry(arch),
         inline else => |arch| return benchFamily(family.Of(arch), &curve),
     }
 }

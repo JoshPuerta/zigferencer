@@ -183,6 +183,7 @@ pub fn run(ctx: context.Context) !void {
     };
 
     switch (opened.loaded.card.arch) {
+        .inkling2_loop => |arch| return family.refuseNoEntry(arch),
         inline else => |arch| return runFamily(family.Of(arch), &boot),
     }
 }

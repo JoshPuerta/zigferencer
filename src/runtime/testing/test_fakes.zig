@@ -72,8 +72,9 @@ pub fn writeCannedLogits(logits: []f32, rows: []const StepRow) void {
     }
 }
 
-/// The anchor card of a family: a Llama-3.1-8B shape, or the Qwen3.5-2B shape, 24 layers at
-/// interval 4, so layers 3, 7, 11, 15, 19, and 23 are full attention.
+/// The anchor card of a family: a Llama-3.1-8B shape, the Qwen3.5-2B shape, 24 layers at
+/// interval 4, so layers 3, 7, 11, 15, 19, and 23 are full attention, or the Inkling-2-Mini card
+/// as its file states it.
 pub fn testCard(comptime arch: loader.Arch) loader.ModelCard {
     return switch (arch) {
         .llama => .{
@@ -120,5 +121,55 @@ pub fn testCard(comptime arch: loader.Arch) loader.ModelCard {
                 .full_attention_interval = 4,
             },
         },
+        .inkling2_loop => .{
+            .arch = .inkling2_loop,
+            .architecture = "inkling2_loop",
+            .n_layers = 24,
+            .n_heads = 24,
+            .n_kv_heads = 8,
+            .head_dim = 128,
+            .embedding_length = 2304,
+            .feed_forward_length = 1152,
+            .context_length = limits.max_model_ctx,
+            .vocab_size = 200058,
+            .rope_freq_base = 10000.0,
+            .rope_dim_count = 0,
+            .rms_norm_eps = 1e-6,
+            .bos_token_id = 0,
+            .eos_token_id = 200006,
+            .chat_template = "",
+            .inkling = .{
+                .vocab_rows = 201024,
+                .sliding_window = 1024,
+                .window_layers = inkling_window_layers,
+                .conv_taps = 4,
+                .rel_rank = 16,
+                .rel_extent = 1024,
+                .qk_clip = 22.627416610717773,
+                .rel_clip = 8.0,
+                .log_scale_floor = 8192,
+                .log_scale_alpha = 0.1,
+                .softcap = 30.0,
+                .moe = .{
+                    .experts = 128,
+                    .experts_used = 8,
+                    .expert_ffn = 1152,
+                    .weights_scale = 8.0,
+                    .situ_beta = 4.0,
+                    .situ_linear_beta = 25.0,
+                },
+                .loop = .{ .start = 6, .stop = 18, .laps = 3, .gate_rank = 64, .block = 6 },
+            },
+        },
     };
 }
+
+/// The window layers of Inkling-2-Mini: every layer but 5, 11, 17, and 23.
+const inkling_window_layers = blk: {
+    var set: std.bit_set.IntegerBitSet(limits.max_layers) = .initEmpty();
+    for (0..24) |layer| {
+        set.setValue(layer, layer % 6 != 5);
+    }
+
+    break :blk set;
+};

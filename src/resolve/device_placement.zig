@@ -1098,6 +1098,12 @@ fn rotationSplitRefusal(kind: Kind, card: *const loader.ModelCard, host_layers: 
 /// The values of the family entry of `card`.
 fn entryValues(card: *const loader.ModelCard) EntryValues {
     return switch (card.arch) {
+        // `checkLoaded` refuses an architecture without an entry before any placement.
+        .inkling2_loop => .{
+            .fused_min_slots = 1,
+            .prompt_cache = false,
+            .run_logs_every_placement = false,
+        },
         inline else => |arch| .{
             .fused_min_slots = family.Of(arch).fused_min_slots,
             .prompt_cache = family.Of(arch).prompt_cache,

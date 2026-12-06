@@ -119,8 +119,12 @@ fn printCard(
     try w.print("ffn dim:         {d}\n", .{c.feed_forward_length});
     try w.print("context length:  {d}\n", .{c.context_length});
     try w.print("vocab size:      {d}\n", .{c.vocab_size});
-    try w.print("rope freq base:  {d}\n", .{c.rope_freq_base});
-    try w.print("rope dim count:  {d}\n", .{c.rope_dim_count});
+    // Inkling-2 has no RoPE, so its card shows no RoPE values.
+    if (c.inkling == null) {
+        try w.print("rope freq base:  {d}\n", .{c.rope_freq_base});
+        try w.print("rope dim count:  {d}\n", .{c.rope_dim_count});
+    }
+
     try w.print("rms-norm eps:    {e}\n", .{c.rms_norm_eps});
     try w.print("bos id:          {d}\n", .{c.bos_token_id});
     try w.print("eos id:          {d}\n", .{c.eos_token_id});
@@ -143,6 +147,49 @@ fn printCard(
 
         try w.writeAll(")\n");
     }
+
+    if (c.inkling) |k| {
+        try printInkling(w, c.n_layers, k);
+    }
+}
+
+/// Print the loop, the attention, and the MoE values of an Inkling-2 card.
+fn printInkling(w: *Io.Writer, n_layers: u32, k: loader.InklingParams) !void {
+    const l = k.loop;
+    try w.writeAll("\nloop (inkling2_loop):\n");
+    try w.print("  core layers:     {d}..{d}  (laps: {d}, block: {d})\n", .{
+        l.start, l.stop - 1, l.laps, l.block,
+    });
+    try w.print("  layer visits:    {d}\n", .{l.visits(n_layers)});
+    try w.print("  gate rank:       {d}\n", .{l.gate_rank});
+
+    try w.writeAll("\nattention (inkling2_loop):\n");
+    try w.print("  window:          {d}  (global layers: ", .{k.sliding_window});
+    var layer: u32 = 0;
+    while (layer < n_layers) : (layer += 1) {
+        if (k.isGlobal(layer)) {
+            try w.print("{d} ", .{layer});
+        }
+    }
+
+    try w.writeAll(")\n");
+    try w.print("  relative bias:   rank {d}, extent {d}\n", .{ k.rel_rank, k.rel_extent });
+    try w.print("  qk clip:         {d}  (relative clip: {d})\n", .{ k.qk_clip, k.rel_clip });
+    try w.print("  log scale:       floor {d}, alpha {d}\n", .{
+        k.log_scale_floor, k.log_scale_alpha,
+    });
+    try w.print("  short conv taps: {d}\n", .{k.conv_taps});
+    try w.print("  logit softcap:   {d}\n", .{k.softcap});
+    try w.print("  vocab rows:      {d}  (padded table rows)\n", .{k.vocab_rows});
+
+    const m = k.moe;
+    try w.writeAll("\nmixture of experts (inkling2_loop):\n");
+    try w.print("  experts:         {d}  (used per row: {d})\n", .{ m.experts, m.experts_used });
+    try w.print("  expert ffn dim:  {d}\n", .{m.expert_ffn});
+    try w.print("  weights scale:   {d}\n", .{m.weights_scale});
+    try w.print("  situ beta:       {d}  (linear beta: {d})\n", .{
+        m.situ_beta, m.situ_linear_beta,
+    });
 }
 
 fn printChatTemplate(w: *Io.Writer, template: []const u8) !void {

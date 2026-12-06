@@ -171,7 +171,9 @@ pub fn openModel(
 /// Refuse a weight that the card does not describe, before any measure or allocation. Every boot
 /// calls it right after the load.
 pub fn checkLoaded(loaded: *const loader.Loaded) weight_check.Error!void {
+    // The first check of every boot, so an architecture without a runner stops here.
     switch (loaded.card.arch) {
+        .inkling2_loop => |arch| return family.refuseNoEntry(arch),
         inline else => |arch| try weight_check.checkWeights(
             family.Of(arch).Layer,
             &loaded.card,
@@ -263,6 +265,8 @@ pub fn modelNeeds(loaded: *const loader.Loaded) resolve_mod.ModelNeeds {
 
     if (comptime fused_build) {
         switch (card.arch) {
+            // `checkLoaded` refuses an architecture without an entry before this measure.
+            .inkling2_loop => {},
             inline else => |arch| measureFused(family.Of(arch), loaded, &m),
         }
     }

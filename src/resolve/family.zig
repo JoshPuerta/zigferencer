@@ -9,7 +9,8 @@
 //! No command needs an edit after that.
 //!
 //! Comptime. `Of` returns the entry of an architecture, so a new architecture fails the build until
-//! its entry exists.
+//! its entry exists. An architecture that the loader reads and that has no entry fails `hasEntry`.
+//! Each dispatch site refuses it with `refuseNoEntry`, before it names `Of`.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -29,6 +30,8 @@ const fused_build = build_options.use_vulkan_fused_ops;
 const fused_runner = if (fused_build) @import("../runtime/gpu/fused_runner.zig") else void;
 const hybrid_runner = if (fused_build) @import("../runtime/hybrid_runner.zig") else void;
 
+const log = std.log.scoped(.family);
+
 // -- types ------------------------------------------------------------------
 
 /// The entry of `arch`. The return value is a namespace, so each entry can hold
@@ -37,7 +40,26 @@ pub fn Of(comptime arch: loader.Arch) type {
     return switch (arch) {
         .llama => Llama,
         .qwen35 => Qwen,
+        .inkling2_loop => @compileError("the architecture inkling2_loop has no family entry"),
     };
+}
+
+/// Whether `arch` has a family entry, and so a runner, in this build.
+pub fn hasEntry(comptime arch: loader.Arch) bool {
+    return arch != .inkling2_loop;
+}
+
+/// Refuse a loaded architecture without a family entry, with one line and a typed error.
+pub fn refuseNoEntry(arch: loader.Arch) error{UnsupportedArchitecture} {
+    log.err("the architecture {t} has no runner in this build", .{arch});
+    return error.UnsupportedArchitecture;
+}
+
+/// Refuse `arch` when it has no family entry. A command calls it before it opens a device.
+pub fn checkEntry(arch: loader.Arch) error{UnsupportedArchitecture}!void {
+    switch (arch) {
+        inline else => |a| if (comptime !hasEntry(a)) return refuseNoEntry(a),
+    }
 }
 
 const Llama = struct {
@@ -198,6 +220,7 @@ const testCard = @import("../runtime/testing/test_fakes.zig").testCard;
 test "runner surface: every family entry holds the session surface" {
     // A comptime block of a container runs only when the build analyzes the container.
     inline for (comptime std.enums.values(loader.Arch)) |arch| {
+        if (comptime !hasEntry(arch)) continue;
         _ = &Of(arch).Cpu;
     }
 }
@@ -245,6 +268,7 @@ test "hybrid surface: the marker follows the CPU runner, and the slot reset exis
     try std.testing.expect(!Of(.llama).Hybrid.has_recurrent_state);
     try std.testing.expect(Of(.qwen35).Hybrid.has_recurrent_state);
     inline for (comptime std.enums.values(loader.Arch)) |arch| {
+        if (comptime !hasEntry(arch)) continue;
         try std.testing.expect(@hasDecl(Of(arch).Hybrid, "resetSlotState"));
         try std.testing.expect(@hasDecl(Of(arch).Hybrid, "decodeHost"));
     }
@@ -252,6 +276,7 @@ test "hybrid surface: the marker follows the CPU runner, and the slot reset exis
 
 test "next-token block: the RAM plan and the CPU runner read one rule in every family" {
     inline for (comptime std.enums.values(loader.Arch)) |arch| {
+        if (comptime !hasEntry(arch)) continue;
         const Layer = Of(arch).Layer;
         for ([_]u32{ 0, 1 }) |nextn| {
             var card = testCard(arch);
@@ -269,4 +294,5 @@ test "next-token block: the RAM plan and the CPU runner read one rule in every f
     var llama = testCard(.llama);
     llama.nextn_layers = 1;
     try std.testing.expect(!kv_cost.hasNextTokenBlock(llama));
+    try std.testing.expect(!kv_cost.hasNextTokenBlock(testCard(.inkling2_loop)));
 }

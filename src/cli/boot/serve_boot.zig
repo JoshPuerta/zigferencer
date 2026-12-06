@@ -185,6 +185,7 @@ pub fn buildAndServe(
 
     // Serve with the family of the architecture.
     switch (opened.loaded.card.arch) {
+        .inkling2_loop => |arch| return family.refuseNoEntry(arch),
         inline else => |arch| return serveFamily(family.Of(arch), &boot, sched_cfg, launcher),
     }
 }

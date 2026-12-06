@@ -1312,6 +1312,7 @@ fn testFixture(comptime Family: type) []const u8 {
     return switch (Family.arch) {
         .llama => "SmolLM2-135M-Instruct-Q8_0",
         .qwen35 => "Qwen3.5-2B-Q8_0",
+        .inkling2_loop => unreachable,
     };
 }
 
