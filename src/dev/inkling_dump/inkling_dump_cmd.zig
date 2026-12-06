@@ -13,8 +13,8 @@
 //! prefill step, which streams each weight the fewest times. `--ub 1` is the one-row step form
 //! that proves the rule on a real file.
 //!
-//! Bounds. A dump holds at most `positions_max` positions. One position of the real file writes
-//! about 13 MB with every checkpoint, so a long prompt never writes its whole history.
+//! Bounds. A dump holds at most `positions_max` positions. One position writes every checkpoint
+//! of every visit, so a long prompt never writes its whole history.
 
 const std = @import("std");
 const zigferencer = @import("zigferencer");

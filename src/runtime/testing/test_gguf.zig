@@ -964,7 +964,7 @@ fn inklingSpecs(
         for (std.enums.values(inkling_weights.Role)) |role| {
             if (inkling_weights.presence(c, role, layer) == .absent) continue;
 
-            var buf: [64]u8 = undefined;
+            var buf: [tensor_lookup.role_name_bytes_max]u8 = undefined;
             const name = try arena.dupe(u8, inkling_weights.roleName(&buf, role, layer));
             const t = inklingDtype(role, layer);
             try specs.append(arena, .{

@@ -106,6 +106,9 @@ const Widths = struct {
         const extent = @max(k.rel_extent, k.sliding_window);
         const d = card.embedding_length;
         const kv = card.n_kv_heads * card.head_dim;
+        // The loader refuses a bias table past 32 bits.
+        assert(@as(u64, card.n_heads) * (@as(u64, extent) + 1) <= std.math.maxInt(u32));
+        assert(max_seq >= 1);
         return .{
             .d = d,
             .q = card.n_heads * card.head_dim,
@@ -369,6 +372,13 @@ pub const InklingRunner = struct {
             .scratch = try .init(arena, widths, rows_cap),
             .logits = try arena.alloc(f32, @as(usize, n_slots) * c.vocab_size),
         };
+        // The planner ring sizes every slot as the KV plan counts it. A test ring differs on
+        // purpose.
+        if (options.ring_rows == null) {
+            const cost = kv_budget.costModel(c.kvShape(), options.kv_dtype);
+            const per_slot = cost.kv_bytes_per_token * max_seq + cost.fixed_state_bytes_per_slot;
+            assert(runner.kvBytes() == per_slot * n_slots);
+        }
         log.info(
             "inkling runner: {d} visits ({d} global, {d} window), ring {d} rows, {d} depth " ++
                 "buffers, {d} slots, {d} rows",
@@ -390,9 +400,10 @@ pub const InklingRunner = struct {
         return self.n_slots;
     }
 
-    /// The bytes of every KV region of every slot. The conv states are not KV.
+    /// The bytes of the slot state: every KV region and every conv state of every slot. The KV
+    /// plan counts the conv states as fixed bytes of a slot.
     pub fn kvBytes(self: *const Self) u64 {
-        var total: u64 = 0;
+        var total: u64 = std.mem.sliceAsBytes(self.conv_state).len;
         for ([_][]KvCache{ self.global_kv, self.window_kv }) |regions| {
             for (regions) |*region| {
                 total += region.sizeBytes();
@@ -1188,6 +1199,7 @@ const testing = std.testing;
 const parser = @import("../../io/gguf/parser.zig");
 const runner_surface = @import("../runner_surface.zig");
 const test_gguf = @import("../testing/test_gguf.zig");
+const Sessions = @import("../session.zig").Sessions;
 
 /// The window of every runner here.
 const test_window: u32 = 40;
@@ -1668,6 +1680,75 @@ test "InklingRunner: a slot steps only at its next position, and a refused step 
     try r.resetSlotState(0);
     const first = try r.step(sequence[0], 0);
     try expectSameBits(decoded[0..test_vocab], first);
+}
+
+test "Sessions over the tiny file: a turn, a clone, a reused slot, and a refused position" {
+    if (!naive_build) return error.SkipZigTest;
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    // The refused step logs one warn line, which is the expected path here.
+    const level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = level;
+
+    const arena = arena_state.allocator();
+    const loaded = try loadFile(arena);
+    var t: TestRunner = undefined;
+    try t.init(arena, &loaded, .{ .n_slots = 3 });
+    defer t.deinit();
+    var pool: Sessions(InklingRunner) = try .init(arena, &t.runner);
+
+    // A greedy turn: a prompt of two chunks, then decode steps.
+    const prompt = sequence[0 .. test_rows + 4];
+    const a = try pool.create(1, .{});
+    var stream: [session_tokens]u32 = undefined;
+    try sessionTurn(&pool, a, prompt, &stream);
+
+    // A clone continues as its source: one batch of both gives one token stream.
+    const b = try pool.clone(a, 2, .{});
+    try testing.expectEqual(pool.posOf(a), pool.posOf(b));
+    for (0..4) |_| {
+        var pair: [2]u32 = undefined;
+        try pool.decodeBatch(&.{ a, b }, &pair);
+        try testing.expectEqual(pair[0], pair[1]);
+    }
+
+    // A reused slot resets its conv states, so the same turn gives the same stream.
+    pool.destroy(a);
+    const c = try pool.create(3, .{});
+    try testing.expectEqual(a, c);
+    var again: [session_tokens]u32 = undefined;
+    try sessionTurn(&pool, c, prompt, &again);
+    try testing.expectEqualSlices(u32, &stream, &again);
+
+    // A step outside the pool moves the slot past the position of the session, as a call that
+    // stepped the runner and then failed. The next advance of the pool refuses with a typed error
+    // and moves no session.
+    const at = pool.posOf(c);
+    const row: StepRow = .{ .slot = c, .token = 0, .pos = at, .want_logits = false };
+    try t.runner.stepBatch(&.{row});
+    var out: [1]u32 = undefined;
+    try testing.expectError(error.PositionNotNext, pool.decodeBatch(&.{c}, &out));
+    try testing.expectEqual(at, pool.posOf(c));
+    try testing.expectEqual(at + 1, t.runner.next_pos[c]);
+}
+
+/// The tokens of one session turn: the first sampled token and the decode steps after it.
+const session_tokens = 6;
+
+/// Feed `prompt` as one final turn of session `id`, then decode the rest of `out`.
+fn sessionTurn(
+    pool: *Sessions(InklingRunner),
+    id: u32,
+    prompt: []const u32,
+    out: *[session_tokens]u32,
+) !void {
+    out[0] = (try pool.feed(id, prompt, true)).?;
+    for (out[1..]) |*token| {
+        try pool.decodeBatch(&.{id}, token[0..1]);
+    }
 }
 
 /// The init of a runner on the tiny file after `edit` changes its tensor table or card.

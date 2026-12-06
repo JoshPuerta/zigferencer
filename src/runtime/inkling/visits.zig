@@ -151,11 +151,6 @@ const Builder = struct {
 
 // -- api --------------------------------------------------------------------
 
-/// The visits of one token for the card values of `k`.
-pub fn visitCount(k: loader.InklingParams, n_layers: u32) u32 {
-    return k.loop.visits(n_layers);
-}
-
 /// The physical layer of visit `v`.
 pub fn visitLayer(l: loader.LoopParams, v: u32) u32 {
     const core = l.stop - l.start;
@@ -198,7 +193,7 @@ pub fn visitPlan(arena: Allocator, card: *const loader.ModelCard) Allocator.Erro
     assert(l.block >= 1);
     assert(l.start % l.block == 0);
     assert(l.stop % l.block == 0);
-    const n_visits = visitCount(k, n_layers);
+    const n_visits = k.loop.visits(n_layers);
     assert(n_visits <= limits.max_layer_visits);
 
     const visits = try arena.alloc(Visit, n_visits);
@@ -547,7 +542,7 @@ test "visitPlan: each read source has a buffer, and each buffer holds one source
 test "kvRegion: the regions of a kind are dense and the two kinds count every visit" {
     const card = miniCard();
     const k = card.inkling.?;
-    const n = visitCount(k, card.n_layers);
+    const n = k.loop.visits(card.n_layers);
     var seen_global = [_]bool{false} ** 48;
     var seen_window = [_]bool{false} ** 48;
     var v: u32 = 0;

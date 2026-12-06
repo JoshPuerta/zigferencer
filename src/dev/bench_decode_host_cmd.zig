@@ -189,7 +189,7 @@ fn runFused(ctx: context.Context, pub_name: ?[]const u8, opt: Opt) !void {
 
     var loaded = try loader.load(ctx.io, ctx.arena, path);
     defer loaded.close();
-    try family.checkGpuRunner(loaded.card.arch);
+    try family.checkGpuRunner(loaded.card.arch, loaded.tensors);
 
     const ceiling = limits.contextCeiling(loaded.card.context_length, model.context_limit);
     const window = windowFor(opt.pos, opt.reps);
@@ -220,7 +220,9 @@ fn runFused(ctx: context.Context, pub_name: ?[]const u8, opt: Opt) !void {
     switch (loaded.card.arch) {
         inline else => |arch| {
             const Family = family.Of(arch);
-            if (comptime !family.hasGpuRunner(Family)) return family.refuseNoGpuRunner(arch);
+            if (comptime !family.hasGpuRunner(Family)) {
+                return family.refuseNoGpuRunner(arch, loaded.tensors);
+            }
             return benchFamily(Family, &bench);
         },
     }

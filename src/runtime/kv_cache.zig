@@ -1,4 +1,4 @@
-//! Static-allocation KV cache for positional attention. Both families store their attention rows
+//! Static-allocation KV cache for positional attention. Every family stores its attention rows
 //! in it. One flat byte slab holds both halves (K then V), each shaped
 //! `[n_layers][max_seq][n_kv_heads * head_dim]` and addressed by slice math. `init` sizes the slab
 //! once from (n_layers, n_kv_heads, head_dim, max_seq, kv_dtype), so there is no per-step churn.

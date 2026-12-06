@@ -22,7 +22,7 @@ const Weight = @import("layer_kernels.zig").Weight;
 
 // -- constants --------------------------------------------------------------
 
-/// Fits every `blk.{d}.*` tensor name of both families at every layer of `limits.max_layers`, and
+/// Fits every `blk.{d}.*` tensor name of every family at every layer of `limits.max_layers`, and
 /// at the next-token block after them.
 pub const role_name_bytes_max = 80;
 

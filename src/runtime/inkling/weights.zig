@@ -29,7 +29,6 @@ const loader = @import("../../io/gguf/loader.zig");
 const linear_dispatch = @import("../linear_dispatch.zig");
 const tensor_lookup = @import("../tensor_lookup.zig");
 const weight_check = @import("../weight_check.zig");
-const naive_ops = @import("../../ops/naive.zig");
 
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
@@ -41,8 +40,8 @@ const log = std.log.scoped(.runner);
 /// The test runner fails a test that logs an error, and a refusal test expects these lines.
 const refusal_level: std.log.Level = if (builtin.is_test) .debug else .err;
 
-/// The longest tensor name: `blk.`, a layer index, a dot, and the longest role name.
-const name_bytes_max = 64;
+/// The longest tensor name of every family.
+const name_bytes_max = tensor_lookup.role_name_bytes_max;
 
 /// The tensors outside the layers.
 pub const embed_norm_tensor = "token_embd_norm.weight";
@@ -448,7 +447,7 @@ fn checkTensor(
 
     if (rule == .f32) {
         refuse("tensor {s} has dtype {t}, and the engine reads it as f32", .{ name, t.dtype });
-    } else if (naiveReads(t.dtype, rule)) {
+    } else if (linear_dispatch.naiveReads(t.dtype, if (rule == .embed) .embed else .linear)) {
         refuse(linear_dispatch.refusal_naive_fmt, .{ name, t.dtype });
     } else {
         refuse(linear_dispatch.refusal_fmt, .{ name, t.dtype });
@@ -472,17 +471,6 @@ fn sameShape(t: Tensor, dims: [3]u32, rule: Rule) bool {
     }
 
     return true;
-}
-
-/// True when the naive backend reads `d` under `rule`. The refusal line of a SIMD build then
-/// names the naive backend.
-fn naiveReads(d: dtype.GgmlType, rule: Rule) bool {
-    return switch (d) {
-        .iq2_xxs => @hasDecl(naive_ops, "linearF32Iq2XxsBatch"),
-        .iq4_nl => @hasDecl(naive_ops, "linearF32Iq4NlBatch"),
-        .q4_k => rule == .embed and @hasDecl(naive_ops, "dequantQ4K"),
-        else => false,
-    };
 }
 
 /// The model tensors that the step reads as f32 in place, which `checkWeights` passed.

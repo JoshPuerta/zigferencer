@@ -1,6 +1,6 @@
 //! The batched-linear interface: one function picks the kernel by the weight dtype and fans the
-//! quantized paths across outputs. Both CPU runners call it, so the dtype ladder cannot drift
-//! between the two families.
+//! quantized paths across outputs. Every CPU runner calls it, so the dtype ladder cannot drift
+//! between the families.
 //!
 //! Load gate. A GGUF names each dtype, so a file can name one that no kernel reads.
 //! `requireWeights` refuses such a file at runner init and names the tensor. The step functions
@@ -78,6 +78,9 @@ const refusal_level: std.log.Level = if (builtin.is_test) .debug else .err;
 /// The runner that asks for its weights. Only a CPU runner can take the naive backend.
 pub const RunnerKind = enum { cpu, gpu };
 
+/// The kernel that reads a weight: a batched linear, or the embedding lookup.
+pub const WeightKind = enum { linear, embed };
+
 // -- api --------------------------------------------------------------------
 
 /// True when `linearBatchDispatch` holds a kernel for `d` in this build.
@@ -88,6 +91,27 @@ pub fn linearHasKernel(d: dtype.GgmlType) bool {
 /// True when `embedLookup` reads `d` in this build.
 pub fn embedHasKernel(d: dtype.GgmlType) bool {
     return embedIn(ops, d);
+}
+
+/// True when the naive backend reads `d` as a weight of `kind`. A refusal line of another build
+/// then names the naive backend.
+pub fn naiveReads(d: dtype.GgmlType, kind: WeightKind) bool {
+    return switch (kind) {
+        .linear => linearIn(naive_ops, d),
+        .embed => embedIn(naive_ops, d),
+    };
+}
+
+/// True when a tensor of `refs` holds a dtype that the naive backend reads and this build does
+/// not. The check reads the dtypes alone, so it holds for the tensor names of every family.
+pub fn naiveOnlyDtype(refs: []const loader.TensorRef) bool {
+    for (refs) |*r| {
+        const d = r.tensor.dtype;
+        if (!linearHasKernel(d) and naiveReads(d, .linear)) return true;
+        if (!embedHasKernel(d) and naiveReads(d, .embed)) return true;
+    }
+
+    return false;
 }
 
 /// The first weight of layers `[0..n_layers)`, the embedding, or the lm_head with a dtype that
