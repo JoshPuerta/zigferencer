@@ -22,9 +22,16 @@
 //! snapshot. Warm must equal cold. The batched decode test already pins the GPU stream against the
 //! CPU reference, so this test does not repeat it.
 //!
+//! Verify-run shape. A run of same-slot rows with logits on every row, in one `stepBatch`, must
+//! give each row the logits bytes of a single `step`, up to the per-row matvec bound. One row
+//! past the bound records the match count and never fails.
+//!
 //! Middle chunks. A prefill chunk that a later chunk follows records no head. The last chunk
 //! then reads nothing that the head wrote, so its logits equal those of a prefill whose every
 //! chunk records the head, bit for bit.
+//!
+//! The verify-run tests open their context through `vulkan_device.zig`, so the environment can
+//! select the software device.
 //!
 //! The Qwen3.5-2B fixture comes from `test_fixtures.path`. The tests return `error.SkipZigTest`
 //! without a Vulkan device.
@@ -32,6 +39,7 @@
 const std = @import("std");
 const zigferencer = @import("zigferencer");
 const test_policy = @import("test_policy.zig");
+const vulkan_device = @import("vulkan_device.zig");
 const loader = zigferencer.loader;
 const vocab_mod = zigferencer.vocab;
 const bpe = zigferencer.bpe;
@@ -57,6 +65,17 @@ fn fusedPlan(
     n_slots: u32,
     kv_dtype: zigferencer.dtype.KvDtype,
 ) !zigferencer.kv_budget.KvPlan {
+    return fusedPlanBatch(loaded, n_slots, n_slots, kv_dtype);
+}
+
+/// `fusedPlan` with its own decode batch. The batch caps at `limits.max_batch`, so a plan with
+/// more slots than that needs a batch of its own.
+fn fusedPlanBatch(
+    loaded: *const loader.Loaded,
+    n_slots: u32,
+    batch: u32,
+    kv_dtype: zigferencer.dtype.KvDtype,
+) !zigferencer.kv_budget.KvPlan {
     const fakes = zigferencer.test_fakes;
     const window = if (n_slots <= 1) fakes.test_window else fakes.test_serve_window;
     return zigferencer.kv_budget.kvPlan(
@@ -72,7 +91,7 @@ fn fusedPlan(
         .{
             .window = @min(loaded.card.context_length, window),
             .slots = n_slots,
-            .batch = n_slots,
+            .batch = batch,
         },
     );
 }
@@ -487,5 +506,145 @@ test "qwen GPU mixed step: a decode row keeps its one-row logits up to the per-r
             std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(two.alone)),
             std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(logits)),
         );
+    }
+}
+
+// -- verify-run shape: same-slot rows with logits ---------------------------
+
+/// The slots of the verify-run tests: slot 0 steps one token at a time, slot 1 takes the batch
+/// run, and slot 2 holds the prefilled base. `logit_rows_max` is `max_batch + 1` rows here, which
+/// covers the longest run of the tests.
+const run_slots: u32 = 10;
+const run_rows_max: u32 = 9;
+
+fn bitsEqual(a: []const f32, b: []const f32) bool {
+    return std.mem.eql(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
+}
+
+/// The base state of the verify-run tests: the prompt prefilled on slot 0 and copied to slot 2.
+fn prefillBase(fused: *QwenFused, ids: []const u32) !struct { token: u32, pos: u32 } {
+    try fused.resetSlotState(0);
+    const token = zigferencer.sampler.greedy(try fused.prefillBatch(ids, 0));
+    const pos: u32 = @intCast(ids.len);
+    try fused.cloneSlotState(0, 2, pos);
+    return .{ .token = token, .pos = pos };
+}
+
+test "qwen GPU one-row stepBatch: the logits bytes equal those of step" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const fixture = try zigferencer.test_fixtures.path(arena, "Qwen3.5-2B-Q8_0");
+
+    var loaded = try loader.load(io, arena, fixture);
+    defer loaded.close();
+
+    var v = try vocab_mod.buildFromParsed(arena, loaded.parsed);
+    const ids = try bpe.encodeAlloc(&v, arena, prompts[0], true);
+
+    const ctxp = try arena.create(vulkan_ctx.Context);
+    ctxp.* = try vulkan_device.openContext(arena);
+    defer ctxp.deinit();
+
+    const fused = QwenFused.init(
+        gpa,
+        ctxp,
+        &loaded,
+        try fusedPlanBatch(&loaded, run_slots, limits.max_batch, .f32),
+        .f32,
+    ) catch return error.SkipZigTest;
+    defer fused.deinit();
+
+    const vocab_size = fused.card.vocab_size;
+    const base = try prefillBase(fused, ids);
+    try fused.cloneSlotState(2, 1, base.pos);
+
+    const single = try arena.dupe(f32, try fused.step(base.token, base.pos));
+    try fused.stepBatch(&.{
+        .{ .slot = 1, .token = base.token, .pos = base.pos, .want_logits = true },
+    });
+    try std.testing.expect(bitsEqual(single, fused.logits[0..vocab_size]));
+}
+
+test "qwen GPU same-slot run with logits on every row: each row equals a single step" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const fixture = try zigferencer.test_fixtures.path(arena, "Qwen3.5-2B-Q8_0");
+
+    var loaded = try loader.load(io, arena, fixture);
+    defer loaded.close();
+
+    var v = try vocab_mod.buildFromParsed(arena, loaded.parsed);
+    const ids = try bpe.encodeAlloc(&v, arena, prompts[0], true);
+
+    const ctxp = try arena.create(vulkan_ctx.Context);
+    ctxp.* = try vulkan_device.openContext(arena);
+    defer ctxp.deinit();
+
+    const fused = QwenFused.init(
+        gpa,
+        ctxp,
+        &loaded,
+        try fusedPlanBatch(&loaded, run_slots, limits.max_batch, .f32),
+        .f32,
+    ) catch return error.SkipZigTest;
+    defer fused.deinit();
+
+    const vocab_size = fused.card.vocab_size;
+    const base = try prefillBase(fused, ids);
+
+    // The reference: one `step` for each token on slot 0. Each token is the greedy pick of the
+    // row before it, so the run feeds a real continuation.
+    var tokens: [run_rows_max]u32 = undefined;
+    const single = try arena.alloc(f32, run_rows_max * vocab_size);
+    tokens[0] = base.token;
+    for (0..run_rows_max) |i| {
+        const logits = try fused.step(tokens[i], base.pos + @as(u32, @intCast(i)));
+        @memcpy(single[i * vocab_size ..][0..vocab_size], logits);
+        if (i + 1 < run_rows_max) {
+            tokens[i + 1] = zigferencer.sampler.greedy(logits);
+        }
+    }
+
+    // Up to the per-row bound the run must equal the single steps. One row past the bound the
+    // batch kernel takes over and rounds in another order, so that case records and never fails.
+    const bound = limits.rowMatvecMax(ctxp.driver);
+    std.debug.assert(bound + 1 <= run_rows_max);
+    for ([_]u32{ 2, 4, bound, bound + 1 }) |n| {
+        try fused.cloneSlotState(2, 1, base.pos);
+        var rows: [run_rows_max]zigferencer.step_row.StepRow = undefined;
+        for (rows[0..n], 0..) |*row, i| {
+            row.* = .{
+                .slot = 1,
+                .token = tokens[i],
+                .pos = base.pos + @as(u32, @intCast(i)),
+                .want_logits = true,
+            };
+        }
+        try fused.stepBatch(rows[0..n]);
+
+        var n_equal: u32 = 0;
+        for (0..n) |i| {
+            const got = fused.logits[i * vocab_size ..][0..vocab_size];
+            const want = single[i * vocab_size ..][0..vocab_size];
+            if (bitsEqual(got, want)) {
+                n_equal += 1;
+            }
+        }
+        if (n <= bound) {
+            try std.testing.expectEqual(n, n_equal);
+        } else {
+            std.debug.print(
+                "record: {d}-row run past the bound {d}: {d} of {d} rows bit-equal\n",
+                .{ n, bound, n_equal, n },
+            );
+        }
     }
 }
