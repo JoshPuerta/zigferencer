@@ -20,6 +20,15 @@ comes in, and token ids go out.
 | `step_row.zig` | `StepRow`, the batch row every runner steps. |
 | `kv_cache.zig` | `KvCache`, the static KV slab of a CPU runner. |
 
+### The Inkling-2 runner
+
+| File | Holds |
+| --- | --- |
+| `inkling/runner.zig` | `InklingRunner`, the CPU forward pass of an Inkling-2 file: the visits, the KV regions and rings, the conv states, the experts, and the head. |
+| `inkling/visits.zig` | `visitPlan`, the table of the visits of a card that the step walks, with the depth sources of each mix. |
+| `inkling/weights.zig` | The check of the weights against the card, the binding, and the zero-copy expert views. |
+| `inkling/probe.zig` | The comptime dump hook of the step. Every product build takes `NoProbe`. |
+
 ### CPU threads
 
 | File | Holds |
@@ -57,7 +66,8 @@ comes in, and token ids go out.
 | `sampler_cut.zig` | The exact top_p cut over the full-vocab weights: the radix select and the zero pass. |
 | `prompt_cache.zig` | `PromptCache`, the two-tier store of state snapshots. |
 | `prompt_cache_disk.zig` | `DiskTier`, the disk tier of the prompt cache: the `.zkv` format, the namespace budget, and the prefix index. |
-| `generate.zig` | The single-sequence decode loop, its `sink` boundary, and the prefill loop. |
+| `generate.zig` | The single-sequence decode loop, its draft loop, its `sink` boundary, and the prefill loop. |
+| `draft_round.zig` | The control unit of a draft round: `draftCount` and `onToken`, pure functions with no state. |
 
 ### Boot checks
 
@@ -65,7 +75,7 @@ comes in, and token ids go out.
 | --- | --- |
 | `weight_check.zig` | `checkWeights`, the check of every weight against the card. |
 | `tensor_lookup.zig` | The lookup of a weight by name over a `TensorRef` list. |
-| `kv_cost.zig` | `costVector`, the per-layer KV size of a model card. |
+| `kv_cost.zig` | `costVector`, the per-layer KV size of a model card, and `draftCost`, the size of the draft state. |
 | `runner_surface.zig` | `requireSurface`, the build-time check of the functions and fields of a runner. |
 
 ### Test support
@@ -73,6 +83,8 @@ comes in, and token ids go out.
 | File | Holds |
 | --- | --- |
 | [`testing/`](./testing) | `test_fakes.zig`, the shared test windows, the canned-logits fakes, and `CannedLogitsRunner`, the minimal runner. `test_gguf.zig`, a tiny valid GGUF file of each family, written in memory for the tests. |
+| `next_token_test.zig` | The tests of the next-token block on the CPU runner. |
+| `inkling/reference_test.zig` | An f64 reference forward of the tiny Inkling-2 file, and the bound of the runner logits against it. |
 
 ## How the pieces fit
 
@@ -89,6 +101,8 @@ The runtime owns the middle of that chain.
 | `CpuRunner(Family)` | `cpu_runner.zig` | The weights, the KV slots, the recurrent slabs, and the scratch of the CPU | The `resolve/family` entry | `Sessions`, `HybridRunner` |
 | `FusedRunner(Family)` | `gpu/fused_runner.zig` | The pipelines, the device buffers, the descriptor sets, and a `FusedCommands` | The `resolve/family` entry | `Sessions`, `HybridRunner` |
 | `HybridRunner(Family)` | `hybrid_runner.zig` | A CPU prefix runner and a fused suffix runner | The `resolve/family` entry | `Sessions` |
+| `InklingRunner` | `inkling/runner.zig` | The bound weights, the visit plan, the KV regions, the conv states, and the scratch | The `resolve/family` entry | `Sessions`, `generate`, `dev/inkling_dump` |
+| `VisitPlan` | `inkling/visits.zig` | For each visit: the layer, the lap, the KV region, and the depth sources of each mix | `visitPlan`, once at init | `InklingRunner` |
 | `KvCache` | `kv_cache.zig` | One flat K and V slab per slot | `CpuRunner` | `CpuLayerKernels` |
 | `Sessions` | `session.zig` | The slots, the positions, the RNG, and the sampling params | `cli/boot/serve_boot`, `dev/` tools | `serve/residency`, `serve/scheduler` |
 | `PromptCache` | `prompt_cache.zig` | State snapshots keyed by token prefix | `cli/run_cmd`, `serve/prefix_manager` | The same two |
@@ -96,7 +110,8 @@ The runtime owns the middle of that chain.
 | `Pool` | `pool.zig` | The workers of the CPU ops | `cli/run_cmd`, `cli/boot/serve_boot` | `parallel`, the CPU runners |
 | `Context` | `ops_vulkan/vulkan_ctx.zig` | The Vulkan device, queue, and command pool | `vulkan_runner.Runner`, `cli/boot/boot_resources` | Every GPU kernel |
 
-The runners form a grid of three placements for two families. `resolve/family` names the six.
+The runners form a grid of three placements for two families. `resolve/family` names the six, and
+a seventh: `InklingRunner`, the CPU runner of the Inkling-2 family. That family has no GPU runner.
 
 | Placement | Llama | Qwen3.5 |
 | --- | --- | --- |
@@ -125,7 +140,7 @@ A model file reaches the serving layer through this chain.
   io/gguf/loader.Loaded  +  core/kv_budget.KvPlan (LayerSplit for a hybrid)
           |
           v
-  runner.init            CpuRunner | *FusedRunner | *HybridRunner
+  runner.init            CpuRunner | *FusedRunner | *HybridRunner | InklingRunner
           |   owns the KV and the recurrent state, takes StepRow rows in stepBatch
           v
   Sessions(Runner)       the conversations, the RNG, the sampling
@@ -189,9 +204,11 @@ serve residency, and the CLI decode loop with no further work.
 | `draft_rows_max` | `u32` | the draft loop of `generate.decode`, as the most drafts of one draft round. Zero selects the plain loop | a runner that takes draft rows |
 
 `Self` is the runner's own type, and every method takes a pointer to it. Each runner family declares
-its own error set, so the table states the payload a method yields and never the set. The last three
-entries are one unit: the pools test for `evictSlot` alone, so the sizing hook and the restore hook
-must arrive with it.
+its own error set, so the table states the payload a method yields and never the set. The three
+swap entries `evictSlotBytesFor`, `evictSlot`, and `restoreSlot` are one unit: the pools test for
+`evictSlot` alone, so the sizing hook and the restore hook must arrive with it. The three draft
+entries are one unit too: a runner that declares `draftStep` or `commitDrafts` must declare both
+and `draft_rows_max` (`runner_surface.requireDraftHooks`).
 
 `Sessions(RunnerT)` checks the entries it reads when a pool type is built. Every build that names a
 pool, test fakes included, fails to compile on a drifted runner. Each entry of `resolve/family.zig`
@@ -199,7 +216,8 @@ calls `runner_surface.requireSurface` for its runners, `step` included. It check
 table against the CPU runner of each family always, and against the fused and the hybrid runner of
 each family on a `vulkan_fused` build. It checks that the fused and CPU runners read a `KvPlan` and
 that the hybrids read a `LayerSplit`. It checks the recurrent-state marker on the Qwen runners and
-its false value on the Llama family. A drifting runner therefore fails to compile, not to serve.
+on `InklingRunner`, and its false value on the Llama family. A drifting runner therefore fails to
+compile, not to serve.
 
 ## Rules
 

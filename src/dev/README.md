@@ -1,9 +1,9 @@
 # Developer commands
 
-`zigferencer-dev` is the release binary plus the commands of this directory: the benches, the
-kernel checks, the demo, and the tokenizer dump. `dev_main.zig` roots a module of its own, and
-`build.zig` gives that module the `zigferencer` module as an import. The `zigferencer` module
-holds no path back, so the release binary cannot hold a file of this directory.
+`zigferencer-dev` is the release binary plus the commands of this directory: the benches, the kernel
+checks, the demo, the tokenizer dump, and the Inkling-2 dump. `dev_main.zig` roots a module of its
+own, and `build.zig` gives that module the `zigferencer` module as an import. The `zigferencer`
+module holds no path back, so the release binary cannot hold a file of this directory.
 
 ## Files
 

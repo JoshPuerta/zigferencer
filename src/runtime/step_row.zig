@@ -1,5 +1,5 @@
-//! The batch row every runner steps, and the row rule they all hold. A runner of either
-//! family can depend on this file without depending on another runner.
+//! The batch row every runner steps, and the row rule they all hold. A runner of any family
+//! can depend on this file without depending on another runner.
 //!
 //! Row rule. Rows that share a slot are adjacent and ascend by exactly one position. The
 //! `want_logits` rows form a suffix of the batch, so their hidden states are contiguous. The

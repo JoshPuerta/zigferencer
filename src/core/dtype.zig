@@ -2,10 +2,10 @@
 //! occupies on disk and in memory.
 //!
 //! Kernel coverage. The CPU kernels read F32, Q8_0, Q4_0, Q4_1, Q6_K, and Q2_0 directly. The naive
-//! CPU backend also reads IQ2_XXS and IQ4_NL, and a Q4_K embedding table. The GPU kernels read
-//! Q8_0 and Q4_0. The enum lists the other types so the parser can recognize a mixed GGUF.
-//! `blockSize` and `bytesPerBlock` panic on a type no kernel handles, because a loud failure
-//! beats a silently wrong one. The k-quant sizes exist so the loader can map a mixed GGUF. Of the
+//! CPU backend also reads IQ2_XXS and IQ4_NL, and a Q4_K embedding table. The GPU kernels read F32,
+//! Q8_0, Q4_0, and Q2_0. The enum lists the other types so the parser can recognize a mixed GGUF.
+//! `blockSize` and `bytesPerBlock` panic on a type no kernel handles, because a loud failure beats
+//! a silently wrong one. The k-quant sizes exist so the loader can map a mixed GGUF. Of the
 //! k-quants, q6_k has a CPU dequant-and-dot linear for the Q6_K logit head of a Q4_0 file, and a
 //! load-time requantize to q4_0 for the GPU path. q4_k has a CPU dequant for an embedding table.
 //!

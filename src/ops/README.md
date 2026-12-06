@@ -24,12 +24,17 @@ on no backend.
 | `gdn_simd.zig` | The lane arithmetic of the GDN step that both SIMD backends share. |
 | `hadamard.zig` | The Hadamard input rotation of a folded weight, its inverse for an embedding row, and the GDN head regroup. |
 | `hadamard_simd.zig` | The vector form of the Hadamard rotation that both SIMD backends share, with the bits of `hadamard.zig`. |
+| `quant_decode.zig` | The index maps and the dequants of Q4_K, IQ2_XXS, and IQ4_NL, and the scalar IQ2_XXS and IQ4_NL linears. |
+| `moe.zig` | The mixture-of-experts math of Inkling-2: the router top-k, the route weights, the expert groups of a step, SiTU, and the expert sum. |
+| `inkling.zig` | The Inkling-2 math: the depth mix, the loop control, the short convolution, the norm clip, the log scale, the bias table, the attention with a relative bias and a sink, and the softcap. |
 
 ## How the pieces fit
 
 `naive.zig` defines the op surface, and the two SIMD files repeat it. Each SIMD file re-exports
 what it does not override. So every backend offers the same names, and a missing override is a
-fallback, never a gap.
+fallback, never a gap. The one exception is the decodes of `quant_decode.zig`: its dequants and
+its IQ2_XXS and IQ4_NL linears. Only `naive` re-exports them, so `runtime/linear_dispatch` refuses
+those weight types in a SIMD build.
 
 | Value | File | Holds | Made by | Read by |
 | --- | --- | --- | --- | --- |
@@ -57,6 +62,9 @@ fallback, never a gap.
 | `hadamard_simd` | `hadamard_simd.zig` | The same functions over the lanes, with the same bits | the file itself | `simd`, `simd_pf`, `tools/simd_probe`, `tools/bench_layer` |
 | `hadamardRotateBlocks`, `hadamardUnrotateEmbedding`, `hadamard_flops_per_element` | each backend | The rotation of a block range, the inverse of an embedding row, and the FLOP weight of one element | `hadamard.zig` or `hadamard_simd.zig` | `runtime/parallel`, `runtime/cpu_layer_kernels` |
 | `gdn.chunkScan` | `gdn.zig` | The chunked matrix form of the same recurrence | the file itself | `tools/simd_probe`, the tests |
+| The Q4_K, IQ2_XXS, and IQ4_NL decodes | `quant_decode.zig` | `dequantQ4K`, `dequantIq2Xxs`, `dequantIq4Nl`, and `linearF32Iq2Xxs` and `linearF32Iq4Nl` with their batch forms. A batch decodes each block once for a tile of rows | the file itself | `naive`, which re-exports them |
+| The MoE math | `moe.zig` | `routeTopK`, `routeWeights`, `ExpertGroups`, `situ`, and `sumExperts` | the file itself | `runtime/inkling/runner` |
+| The Inkling-2 math | `inkling.zig` | `depthMix`, `loopGate`, `loopControl`, `shortConv`, `normClip`, `logScale`, `biasTable`, `relBiasAttention`, and `softcap` | the file itself | `runtime/inkling/runner`, the tests |
 
 A runner picks the backend once, at compile time. The `ops` constant of `runtime/cpu_runner`,
 `runtime/cpu_layer_kernels`, and `runtime/linear_dispatch` reads `build_options`, and `build.zig`

@@ -45,7 +45,7 @@ that as experimenting with and evaluating algorithms got way cheaper thanks to A
 extensions, debuggability and comparison are low-friction (or lower than summoning huge Python deps, or extending an opset for a
 given HW target + op fusions) might be of use to anyone interested.
 
-- **Models:** the Llama 3 family and the Qwen3.5 hybrid family (not all quantizations, check registered models with `list`)
+- **Models:** the Llama 3 family, the Qwen3.5 hybrid family, and Inkling-2 on the `naive` backend (not all quantizations, check registered models with `list`)
 - **Hardware:** x86_64 CPUs, with scalar and AVX2 paths, and GPUs through Vulkan.
   The GPU kernels are tuned for one AMD RDNA2 card, but the design aims to support
   extensions (ideally, with limited pain).

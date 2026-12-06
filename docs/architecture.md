@@ -183,12 +183,12 @@ Understanding a handful of central types makes most of the codebase immediately 
 | Type | Location | Role |
 | --- | --- | --- |
 | `Tensor` | `core/tensor.zig` | Non-owning view over a tensor: dtype, rank, shape, byte strides, a byte slice pointing directly into the memory-mapped GGUF file, and the `input_rotation` mark of a folded matrix. |
-| `ModelCard` | `io/gguf/loader.zig` | Architectural metadata parsed from GGUF: model family, layer/head dimensions, context length, RoPE settings, EOS token, optional GDN parameters, the count of next-token blocks after the trunk, and the optional Hadamard rotation of a folded file. |
+| `ModelCard` | `io/gguf/loader.zig` | Architectural metadata parsed from GGUF: model family, layer/head dimensions, context length, RoPE settings, EOS token, optional GDN parameters, the count of next-token blocks after the trunk, the optional Hadamard rotation of a folded file, and the optional Inkling-2 parameters (`InklingParams`: the experts, the loop, the window layers, and the relative bias). |
 | `Vocab` | `core/tokenizer/vocab.zig` | Immutable token strings, BPE merge ranks, special tokens, and byte tables built once at load time. |
 | `EngineFlags` | `resolve/flags.zig` | Shared runtime flags (`--kv-dtype`, `--max-seq`, `--gpu-layers`, `--threads`, `--thinking`). |
 | `Resources`, `BootPlan`, `Refusal` | `resolve/resolve.zig` | Host measurements collected once at boot (`Resources`), and the pure decision result: either a validated boot plan (`BootPlan`) or a structured refusal before large allocations occur. |
 | `KvPlan`, `LayerSplit` | `core/kv_budget.zig` (defined in `kv_budget/kv_plan.zig` and `kv_budget/layer_split.zig`) | Exact slot count, sequence window, and byte reservations in VRAM and host RAM; `LayerSplit` adds the CPU/GPU layer boundary for hybrid runs. |
-| `StepRow` | `runtime/step_row.zig` | One unit of forward-pass work: `(slot, token, position, want_logits)`. Every runner executes slices of `StepRow`. |
+| `StepRow` | `runtime/step_row.zig` | One unit of forward-pass work: `(slot, token, position, want_logits, draft)`. Every runner executes slices of `StepRow`. |
 | `Request`, `OutEvent` | `serve/event.zig` | Transport-independent messages passed between protocol adapters and the serve scheduler. |
 
 ---
@@ -198,7 +198,7 @@ Understanding a handful of central types makes most of the codebase immediately 
 Zigferencer uses Zig's build system (`build.zig`) to produce two executables from the same engine module (`src/main.zig`):
 
 - `zigferencer` (`zig build`): the release binary containing the 8 user commands (`list`, `fetch`, `inspect`, `info`, `run`, `serve`, `serve-openai`, `client`).
-- `zigferencer-dev` (`zig build dev` or `zig build install dev`): adds developer commands (`bench-model`, `bench-serve`, `bench-swap`, `bench-decode-host`, `gpu-selftest`, `tokens`, `serve-demo`, `dispatch-list`, `compare-logits`). Because both binaries compile the same engine module with the same target and optimization mode, benchmark numbers match release execution.
+- `zigferencer-dev` (`zig build dev` or `zig build install dev`): adds developer commands (`bench-model`, `bench-serve`, `bench-swap`, `bench-decode-host`, `gpu-selftest`, `tokens`, `serve-demo`, `dispatch-list`, `compare-logits`, `inkling-dump`). Because both binaries compile the same engine module with the same target and optimization mode, benchmark numbers match release execution.
 
 External Zig packages can also import the engine library via `dep.module("zigferencer")`.
 
@@ -247,7 +247,7 @@ A common source of GPU bugs is mismatching tile sizes between host dispatch grid
 
 ### Supported Model Families
 
-The GGUF header identifies the model architecture at load time, so one binary handles both families without recompilation:
+The GGUF header identifies the model architecture at load time, so one binary handles all three families without recompilation:
 
 1. **Llama 3 family (`runtime/llama_layer.zig`)**: Runs models such as SmolLM2-135M and Llama-3.1-8B. Every decoder layer has two residual blocks:
    - **Grouped-Query Attention (GQA):** RMSNorm -> Q, K, V projections -> adjacent-pair RoPE (with optional Llama 3.1 frequency scaling factors) -> KV cache write -> causal attention -> output projection -> residual add.
@@ -255,6 +255,11 @@ The GGUF header identifies the model architecture at load time, so one binary ha
 2. **Qwen3.5 hybrid family (`runtime/qwen_layer.zig`)**: Runs models such as Qwen3.5-2B and Qwen3.5-9B. Instead of using full attention in every layer, Qwen3.5 uses **Gated DeltaNet (GDN)** linear-attention layers for most of the stack, inserting a full-attention layer every `N` layers (`qwen35.full_attention_interval`, which is `4` in Qwen3.5-2B: 18 GDN layers and 6 full-attention layers).
    - **GDN layers** maintain a **fixed-size recurrent state** (`D x D` matrix per value head plus a short depthwise convolution ring of `conv_kernel - 1` inputs) that never grows with sequence length.
    - **Full-attention layers** add per-head Q/K RMSNorm, half-split (`neox`-style) RoPE, and a learned sigmoid output gate applied before `attn_o`.
+   - **Next-token blocks:** a file can hold full-attention blocks after the trunk (`ModelCard.nextn_layers`). The CPU runner runs the first block to propose drafts (see [Draft Rounds](#draft-rounds)).
+3. **Inkling-2 looped family (`runtime/inkling/`)**: Runs Inkling-2-Mini (`inkling2_loop`) on the `naive` backend alone. A token runs the prelude layers once, the core layers for `LoopParams.laps` laps, and the coda layers once. Each run of one layer is a **visit**, and Inkling-2-Mini runs its 24 layers as 48 visits.
+   - **Attention:** no RoPE. A relative bias table with a sink logit (`ops/inkling.zig`, `biasTable` and `relBiasAttention`). K and V pass a short convolution of 4 taps. A window layer attends to the last `sliding_window` positions, and a global layer attends to all of them.
+   - **Depth mix:** the inputs of the attention, of the FFN, and of the head mix earlier visit outputs with learned queries (`depthMix`). A lap past the first also reads messages from the lap before (`loopGate`, `loopControl`).
+   - **Mixture of experts:** a sigmoid router with a selection bias picks the top `experts_used` of `experts` experts (`ops/moe.zig`, `routeTopK`). Each expert runs a fused gate-up matrix, the SiTU activation, and a down matrix.
 
 ### The Layer Kernel Set Abstraction
 
@@ -286,6 +291,10 @@ Using `LogKernels` to execute `Family.forward` lists the ops that a family calls
 | `swiglu` | `swiglu` | yes | yes | yes | `parallel.swiglu` on thread pool | `swiglu` |
 | `residual` | `mixer_residual`, `ffn_residual` | yes | yes | yes | `ops.residualAdd` | `residual_add` |
 
+`qwen_layer.forwardNextToken` runs the next-token block on the same methods plus `pair` (op `nextn_pair`). `pair` norms the token embedding and the hidden row of the trunk into the two halves of the block input. `CpuLayerKernels` and `LogKernels` have it, and `FusedLayerKernels` does not.
+
+The Inkling-2 family does not use the kernel set. A family `forward` calls each op of a layer once through the kernel set, and a layer reads only the residual of the layer before. An Inkling-2 token visits its layers more than once and mixes the outputs of earlier visits. So `InklingRunner` (`runtime/inkling/runner.zig`) calls the ops of `ops/inkling.zig` and `ops/moe.zig` and the linears itself, in the order of a visit plan (`runtime/inkling/visits.zig`). The plan is a table that `visitPlan` builds once from the card. For each visit it names the layer, the lap, the KV region, and every source of each depth mix, so the step keeps no list state across laps.
+
 For a Hadamard-folded file, both runners also turn each embedding row into the primal basis on the host and rotate the input of `lm_head`. The fused runner rotates on the device, in the op that writes the input of a folded weight: one `hadamard_rotate` pass after the op. A norm rotates `x_norm` into `x_norm_rotated`, because the unfolded GDN gates read `x_norm`. The SwiGLU, the attention gate, and the GDN rotate their output in place, and the GDN then writes its value heads in the grouped order of the folded `ssm_out`. `runtime/gpu/rotation_plan.zig` names the rotating ops of each layer from the `forward` of the family and refuses a rotation that these kernels cannot apply.
 
 ### Steps and Rows
@@ -295,7 +304,8 @@ Every runner exposes one primary execution entry point: `stepBatch(rows: []const
 - `slot`: which KV/GDN session slot owns this token,
 - `token`: input token ID,
 - `pos`: sequence position in that slot, and
-- `want_logits`: whether the caller needs output vocabulary scores for this row.
+- `want_logits`: whether the caller needs output vocabulary scores for this row, and
+- `draft`: whether the token is a draft of a draft round (default `false`).
 
 Two ordering invariants keep execution simple and deterministic: rows belonging to the same slot appear adjacently in ascending position order (so GDN recurrence and KV commits happen in time order), and rows with `want_logits == true` form a contiguous suffix (so `lm_head` only computes logits for rows that need them, compacting results to `logits[0..n_logits * vocab_size]`).
 
@@ -305,17 +315,33 @@ Two ordering invariants keep execution simple and deterministic: rows belonging 
 
 A core correctness invariant holds across all runners: **a row computed inside a batch receives the exact same inputs and produces the same output as that row computed alone.**
 
+### Draft Rounds
+
+A Qwen3.5 file with a next-token block, such as `Ternary-Bonsai-2.5-27B-Q2_0-mtp`, can decode in draft rounds on the CPU runner. The block proposes the next tokens, the drafts. The trunk then checks the pending token and all drafts in one `stepBatch`, and the loop keeps each token that the trunk picks itself. `generate.decode` takes the draft loop (`decodeDrafts`) when the runner declares `draftStep` and `commitDrafts` and its `draft_rows_max` is above 0. One draft round runs in four parts:
+
+1. **Plan:** `draft_round.draftCount` takes the smallest of `--draft-max`, the room left in the window, and the room left under the token cap.
+2. **Draft:** `draftStep` runs the block for one row, and the shared `lm_head` gives the draft logits. The host takes the argmax. The next draft step reads the output row of the previous one.
+3. **Verify:** one `stepBatch` steps a verify run: the pending row, then one row with `draft = true` for each draft, all of one slot and all with logits. A step holds at most one verify run (`step_row.verifyRun`).
+4. **Match and commit:** the loop picks a token from the logits of each row in order and emits it. It goes on to the next row only while the pick equals the draft of that row (`draft_round.onToken`). `commitDrafts(slot, matched)` then keeps the pending row and the matched drafts.
+
+The draft rows never write the recurrent state of the slot. They step a second set of GDN slabs that the runner owns (`gdn_draft_state`, `gdn_draft_conv`), and the step keeps their GDN inputs (`gdn_draft_inputs`). For a partial match, the commit steps the kept inputs of the matched rows again on the slot slabs with the same GDN kernel. When all drafts match, it swaps the slab slices of the slot with those of the draft rows. The KV rows of an unmatched draft lie above the position of the slot, and the next step writes them again before attention reads them. So the slot never rolls back, and between two draft rounds it holds the state of plain decode.
+
+The CPU kernels give each row of a verify run the bits of its one-row step (`tests/qwen_draft_round_test.zig`). So a run with drafts emits the tokens and the logits of the same run with `--draft-max 0`, bit for bit. The drafts change only the count of trunk steps.
+
+`--draft-max N` sets the drafts of each draft round on `run` and `bench-model`, from 0 to `limits.max_draft_rows`. The default is `limits.draft_rows_default` on a file with a next-token block, and 0 on any other file. A positive value on a file with no block refuses at boot. With drafting on, every trunk step also runs the block up to its KV commit, so each stepped position gets its block KV row. The fused and hybrid runners refuse a draft row, so a GPU boot decodes plain and logs one line. `serve` decodes plain on every runner, because a session blob holds no draft state. A CPU runner with drafting on refuses `evictSlot`, `restoreSlot`, and `cloneSlotState` (`error.DraftingOn`).
+
 ### Placements: CPU, Fused GPU, and Hybrid
 
-Combining the two model families with three execution placements yields six runner instantiations:
+Combining the Llama and Qwen3.5 families with three execution placements yields six runner instantiations. The Inkling-2 family adds a seventh runner, `InklingRunner`, on the CPU placement alone:
 
 | Placement | Runner Type | Where Weights Live | Where KV / GDN State Lives |
 | --- | --- | --- | --- |
 | **CPU** | `CpuRunner(Family)` | Memory-mapped GGUF file | Host RAM (`KvCache` per slot) |
 | **Fused GPU** | `FusedRunner(Family)` | Device-local VRAM arenas | VRAM regions (`KvStore`) + VRAM GDN slabs |
 | **Hybrid** | `HybridRunner(Family)` | Layers `0..host_layers-1` mmap'd on host; layers `host_layers..L-1` + head in VRAM | Each tier stores KV/GDN state for its own layers |
+| **CPU, Inkling-2** | `InklingRunner` | Memory-mapped GGUF file, with one 2-D view per expert matrix and no copy | Host RAM (two `KvCache` per slot: global regions and window rings) + one conv state per visit |
 
-On a `vulkan_fused` build, `--gpu-layers` selects the placement: omitted runs all layers on the GPU (`FusedRunner`), `0` runs purely on the CPU without opening Vulkan, `N` puts the last `N` layers (plus final norm and `lm_head`) on the GPU, and `auto` places as many top layers on the GPU as free VRAM permits. A model with a Hadamard rotation runs on one tier only, because the GPU layers of a hybrid apply no rotation: a pinned split refuses at boot, and an `auto` split that does not hold the whole model on the GPU runs every layer on the CPU and logs one line.
+On a `vulkan_fused` build, `--gpu-layers` selects the placement: omitted runs all layers on the GPU (`FusedRunner`), `0` runs purely on the CPU without opening Vulkan, `N` puts the last `N` layers (plus final norm and `lm_head`) on the GPU, and `auto` places as many top layers on the GPU as free VRAM permits. A model with a Hadamard rotation runs on one tier only, because the GPU layers of a hybrid apply no rotation: a pinned split refuses at boot, and an `auto` split that does not hold the whole model on the GPU runs every layer on the CPU and logs one line. The Inkling-2 family has no GPU runner (`family.hasGpuRunner`), so the boot refuses a device placement of it with one line (`family.checkGpuRunner`).
 
 ```text
   Hybrid placement (example: host_layers = 10 of 24)
@@ -337,8 +363,9 @@ Recording every command of a step on the CPU still leaves the GPU idle if record
 | --- | --- | --- | --- |
 | CPU (`naive`, `simd`, `simd_pf`) | Llama 3, Qwen3.5 | `Q8_0`, `Q4_0`, `Q4_1`, `Q6_K`, `Q2_0` *(note: `simd`/`simd_pf` accelerate `Q8_0`, `Q4_0`, `Q2_0`, and `f32`. `Q4_1` and `Q6_K` fall back to `naive` kernels parallelized across outputs)*. A file with a Hadamard rotation (`prism.hadamard.*` keys) runs here and on the fused GPU path | `f32`, `f16` |
 | Fused GPU & Hybrid (`vulkan_fused`) | Llama 3, Qwen3.5 | Llama: `Q8_0`, `Q4_0`. Qwen3.5: `Q8_0`, `Q2_0`, and `f32` for `ssm_alpha` and `ssm_beta` only. The runner detects the quant of each matrix, so one model can mix the quants of its family. A Qwen3.5 file with a Hadamard rotation runs on the fused runner. A hybrid split of such a file refuses, and `--gpu-layers auto` runs it on the CPU when the whole model does not fit the VRAM | `f32`, `f16` |
+| CPU (`naive` for the IQ and Q4_K types) | Inkling-2 | `F32`, `Q8_0`, `Q6_K`, `Q2_0`, `IQ2_XXS`, `IQ4_NL`, and `Q4_K` for the token table only *(note: `ops/quant_decode.zig` holds the IQ2_XXS, IQ4_NL, and Q4_K decodes. A `simd` or `simd_pf` build refuses these types with a hint that names the `naive` backend, `linear_dispatch.refusal_naive_fmt`)* | `f32`, `f16` |
 
-Activations are `f32` across all paths, and GDN recurrent states remain `f32` regardless of `--kv-dtype`.
+Activations are `f32` across all paths, and GDN recurrent states and Inkling-2 conv states remain `f32` regardless of `--kv-dtype`.
 
 ---
 
@@ -447,6 +474,18 @@ Each axis placement serves a concrete hardware constraint:
 4. **KV head before dimension:** Grouped-query attention reads one KV head at a time, walking contiguous dimensions in cache-line order.
 
 On the CPU, Vulkan buffer limits do not apply, so `CpuRunner` places `slot` outermost (`KvCache` per slot) while preserving the same inner layout.
+
+### Windowed KV of Inkling-2
+
+An Inkling-2 slot holds one KV region and one conv state for each visit, not for each layer. The planner sizes it with the third KV shape, `kv_budget.KvShape.Windowed`, and `kv_cost.inklingCostVector` gives each layer the cost of its visits:
+
+- A **global visit** keeps one KV row per position of the window, as the other families do.
+- A **window visit** keeps a ring of `ring_rows` KV rows, and position `p` sits at row `p mod ring_rows`. The default ring is `KvShape.Windowed.ringRows(W) = W - 1 + limits.step_rows_max` rows for a window of `W`. A step of `B` rows of one slot writes `B` positions and reads down to `W - 1` positions below its first row, so with `ring_rows >= W - 1 + B` no write of a step lands on a row that the same step reads. The ring keeps its size at every window of the plan.
+- A **conv state** keeps, for each of its 4 streams (K, V, the attention output, the MoE output), the 3 inputs before the current token in `f32`. The plan counts it as fixed bytes per visit.
+
+A window ring has no position axis that a rewind can restore, and a conv state has none either. So `InklingRunner` steps a slot only at its next position, and any other first position, a rewind included, returns `error.PositionNotNext`. The family entry sets `prompt_cache = false`.
+
+A CPU runner that drafts holds more state: the draft GDN slabs, the kept GDN inputs, the hidden rows, the extra logits rows, and the KV region of the next-token block. `kv_cost.draftCost` sizes it, and the RAM plan counts it as `kv_budget.DraftCost`.
 
 ### Why Fixed Slots (No Paged Attention Yet)
 
@@ -601,9 +640,9 @@ This section follows one prompt through `run` and many prompts through `serve`.
 | Read the model file | `loader.load` maps the GGUF file and returns a `Loaded`: the `ModelCard` and the tensor table | `io/gguf/` |
 | Turn text into tokens and back | the BPE tokenizer and the chat templates | `core/tokenizer/`, `core/chat.zig` |
 | Plan the run | `resolve` picks the window, the KV type, the threads, and where the layers run | `resolve/` |
-| Run the model | a runner: `CpuRunner`, `FusedRunner`, or `HybridRunner` | `runtime/`, `runtime/gpu/` |
+| Run the model | a runner: `CpuRunner`, `FusedRunner`, `HybridRunner`, or `InklingRunner` | `runtime/`, `runtime/gpu/`, `runtime/inkling/` |
 | Compute one op | the kernels | `ops/` (CPU), `ops_vulkan/` (GPU) |
-| Hold the KV cache | the runner. Each session gets one fixed slot (section 6). A Qwen3.5 GDN layer keeps a fixed state matrix in place of KV rows. | `runtime/` |
+| Hold the KV cache | the runner. Each session gets one fixed slot (section 6). A Qwen3.5 GDN layer keeps a fixed state matrix in place of KV rows. An Inkling-2 window visit keeps a ring of KV rows. | `runtime/` |
 | Pick the next token | the sampler | `runtime/sampler.zig` |
 | Batch many sessions | `Sessions` over the runner, and the scheduler over `Sessions` | `runtime/session.zig`, `serve/` |
 | Talk to clients | `ServeEngine`, with a binary frontend or an OpenAI HTTP frontend | `serve/` |
@@ -615,11 +654,13 @@ The build option `-Dops-backend` and the flag `--gpu-layers` select the runner.
 | Build and flag | Runner | One step |
 | --- | --- | --- |
 | `naive`, `simd`, `simd_pf` | `CpuRunner` | The CPU runs each op of each layer. A thread pool splits each large matmul by output (section 5). The KV cache is in RAM. |
+| `naive` and an Inkling-2 file | `InklingRunner` | The CPU runs each op of each visit over all rows of the step. The experts of the step run once each over the rows that select them. The KV rings and the conv states are in RAM. |
 | `vulkan_fused` | `FusedRunner` | The runner records all the layers of the step into one Vulkan command buffer and submits it once. The weights and the KV cache stay in VRAM. The token ids go in, and the logits come back. |
 | `vulkan_fused` and `--gpu-layers N` | `HybridRunner` | The CPU runs the first layers, and the GPU runs the last `N`. The hidden values of each row cross to the GPU once in each step. |
 
 The model family (Llama or Qwen3.5) sets the layer code. One layer file runs on the CPU kernels and
-on the GPU kernels (section 4).
+on the GPU kernels (section 4). The Inkling-2 family has its own runner and visit plan in
+`runtime/inkling/`.
 
 ### The boot
 
@@ -656,6 +697,8 @@ prompt text
   Qwen3.5 path, `--prompt-cache` restores the saved state of a known prompt prefix and skips its
   prefill.
 - Hybrid: each step runs the host layers on the CPU, then the GPU layers.
+- Drafts: on a file with a next-token block, the CPU runner decodes in draft rounds (section 4).
+  One verify step checks the drafts of the block, and the text equals that of `--draft-max 0`.
 
 ### `serve`: many sessions
 
@@ -694,13 +737,16 @@ must have.
 
 `bench-model` boots like `run`, runs the same prefill and decode with a fixed prompt, and prints the
 time to the first token, the time between tokens, and a hash of the tokens. `--runs` repeats the
-turn on one runner.
+turn on one runner. With drafts it also prints the match rate, the tokens for each draft round, and
+the time of the draft steps.
 
 ### What goes where
 
 - A new model of a known family: one entry in the `models` table of `core/registry.zig`.
 - A new model family: an `Arch` tag in `io/gguf/loader.zig`, a layer file in `runtime/` such as
-  `llama_layer.zig`, and one entry in `family.Of` of `resolve/family.zig`.
+  `llama_layer.zig`, and one entry in `family.Of` of `resolve/family.zig`. A family that the
+  kernel set cannot express gets a runner of its own, as `runtime/inkling/` does, and its entry
+  sets `Fused` and `Hybrid` to `void` when it has no GPU runner.
 - A new op in a layer: its name in `LayerOp` of `core/layer_op.zig`, and its call in
   `runtime/cpu_layer_kernels.zig` and `runtime/gpu/fused_layer_kernels.zig`, and its bind method in
   `runtime/gpu/fused_layer_bind.zig`.
@@ -756,6 +802,7 @@ turn on one runner.
 | **Continuous batching** | Combining decode rows of active sessions with a prompt chunk of a waiting session into a single forward pass (`stepBatch`). |
 | **Decode** | Autoregressive generation phase: produces one new token per active session per step (memory-bandwidth bound). |
 | **Decode ring** | Two alternating Vulkan command buffers in `FusedRunner` (`runtime/gpu/decode_ring.zig`) that overlap recording step `p + 1` with executing step `p`. |
+| **Draft round** | One turn of the draft loop on the CPU runner: the next-token block proposes up to `--draft-max` tokens, one verify step checks them, and `commitDrafts` keeps the pending row and the matched drafts (`runtime/draft_round.zig`). |
 | **Forward pass** | Running a batch of input rows through all decoder layers, final norm, and `lm_head` to produce logits. |
 | **Gated DeltaNet (GDN)** | Linear-attention mixer used in most layers of Qwen3.5; maintains a fixed-size `D x D` recurrent state per value head and a short convolution ring instead of a growing KV cache. |
 | **GGUF** | Binary model format bundling metadata, tokenizer vocabulary, and quantized weight tensors in one file. |
@@ -763,12 +810,14 @@ turn on one runner.
 | **Layer kernel set** | The 10-method interface (`norm`, `project`, `qkNorm`, `rope`, `kvCommit`, `attention`, `gate`, `residual`, `swiglu`, `gdn`) called by `llama_layer` and `qwen_layer`. |
 | **Logits** | Raw unnormalized vocabulary scores emitted by `lm_head` before sampling. |
 | **Model ceiling** | Maximum sequence length allowed for a model: its GGUF context length capped by `limits.max_model_ctx` (262,144) and any registry `context_limit`. |
+| **Next-token block** | A full-attention layer after the trunk of a Qwen3.5 file that predicts a next token from a token and the hidden row of the trunk at the position before it. The CPU runner runs it to propose the drafts of a draft round. |
 | **Placement** | Where a model's layers execute: `cpu`, `fused` (all GPU), or `hybrid` (CPU prefix + GPU suffix). |
 | **Prefill** | Initial prompt-processing phase, executed in chunks of tokens (compute/throughput bound). |
 | **Prefix cache** | LRU cache storing KV/GDN state after a prompt prefix so repeated system prompts skip cold prefill. |
 | **Region** | One storage-buffer binding range holding either K or V of one full-attention layer for all slots. Regions pack into a few buffers. |
-| **Row (`StepRow`)** | One `(slot, token, position, want_logits)` item inside a forward-pass batch. |
-| **Runner** | Stateful controller (`CpuRunner`, `FusedRunner`, or `HybridRunner`) that executes `stepBatch` for one model family on one placement. |
-| **Slot** | Pre-allocated KV storage (plus GDN state on Qwen3.5) for one resident session up to `window` positions. |
+| **Row (`StepRow`)** | One `(slot, token, position, want_logits, draft)` item inside a forward-pass batch. |
+| **Runner** | Stateful controller (`CpuRunner`, `FusedRunner`, `HybridRunner`, or `InklingRunner`) that executes `stepBatch` for one model family on one placement. |
+| **Slot** | Pre-allocated KV storage (plus GDN state on Qwen3.5, and conv states on Inkling-2) for one resident session up to `window` positions. |
 | **Token hash** | FNV-1a hash of generated greedy token IDs used by `tools/gate.py` to verify cross-backend and cross-thread parity. |
+| **Visit** | One run of one physical layer in one lap of an Inkling-2 token. Each visit owns its KV region and its conv state (`runtime/inkling/visits.zig`). |
 | **Window** | Maximum sequence length allocated per slot (`--max-seq` or derived from the session KV byte budget). |

@@ -237,14 +237,20 @@ labels `copy`, `fill`, `clone`, and `dispatch`.
 ## Op names
 
 One list names the ops of the CPU spans and of the GPU marks: `LayerOp` in
-`src/core/layer_op.zig`. It holds the ops of a decoder layer, then the ops of the
-runner: `embed`, `final_norm`, `lm_head`, the two transfers of a GPU step,
-`stage_in` (the input copy) and `readback` (the logits copy), and `hadamard_rotate`,
-the rotation passes of a GPU step on a model with folded weights.
+`src/core/layer_op.zig`. It holds the ops of a decoder layer, then the two ops of a
+next-token block, `nextn_pair` and `nextn_proj`, then the ops of the runner: `embed`,
+`final_norm`, `lm_head`, the two transfers of a GPU step, `stage_in` (the input copy) and
+`readback` (the logits copy), and `hadamard_rotate`, the rotation passes of a GPU step on
+a model with folded weights.
 
 Each op has a class: `matmul`, `attention`, `recurrent`, `elementwise`, `norm`, or
 `transfer`. The tables of `--profile-cpu-decode`, `--profile-decode`, and
 `--profile-prefill` show each class, then the ops of the class.
+
+`--profile-cpu-decode` prints the ops of the family of the model (`cpu_profile.usedBy`).
+The Inkling-2 runner times only the ops of the list with the same meaning. Its router, its conv
+steps, and the depth mixes of its layers stay outside every line. The `final_norm` line also holds
+the output depth mix. Its expert loop times the down matrix inside `gate_up_proj`.
 
 A GPU op of two passes marks each pass. The GPU table shows the passes under their op,
 and the op line holds their sum:

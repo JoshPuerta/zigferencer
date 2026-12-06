@@ -19,9 +19,10 @@ GPU skips the test, and the suite stays green.
 | `llama_hybrid_residency_test.zig` | The swap blob of the Llama hybrid across two tiers. |
 | `llama_session_equivalence_test.zig` | Batched decode against solo decode on the CPU Llama runner. |
 | `qwen_session_equivalence_test.zig` | The same on the CPU Qwen runner, with the GDN state. |
+| `qwen_draft_round_test.zig` | A verify run and its commit against plain steps on the CPU Qwen runner, byte for byte. |
 | `cpu_prefill_chunk_test.zig` | Chunked prefill against token by token, on both CPU runners. |
 | `llama_vulkan_serve_equivalence_test.zig` | Batched fused Llama streams against solo CPU streams. |
-| `qwen_vulkan_serve_equivalence_test.zig` | The same for the fused Qwen runner and its slot copy. |
+| `qwen_vulkan_serve_equivalence_test.zig` | The same for the fused Qwen runner and its slot copy, and same-slot runs with logits on every row against single steps. |
 | `llama_hybrid_serve_test.zig` | The serve stack over a mid split of the Llama hybrid. |
 | `serve_integration_test.zig` | The binary wire against a live server: every client method. |
 | `serve_resume_test.zig` | Session resumption over real sockets. |
@@ -52,6 +53,7 @@ The files group by the invariant each one pins.
 | Snapshot | `snapshot_smollm2` | The whole stack, as a short list of token ids | SmolLM2 |
 | Runner boundary | `llama_prefix_runner`, `qwen_prefix_runner` | The runner over a layer span | the model of the runner |
 | Batched is solo, CPU | `llama_session_equivalence`, `qwen_session_equivalence`, `cpu_prefill_chunk` | `Sessions` over a CPU runner | the model of the runner |
+| Draft rounds | `qwen_draft_round` | `stepBatch` with a verify run, `commitDrafts`, and the draft loop of `generate.decode` | the tiny files of `test_gguf`, Qwen3.5-2B |
 | Batched is solo, GPU | `llama_vulkan_serve_equivalence`, `qwen_vulkan_serve_equivalence`, `llama_hybrid_serve`, `llama_hybrid_residency` | The fused and hybrid runners | a GPU, the model |
 | Serve | `serve_integration`, `serve_resume`, `client_compaction`, `zmq_interop`, `openai_integration` | `Server`, `Client`, and the HTTP adapter | SmolLM2 or Qwen3.5-2B |
 | Kernel gates | the seven `vulkan_*` files | One `ops_vulkan` kernel against its CPU op, or the grouped GDN head order against the tiled order | a GPU, no GGUF |
@@ -99,7 +101,7 @@ gates skip the model and build synthetic inputs.
   runs the same shape on any machine.
 - **Each gate declares its tolerance.** Some gates are bit-exact. The code keeps the
   reduction order there: `snapshot`, `llama_session_equivalence`,
-  `qwen_session_equivalence`, both prefix boundaries, `vulkan_linear_q8_0`,
+  `qwen_session_equivalence`, `qwen_draft_round`, both prefix boundaries, `vulkan_linear_q8_0`,
   `vec_add`, `kv_commit_f16`, `vulkan_hadamard_rotate`, and `vulkan_gdn_head_order`. Some gates are greedy-tokens-exact across backends.
   The per-op numerics there live under the declared tolerance of each kernel:
   `llama_vulkan_serve`, `qwen_vulkan_serve`, and `llama_hybrid_serve`. Two gates state a
