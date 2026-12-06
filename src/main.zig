@@ -110,6 +110,7 @@ pub const attn_record = @import("runtime/gpu/attn_record.zig");
 pub const cpu_profile = @import("runtime/cpu_profile.zig");
 const cpu_runner = @import("runtime/cpu_runner.zig");
 pub const generate = @import("runtime/generate.zig");
+pub const inkling_probe = @import("runtime/inkling/probe.zig");
 const kv_cache = @import("runtime/kv_cache.zig");
 pub const kv_cost = @import("runtime/kv_cost.zig");
 pub const parallel = @import("runtime/parallel.zig");

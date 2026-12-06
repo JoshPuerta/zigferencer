@@ -11,6 +11,7 @@ const bench_swap_cmd = @import("bench_swap_cmd.zig");
 const compare_logits_cmd = @import("compare_logits_cmd.zig");
 const dispatch_list_cmd = @import("dispatch_list_cmd.zig");
 const gpu_selftest_cmd = @import("gpu_selftest/gpu_selftest_cmd.zig");
+const inkling_dump_cmd = @import("inkling_dump/inkling_dump_cmd.zig");
 const serve_demo_cmd = @import("serve_demo_cmd.zig");
 const tokens_cmd = @import("tokens_cmd.zig");
 
@@ -29,6 +30,7 @@ const dev = [_]command.Subcommand{
     entry("serve-demo", "Demo the serve connector end-to-end", serve_demo_cmd.run),
     entry("dispatch-list", "Write the Vulkan commands of six sections", dispatch_list_cmd.run),
     entry("compare-logits", "Compare two logits files of bench-model", compare_logits_cmd.run),
+    entry("inkling-dump", "Dump the Inkling-2 checkpoints of positions", inkling_dump_cmd.run),
 };
 
 comptime {

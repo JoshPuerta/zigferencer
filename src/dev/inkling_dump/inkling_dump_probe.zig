@@ -1,0 +1,461 @@
+//! The file probe of `inkling-dump` and the dump files it fills: `data.bin` and `index.tsv` in
+//! the reference dump format. So a compare script reads the dump of each engine the same way.
+//!
+//! Format. `data.bin` holds the elements of each tensor as little-endian f32 or i32 values, one
+//! tensor after another. `index.tsv` holds one line per tensor with the columns `event`, `graph`,
+//! `name`, `op`, `type`, `ne0` to `ne3`, and `offset` (the byte offset into `data.bin`). `ne0` is
+//! the fastest axis. A graph is one runner step.
+//!
+//! Rows. `embd` holds every row of a step, `[d, rows]`, because a reader counts the rows of a
+//! step from it. Every other checkpoint holds only the dump row of its step, and only when the
+//! step has one. The dump row is the last row of the step, so the tensor is the row of a pruned
+//! output: `[values, 1, 1, 1]`. A reader then finds no token axis and takes the last row.
+//!
+//! Names. A checkpoint name is the dump name of `Checkpoint`, then `-v` for visit v. The visit
+//! counts the forward order, not the cache layer of the reference. The compare script maps it.
+//!
+//! Experts. The probe sees one expert of a row at a time, in expert order, not in rank order. So a
+//! step collects the ranks of a checkpoint into one tensor of `[width * used]` values, rank-major.
+//! The write refuses a checkpoint with a missing rank, and a rank that arrives twice is a refusal.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const zigferencer = @import("zigferencer");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+
+const filter_mod = @import("inkling_dump_filter.zig");
+const Checkpoint = zigferencer.inkling_probe.Checkpoint;
+const StepRow = zigferencer.step_row.StepRow;
+
+// -- constants --------------------------------------------------------------
+
+const io_buffer_bytes = 256 * 1024;
+
+/// The longest checkpoint name: the longest dump name, a dash, and a visit number.
+const name_bytes_max = 64;
+
+/// The most expert ranks of a row. A rank mask of this width records the arrived ranks.
+const ranks_max = 32;
+
+const native_little = builtin.cpu.arch.endian() == .little;
+
+// -- types ------------------------------------------------------------------
+
+const Kind = enum { f32, i32 };
+
+/// One checkpoint of the dump row of a step: its values sit at `values[start..][0..len]`.
+const Entry = struct {
+    cp: Checkpoint,
+    visit: ?u32,
+    kind: Kind,
+    /// The values of one rank.
+    width: u32,
+    ranks: u32,
+    start: usize,
+    /// Bit r is set when rank r arrived.
+    arrived: u32,
+
+    fn len(self: Entry) usize {
+        return @as(usize, self.width) * self.ranks;
+    }
+};
+
+pub const StepError = Allocator.Error || error{ RankMissing, RankRepeated, RankOutOfRange };
+
+/// The two files of one dump and the running event and byte counts.
+pub const DumpFiles = struct {
+    data: Io.File,
+    index: Io.File,
+    data_writer: Io.File.Writer,
+    index_writer: Io.File.Writer,
+    event: u64 = 0,
+    offset: u64 = 0,
+
+    pub const Error = Io.File.OpenError || Io.Dir.CreateDirPathError || Allocator.Error ||
+        Io.Writer.Error;
+
+    /// Create `dir` under `base` and the two files in it, and write the header line of the index.
+    pub fn create(
+        self: *DumpFiles,
+        io: Io,
+        arena: Allocator,
+        base: Io.Dir,
+        dir: []const u8,
+    ) Error!void {
+        try base.createDirPath(io, dir);
+        const data_path = try std.fs.path.join(arena, &.{ dir, "data.bin" });
+        const index_path = try std.fs.path.join(arena, &.{ dir, "index.tsv" });
+
+        self.data = try base.createFile(io, data_path, .{});
+        errdefer self.data.close(io);
+        self.index = try base.createFile(io, index_path, .{});
+        errdefer self.index.close(io);
+
+        self.data_writer = self.data.writer(io, try arena.alloc(u8, io_buffer_bytes));
+        self.index_writer = self.index.writer(io, try arena.alloc(u8, io_buffer_bytes));
+        self.event = 0;
+        self.offset = 0;
+        try self.index_writer.interface.writeAll(
+            "event\tgraph\tname\top\ttype\tne0\tne1\tne2\tne3\toffset\n",
+        );
+    }
+
+    pub fn close(self: *DumpFiles, io: Io) void {
+        self.data.close(io);
+        self.index.close(io);
+    }
+
+    pub fn flush(self: *DumpFiles) Io.Writer.Error!void {
+        try self.data_writer.interface.flush();
+        try self.index_writer.interface.flush();
+    }
+
+    /// Append one tensor of `graph`. `bits` holds the raw 32-bit values in `ne` order.
+    fn tensor(
+        self: *DumpFiles,
+        graph: u32,
+        name: []const u8,
+        kind: Kind,
+        ne: [4]u64,
+        bits: []const u32,
+    ) Io.Writer.Error!void {
+        assert(bits.len >= 1);
+        assert(bits.len == ne[0] * ne[1] * ne[2] * ne[3]);
+
+        const d = &self.data_writer.interface;
+        if (native_little) {
+            try d.writeAll(std.mem.sliceAsBytes(bits));
+        } else {
+            try d.writeSliceSwap(u32, bits);
+        }
+
+        try self.index_writer.interface.print(
+            "{d}\t{d}\t{s}\tprobe\t{t}\t{d}\t{d}\t{d}\t{d}\t{d}\n",
+            .{ self.event, graph, name, kind, ne[0], ne[1], ne[2], ne[3], self.offset },
+        );
+        self.event += 1;
+        self.offset += 4 * @as(u64, bits.len);
+    }
+};
+
+/// The checkpoints of one step, held until `finish` writes them. `begin` opens a step.
+pub const StepDump = struct {
+    gpa: Allocator,
+    /// Null takes every checkpoint.
+    filter: ?*const filter_mod.Filter,
+    /// The expert ranks of a row: the `ranks` of a per-expert checkpoint.
+    ranks: u32,
+
+    graph: u32 = 0,
+    rows: u32 = 0,
+    /// The position of the dump row of this step, or null for a step with none.
+    target: ?u32 = null,
+    embd_width: u32 = 0,
+    embd: std.ArrayList(u32) = .empty,
+    values: std.ArrayList(u32) = .empty,
+    entries: std.ArrayList(Entry) = .empty,
+    /// The first allocation failure of a step. A probe call cannot return an error, so `finish`
+    /// returns it.
+    failed: ?StepError = null,
+
+    pub fn init(gpa: Allocator, filter: ?*const filter_mod.Filter, ranks: u32) StepDump {
+        assert(ranks >= 1);
+        assert(ranks <= ranks_max);
+        return .{ .gpa = gpa, .filter = filter, .ranks = ranks };
+    }
+
+    pub fn deinit(self: *StepDump) void {
+        self.embd.deinit(self.gpa);
+        self.values.deinit(self.gpa);
+        self.entries.deinit(self.gpa);
+    }
+
+    /// Open step `graph` of `rows` rows. `target` is the position of its last row when the step
+    /// dumps that row.
+    pub fn begin(self: *StepDump, graph: u32, rows: u32, target: ?u32) void {
+        assert(rows >= 1);
+        assert(self.entries.items.len == 0);
+        assert(self.embd.items.len == 0);
+
+        self.graph = graph;
+        self.rows = rows;
+        self.target = target;
+        self.embd_width = 0;
+        self.failed = null;
+    }
+
+    /// Write the tensors of the open step to `files` and clear the step.
+    pub fn finish(self: *StepDump, files: *DumpFiles) (StepError || Io.Writer.Error)!void {
+        defer {
+            self.embd.clearRetainingCapacity();
+            self.values.clearRetainingCapacity();
+            self.entries.clearRetainingCapacity();
+        }
+        if (self.failed) |err| return err;
+
+        // The runner notes `embd` for every row, so the reader can count the rows of the step.
+        assert(self.embd_width >= 1);
+        assert(self.embd.items.len == @as(usize, self.embd_width) * self.rows);
+        // A missing rank would write zeros, so the check runs before the first write.
+        for (self.entries.items) |e| {
+            if (@popCount(e.arrived) != e.ranks) return error.RankMissing;
+        }
+
+        const ne_embd: [4]u64 = .{ self.embd_width, self.rows, 1, 1 };
+        try files.tensor(self.graph, "embd", .f32, ne_embd, self.embd.items);
+
+        var name_buf: [name_bytes_max]u8 = undefined;
+        for (self.entries.items) |e| {
+            const bits = self.values.items[e.start..][0..e.len()];
+            const name = nameOf(&name_buf, e.cp, e.visit);
+            try files.tensor(self.graph, name, e.kind, .{ e.len(), 1, 1, 1 }, bits);
+        }
+    }
+
+    fn note(
+        self: *StepDump,
+        cp: Checkpoint,
+        visit: ?u32,
+        r: StepRow,
+        rank: u32,
+        kind: Kind,
+        bits: []const u32,
+    ) void {
+        assert(bits.len >= 1);
+        if (self.failed != null) return;
+
+        if (cp == .embd) {
+            assert(rank == 0);
+            if (self.embd_width == 0) {
+                self.embd_width = @intCast(bits.len);
+            }
+            assert(bits.len == self.embd_width);
+            self.embd.appendSlice(self.gpa, bits) catch |err| {
+                self.failed = err;
+            };
+            return;
+        }
+
+        const target = self.target orelse return;
+        if (r.pos != target) return;
+
+        var name_buf: [name_bytes_max]u8 = undefined;
+        if (self.filter) |f| {
+            if (!f.matches(nameOf(&name_buf, cp, visit))) return;
+        }
+
+        self.put(cp, visit, rank, kind, bits) catch |err| {
+            self.failed = err;
+        };
+    }
+
+    fn put(
+        self: *StepDump,
+        cp: Checkpoint,
+        visit: ?u32,
+        rank: u32,
+        kind: Kind,
+        bits: []const u32,
+    ) StepError!void {
+        const ranks: u32 = if (perExpert(cp)) self.ranks else 1;
+        if (rank >= ranks) return error.RankOutOfRange;
+
+        const e = try self.entryOf(cp, visit, kind, @intCast(bits.len), ranks);
+        assert(e.width == bits.len);
+        const bit = @as(u32, 1) << @intCast(rank);
+        if (e.arrived & bit != 0) return error.RankRepeated;
+
+        e.arrived |= bit;
+        @memcpy(self.values.items[e.start + @as(usize, rank) * e.width ..][0..e.width], bits);
+    }
+
+    /// The entry of (cp, visit) in this step: the last one with the key, or a new one. A step
+    /// notes a key at most once per row, so the search from the end finds a key of this visit.
+    fn entryOf(
+        self: *StepDump,
+        cp: Checkpoint,
+        visit: ?u32,
+        kind: Kind,
+        width: u32,
+        ranks: u32,
+    ) Allocator.Error!*Entry {
+        var i = self.entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            const e = &self.entries.items[i];
+            if (e.cp == cp and std.meta.eql(e.visit, visit)) return e;
+            // The ranks of a visit arrive before the next visit starts.
+            if (!std.meta.eql(e.visit, visit)) break;
+        }
+
+        const start = self.values.items.len;
+        try self.values.appendNTimes(self.gpa, 0, @as(usize, width) * ranks);
+        try self.entries.append(self.gpa, .{
+            .cp = cp,
+            .visit = visit,
+            .kind = kind,
+            .width = width,
+            .ranks = ranks,
+            .start = start,
+            .arrived = 0,
+        });
+        return &self.entries.items[self.entries.items.len - 1];
+    }
+};
+
+/// The probe value that the runner calls. It writes into a `StepDump`.
+pub const Probe = struct {
+    pub const active = true;
+
+    dump: *StepDump,
+
+    pub fn floats(
+        self: Probe,
+        cp: Checkpoint,
+        v: ?u32,
+        r: StepRow,
+        part: u32,
+        x: []const f32,
+    ) void {
+        self.dump.note(cp, v, r, part, .f32, @ptrCast(x));
+    }
+
+    pub fn ids(self: Probe, cp: Checkpoint, v: ?u32, r: StepRow, part: u32, x: []const u32) void {
+        // An expert id is below the expert count, so it reads the same as an i32.
+        for (x) |id| {
+            assert(id <= std.math.maxInt(i32));
+        }
+        self.dump.note(cp, v, r, part, .i32, x);
+    }
+};
+
+// -- api --------------------------------------------------------------------
+
+/// The dump name of `cp` at `visit`: the bare name outside the visits.
+pub fn nameOf(buf: *[name_bytes_max]u8, cp: Checkpoint, visit: ?u32) []const u8 {
+    const base = cp.dumpName();
+    const v = visit orelse return base;
+    return std.fmt.bufPrint(buf, "{s}-{d}", .{ base, v }) catch unreachable;
+}
+
+// -- helpers ----------------------------------------------------------------
+
+fn perExpert(cp: Checkpoint) bool {
+    return switch (cp) {
+        .ffn_moe_gate_up, .ffn_moe_situ, .ffn_moe_down => true,
+        else => false,
+    };
+}
+
+// -- tests ------------------------------------------------------------------
+
+const testing = std.testing;
+
+comptime {
+    for (std.enums.values(Checkpoint)) |cp| {
+        assert(cp.dumpName().len + 1 + 10 <= name_bytes_max);
+    }
+}
+
+test "StepDump: embd keeps every row, the dump row keeps its ranks in rank order" {
+    var dump: StepDump = .init(testing.allocator, null, 2);
+    defer dump.deinit();
+    const probe: Probe = .{ .dump = &dump };
+
+    dump.begin(0, 2, 5);
+    const rows = [_]StepRow{
+        .{ .slot = 0, .token = 1, .pos = 4, .want_logits = false },
+        .{ .slot = 0, .token = 2, .pos = 5, .want_logits = true },
+    };
+    for (rows, 0..) |r, i| {
+        const x: f32 = @floatFromInt(i);
+        probe.floats(.embd, null, r, 0, &.{ x, x });
+    }
+    // Rank 1 arrives first, as an expert of a lower id.
+    for (rows) |r| {
+        probe.floats(.ffn_moe_down, 3, r, 1, &.{ 7, 8, 9 });
+        probe.floats(.ffn_moe_down, 3, r, 0, &.{ 4, 5, 6 });
+        probe.ids(.ffn_moe_topk, 3, r, 0, &.{ 11, 2 });
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var files: DumpFiles = undefined;
+    try files.create(testing.io, arena, tmp.dir, "dump");
+    try dump.finish(&files);
+    try files.flush();
+    files.close(testing.io);
+
+    const index = try tmp.dir.readFileAlloc(testing.io, "dump/index.tsv", arena, .limited(4096));
+    try testing.expectEqualStrings(
+        "event\tgraph\tname\top\ttype\tne0\tne1\tne2\tne3\toffset\n" ++
+            "0\t0\tembd\tprobe\tf32\t2\t2\t1\t1\t0\n" ++
+            "1\t0\tffn_moe_down-3\tprobe\tf32\t6\t1\t1\t1\t16\n" ++
+            "2\t0\tffn_moe_topk-3\tprobe\ti32\t2\t1\t1\t1\t40\n",
+        index,
+    );
+    const data = try tmp.dir.readFileAlloc(testing.io, "dump/data.bin", arena, .limited(4096));
+    var floats: [10]f32 = undefined;
+    @memcpy(std.mem.sliceAsBytes(&floats), data[0..40]);
+    try testing.expectEqualSlices(f32, &.{ 0, 0, 1, 1, 4, 5, 6, 7, 8, 9 }, &floats);
+    try testing.expectEqual(@as(u32, 11), std.mem.readInt(u32, data[40..44], .little));
+}
+
+test "StepDump: a step with no dump row writes embd alone, and the filter drops names" {
+    var f: filter_mod.Filter = undefined;
+    try f.compile("^l_out-");
+    var dump: StepDump = .init(testing.allocator, &f, 1);
+    defer dump.deinit();
+    const probe: Probe = .{ .dump = &dump };
+    const r: StepRow = .{ .slot = 0, .token = 1, .pos = 0, .want_logits = true };
+
+    dump.begin(0, 1, null);
+    probe.floats(.embd, null, r, 0, &.{1});
+    probe.floats(.l_out, 0, r, 0, &.{2});
+    try testing.expectEqual(@as(usize, 0), dump.entries.items.len);
+    dump.embd.clearRetainingCapacity();
+
+    dump.begin(1, 1, 0);
+    probe.floats(.embd, null, r, 0, &.{1});
+    probe.floats(.l_out, 0, r, 0, &.{2});
+    probe.floats(.ffn_out, 0, r, 0, &.{3});
+    try testing.expectEqual(@as(usize, 1), dump.entries.items.len);
+    try testing.expectEqual(Checkpoint.l_out, dump.entries.items[0].cp);
+}
+
+test "StepDump: a missing rank and a repeated rank are errors, not zeros" {
+    var dump: StepDump = .init(testing.allocator, null, 2);
+    defer dump.deinit();
+    const probe: Probe = .{ .dump = &dump };
+    const r: StepRow = .{ .slot = 0, .token = 1, .pos = 0, .want_logits = true };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var files: DumpFiles = undefined;
+    try files.create(testing.io, arena_state.allocator(), tmp.dir, "dump");
+    defer files.close(testing.io);
+
+    dump.begin(0, 1, 0);
+    probe.floats(.embd, null, r, 0, &.{1});
+    probe.floats(.ffn_moe_down, 0, r, 1, &.{ 4, 5 });
+    try testing.expectError(error.RankMissing, dump.finish(&files));
+    try testing.expectEqual(@as(u64, 0), files.event);
+
+    dump.begin(1, 1, 0);
+    probe.floats(.embd, null, r, 0, &.{1});
+    probe.floats(.ffn_moe_down, 0, r, 0, &.{ 4, 5 });
+    probe.floats(.ffn_moe_down, 0, r, 0, &.{ 4, 5 });
+    try testing.expectError(error.RankRepeated, dump.finish(&files));
+
+    dump.begin(2, 1, 0);
+    probe.floats(.embd, null, r, 0, &.{1});
+    probe.floats(.ffn_moe_down, 0, r, 2, &.{ 4, 5 });
+    try testing.expectError(error.RankOutOfRange, dump.finish(&files));
+}

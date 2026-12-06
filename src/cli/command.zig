@@ -67,6 +67,7 @@ pub const dev_names = [_][]const u8{
     "serve-demo",
     "dispatch-list",
     "compare-logits",
+    "inkling-dump",
 };
 
 // -- types ------------------------------------------------------------------
