@@ -190,6 +190,7 @@ const cpu_integration_tests = [_][]const u8{
     "tests/qwen_session_equivalence_test.zig",
     "tests/qwen_prefix_runner_test.zig",
     "tests/cpu_prefill_chunk_test.zig",
+    "tests/qwen_draft_round_test.zig",
     "tests/tidy_test.zig",
 };
 

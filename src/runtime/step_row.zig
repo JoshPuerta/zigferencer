@@ -9,6 +9,9 @@
 //! Draft rows. A verify run is the run of one slot: one row with `draft` false, then at most
 //! `limits.max_draft_rows` rows with `draft` true. Every row of a verify run wants logits. So the
 //! picks of all its rows come from one step, and the runner can find the draft rows by the flag.
+//! A step holds at most one verify run, because a runner holds one set of draft state and sizes
+//! its logits rows for the draft rows of one run. `verifyRun` gives the verify run of a step as a
+//! value, which a runner keeps until the commit.
 //!
 //! Error split. A bad slot, a broken adjacency, or a broken suffix is a programmer error (assert).
 //! A position past the window is runtime data (typed error). A row count past `rows_max` and a
@@ -44,6 +47,25 @@ pub const StepRow = struct {
     draft: bool = false,
 };
 
+/// The verify run of one step: the pending row of one slot, then its draft rows.
+pub const VerifyRun = struct {
+    /// The pending row, then the `drafts` draft rows. The other entries are undefined.
+    rows: [1 + limits.max_draft_rows]StepRow,
+    /// The draft rows, at least 1.
+    drafts: u32,
+
+    pub fn slot(self: *const VerifyRun) u32 {
+        return self.rows[0].slot;
+    }
+
+    /// The first `matched` draft rows, the rows that a commit of `matched` keeps.
+    pub fn draftRows(self: *const VerifyRun, matched: u32) []const StepRow {
+        std.debug.assert(matched <= self.drafts);
+
+        return self.rows[1..][0..matched];
+    }
+};
+
 /// The logits that one prompt chunk asks for.
 pub const ChunkLogits = enum {
     /// The last row of the chunk wants logits: the chunk ends the prompt.
@@ -69,6 +91,7 @@ pub fn validateRows(
     var seen_logits = false;
     var n_logits: u32 = 0;
     var run_drafts: u32 = 0;
+    var verify_runs: u32 = 0;
     // Check each row against its neighbors and count the logits suffix.
     for (rows, 0..) |r, i| {
         std.debug.assert(r.slot < slot_count);
@@ -82,6 +105,11 @@ pub fn validateRows(
 
         if (r.draft) {
             try checkDraftRow(rows, i);
+            if (run_drafts == 0) {
+                verify_runs += 1;
+                if (verify_runs > 1) return error.BadDraftRun;
+            }
+
             run_drafts += 1;
             if (run_drafts > limits.max_draft_rows) return error.TooManyRows;
         } else if (same_slot and rows[i - 1].draft) {
@@ -107,6 +135,49 @@ pub fn validateRows(
     }
 
     return n_logits;
+}
+
+/// The verify run of `rows`, which passed `validateRows`. Null: no row is a draft. A runner
+/// takes at most `draft_rows_max` draft rows in the verify run of a step. The count 0 is a runner
+/// with drafting off, which takes no draft row.
+pub fn verifyRun(
+    rows: []const StepRow,
+    draft_rows_max: u32,
+) error{ TooManyRows, BadDraftRun }!?VerifyRun {
+    std.debug.assert(rows.len >= 1);
+    std.debug.assert(draft_rows_max <= limits.max_draft_rows);
+
+    var run: ?VerifyRun = null;
+    var i: usize = 0;
+    // Each pass ends at the next row or after one run of draft rows, so `rows.len` bounds it.
+    while (i < rows.len) : (i += 1) {
+        if (!rows[i].draft) continue;
+        if (draft_rows_max == 0) return error.BadDraftRun;
+
+        // `validateRows` takes one verify run, with the pending row before its first draft row.
+        std.debug.assert(run == null);
+        std.debug.assert(i >= 1);
+        std.debug.assert(!rows[i - 1].draft);
+        std.debug.assert(rows[i - 1].slot == rows[i].slot);
+        var end = i;
+        while (end < rows.len and rows[end].draft) {
+            end += 1;
+        }
+
+        const drafts: u32 = @intCast(end - i);
+        if (drafts > draft_rows_max) return error.TooManyRows;
+
+        var found: VerifyRun = .{ .rows = undefined, .drafts = drafts };
+        @memcpy(found.rows[0 .. 1 + drafts], rows[i - 1 .. end]);
+        run = found;
+        i = end - 1;
+    }
+
+    if (run) |r| {
+        std.debug.assert(r.drafts >= 1);
+        std.debug.assert(r.drafts <= draft_rows_max);
+    }
+    return run;
 }
 
 /// The rows of a prompt chunk on slot 0: `tokens` at `start_pos` onward. With `.last_row`, the
@@ -174,7 +245,7 @@ test "validateRows: a row count past the cap is a typed error" {
     try std.testing.expectEqual(@as(u32, 1), try validateRows(&rows, 1, 2, 16));
 }
 
-test "validateRows: each slot holds one verify run of at most max_draft_rows drafts" {
+test "validateRows: a step holds one verify run of at most max_draft_rows drafts" {
     const n = limits.max_draft_rows;
     var rows: [2 * (2 + n)]StepRow = undefined;
     // Slot 0 takes a full verify run, and slot 1 takes one draft past the bound.
@@ -193,8 +264,11 @@ test "validateRows: each slot holds one verify run of at most max_draft_rows dra
 
     const first = rows[0 .. 1 + n];
     try std.testing.expectEqual(@as(u32, 1 + n), try validateRows(first, 2, 16, 32));
+    // A second verify run needs logits rows and draft state that no runner holds.
     const both = [_]StepRow{ rows[0], rows[1], rows[2 + n], rows[3 + n] };
-    try std.testing.expectEqual(@as(u32, 4), try validateRows(&both, 2, 16, 32));
+    try std.testing.expectError(error.BadDraftRun, validateRows(&both, 2, 16, 32));
+    const beside = [_]StepRow{ rows[0], rows[1], rows[2 + n] };
+    try std.testing.expectEqual(@as(u32, 3), try validateRows(&beside, 2, 16, 32));
     const over = rows[2 + n ..];
     try std.testing.expectError(error.TooManyRows, validateRows(over, 2, 16, 32));
     try std.testing.expectError(error.PositionOutOfRange, validateRows(first, 2, 16, 10 + n));
@@ -234,6 +308,42 @@ test "validateRows: a malformed verify run is a typed error" {
 
     const good = [_]StepRow{ other, pending, draft };
     try std.testing.expectEqual(@as(u32, 3), try validateRows(&good, 2, 8, 16));
+}
+
+test "verifyRun: the value holds the verify run, inside the draft rows of the runner" {
+    const other: StepRow = .{ .slot = 1, .token = 3, .pos = 9, .want_logits = true };
+    var rows: [3 + limits.max_draft_rows]StepRow = undefined;
+    rows[0] = other;
+    for (rows[1..], 0..) |*r, i| {
+        r.* = .{
+            .slot = 0,
+            .token = @intCast(20 + i),
+            .pos = @intCast(4 + i),
+            .want_logits = true,
+            .draft = i > 0,
+        };
+    }
+
+    // A step with no draft row holds no verify run, with drafting on or off.
+    try std.testing.expectEqual(null, try verifyRun(rows[0..2], 0));
+    try std.testing.expectEqual(null, try verifyRun(rows[0..2], limits.max_draft_rows));
+
+    // Every draft count: the value holds the pending row and the draft rows, in step order.
+    for (1..limits.max_draft_rows + 1) |k| {
+        const step = rows[0 .. 2 + k];
+        _ = try validateRows(step, 2, 16, 32);
+        const run = (try verifyRun(step, @intCast(k))).?;
+        try std.testing.expectEqual(@as(u32, @intCast(k)), run.drafts);
+        try std.testing.expectEqual(@as(u32, 0), run.slot());
+        try std.testing.expectEqual(@as(u32, 4), run.rows[0].pos);
+        try std.testing.expectEqualSlices(StepRow, step[1..], run.rows[0 .. 1 + k]);
+        const kept = run.draftRows(@intCast(k - 1));
+        try std.testing.expectEqualSlices(StepRow, step[2..][0 .. k - 1], kept);
+        try std.testing.expectError(error.BadDraftRun, verifyRun(step, 0));
+        if (k > 1) {
+            try std.testing.expectError(error.TooManyRows, verifyRun(step, @intCast(k - 1)));
+        }
+    }
 }
 
 test "chunkRows: a chunk past the window is a typed error, at the u32 ceiling too" {

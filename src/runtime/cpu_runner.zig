@@ -28,6 +28,22 @@
 //! zero means a fresh sequence. A recurrent layer steps the state of the slot of its row. The row
 //! rule keeps the rows of one slot adjacent and ascending, so batch order is time order.
 //!
+//! Verify run. A runner with `draft_rows_max > 0` takes one verify run in a step: the pending row
+//! of one slot, then its draft rows. The pending row steps the recurrent slabs of the slot. The
+//! draft rows step `gdn_draft_state` and `gdn_draft_conv`, one set for the runner, and
+//! `gdn_draft_inputs` keeps their GDN inputs. So a slot never holds the state of a draft, and it
+//! holds the state of plain steps after every step. The KV rows of the draft rows lie above the
+//! position of the slot, where attention reads no row before a step writes it.
+//!
+//! Commit. `commitDrafts` moves the recurrent slabs of the slot by the matched draft rows. When
+//! all rows match, it swaps the slab slices of the slot with those of the draft rows. Each slab is
+//! its own allocation of one size per layer, so a swap moves no byte and keeps every slab apart.
+//! For fewer rows it steps their kept inputs again with the GDN kernel of the step, from the state
+//! after the pending row. So the slot holds the bits of plain steps over the pending token and the
+//! matched drafts. `draft_commit` holds the verify run from the step to its commit. A step or a
+//! draft step between them is a typed error, and a reset between them is a programmer error. The
+//! commit also sets `hidden_index` to the row of the last matched draft.
+//!
 //! Prefix. A prefix runner holds the layers `[0..n_layers)` and no head: no final norm, no lm_head,
 //! and no logits rows, because its rows never want logits. The family rules take the model index,
 //! and a prefix starts at 0, so the model index is also the index of every table. The KV index of a
@@ -42,21 +58,23 @@
 //! adds one `rotated` buffer at `max_rows` rows of the widest rotated input. A `project` call and
 //! the lm_head write their rotated input rows there.
 //!
-//! Compact logits. Only the `want_logits` rows get an lm_head: the decode rows and the last row of
-//! the last chunk of a prompt. They number at most `n_slots`, so `logits` has `n_slots` rows. The
-//! j-th such row lands at `logits[j * vocab_size ..]`, and `Sessions.advance` reads it at the same
-//! index.
+//! Compact logits. Only the `want_logits` rows get an lm_head: the decode rows, the last row of
+//! the last chunk of a prompt, and the draft rows of a verify run. They number at most `n_slots`
+//! and `draft_rows_max` more, so `logits` has `logitRowsMax` rows. The j-th such row lands at
+//! `logits[j * vocab_size ..]`, and `Sessions.advance` reads it at the same index.
 //!
 //! KV commit. The f32 scratch pipeline never learns the KV dtype. One conversion boundary narrows
 //! the finished K and V rows at commit. The compiler vectorizes the narrowing into
 //! hardware round-to-nearest-even with F16C. The recurrent slabs stay f32 under every KV
 //! dtype, so the planner sizes them as one constant per slot.
 //!
-//! Drafts. A runner with `draft_rows_max > 0` also holds the first next-token block of the file.
-//! Its weights and its KV region come after those of the trunk, at the index `n_layers` of the
-//! block tables. Each slot holds `1 + draft_rows_max` hidden rows, the final-norm rows of its rows
-//! in the last step, and `hidden_index`, the row of position `pos - 1`. With drafting on, every
-//! step ends with the final norm of every row, the hidden rows, and the block up to its KV commit.
+//! Drafts. A runner with `draft_rows_max > 0` on a file with a next-token block also holds the
+//! first block of the file. A file with no block gives a runner that takes verify runs and
+//! refuses `draftStep`. The weights and the KV region of the block come after those of the trunk,
+//! at the index `n_layers` of the block tables. Each slot holds `1 + draft_rows_max` hidden rows,
+//! the final-norm rows of its rows in the last step, and `hidden_index`, the row of position
+//! `pos - 1`. With a block, every step ends with the final norm of every row, the hidden rows, and
+//! the block up to its KV commit.
 //! Row i of a slot pairs its token with the hidden row of row i - 1, and the first row of a slot
 //! pairs with the kept hidden row of the slot. So every stepped position gets its block KV row from
 //! its true pair. `draftStep` then runs the whole block for one row, and the shared head gives the
@@ -113,6 +131,16 @@ const log_layer = std.log.scoped(.layer);
 /// The weight tensors of one layer, keyed by role. Null: the layer holds no such role.
 const LayerTensors = std.EnumArray(Weight, ?*const Tensor);
 
+/// What `commitDrafts` can take after the last step of a runner with drafting on.
+const DraftCommit = union(enum) {
+    /// No step ran since the last commit.
+    none,
+    /// The last step held no draft row. A commit of 0 rows can follow, and so can a step.
+    no_drafts,
+    /// The last step held this verify run. Its commit must come before the next step.
+    verify_run: step_row.VerifyRun,
+};
+
 /// The forward-pass state of the family `Family` over `n_slots` independent KV slots. One slot is
 /// the CLI shape.
 pub fn CpuRunner(comptime Family: type) type {
@@ -166,12 +194,18 @@ pub fn CpuRunner(comptime Family: type) type {
         /// The rotated input rows of a folded matmul. Empty: the card has no rotation.
         rotated: []f32,
         attn_parts: []f32,
-        /// The compact logits rows: `n_slots` rows, or `1 + draft_rows_max` rows when that is more.
-        /// Empty in a prefix runner.
+        /// The compact logits rows, `logitRowsMax` rows. Empty in a prefix runner.
         logits: []f32,
 
         /// The most draft rows of a verify run. Zero: drafting off, and every slice below is empty.
         draft_rows_max: u32,
+        // The recurrent slabs of the draft rows of a verify run, one for each layer. A KV layer
+        // gets an empty slice. They belong to the runner, not to a slot.
+        gdn_draft_state: [][]f32,
+        gdn_draft_conv: [][]f32,
+        /// The kept GDN inputs of the draft rows, `draft_rows_max` rows for each recurrent layer.
+        gdn_draft_inputs: [][]f32,
+        draft_commit: DraftCommit = .none,
         /// The weights and the KV region of each layer, then of the next-token block at `n_layers`.
         block_layers: []LayerTensors,
         block_kv_index: []?u32,
@@ -210,11 +244,16 @@ pub fn CpuRunner(comptime Family: type) type {
             /// Flag resolution has gated the dtype against the model.
             kv_dtype: dtype.KvDtype,
             /// The most draft rows of a verify run, at most `limits.max_draft_rows`. Zero: drafting
-            /// off. A positive count needs a file with a next-token block.
+            /// off. A prefix runner takes zero. `draftStep` also needs a file with a block.
             draft_rows_max: u32 = 0,
         };
 
-        pub const Error = step_row.Error || weight_check.Error;
+        /// `UncommittedDrafts`: a step or a draft step came between a verify run and its commit.
+        pub const Error = step_row.Error || weight_check.Error || error{UncommittedDrafts};
+
+        /// A blob and a fork hold the trunk regions alone, so a runner with drafting on refuses
+        /// `evictSlot`, `restoreSlot`, and `cloneSlotState`.
+        pub const BlobError = error{DraftingOn};
 
         /// A reused slot inherits the previous conversation unless it is scrubbed. The session
         /// surface reads this marker and then needs `resetSlotState` and `cloneSlotState`.
@@ -269,20 +308,17 @@ pub fn CpuRunner(comptime Family: type) type {
             const draft_rows_max = options.draft_rows_max;
             assert(draft_rows_max <= limits.max_draft_rows);
             if (draft_rows_max > 0) assert(with_head);
-            const n_blocks: u32 = if (draft_rows_max > 0) 1 else 0;
-            if (n_blocks > 0) {
-                try requireBlock(&c);
-            }
+            // A verify run needs no block, so drafting on a file with no block holds none.
+            const n_blocks: u32 = @intFromBool(draft_rows_max > 0 and hasBlock(&c));
 
             try linear_dispatch.requireWeights(loaded.tensors, n_layers + n_blocks, .cpu);
             try weight_check.checkWeights(Family, &c, loaded.tensors);
             assert(c.rope_dim_count >= 2);
             assert(c.rope_dim_count % 2 == 0);
 
-            // The row scratch holds the widest stepBatch, never fewer rows than the slots, and one
-            // verify run.
-            const verify_rows: u32 = if (n_blocks > 0) 1 + draft_rows_max else 0;
-            const rows_cap: u32 = @max(n_slots, options.max_rows, verify_rows);
+            // The row scratch holds the widest stepBatch, and never fewer rows than a decode row
+            // of each slot and the draft rows of the one verify run of a step.
+            const rows_cap: u32 = @max(n_slots + draft_rows_max, options.max_rows);
             assert(rows_cap <= limits.step_rows_max);
 
             // Find the weights that no layer owns, then the weights of each layer.
@@ -308,20 +344,28 @@ pub fn CpuRunner(comptime Family: type) type {
             const kv_slots = try allocKv(arena, &c, n_kv + n_blocks, plan, kv_dtype);
 
             // Size the scratch of each activation, and the logits rows of a runner with a head.
-            // The pair of the block reads the input width of its projection.
+            // The pair of the block reads the input width of its projection. The draft rows of a
+            // verify run want logits too.
             var widths = activationWidths(&c);
             if (n_blocks > 0) {
                 widths.set(.pair, Family.weightDims(&c, .nextn_eh_proj)[0]);
             }
 
-            const logits_rows: usize = @max(n_slots, verify_rows);
+            const logits_rows: usize = n_slots + draft_rows_max;
             const logits_len: usize = if (with_head) logits_rows * c.vocab_size else 0;
             const d = c.embedding_length;
-            const hidden_rows: usize = if (n_blocks > 0) n_slots * verify_rows else 0;
+            const hidden_rows: usize = @as(usize, n_blocks) * n_slots * (1 + draft_rows_max);
             const last_hidden = try arena.alloc(f32, hidden_rows * d);
             @memset(last_hidden, 0);
             const hidden_index = try arena.alloc(u32, if (n_blocks > 0) n_slots else 0);
             @memset(hidden_index, 0);
+
+            // Allocate the draft state of one verify run: one set, as the slabs of one slot.
+            const draft_sets: u32 = @intFromBool(draft_rows_max > 0);
+            const kept_elems = draft_rows_max * cpu_layer_kernels.gdnDraftInputElems(&widths);
+            const gdn_draft_state = try allocSlabs(arena, draft_sets, kv_index, elems.state);
+            const gdn_draft_conv = try allocSlabs(arena, draft_sets, kv_index, elems.conv);
+            const gdn_draft_inputs = try allocSlabs(arena, draft_sets, kv_index, kept_elems);
             const rope_thetas = try arena.alloc(f32, c.rope_dim_count / 2);
             naive.fillRopeThetas(rope_thetas, c.rope_freq_base);
             const runner: Self = .{
@@ -350,6 +394,9 @@ pub fn CpuRunner(comptime Family: type) type {
                 .attn_parts = try arena.alloc(f32, attnPartsLen(&c, rows_cap)),
                 .logits = try arena.alloc(f32, logits_len),
                 .draft_rows_max = draft_rows_max,
+                .gdn_draft_state = gdn_draft_state,
+                .gdn_draft_conv = gdn_draft_conv,
+                .gdn_draft_inputs = gdn_draft_inputs,
                 .block_layers = if (n_blocks > 0) all_layers else &.{},
                 .block_kv_index = if (n_blocks > 0) all_kv_index else &.{},
                 .last_hidden = last_hidden,
@@ -359,6 +406,10 @@ pub fn CpuRunner(comptime Family: type) type {
                 .draft_next = null,
             };
             runner.logInit(n_kv);
+            runner.logDraftInit();
+            if (with_head) {
+                assert(runner.logits.len == @as(usize, runner.logitRowsMax()) * c.vocab_size);
+            }
             return runner;
         }
 
@@ -370,6 +421,12 @@ pub fn CpuRunner(comptime Family: type) type {
         /// The layers this runner holds: all of them, or the host layers of a hybrid.
         pub fn layerCount(self: *const Self) u32 {
             return self.n_layers;
+        }
+
+        /// The compact logits rows: one for each slot, and one for each draft row of a verify
+        /// run. `Sessions` derives the vocab stride from this count.
+        pub fn logitRowsMax(self: *const Self) u32 {
+            return self.n_slots + self.draft_rows_max;
         }
 
         // -- step -----------------------------------------------------------
@@ -429,6 +486,7 @@ pub fn CpuRunner(comptime Family: type) type {
         /// for the `want_logits` suffix only. The header describes the compact logits.
         pub fn stepBatch(self: *Self, rows: []const StepRow) Error!void {
             _ = try step_row.validateRows(rows, self.n_slots, self.max_rows, self.max_seq);
+            try self.noteVerifyRun(rows);
             log.debug(
                 "step: {d} rows, slot {d} pos {d}..{d}",
                 .{ rows.len, rows[0].slot, rows[0].pos, rows[rows.len - 1].pos },
@@ -456,7 +514,7 @@ pub fn CpuRunner(comptime Family: type) type {
             }
 
             self.head(rows);
-            if (self.draft_rows_max > 0) {
+            if (self.block_layers.len > 0) {
                 self.nextTokenKeys(rows);
             }
         }
@@ -554,7 +612,97 @@ pub fn CpuRunner(comptime Family: type) type {
                 .kv_dtype = self.kv_dtype,
                 .gdn_state = self.gdn_state,
                 .gdn_conv_state = self.gdn_conv_state,
+                .gdn_draft_state = self.gdn_draft_state,
+                .gdn_draft_conv = self.gdn_draft_conv,
+                .gdn_draft_inputs = self.gdn_draft_inputs,
             };
+        }
+
+        // -- draft rounds ---------------------------------------------------
+
+        /// Move the state of `slot` by the first `matched` draft rows of its last verify run, and
+        /// drop the other draft rows. It must follow the step of that verify run. A step with no
+        /// draft row takes a commit of 0 rows.
+        pub fn commitDrafts(self: *Self, slot: u32, matched: u32) error{}!void {
+            assert(self.draft_rows_max > 0);
+            assert(slot < self.n_slots);
+            assert(matched <= self.draft_rows_max);
+            // One step takes one commit.
+            assert(self.draft_commit != .none);
+
+            const last = self.draft_commit;
+            self.draft_commit = .none;
+            switch (last) {
+                .none => unreachable,
+                .no_drafts => assert(matched == 0),
+                .verify_run => |*run| {
+                    assert(run.slot() == slot);
+                    assert(matched <= run.drafts);
+                    self.commitRows(run, matched);
+                    // The verify step left the index at its last draft row. A step with no draft
+                    // row left it at its last row, which a commit of 0 rows must keep.
+                    if (self.block_layers.len > 0) {
+                        self.hidden_index[slot] = matched;
+                    }
+                },
+            }
+        }
+
+        /// Move the recurrent slabs of the slot of `run` by its first `matched` draft rows. The
+        /// pending row stepped them in the verify step, so 0 rows leave them as they are. The KV
+        /// needs no move: each matched row wrote its K and V rows in the verify step.
+        fn commitRows(self: *Self, run: *const step_row.VerifyRun, matched: u32) void {
+            assert(matched <= run.drafts);
+
+            if (comptime !has_recurrent_state) return;
+            if (matched == 0) return;
+            if (matched == run.drafts) {
+                self.swapDraftSlabs(run.slot());
+                return;
+            }
+
+            var kernels = self.layerKernels(run.draftRows(matched));
+            for (self.kv_index, 0..) |index, li| {
+                if (index != null) continue;
+
+                kernels.gdnCommit(@intCast(li), run.drafts);
+            }
+        }
+
+        /// Take the slabs of the draft rows as the slabs of `slot`, and give the draft rows the old
+        /// slabs of the slot. The next verify run overwrites the draft slabs before a read.
+        fn swapDraftSlabs(self: *Self, slot: u32) void {
+            assert(slot < self.n_slots);
+            assert(self.gdn_draft_state.len == self.n_layers);
+            assert(self.gdn_draft_conv.len == self.n_layers);
+
+            const base = @as(usize, slot) * self.n_layers;
+            for (self.kv_index, 0..) |index, li| {
+                if (index != null) continue;
+
+                const state = &self.gdn_state[base + li];
+                const conv = &self.gdn_conv_state[base + li];
+                assert(state.len == self.gdn_draft_state[li].len);
+                assert(conv.len == self.gdn_draft_conv[li].len);
+                std.mem.swap([]f32, state, &self.gdn_draft_state[li]);
+                std.mem.swap([]f32, conv, &self.gdn_draft_conv[li]);
+            }
+        }
+
+        /// Keep the verify run of `rows` for `commitDrafts`. A runner with drafting off refuses a
+        /// draft row, and a runner with drafting on refuses a verify run past its draft state. A
+        /// step before the commit of a verify run overwrites the run, so it is a typed error.
+        fn noteVerifyRun(self: *Self, rows: []const StepRow) Error!void {
+            if (self.draft_commit == .verify_run) return error.UncommittedDrafts;
+
+            const run = try step_row.verifyRun(rows, self.draft_rows_max);
+            if (self.draft_rows_max == 0) {
+                assert(run == null);
+                assert(self.draft_commit == .none);
+                return;
+            }
+
+            self.draft_commit = if (run) |v| .{ .verify_run = v } else .no_drafts;
         }
 
         // -- slot state -----------------------------------------------------
@@ -564,8 +712,10 @@ pub fn CpuRunner(comptime Family: type) type {
         /// It cannot fail. The empty error set matches the hook of a GPU runner, which can.
         pub fn resetSlotState(self: *Self, slot: u32) error{}!void {
             assert(slot < self.n_slots);
+            // A full-match commit takes the draft slabs, so a reset needs a committed slot.
+            assert(self.draft_commit != .verify_run);
 
-            if (self.draft_rows_max > 0) {
+            if (self.block_layers.len > 0) {
                 @memset(self.hiddenRows(slot), 0);
                 self.hidden_index[slot] = 0;
             }
@@ -590,11 +740,13 @@ pub fn CpuRunner(comptime Family: type) type {
             source_slot: u32,
             target_slot: u32,
             pos: u32,
-        ) error{}!void {
+        ) BlobError!void {
             assert(source_slot < self.n_slots);
             assert(target_slot < self.n_slots);
             assert(source_slot != target_slot);
             assert(pos <= self.max_seq);
+
+            if (self.draft_rows_max > 0) return error.DraftingOn;
 
             // A runner without a KV layer carries no KV to fork.
             if (self.kv_slots.len > 0) {
@@ -628,7 +780,11 @@ pub fn CpuRunner(comptime Family: type) type {
         ) Error![]f32 {
             assert(self.draft_rows_max > 0);
             assert(slot < self.n_slots);
+            // Until the commit of a verify run, `hidden_index` names the row of its last draft.
+            if (self.draft_commit == .verify_run) return error.UncommittedDrafts;
 
+            try requireBlock(&self.card);
+            assert(self.block_layers.len > 0);
             if (pos >= self.max_seq) return error.PositionOutOfRange;
 
             // Stage the hidden row that the token pairs with, then embed the token.
@@ -672,6 +828,7 @@ pub fn CpuRunner(comptime Family: type) type {
         /// rows before it, keeps the hidden rows, and writes the block KV row of every row.
         fn nextTokenKeys(self: *Self, rows: []const StepRow) void {
             assert(self.draft_rows_max > 0);
+            assert(self.block_layers.len > 0);
             assert(rows.len <= self.max_rows);
 
             const d = self.card.embedding_length;
@@ -704,7 +861,7 @@ pub fn CpuRunner(comptime Family: type) type {
             if (comptime Family.next_token_weights.len > 0) {
                 Family.forwardNextToken(CpuLayerKernels, &kernels, .keys);
             } else {
-                unreachable; // `requireBlock` refuses drafting on a family without a block.
+                unreachable; // `build` holds a block only for a family that runs one.
             }
         }
 
@@ -807,11 +964,13 @@ pub fn CpuRunner(comptime Family: type) type {
         }
 
         /// Copy the state of `slot` over its first `n_rows` positions into `out`.
-        pub fn evictSlot(self: *Self, slot: u32, n_rows: u32, out: []u8) !void {
+        pub fn evictSlot(self: *Self, slot: u32, n_rows: u32, out: []u8) BlobError!void {
             assert(slot < self.n_slots);
             assert(n_rows >= 1); // a blob must hold rows to restore from
             assert(n_rows <= self.max_seq);
             assert(out.len == @as(usize, @intCast(self.evictSlotBytesFor(n_rows))));
+
+            if (self.draft_rows_max > 0) return error.DraftingOn;
 
             var off: usize = 0;
             var layer: u32 = 0;
@@ -826,11 +985,13 @@ pub fn CpuRunner(comptime Family: type) type {
         }
 
         /// Restore a blob of `n_rows` rows that `evictSlot` wrote into `slot`.
-        pub fn restoreSlot(self: *Self, slot: u32, n_rows: u32, blob: []const u8) !void {
+        pub fn restoreSlot(self: *Self, slot: u32, n_rows: u32, blob: []const u8) BlobError!void {
             assert(slot < self.n_slots);
             assert(n_rows >= 1); // a blob must hold rows to restore from
             assert(n_rows <= self.max_seq);
             assert(blob.len == @as(usize, @intCast(self.evictSlotBytesFor(n_rows))));
+
+            if (self.draft_rows_max > 0) return error.DraftingOn;
 
             var off: usize = 0;
             var layer: u32 = 0;
@@ -904,12 +1065,17 @@ pub fn CpuRunner(comptime Family: type) type {
             return n_kv;
         }
 
-        /// Refuse drafting on a card without a next-token block that the family runs.
+        /// True when the file holds a next-token block that the family runs.
+        fn hasBlock(card: *const loader.ModelCard) bool {
+            return card.nextn_layers > 0 and Family.next_token_weights.len > 0;
+        }
+
+        /// Refuse a draft step on a card without a next-token block that the family runs.
         fn requireBlock(card: *const loader.ModelCard) error{MissingTensor}!void {
-            if (card.nextn_layers > 0 and Family.next_token_weights.len > 0) return;
+            if (hasBlock(card)) return;
 
             const level: std.log.Level = if (builtin.is_test) .debug else .err;
-            const text = "drafting needs a next-token block, and the file holds {d}";
+            const text = "a draft step needs a next-token block, and the file holds {d}";
             switch (level) {
                 .err => log.err(text, .{card.nextn_layers}),
                 else => log.debug(text, .{card.nextn_layers}),
@@ -1016,6 +1182,28 @@ pub fn CpuRunner(comptime Family: type) type {
         fn attnPartsLen(card: *const loader.ModelCard, rows: u32) usize {
             assert(rows >= 1);
             return attn_cpu.partialLen(card.n_heads, card.head_dim) * rows;
+        }
+
+        /// The bytes of the draft state of a runner with drafting on. It does not grow with the
+        /// slot count.
+        fn logDraftInit(self: *const Self) void {
+            if (self.draft_rows_max == 0) return;
+
+            var slab_bytes: u64 = 0;
+            var kept_bytes: u64 = 0;
+            for (self.gdn_draft_state, self.gdn_draft_conv, self.gdn_draft_inputs) |s, c, kept| {
+                slab_bytes += (s.len + c.len) * @sizeOf(f32);
+                kept_bytes += kept.len * @sizeOf(f32);
+            }
+
+            log.debug(
+                "init drafts: {d} draft rows, draft slabs {d:.1} MiB, kept inputs {d:.1} MiB",
+                .{
+                    self.draft_rows_max,
+                    @as(f64, @floatFromInt(slab_bytes)) / (1024.0 * 1024.0),
+                    @as(f64, @floatFromInt(kept_bytes)) / (1024.0 * 1024.0),
+                },
+            );
         }
 
         fn logInit(self: *const Self, n_kv: u32) void {
@@ -1224,6 +1412,52 @@ fn expectPoolJoins(comptime Family: type) !void {
     const seq_decode = pool.seq;
     _ = try r.step(8, n_prompt);
     try std.testing.expectEqual(joinsOf(r.kv_index), pool.seq - seq_decode);
+
+    // A verify run forks each recurrent layer twice: the pending row, then the draft rows. The
+    // commit of a full match swaps the slabs, so it forks nothing. The commit of a partial match
+    // forks each recurrent layer once. A step with no draft row forks as a plain step.
+    if (comptime !Family.has_recurrent_state) return;
+
+    var drafted = try CpuRunner(Family).init(arena, &loaded, .{
+        .plan = plan,
+        .max_rows = 0,
+        .pool = &pool,
+        .policy = policy,
+        .kv_dtype = .f32,
+        .draft_rows_max = 2,
+    });
+    var n_recurrent: u32 = 0;
+    for (drafted.kv_index) |index| {
+        n_recurrent += @intFromBool(index == null);
+    }
+
+    const run = [_]StepRow{
+        .{ .slot = 0, .token = 1, .pos = 0, .want_logits = true },
+        .{ .slot = 0, .token = 2, .pos = 1, .want_logits = true, .draft = true },
+        .{ .slot = 0, .token = 3, .pos = 2, .want_logits = true, .draft = true },
+    };
+    const seq_verify = pool.seq;
+    try drafted.stepBatch(&run);
+    try std.testing.expectEqual(joinsOf(r.kv_index) + n_recurrent, pool.seq - seq_verify);
+
+    const seq_copy = pool.seq;
+    try drafted.commitDrafts(0, 2);
+    try std.testing.expectEqual(@as(u32, 0), pool.seq - seq_copy);
+
+    var again = run;
+    for (&again) |*row| {
+        row.pos += 3;
+    }
+
+    try drafted.stepBatch(&again);
+    const seq_replay = pool.seq;
+    try drafted.commitDrafts(0, 1);
+    try std.testing.expectEqual(n_recurrent, pool.seq - seq_replay);
+
+    const seq_plain = pool.seq;
+    try drafted.stepBatch(&.{.{ .slot = 0, .token = 4, .pos = 5, .want_logits = true }});
+    try drafted.commitDrafts(0, 0);
+    try std.testing.expectEqual(joinsOf(r.kv_index), pool.seq - seq_plain);
 }
 
 /// The fork-joins of one step with one logits row: one per weight of each layer, one for the

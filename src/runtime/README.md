@@ -184,6 +184,9 @@ serve residency, and the CLI decode loop with no further work.
 | `evictSlotBytesFor` | `fn (*const Self, u32) u64` | `Sessions.snapshotBytesFor`, `Residency.evictEntry`, the RAM ledger | a runner that serves |
 | `evictSlot` | `fn (*Self, u32, u32, []u8) !void` | `Residency.evictEntry`, `Sessions.snapshotPrefix` | a runner that serves. Its presence alone lights `can_snapshot` |
 | `restoreSlot` | `fn (*Self, u32, u32, []const u8) !void` | `Residency.bringResident`, `Sessions.restorePrefix` | a runner that serves |
+| `commitDrafts` | `fn (*Self, u32, u32) !void` | the draft loop of `generate.decode`, after each verify run | a runner that takes draft rows. It brings `draft_rows_max` with it |
+| `draftStep` | `fn (*Self, u32, u32, u32, DraftFrom) ![]f32` | the draft loop of `generate.decode`, once for each draft of a draft round | a runner that takes draft rows. Its presence and `commitDrafts` select the draft loop. A file with no next-token block gives a typed error |
+| `draft_rows_max` | `u32` | the draft loop of `generate.decode`, as the most drafts of one draft round. Zero selects the plain loop | a runner that takes draft rows |
 
 `Self` is the runner's own type, and every method takes a pointer to it. Each runner family declares
 its own error set, so the table states the payload a method yields and never the set. The last three

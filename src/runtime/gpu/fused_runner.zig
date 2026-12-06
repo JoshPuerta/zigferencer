@@ -720,6 +720,8 @@ pub fn FusedRunner(comptime Family: type) type {
                 self.max_seq,
             );
             assert(n_logits <= self.logit_rows_max);
+            // This runner holds no draft state, so a draft row can only step the slabs of its slot.
+            _ = try step_row.verifyRun(rows, 0);
 
             try self.commands.checkWait();
             try self.recordStepBatch(rows);
@@ -785,6 +787,8 @@ pub fn FusedRunner(comptime Family: type) type {
                 self.prefill_batch_max,
                 self.max_seq,
             );
+            // This runner holds no draft state, so a draft row can only step the slabs of its slot.
+            _ = try step_row.verifyRun(rows, 0);
             log.debug(
                 "step_batch: {d} rows, slot {d} pos {d}..{d}",
                 .{ rows.len, rows[0].slot, rows[0].pos, rows[rows.len - 1].pos },

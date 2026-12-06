@@ -17,7 +17,16 @@
 //! rotation of the op backend, and `rotateRows` spreads its blocks over the pool.
 //!
 //! Pool. `project` calls the matmul dispatch once per weight. `gdn`, `attention`, and `swiglu` call
-//! their pool function once per step. Every other op takes no pool.
+//! their pool function once per step. Every other op takes no pool. A step with draft rows calls
+//! the pool function of `gdn` twice.
+//!
+//! Draft rows. The draft rows of a verify run step `gdn_draft_state` and `gdn_draft_conv`, not the
+//! slabs of their slot. `gdn` steps the pending row on the slot slabs, copies those slabs to the
+//! draft slabs, and steps the draft rows there, in row order. So each row gets the state of the
+//! rows before it, as in one run on one set of slabs. `gdn` keeps the `qkv`, `z`, `alpha`, and
+//! `beta` rows of each draft row in `gdn_draft_inputs`, because the step writes `qkv` in place and
+//! a later op writes the others. `gdnCommit` steps kept rows again on the slot slabs, with the
+//! pool function of `gdn`, so the slot gets the bits of a plain step of each kept row.
 //!
 //! Layer index. A method takes the model index of the layer. A CPU runner runs a prefix of the
 //! model, so the model index is also the index of its tables. The next-token block has the
@@ -88,6 +97,12 @@ pub const CpuLayerKernels = struct {
     /// The recurrent state and the conv ring of each (slot, layer), at `slot * layers.len + layer`.
     gdn_state: []const []f32,
     gdn_conv_state: []const []f32,
+    /// The recurrent state and the conv ring of the draft rows, one for each layer. Empty: the
+    /// runner takes no draft row.
+    gdn_draft_state: []const []f32 = &.{},
+    gdn_draft_conv: []const []f32 = &.{},
+    /// The kept GDN inputs of the draft rows of each layer, `gdnDraftInputElems` for each row.
+    gdn_draft_inputs: []const []f32 = &.{},
 
     // -- layer ops ----------------------------------------------------------
 
@@ -286,49 +301,96 @@ pub const CpuLayerKernels = struct {
     }
 
     /// Run the conv, the delta rule, and the gated norm of each row into `mix_o`, against the
-    /// recurrent state of the slot of the row. Row order is time order for the rows of one slot.
+    /// recurrent state of the slot of the row, or the draft state for a draft row. Row order is
+    /// time order for the rows of one slot.
     pub fn gdn(self: *CpuLayerKernels, layer: u32) void {
-        // Read the shape and the f32 weights of a recurrent layer, which holds no KV.
+        // Read the shape of a recurrent layer, which holds no KV.
         assert(self.kv_index[layer] == null);
         const d = self.gdnDims();
         assert(self.width(.qkv) == d.convDim());
         assert(self.width(.z) == d.valueDim());
         assert(self.width(.alpha) == d.n_v_heads);
         assert(self.width(.mix_o) == d.valueDim());
-        const conv1d = self.f32Weight(layer, .ssm_conv1d);
-        const ssm_a = self.f32Weight(layer, .ssm_a);
-        const dt_bias = self.f32Weight(layer, .ssm_dt);
-        const ssm_norm = self.f32Weight(layer, .ssm_norm);
-        const eps = self.card.rms_norm_eps;
+        const weights = self.gdnWeights(layer);
 
         const sp = span.begin(.ofOps(.initOne(.gdn)));
         defer sp.end();
 
-        // Step every row of the step in one fork on the pool, each against the slabs of its slot.
+        // Split the rows by the slabs that they step. Each list keeps the step order.
         assert(self.rows.len <= limits.step_rows_max);
 
-        var rows_buf: [limits.step_rows_max]parallel.GdnRow = undefined;
-        const rows = rows_buf[0..self.rows.len];
-        for (self.rows, rows, 0..) |r, *dst, i| {
+        var slot_buf: [limits.step_rows_max]parallel.GdnRow = undefined;
+        var draft_buf: [limits.max_draft_rows]parallel.GdnRow = undefined;
+        var n_slot: usize = 0;
+        var n_draft: usize = 0;
+        var run_slab: usize = 0;
+        for (self.rows, 0..) |r, i| {
             const slab = @as(usize, r.slot) * self.layers.len + layer;
+            if (r.draft) {
+                assert(n_draft < self.draftRowsMax(layer));
+                // The draft rows of a step follow one pending row, so they share its slot.
+                if (n_draft > 0) assert(slab == run_slab);
+
+                run_slab = slab;
+                self.keepDraftInputs(layer, n_draft, i);
+                const state = self.gdn_draft_state[layer];
+                draft_buf[n_draft] = self.gdnRow(i, state, self.gdn_draft_conv[layer]);
+                n_draft += 1;
+            } else {
+                const state = self.gdn_state[slab];
+                slot_buf[n_slot] = self.gdnRow(i, state, self.gdn_conv_state[slab]);
+                n_slot += 1;
+            }
+        }
+
+        // Step every row with no draft in one fork on the pool, each against the slabs of its slot.
+        assert(n_slot + n_draft == self.rows.len);
+        parallel.gdnRows(ops, self.pool, self.policy, d, slot_buf[0..n_slot], weights);
+        if (n_draft == 0) return;
+
+        // The pending row of the draft rows is stepped, so the draft slabs start from its state.
+        @memcpy(self.gdn_draft_state[layer], self.gdn_state[run_slab]);
+        @memcpy(self.gdn_draft_conv[layer], self.gdn_conv_state[run_slab]);
+        parallel.gdnRows(ops, self.pool, self.policy, d, draft_buf[0..n_draft], weights);
+    }
+
+    /// Move the slabs of a slot in `layer` by the rows of this value: the first draft rows of the
+    /// last verify run of that slot, which held `drafts` draft rows. It steps their kept inputs
+    /// again, on the slot slabs. A commit of all rows swaps the slabs in the runner instead.
+    pub fn gdnCommit(self: *CpuLayerKernels, layer: u32, drafts: u32) void {
+        assert(self.kv_index[layer] == null);
+        assert(self.rows.len >= 1);
+        assert(self.rows.len < drafts);
+        assert(drafts <= self.draftRowsMax(layer));
+        for (self.rows) |r| {
+            assert(r.draft);
+            assert(r.slot == self.rows[0].slot);
+        }
+
+        const sp = span.begin(.ofOps(.initOne(.gdn)));
+        defer sp.end();
+
+        const slab = @as(usize, self.rows[0].slot) * self.layers.len + layer;
+        const state = self.gdn_state[slab];
+        const conv_state = self.gdn_conv_state[slab];
+
+        // No reader takes the readout of a row that steps again, so it lands in the row scratch.
+        var rows_buf: [limits.max_draft_rows]parallel.GdnRow = undefined;
+        const rows = rows_buf[0..self.rows.len];
+        for (rows, 0..) |*dst, j| {
+            const kept = self.draftInputs(layer, j);
             dst.* = .{
-                .qkv = self.stripe(.qkv, i),
-                .z = self.stripe(.z, i),
-                .a = self.stripe(.alpha, i),
-                .b = self.stripe(.beta, i),
-                .state = self.gdn_state[slab],
-                .conv_state = self.gdn_conv_state[slab],
-                .o_out = self.stripe(.mix_o, i),
+                .qkv = kept.qkv,
+                .z = kept.z,
+                .a = kept.a,
+                .b = kept.b,
+                .state = state,
+                .conv_state = conv_state,
+                .o_out = self.stripe(.mix_o, j),
             };
         }
 
-        parallel.gdnRows(ops, self.pool, self.policy, d, rows, .{
-            .conv_w = conv1d,
-            .ssm_a = ssm_a,
-            .dt_bias = dt_bias,
-            .ssm_norm = ssm_norm,
-            .rms_eps = eps,
-        });
+        parallel.gdnRows(ops, self.pool, self.policy, self.gdnDims(), rows, self.gdnWeights(layer));
     }
 
     /// RMS-norm the embedding row in `x` and the hidden row in `mix_out` of each row of a
@@ -460,6 +522,82 @@ pub const CpuLayerKernels = struct {
             .conv_kernel = g.conv_kernel,
         };
     }
+
+    /// The f32 weights of the GDN layer `layer` and the epsilon of its gated norm.
+    fn gdnWeights(self: *const CpuLayerKernels, layer: u32) parallel.GdnWeights {
+        return .{
+            .conv_w = self.f32Weight(layer, .ssm_conv1d),
+            .ssm_a = self.f32Weight(layer, .ssm_a),
+            .dt_bias = self.f32Weight(layer, .ssm_dt),
+            .ssm_norm = self.f32Weight(layer, .ssm_norm),
+            .rms_eps = self.card.rms_norm_eps,
+        };
+    }
+
+    /// The GDN inputs and the readout of step row `i`, against the slabs `state` and `conv_state`.
+    fn gdnRow(
+        self: *const CpuLayerKernels,
+        i: usize,
+        state: []f32,
+        conv_state: []f32,
+    ) parallel.GdnRow {
+        return .{
+            .qkv = self.stripe(.qkv, i),
+            .z = self.stripe(.z, i),
+            .a = self.stripe(.alpha, i),
+            .b = self.stripe(.beta, i),
+            .state = state,
+            .conv_state = conv_state,
+            .o_out = self.stripe(.mix_o, i),
+        };
+    }
+
+    /// The draft rows that the draft state of `layer` holds. Zero: the runner takes no draft row.
+    fn draftRowsMax(self: *const CpuLayerKernels, layer: u32) usize {
+        if (self.gdn_draft_inputs.len == 0) return 0;
+
+        assert(self.gdn_draft_inputs.len == self.layers.len);
+        assert(self.gdn_draft_state.len == self.layers.len);
+        assert(self.gdn_draft_conv.len == self.layers.len);
+        return self.gdn_draft_inputs[layer].len / gdnDraftInputElems(self.widths);
+    }
+
+    /// The kept GDN inputs of draft row `j` of `layer`: the `qkv`, `z`, `alpha`, and `beta` rows,
+    /// in that order.
+    fn draftInputs(self: *const CpuLayerKernels, layer: u32, j: usize) DraftInputs {
+        assert(j < self.draftRowsMax(layer));
+        assert(self.width(.beta) == self.width(.alpha));
+
+        const n_qkv = self.width(.qkv);
+        const n_z = self.width(.z);
+        const n_gate = self.width(.alpha);
+        const elems = gdnDraftInputElems(self.widths);
+        const kept = self.gdn_draft_inputs[layer][j * elems ..][0..elems];
+        assert(n_qkv + n_z + 2 * n_gate == kept.len);
+        return .{
+            .qkv = kept[0..n_qkv],
+            .z = kept[n_qkv..][0..n_z],
+            .a = kept[n_qkv + n_z ..][0..n_gate],
+            .b = kept[n_qkv + n_z + n_gate ..][0..n_gate],
+        };
+    }
+
+    /// Keep the GDN inputs of step row `i` as draft row `j` of `layer`, before `gdn` steps the row.
+    fn keepDraftInputs(self: *const CpuLayerKernels, layer: u32, j: usize, i: usize) void {
+        const kept = self.draftInputs(layer, j);
+        @memcpy(kept.qkv, self.stripe(.qkv, i));
+        @memcpy(kept.z, self.stripe(.z, i));
+        @memcpy(kept.a, self.stripe(.alpha, i));
+        @memcpy(kept.b, self.stripe(.beta, i));
+    }
+};
+
+/// The kept GDN inputs of one draft row of one layer, as views into `gdn_draft_inputs`.
+const DraftInputs = struct {
+    qkv: []f32,
+    z: []f32,
+    a: []f32,
+    b: []f32,
 };
 
 // -- api --------------------------------------------------------------------
@@ -493,6 +631,12 @@ pub fn rotateRows(
     const out = scratch[0..inputs.len];
     parallel.rotateInputBatch(ops, pool, policy, inputs, out, signs, rot.block, regroup);
     return out;
+}
+
+/// The f32 elements of the kept GDN inputs of one draft row of one layer: the `qkv`, `z`, `alpha`,
+/// and `beta` rows. Zero for a family with no GDN layer.
+pub fn gdnDraftInputElems(widths: *const std.EnumArray(Activation, u32)) u32 {
+    return widths.get(.qkv) + widths.get(.z) + widths.get(.alpha) + widths.get(.beta);
 }
 
 /// Turn each latent embedding row of `x`, `width` elements each, into the primal basis, in place.

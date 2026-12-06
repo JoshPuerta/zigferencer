@@ -309,7 +309,7 @@ fn expectSlotsMatch(both: *Runner, twins: *[2]Runner, runs: [2]Run, rows: []cons
     assert(n_rows == rows.len);
 }
 
-test "drafting needs a next-token block" {
+test "a draft step needs a next-token block, and a verify run does not" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
 
@@ -319,7 +319,17 @@ test "drafting needs a next-token block" {
     defer pool.deinit();
 
     const plain = try File.init(arena, .{});
-    try testing.expectError(error.MissingTensor, plain.runner(arena, &pool, .f32, 1));
+    var r = try plain.runner(arena, &pool, .f32, 1);
+    try testing.expectEqual(@as(usize, 0), r.block_layers.len);
+    try testing.expectEqual(@as(usize, 0), r.last_hidden.len);
+    try testing.expectError(error.MissingTensor, r.draftStep(0, sequence[0], 0, .last_hidden));
+
+    const run = [_]StepRow{
+        .{ .slot = 0, .token = sequence[0], .pos = 0, .want_logits = true },
+        .{ .slot = 0, .token = sequence[1], .pos = 1, .want_logits = true, .draft = true },
+    };
+    try r.stepBatch(&run);
+    try r.commitDrafts(0, 1);
 }
 
 test "the draft logits of the Q4_0 and the Q8_0 block stay inside a bound of the f64 block" {

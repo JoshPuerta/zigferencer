@@ -379,6 +379,8 @@ pub fn HybridRunner(comptime Family: type) type {
         pub fn stepBatch(self: *Self, rows: []const StepRow) !void {
             // The row rules bind the host layers too, so the check runs before the first of them.
             _ = try step_row.validateRows(rows, self.n_slots, self.maxStepRows(), self.max_seq);
+            // Neither half holds draft state, so a draft row can only step the slabs of its slot.
+            _ = try step_row.verifyRun(rows, 0);
             self.hostPrefix(rows);
             return self.suffix.stepBatchHidden(self.crossing(rows.len), rows);
         }

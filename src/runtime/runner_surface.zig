@@ -49,6 +49,7 @@ pub fn requireSessionsSurface(comptime T: type) void {
     optionalFn(T, "resetSlotState", &.{u32}, void);
     optionalFn(T, "cloneSlotState", &.{ u32, u32, u32 }, void);
     requireRecurrentHooks(T);
+    requireDraftHooks(T);
     if (@hasDecl(T, "evictSlot")) {
         requireSwapSurface(T);
     }
@@ -163,6 +164,15 @@ fn requireRecurrentHooks(comptime T: type) void {
                 "so it must declare '" ++ hook ++ "'");
         }
     }
+}
+
+/// The commit of a runner that takes draft rows, and the count that sizes its verify run. The
+/// draft loop of `generate.decode` reads both.
+fn requireDraftHooks(comptime T: type) void {
+    if (!@hasDecl(T, "commitDrafts")) return;
+
+    checkFn(T, "commitDrafts", &.{ u32, u32 }, void);
+    requireField(T, "draft_rows_max", u32);
 }
 
 /// The pool surface plus the single-row `step` that `generate.decode` and `run` call.
