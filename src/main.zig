@@ -375,6 +375,7 @@ test {
     _ = chat;
     _ = @import("ops/inkling.zig");
     _ = @import("ops/moe.zig");
+    _ = @import("runtime/inkling/runner.zig");
     // A test binary has no `main`, so name `dispatchRelease` here.
     _ = &cli.command.dispatchRelease;
     // CLI sub-modules whose tests belong under `zig build test`.

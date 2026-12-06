@@ -29,6 +29,9 @@
 //! `ssm_gate_dtype = .f32` the two GDN gate projections hold their Q8_0 values as F32, the dtypes
 //! of a file with Q2_0 weights.
 //!
+//! Inkling-2 file. `buildInkling` writes a file of the Inkling-2 family with the weight roles and
+//! dims of `inkling/weights.zig`, so the file and the weight check share one table.
+//!
 //! Device shape. `Shape.device` holds the widths that the GPU kernels and the GPU rotation take:
 //! a head of 256, a GDN head of 128, and every rotated width a multiple of 1024. Its three sign
 //! widths differ, so a wrong sign vector changes the output.
@@ -36,8 +39,10 @@
 const std = @import("std");
 const dtype = @import("../../core/dtype.zig");
 const loader = @import("../../io/gguf/loader.zig");
+const limits = @import("../../core/limits.zig");
 const layer_kernels = @import("../layer_kernels.zig");
 const tensor_lookup = @import("../tensor_lookup.zig");
+const inkling_weights = @import("../inkling/weights.zig");
 const Allocator = std.mem.Allocator;
 
 const Weight = layer_kernels.Weight;
@@ -67,6 +72,19 @@ const tensors_max = 2 * 14 + 15 + 3;
 
 /// The f16 bits of 1/128, the scale of every Q4_0 block.
 const q4_scale_bits: u16 = 0x2000;
+
+/// The tokens of the Inkling-2 file, and the rows of its token table and head. The rows past the
+/// tokens pad the tables, as in the real file.
+pub const inkling_vocab_rows = 2 * tokens.len;
+
+/// The physical layers of the Inkling-2 file.
+const inkling_layers = 8;
+
+/// The f16 bits of the block scales: 2^-10 for most formats, 2^-11 for the Q4_K minimum, and
+/// 2^-6 for Q2_0, whose codes span 4 levels.
+const scale_2_10: u16 = 0x1400;
+const scale_2_11: u16 = 0x1000;
+const scale_2_6: u16 = 0x2400;
 
 // -- types ------------------------------------------------------------------
 
@@ -208,6 +226,18 @@ const Writer = struct {
             try self.string(x);
         }
     }
+};
+
+/// The value class of an f32 tensor of the Inkling-2 file.
+const FillKind = enum { norm, scale, conv, bias_table, query, selection_bias, router, quant };
+
+/// One tensor of the Inkling-2 file before the write.
+const InklingSpec = struct {
+    name: []const u8,
+    /// The dims, first dim first. A trailing 0 is an absent dim.
+    dims: [3]u32,
+    dtype: dtype.GgmlType,
+    fill: FillKind,
 };
 
 // -- api --------------------------------------------------------------------
@@ -427,6 +457,169 @@ pub fn blockSalt(role: Weight) usize {
 /// values. The trunk matrices have the salt 0.
 pub fn matrixValue(salt: usize, e: usize) f32 {
     return @as(f32, @floatFromInt(quantAt(salt, e))) / 128.0;
+}
+
+/// The card of the tiny Inkling-2 file: 8 layers, a core of layers 2 to 5 for 3 laps, blocks
+/// of 2 layers, a window of 8, and the odd layers global.
+pub fn inklingCard() loader.ModelCard {
+    // So the prelude, every lap, and the coda hold a global layer, and a global layer reads
+    // messages. A global row past the relative extent of 6 reads the pad entry of its table.
+    // A core of two blocks gives a lap past the first a bank of one source.
+    var window_layers: std.bit_set.IntegerBitSet(limits.max_layers) = .initEmpty();
+    for (0..inkling_layers) |layer| {
+        window_layers.setValue(layer, layer % 2 == 0);
+    }
+
+    return .{
+        .arch = .inkling2_loop,
+        .architecture = "inkling2_loop",
+        .n_layers = inkling_layers,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .head_dim = 32,
+        .embedding_length = 256,
+        .feed_forward_length = 64,
+        .context_length = 64,
+        .vocab_size = tokens.len,
+        .rope_freq_base = 10000.0,
+        .rope_dim_count = 0,
+        .rms_norm_eps = 1e-6,
+        .bos_token_id = 0,
+        .eos_token_id = 1,
+        .chat_template = "",
+        .inkling = .{
+            .vocab_rows = inkling_vocab_rows,
+            .sliding_window = 8,
+            .window_layers = window_layers,
+            .conv_taps = 4,
+            .rel_rank = 4,
+            .rel_extent = 6,
+            .qk_clip = 6.0,
+            .rel_clip = 2.0,
+            .log_scale_floor = 4,
+            .log_scale_alpha = 0.5,
+            .softcap = 30.0,
+            .moe = .{
+                .experts = 8,
+                .experts_used = 3,
+                .expert_ffn = 64,
+                .weights_scale = 8.0,
+                .situ_beta = 4.0,
+                .situ_linear_beta = 25.0,
+            },
+            .loop = .{ .start = 2, .stop = 6, .laps = 3, .gate_rank = 32, .block = 2 },
+        },
+    };
+}
+
+/// Write the tiny Inkling-2 file of `inklingCard`, with the 7 weight types of the real file. The
+/// quant blocks hold hashed bytes under one small scale, so every code of each format occurs.
+pub fn buildInkling(arena: Allocator) !Built {
+    // F32 vectors and router, Q8_0 attention and loop matrices, a Q4_K token table, a Q6_K head,
+    // IQ2_XXS `gate_up` experts, and Q2_0 (layers 0..2) and IQ4_NL (layers 3..7) `down` experts.
+    const c = inklingCard();
+    const k = c.inkling.?;
+    var out: std.ArrayList(u8) = .empty;
+    var fields: std.ArrayList(Field) = .empty;
+    var group: Field.Group = .card;
+    const w: Writer = .{ .arena = arena, .out = &out, .fields = &fields, .group = &group };
+
+    var specs: std.ArrayList(InklingSpec) = .empty;
+    try inklingSpecs(arena, &c, &specs);
+
+    const p = "inkling2_loop";
+    const n_kvs: u64 = 38;
+    try out.appendSlice(arena, "GGUF");
+    try w.int(u32, 3);
+    try w.int(u64, specs.items.len);
+    try w.int(u64, n_kvs);
+    try w.keyString("general.architecture", p);
+    try w.keyU32(p ++ ".block_count", c.n_layers);
+    var heads: [inkling_layers]i32 = undefined;
+    @memset(&heads, @intCast(c.n_heads));
+    try w.keyI32s(p ++ ".attention.head_count", &heads);
+    @memset(&heads, @intCast(c.n_kv_heads));
+    try w.keyI32s(p ++ ".attention.head_count_kv", &heads);
+    try w.keyU32(p ++ ".embedding_length", c.embedding_length);
+    try w.keyU32(p ++ ".feed_forward_length", c.feed_forward_length);
+    try w.keyU32(p ++ ".context_length", c.context_length);
+    try w.keyU32(p ++ ".attention.key_length", c.head_dim);
+    try w.keyU32(p ++ ".rope.dimension_count", c.rope_dim_count);
+    try w.keyF32(p ++ ".attention.layer_norm_rms_epsilon", c.rms_norm_eps);
+    try w.keyU32(p ++ ".vocab_size", k.vocab_rows);
+    try w.keyU32(p ++ ".vocab_size_unpadded", c.vocab_size);
+    try w.keyU32(p ++ ".attention.sliding_window", k.sliding_window);
+    var pattern: [inkling_layers]bool = undefined;
+    for (&pattern, 0..) |*b, layer| {
+        b.* = !k.isGlobal(@intCast(layer));
+    }
+    try w.key(p ++ ".attention.sliding_window_pattern", type_array);
+    try w.int(u32, type_bool);
+    try w.int(u64, pattern.len);
+    for (pattern) |b| {
+        try w.out.append(arena, @intFromBool(b));
+    }
+
+    try w.keyU32(p ++ ".shortconv.l_cache", k.conv_taps);
+    try w.keyU32(p ++ ".attention.relative_length", k.rel_rank);
+    try w.keyU32(p ++ ".attention.relative_extent", k.rel_extent);
+    try w.keyF32(p ++ ".attention.qk_clip", k.qk_clip);
+    try w.keyF32(p ++ ".attention.relative_clip", k.rel_clip);
+    try w.keyU32(p ++ ".attention.log_scale_floor", k.log_scale_floor);
+    try w.keyF32(p ++ ".attention.log_scale_alpha", k.log_scale_alpha);
+    try w.keyF32(p ++ ".final_logit_softcapping", k.softcap);
+    try w.keyU32(p ++ ".expert_count", k.moe.experts);
+    try w.keyU32(p ++ ".expert_used_count", k.moe.experts_used);
+    try w.keyU32(p ++ ".expert_feed_forward_length", k.moe.expert_ffn);
+    try w.keyF32(p ++ ".expert_weights_scale", k.moe.weights_scale);
+    try w.keyF32(p ++ ".activation.situ_beta", k.moe.situ_beta);
+    try w.keyF32(p ++ ".activation.situ_linear_beta", k.moe.situ_linear_beta);
+    try w.keyU32(p ++ ".loop.start", k.loop.start);
+    try w.keyU32(p ++ ".loop.end", k.loop.stop);
+    try w.keyU32(p ++ ".loop.count", k.loop.laps);
+    try w.keyU32(p ++ ".loop.gate_rank", k.loop.gate_rank);
+    try w.keyU32(p ++ ".attn_res.block_size", k.loop.block);
+
+    group = .tokenizer;
+    try w.keyStrings("tokenizer.ggml.tokens", &tokens);
+    try w.key("tokenizer.ggml.token_type", type_array);
+    try w.int(u32, type_i32);
+    try w.int(u64, tokens.len);
+    for (tokens) |_| {
+        try w.int(i32, 1);
+    }
+
+    try w.key("tokenizer.ggml.merges", type_array);
+    try w.int(u32, type_string);
+    try w.int(u64, 0);
+    try w.keyU32("tokenizer.ggml.bos_token_id", c.bos_token_id);
+    try w.keyU32("tokenizer.ggml.eos_token_id", c.eos_token_id);
+
+    // The tensor table, then the data. Each tensor starts at an aligned offset.
+    group = .tensor;
+    var offset: u64 = 0;
+    for (specs.items) |s| {
+        const n_dims: u32 = if (s.dims[2] != 0) 3 else if (s.dims[1] != 0) 2 else 1;
+        try w.string(s.name);
+        try w.field(u32, n_dims, .int);
+        for (s.dims[0..n_dims]) |d| {
+            try w.field(u64, d, .int);
+        }
+
+        try w.field(u32, @intFromEnum(s.dtype), .int);
+        try w.field(u64, offset, .offset);
+        offset = std.mem.alignForward(u64, offset + inklingSpecBytes(s), alignment);
+    }
+
+    try w.pad();
+    for (specs.items, 0..) |s, i| {
+        try writeInklingData(w, s, i);
+        try w.pad();
+    }
+
+    const bytes = try arena.alignedAlloc(u8, .fromByteUnits(alignment), out.items.len);
+    @memcpy(bytes, out.items);
+    return .{ .bytes = bytes, .fields = fields.items };
 }
 
 // -- helpers ----------------------------------------------------------------
@@ -756,4 +949,140 @@ fn writeHadamardKeys(
     try w.keyStrings(p ++ "weight_names", folded);
     try w.keyStrings(p ++ "inverse_weight_names", &.{loader.embed_tensor});
     try w.keyBool(p ++ "gdn_v_grouped", true);
+}
+
+// -- helpers: Inkling-2 file ------------------------------------------------
+
+/// The layer weights at the dims that the weight check requires, then the model tensors.
+fn inklingSpecs(
+    arena: Allocator,
+    c: *const loader.ModelCard,
+    specs: *std.ArrayList(InklingSpec),
+) !void {
+    var layer: u32 = 0;
+    while (layer < c.n_layers) : (layer += 1) {
+        for (std.enums.values(inkling_weights.Role)) |role| {
+            if (inkling_weights.presence(c, role, layer) == .absent) continue;
+
+            var buf: [64]u8 = undefined;
+            const name = try arena.dupe(u8, inkling_weights.roleName(&buf, role, layer));
+            const t = inklingDtype(role, layer);
+            try specs.append(arena, .{
+                .name = name,
+                .dims = inkling_weights.roleDims(c, role, layer),
+                .dtype = t,
+                .fill = if (t == .f32) fillOf(role) else .quant,
+            });
+        }
+    }
+
+    const d = c.embedding_length;
+    const rows = c.inkling.?.vocab_rows;
+    const model = [_]InklingSpec{
+        .{ .name = loader.embed_tensor, .dims = .{ d, rows, 0 }, .dtype = .q4_k, .fill = .quant },
+        .{
+            .name = inkling_weights.embed_norm_tensor,
+            .dims = .{ d, 0, 0 },
+            .dtype = .f32,
+            .fill = .norm,
+        },
+        .{ .name = loader.head_tensor, .dims = .{ d, rows, 0 }, .dtype = .q6_k, .fill = .quant },
+        .{ .name = loader.output_norm_tensor, .dims = .{ d, 0, 0 }, .dtype = .f32, .fill = .norm },
+        .{
+            .name = inkling_weights.output_res_query_tensor,
+            .dims = .{ d, 0, 0 },
+            .dtype = .f32,
+            .fill = .query,
+        },
+    };
+    try specs.appendSlice(arena, &model);
+}
+
+fn inklingDtype(role: inkling_weights.Role, layer: u32) dtype.GgmlType {
+    return switch (role) {
+        .ffn_gate_inp => .f32,
+        .ffn_gate_up_exps => .iq2_xxs,
+        .ffn_down_exps => if (layer < 3) .q2_0 else .iq4_nl,
+        else => if (role.isMatrix()) .q8_0 else .f32,
+    };
+}
+
+fn fillOf(role: inkling_weights.Role) FillKind {
+    return switch (role) {
+        .attn_norm, .attn_q_inp_norm, .attn_k_inp_norm, .attn_v_inp_norm, .ffn_norm => .norm,
+        .attn_q_clip, .attn_rel_clip => .scale,
+        .attn_k_conv, .attn_v_conv, .attn_post_conv, .ffn_post_conv => .conv,
+        .attn_rel_bias => .bias_table,
+        .attn_res_query, .ffn_res_query, .loop_msg_query => .query,
+        .exp_probs_b => .selection_bias,
+        else => .router,
+    };
+}
+
+fn inklingSpecBytes(s: InklingSpec) u64 {
+    const numel = @as(u64, s.dims[0]) * @max(s.dims[1], 1) * @max(s.dims[2], 1);
+    return dtype.bytesForNumelChecked(s.dtype, numel).?;
+}
+
+fn writeInklingData(w: Writer, s: InklingSpec, seed: usize) !void {
+    const n_bytes = inklingSpecBytes(s);
+    if (s.dtype == .f32) {
+        for (0..n_bytes / @sizeOf(f32)) |i| {
+            try w.int(u32, @bitCast(fillValue(s.fill, seed, i)));
+        }
+
+        return;
+    }
+
+    const block_bytes = dtype.bytesPerBlock(s.dtype);
+    for (0..n_bytes / block_bytes) |b| {
+        var block: [210]u8 = undefined;
+        const bytes = block[0..block_bytes];
+        for (bytes, 0..) |*x, i| {
+            x.* = @truncate(hash(seed, b * block_bytes + i));
+        }
+
+        switch (s.dtype) {
+            .q8_0, .iq2_xxs, .iq4_nl => std.mem.writeInt(u16, bytes[0..2], scale_2_10, .little),
+            .q2_0 => std.mem.writeInt(u16, bytes[0..2], scale_2_6, .little),
+            .q4_k => {
+                std.mem.writeInt(u16, bytes[0..2], scale_2_10, .little);
+                std.mem.writeInt(u16, bytes[2..4], scale_2_11, .little);
+            },
+            .q6_k => {
+                // Small sub-block scales keep the logits inside the softcap.
+                for (bytes[192..208]) |*x| {
+                    x.* = @bitCast(@as(i8, @intCast(x.* % 16)) - 8);
+                }
+
+                std.mem.writeInt(u16, bytes[208..210], scale_2_10, .little);
+            },
+            else => unreachable, // The file holds the 7 types of the header only.
+        }
+
+        try w.out.appendSlice(w.arena, bytes);
+    }
+}
+
+/// The value of element `i` of an f32 tensor of class `fill`.
+fn fillValue(fill: FillKind, seed: usize, i: usize) f32 {
+    const u = @as(f32, @floatFromInt(hash(seed, i) % 2001)) / 1000.0 - 1.0;
+    return switch (fill) {
+        .norm => 1.0 + 0.25 * u,
+        .scale => 1.0 + 0.5 * u,
+        .conv => 0.4 * u,
+        .bias_table => 0.5 * u,
+        .query => u,
+        .selection_bias => 0.05 * u,
+        .router => 0.1 * u,
+        .quant => unreachable, // A quantized tensor takes the block writer.
+    };
+}
+
+/// A hash of the tensor and the element, the splitmix64 finalizer.
+fn hash(seed: usize, i: usize) u64 {
+    var z: u64 = (@as(u64, seed) << 32) ^ @as(u64, i) +% 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
 }
