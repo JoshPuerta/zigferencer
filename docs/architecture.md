@@ -335,7 +335,7 @@ Recording every command of a step on the CPU still leaves the GPU idle if record
 
 | Execution Path | Families | Supported Weight Quantizations | KV Cache Dtypes |
 | --- | --- | --- | --- |
-| CPU (`naive`, `simd`, `simd_pf`) | Llama 3, Qwen3.5 | `Q8_0`, `Q4_0`, `Q4_1`, `Q6_K`, `Q2_0` *(note: `simd`/`simd_pf` accelerate `Q8_0`, `Q2_0`, and `f32`; `Q4_*` and `Q6_K` fall back to `naive` kernels parallelized across outputs)*. A file with a Hadamard rotation (`prism.hadamard.*` keys) runs here and on the fused GPU path | `f32`, `f16` |
+| CPU (`naive`, `simd`, `simd_pf`) | Llama 3, Qwen3.5 | `Q8_0`, `Q4_0`, `Q4_1`, `Q6_K`, `Q2_0` *(note: `simd`/`simd_pf` accelerate `Q8_0`, `Q4_0`, `Q2_0`, and `f32`. `Q4_1` and `Q6_K` fall back to `naive` kernels parallelized across outputs)*. A file with a Hadamard rotation (`prism.hadamard.*` keys) runs here and on the fused GPU path | `f32`, `f16` |
 | Fused GPU & Hybrid (`vulkan_fused`) | Llama 3, Qwen3.5 | Llama: `Q8_0`, `Q4_0`. Qwen3.5: `Q8_0`, `Q2_0`, and `f32` for `ssm_alpha` and `ssm_beta` only. The runner detects the quant of each matrix, so one model can mix the quants of its family. A Qwen3.5 file with a Hadamard rotation runs on the fused runner. A hybrid split of such a file refuses, and `--gpu-layers auto` runs it on the CPU when the whole model does not fit the VRAM | `f32`, `f16` |
 
 Activations are `f32` across all paths, and GDN recurrent states remain `f32` regardless of `--kv-dtype`.

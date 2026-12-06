@@ -15,7 +15,9 @@
 //! kernel at k past the LDS capacity. The bench buffers a `skip(<reason>)` line and goes on.
 //!
 //! Q4_0. Decode is bandwidth-bound, and Q4_0 reads about half the weight bytes of Q8_0. On the
-//! large shapes the Q4_0 GFLOP/s therefore reaches about 2x the Q8_0 GFLOP/s.
+//! large shapes the Q4_0 GFLOP/s therefore reaches about 2x the Q8_0 GFLOP/s. The simd and simd_pf
+//! lines run on one thread, and their rel_err column holds the normwise error, as in the Q2_0
+//! lines.
 //!
 //! Q2_0 GPU. `benchQ20Gpu` times the Q2_0 reduce kernel over the matrix shapes of a 5120-wide
 //! model against the naive Q2_0 reference. It reads about 0.28 bytes per weight, so the large
@@ -99,8 +101,8 @@ const BatchCpuCtx = struct {
     }
 };
 
-/// One CPU call of a Q2_0 kernel over `b` rows, through its batch entry.
-const Q20Ctx = struct {
+/// One CPU call of a quantized kernel over `b` rows, through its batch entry.
+const QuantCtx = struct {
     kernel: *const fn ([]const f32, Tensor, []f32, usize, usize) void,
     input: []const f32,
     w: Tensor,
@@ -345,6 +347,30 @@ pub fn benchQ40(gpa: std.mem.Allocator, io: std.Io, runner: anytype) !void {
             ref_hash,
             CpuQ4{ .input = input, .w = w_tensor, .out = ref_out },
         );
+
+        // Time the vector lines on one thread against the naive output.
+        const vec_out = try gpa.alignedAlloc(f32, .of(f32), c.out);
+        defer gpa.free(vec_out);
+        const vec_kernels = [_]*const fn ([]const f32, Tensor, []f32, usize, usize) void{
+            zigferencer.ops_simd.linearF32Q40Batch,
+            zigferencer.ops_simd_pf.linearF32Q40Batch,
+        };
+        const vec_names = [_][]const u8{ "simd_q4", "simd_pf_q4" };
+        const vec_tol = zigferencer.ops_simd_pf.requires.tolerance;
+        for (vec_kernels, vec_names) |kernel, name| {
+            const ctx: QuantCtx = .{
+                .kernel = kernel,
+                .input = input,
+                .w = w_tensor,
+                .o = vec_out,
+                .b = 1,
+            };
+            try ctx.run();
+            const norm = bench_util.normwiseError(ref_out, vec_out);
+            const t = try bench_util.timed(io, scale, ctx);
+            const status = bench_util.opStatus(vec_tol, norm, false);
+            rawLine(c.label, name, t.ms, bench_util.rate(t, work), norm, hashOut(vec_out), status);
+        }
 
         // Time the GPU line.
         if (comptime build_options.use_vulkan) {
@@ -709,7 +735,7 @@ fn q20Lines(
     const tol = zigferencer.ops_simd_pf.requires.tolerance;
     for (kernels, names, 0..) |kernel, name, ki| {
         for (batches, 0..) |b, bi| {
-            const ctx: Q20Ctx = .{
+            const ctx: QuantCtx = .{
                 .kernel = kernel,
                 .input = input[0 .. b * c.in],
                 .w = w_tensor,

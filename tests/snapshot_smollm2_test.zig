@@ -5,8 +5,13 @@
 //! of the suite. A regression in the GGUF parser, the tokenizer, any op, the KV cache, the
 //! scheduler or the sampler surfaces here.
 //!
-//! Q4_0 file. The Q4_0 case also drives the q4_0 and q4_1 CPU dequant-and-dot kernels. That file is
-//! a mixed quant: a q4_0 body, a few q4_1 ffn_down tensors, and a q8_0 tied embedding.
+//! Q4_0 file. The Q4_0 case also drives the q4_0 and q4_1 CPU linears. That file is a mixed quant:
+//! a q4_0 body, a few q4_1 ffn_down tensors, and a q8_0 tied embedding.
+//!
+//! Backends. The test runs on the CPU ops backend of the build, `-Dops-backend`. The default on a
+//! host with AVX2 and FMA is `simd_pf`. The naive backend takes scalar kernels. The `simd` and
+//! `simd_pf` backends take their own Q8_0 and Q4_0 vector kernels, with other output bits. The
+//! greedy ids of both snapshots are the same on every CPU backend.
 //!
 //! Capture. Both snapshots come from x86_64-linux with f32 activations and naive scalar kernels,
 //! and with the BOS handling of `vocab.addBos`. The ids match the llama.cpp reference for the Q4_0

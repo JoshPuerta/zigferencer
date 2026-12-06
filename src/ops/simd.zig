@@ -1,29 +1,28 @@
 //! The `@Vector(8, f32)` variant of `ops/naive.zig`. The public signatures match naive exactly,
 //! so the runner selects this backend by swapping one import. It takes the f32 linears from
-//! `linear_simd` and the Q8_0 and Q2_0 linears from `linear_simd.plain`, the attention part kernel
-//! and the serial row from `attention_simd.zig`, `residualAdd`, `rmsnorm`, `swiglu`, and
+//! `linear_simd` and the Q8_0, Q4_0, and Q2_0 linears from `linear_simd.plain`, the attention part
+//! kernel and the serial row from `attention_simd.zig`, `residualAdd`, `rmsnorm`, `swiglu`, and
 //! `sigmoidGate` from `elementwise_simd.zig`, the GDN key-head unit from `gdn_simd.zig`, and the
 //! Hadamard rotation from `hadamard_simd.zig`. It re-exports every other op from naive unchanged.
 //!
 //! Width. Width 8 matches the 256-bit AVX2 ymm register, and Zig lowers it to a NEON 4+4 pair.
 //!
 //! Reduction order. A vector reduction sums in a different order than a scalar loop, and the
-//! elementwise ops take the vector sigmoid. The f32, Q8_0, and Q2_0 linears add each product with
-//! one fused multiply-add and add the lanes in the lane tree order of `lane_tree_simd`. The GDN
-//! step takes the readout form and the lane arithmetic of `gdn_simd`. So the output differs bit
+//! elementwise ops take the vector sigmoid. The f32, Q8_0, Q4_0, and Q2_0 linears add each product
+//! with one fused multiply-add and add the lanes in the lane tree order of `lane_tree_simd`. The
+//! GDN step takes the readout form and the lane arithmetic of `gdn_simd`. So the output differs bit
 //! for bit from naive but stays inside the declared tolerance. naive stays the reference. The
 //! Hadamard rotation keeps the order of the scalar form, so it gives the bits of naive.
 //!
 //! Requirements. Every AVX2 target also carries F16C. Without F16C the f16 widening stays
 //! correct and runs scalar, so `requires` does not list it.
 //!
-//! Q4 and Q6_K. No vector kernel exists for these weight types, so they run the scalar
-//! dequant-and-dot of naive. The runner still parallelizes it across outputs. A Q4_0 model is
-//! much slower on the CPU than its Q8_0 form. Q2_0 has a vector kernel in `linear_simd` under the
-//! bit rule of the Q8_0 kernel.
+//! Q4_1 and Q6_K. No vector kernel exists for these weight types, so they run the scalar
+//! dequant-and-dot of naive. The runner still parallelizes it across outputs. Q4_0 and Q2_0 have
+//! a vector kernel in `linear_simd` under the bit rule of the Q8_0 kernel.
 //!
-//! Batch. The Q8_0 and Q2_0 batch forms are the panel path of `linear_simd`, bit-identical to
-//! per-row calls. The f32 batch form runs one B = 1 call per row, so it matches the single-row
+//! Batch. The Q8_0, Q4_0, and Q2_0 batch forms are the panel path of `linear_simd`, bit-identical
+//! to per-row calls. The f32 batch form runs one B = 1 call per row, so it matches the single-row
 //! call bit for bit.
 
 const std = @import("std");
@@ -69,8 +68,8 @@ pub const gdnStepKeyHead = gdn_simd.kernels.stepKeyHead;
 pub const hadamardRotateBlocks = hadamard_simd.rotateBlocks;
 pub const hadamardUnrotateEmbedding = hadamard_simd.unrotateEmbedding;
 
-pub const linearF32Q40 = naive.linearF32Q40;
-pub const linearF32Q40Batch = naive.linearF32Q40Batch;
+pub const linearF32Q40 = linear_simd.plain.linearF32Q40;
+pub const linearF32Q40Batch = linear_simd.plain.linearF32Q40Batch;
 pub const linearF32Q41 = naive.linearF32Q41;
 pub const linearF32Q41Batch = naive.linearF32Q41Batch;
 pub const linearF32Q6K = naive.linearF32Q6K;
@@ -257,4 +256,58 @@ test "simd linearF32Q20 matches naive within a normwise tolerance" {
     }
     try std.testing.expect(max_ref > 0);
     try std.testing.expect(max_diff <= 1e-3 * max_ref);
+}
+
+test "simd linearF32Q40 and its batch match naive within a normwise tolerance" {
+    const gpa = std.testing.allocator;
+    const in_features: usize = 576;
+    const out_features: usize = 1531;
+    const batch: usize = 3;
+    const output_bytes = (in_features / 32) * 18;
+
+    const inputs = try gpa.alloc(f32, batch * in_features);
+    defer gpa.free(inputs);
+
+    const w_data = try gpa.alloc(u8, out_features * output_bytes);
+    defer gpa.free(w_data);
+
+    const out_naive = try gpa.alloc(f32, batch * out_features);
+    defer gpa.free(out_naive);
+
+    const out_vec = try gpa.alloc(f32, batch * out_features);
+    defer gpa.free(out_vec);
+
+    var prng = std.Random.DefaultPrng.init(0x40_51d);
+    for (inputs) |*x| {
+        x.* = prng.random().float(f32) * 2 - 1;
+    }
+
+    linear_simd.fillTestWeightQ40(prng.random(), w_data, in_features, out_features);
+    const w: Tensor = .{
+        .dtype = .q4_0,
+        .n_dims = 2,
+        .shape = .{ @intCast(in_features), @intCast(out_features), 0, 0 },
+        .byte_stride = .{ @intCast(output_bytes), 0, 0, 0 },
+        .data = w_data,
+    };
+
+    naive.linearF32Q40Batch(inputs, w, out_naive, batch, out_features);
+    linearF32Q40(inputs[0..in_features], w, out_vec[0..out_features]);
+    for ([_]usize{ 1, batch }) |b| {
+        const n = b * out_features;
+        if (b > 1) {
+            linearF32Q40Batch(inputs[0 .. b * in_features], w, out_vec, b, out_features);
+        }
+
+        // A dot of random weights can cancel to near zero, so one output cannot carry a relative
+        // bound. The bound holds for the largest difference against the largest output.
+        var max_diff: f32 = 0;
+        var max_ref: f32 = 0;
+        for (out_naive[0..n], out_vec[0..n]) |r, v| {
+            max_diff = @max(max_diff, @abs(r - v));
+            max_ref = @max(max_ref, @abs(r));
+        }
+        try std.testing.expect(max_ref > 0);
+        try std.testing.expect(max_diff <= 1e-3 * max_ref);
+    }
 }

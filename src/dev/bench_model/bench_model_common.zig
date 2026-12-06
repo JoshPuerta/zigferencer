@@ -114,7 +114,8 @@ pub const Options = struct {
         .json = args.Doc{
             .group = "common",
             .text = "machine-readable output (tools/gate.py).\n" ++
-                "Each run adds itl_by_depth, the mean ITL per 512 KV positions",
+                "Each run adds itl_by_depth, the mean ITL per 512 KV positions.\n" ++
+                "With drafts on, it counts and times draft rounds",
         },
         .prompt_tokens = args.Doc{
             .group = "prompt shape",
@@ -188,7 +189,8 @@ pub const PlanInfo = struct {
 };
 
 /// One bucket of the ITL depth curve: the decode steps that wrote a position
-/// in `pos .. pos + itl_bucket_positions`, and their summed wall time.
+/// in `pos .. pos + itl_bucket_positions`, and their summed wall time. With drafts on, a step is a
+/// draft round at the position of its first row.
 pub const DepthBucket = struct {
     pos: u32,
     steps: u32,

@@ -37,6 +37,13 @@ pub fn requireNoRecurrentState(comptime T: type) void {
     }
 }
 
+/// True when the runner type `T` declares the draft entries `draftStep` and `commitDrafts`. The
+/// draft loop of `generate.decode` runs on such a runner when its `draft_rows_max` is positive.
+/// `@hasDecl` sees only public declarations of another file, so both entries must be `pub`.
+pub fn hasDraftEntries(comptime T: type) bool {
+    return @hasDecl(T, "draftStep") and @hasDecl(T, "commitDrafts");
+}
+
 /// The surface `Sessions` reads. The optional entries can be absent. `evictSlot` brings the swap
 /// surface with it.
 pub fn requireSessionsSurface(comptime T: type) void {
@@ -167,9 +174,15 @@ fn requireRecurrentHooks(comptime T: type) void {
 }
 
 /// The commit of a runner that takes draft rows, and the count that sizes its verify run. The
-/// draft loop of `generate.decode` reads both.
+/// draft loop of `generate.decode` reads both. A runner with one draft entry alone runs the plain
+/// loop, so the check refuses it.
 fn requireDraftHooks(comptime T: type) void {
-    if (!@hasDecl(T, "commitDrafts")) return;
+    const one = @hasDecl(T, "draftStep") or @hasDecl(T, "commitDrafts");
+    if (one and !hasDraftEntries(T)) {
+        @compileError("runner surface: " ++ @typeName(T) ++ " declares one draft entry, " ++
+            "so it must declare both 'draftStep' and 'commitDrafts'");
+    }
+    if (!hasDraftEntries(T)) return;
 
     checkFn(T, "commitDrafts", &.{ u32, u32 }, void);
     requireField(T, "draft_rows_max", u32);

@@ -128,7 +128,7 @@ pub fn printJson(
                 r.ttft_ms, r.itl_ms, r.tok_s, r.tokens_generated, r.tokens_hash,
             },
         );
-        try printDepthJson(w, r.itl_by_depth);
+        try printDepthJson(w, r.itl_by_depth, r.draft_max > 0);
         try w.writeAll(",");
         try printDraftJson(w, r.draft_max, r.draft);
         try w.writeAll("}");
@@ -187,14 +187,14 @@ fn printDrafts(w: *Io.Writer, results: []const RunResult) !void {
     }
 
     try w.print(
-        "drafts:   max {d}  draft_rounds={d}  drafts={d}  matched={d}  acceptance={d:.3}  " ++
+        "drafts:   max {d}  draft_rounds={d}  drafts={d}  matched={d}  match_rate={d:.3}  " ++
             "tokens_per_draft_round={d:.3}\n",
         .{
             draft_max,
             counts.draft_rounds,
             counts.drafts,
             counts.matched,
-            acceptance(counts),
+            matchRate(counts),
             tokensPerRound(counts),
         },
     );
@@ -230,14 +230,14 @@ fn printDraftJson(w: *Io.Writer, draft_max: u32, counts: step_stats.DraftCounts)
 
     const s = counts.draft_step;
     try w.print(
-        "],\"acceptance\":{d:.3},\"tokens_per_draft_round\":{d:.3},\"draft_steps\":{d}," ++
+        "],\"match_rate\":{d:.3},\"tokens_per_draft_round\":{d:.3},\"draft_steps\":{d}," ++
             "\"draft_step_ms\":{d:.3},\"draft_step_ms_per_step\":{d:.3}}}",
-        .{ acceptance(counts), tokensPerRound(counts), s.count, s.sumMs(), s.avgMs() },
+        .{ matchRate(counts), tokensPerRound(counts), s.count, s.sumMs(), s.avgMs() },
     );
 }
 
 /// The matched share of the drafts. Zero with no draft.
-fn acceptance(c: step_stats.DraftCounts) f64 {
+fn matchRate(c: step_stats.DraftCounts) f64 {
     if (c.drafts == 0) return 0;
     return @as(f64, @floatFromInt(c.matched)) / @as(f64, @floatFromInt(c.drafts));
 }
@@ -250,8 +250,10 @@ fn tokensPerRound(c: step_stats.DraftCounts) f64 {
 }
 
 /// The ITL depth curve as one JSON member. The keys avoid `itl_ms` and `ttft_ms`, because the
-/// sweep scripts grep every match of those.
-fn printDepthJson(w: *Io.Writer, buckets: []const DepthBucket) !void {
+/// sweep scripts grep every match of those. The sink gets one time for each verify run, so with
+/// `draft_rounds` set each bucket counts draft rounds, and `mean_ms` is the mean of a draft round.
+fn printDepthJson(w: *Io.Writer, buckets: []const DepthBucket, draft_rounds: bool) !void {
+    const count_key = if (draft_rounds) "draft_rounds" else "steps";
     try w.writeAll("\"itl_by_depth\":[");
     for (buckets, 0..) |b, i| {
         if (i > 0) {
@@ -259,8 +261,8 @@ fn printDepthJson(w: *Io.Writer, buckets: []const DepthBucket) !void {
         }
 
         try w.print(
-            "{{\"pos\":{d},\"steps\":{d},\"mean_ms\":{d:.3}}}",
-            .{ b.pos, b.steps, b.meanMs() },
+            "{{\"pos\":{d},\"{s}\":{d},\"mean_ms\":{d:.3}}}",
+            .{ b.pos, count_key, b.steps, b.meanMs() },
         );
     }
 
@@ -323,7 +325,7 @@ test "printDepthJson: one member on one line, no key the sweep scripts grep" {
         .{ .pos = 0, .steps = 4, .ns = 10_000_000 },
         .{ .pos = 512, .steps = 2, .ns = 7_000_000 },
     };
-    try printDepthJson(&w, &buckets);
+    try printDepthJson(&w, &buckets, false);
     const out = w.buffered();
     try std.testing.expectEqualStrings(
         \\"itl_by_depth":[{"pos":0,"steps":4,"mean_ms":2.500},{"pos":512,"steps":2,"mean_ms":3.500}]
@@ -334,8 +336,16 @@ test "printDepthJson: one member on one line, no key the sweep scripts grep" {
 
     var empty_buf: [empty_test_bytes]u8 = undefined;
     var empty: Io.Writer = .fixed(&empty_buf);
-    try printDepthJson(&empty, &.{});
+    try printDepthJson(&empty, &.{}, false);
     try std.testing.expectEqualStrings("\"itl_by_depth\":[]", empty.buffered());
+
+    // With drafts on, each bucket names its count as draft rounds.
+    var rounds_buf: [json_test_bytes]u8 = undefined;
+    var rounds: Io.Writer = .fixed(&rounds_buf);
+    try printDepthJson(&rounds, buckets[0..1], true);
+    try std.testing.expectEqualStrings(
+        \\"itl_by_depth":[{"pos":0,"draft_rounds":4,"mean_ms":2.500}]
+    , rounds.buffered());
 }
 
 test "printHostSteps: merged host steps print one line each, an untimed run prints none" {
@@ -394,14 +404,14 @@ test "printDraftJson: the counts, one matched entry for each draft index, and ze
     counts.draft_step.add(4_000_000);
     try printDraftJson(&w, 3, counts);
     try std.testing.expectEqualStrings(
-        \\"drafts":{"draft_max":3,"draft_rounds":4,"drafts":11,"matched":6,"matched_at":[3,2,1],"acceptance":0.545,"tokens_per_draft_round":2.500,"draft_steps":2,"draft_step_ms":6.000,"draft_step_ms_per_step":3.000}
+        \\"drafts":{"draft_max":3,"draft_rounds":4,"drafts":11,"matched":6,"matched_at":[3,2,1],"match_rate":0.545,"tokens_per_draft_round":2.500,"draft_steps":2,"draft_step_ms":6.000,"draft_step_ms_per_step":3.000}
     , w.buffered());
     try std.testing.expect(std.mem.find(u8, w.buffered(), "\"itl_ms\":") == null);
 
     var plain: Io.Writer = .fixed(&buf);
     try printDraftJson(&plain, 0, .{});
     try std.testing.expectEqualStrings(
-        \\"drafts":{"draft_max":0,"draft_rounds":0,"drafts":0,"matched":0,"matched_at":[],"acceptance":0.000,"tokens_per_draft_round":0.000,"draft_steps":0,"draft_step_ms":0.000,"draft_step_ms_per_step":0.000}
+        \\"drafts":{"draft_max":0,"draft_rounds":0,"drafts":0,"matched":0,"matched_at":[],"match_rate":0.000,"tokens_per_draft_round":0.000,"draft_steps":0,"draft_step_ms":0.000,"draft_step_ms_per_step":0.000}
     , plain.buffered());
 }
 
@@ -452,7 +462,7 @@ test "printDrafts: a run with drafts prints the counts, the matches, and the dra
     r.draft.draft_step.add(1_000_000);
     try printDrafts(&w, &.{ r, r });
     try std.testing.expectEqualStrings(
-        "drafts:   max 2  draft_rounds=2  drafts=4  matched=2  acceptance=0.500  " ++
+        "drafts:   max 2  draft_rounds=2  drafts=4  matched=2  match_rate=0.500  " ++
             "tokens_per_draft_round=2.000\n" ++
             "matched:  draft 1=2  draft 2=0\n" ++
             "draft_step_ms: total=8.000  per_step=2.000  steps=4\n",

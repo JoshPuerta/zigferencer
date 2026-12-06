@@ -23,6 +23,8 @@
 //!
 //! Q2_0 alone. `zig build bench -- matmul-q20-cpu` runs the CPU Q2_0 matmul lines alone.
 //!
+//! Q4_0 alone. `zig build bench -- matmul-q40` runs the Q4_0 matmul lines alone.
+//!
 //! Roofs alone. `zig build bench -- peak` runs the compute and cache roofs of `bench_peak` and then
 //! the DRAM bandwidth table, before the GPU runner starts.
 
@@ -93,6 +95,12 @@ pub fn main(init: std.process.Init) !void {
             r.deinit();
         }
     };
+
+    // Run the Q4_0 matmul lines alone when asked.
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "matmul-q40")) {
+        try matmul.benchQ40(gpa, io, runner);
+        return;
+    }
 
     // Run the attention kernel set grid alone when asked.
     if (comptime build_options.use_vulkan) {

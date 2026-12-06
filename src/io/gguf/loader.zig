@@ -14,7 +14,8 @@
 //! `debug`, because the test runner fails a test that logs an error.
 //!
 //! Next-token blocks. A file can hold next-token prediction blocks after the trunk. The card counts
-//! the trunk alone. The loader binds the tensors of the blocks, and no runner reads them.
+//! the trunk alone. The loader binds the tensors of the blocks. The CPU runner reads them when
+//! drafting is on, and the other runners skip them.
 //!
 //! Per-layer arrays. A file can hold a head count as an array of one value per layer. The runners
 //! size every layer alike, so the loader reads one value and refuses an array of unequal values.

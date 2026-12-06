@@ -13,7 +13,7 @@ on no backend.
 | `naive.zig` | The scalar reference and the whole op surface. |
 | `simd.zig` | The vector backend for AVX2 and FMA or NEON, without prefetch, the control for `simd_pf`. |
 | `simd_pf.zig` | The vector backend for AVX2 and FMA or NEON, with prefetch, the auto default. |
-| `linear_simd.zig` | The Q8_0 and Q2_0 linear kernels that both SIMD backends share. |
+| `linear_simd.zig` | The Q8_0, Q4_0, and Q2_0 linear kernels that both SIMD backends share. |
 | `attention_simd.zig` | The vector attention kernels that both SIMD backends share. |
 | `elementwise_simd.zig` | The vector `residualAdd`, `rmsnorm`, `swiglu`, and `sigmoidGate` of both SIMD backends. |
 | `exp_simd.zig` | The vector `expNeg` and `sigmoid`. |
@@ -35,7 +35,7 @@ fallback, never a gap.
 | --- | --- | --- | --- | --- |
 | The op surface | `naive.zig` (attention in `attention_naive.zig`) | The linears with `Batch` forms, the dequants, `embedLookup`, `rmsnorm`, `swiglu`, `sigmoidGate`, `residualAdd`, `ropeInplace`, `ropeHeads`, the attention part, merge, and row, `swiglu_flops_per_element`, and `gdnStepKeyHead` | the file itself | `simd`, `simd_pf`, `linear_dispatch`, the runners |
 | `requires` | each backend | An `OpRequires`: the target and the tolerance against `naive` | each backend | `cli/info`, `tools/bench_util` |
-| The Q8_0 and Q2_0 linears | `linear_simd.zig` | `plain` and `prefetched` sets of `linearF32Q80`, `linearF32Q80Batch`, `linearF32Q20`, and `linearF32Q20Batch` | the file itself | `simd`, `simd_pf` |
+| The Q8_0, Q4_0, and Q2_0 linears | `linear_simd.zig` | `plain` and `prefetched` sets of `linearF32Q80`, `linearF32Q40`, `linearF32Q20`, and their batch forms | the file itself | `simd`, `simd_pf` |
 | The attention kernels | `attention_simd.zig` | `plain` and `prefetched` sets of part, merge, and row | the file itself | `simd`, `simd_pf` |
 | `expNeg` | `exp_simd.zig` | The vector exponential for inputs at or below 0 | the file itself | `attention_simd`, `runtime/sampler` |
 | `sigmoid` | `exp_simd.zig` | The lane-wise sigmoid on `expNeg` | the file itself | `elementwise_simd`, `gdn_simd`, `tools/simd_probe`, the tests |
@@ -70,8 +70,8 @@ sets them from `-Dops-backend`:
        otherwise       -->  ops/naive.zig
 ```
 
-The SIMD files share the Q8_0 and Q2_0 linears, the attention kernels, the elementwise ops, and the
-GDN step:
+The SIMD files share the Q8_0, Q4_0, and Q2_0 linears, the attention kernels, the elementwise ops,
+and the GDN step:
 
 ```
   simd.zig     --> linear_simd.plain         ---+--> lane_tree_simd.transposeAdd, laneSum
@@ -129,7 +129,7 @@ serial reference. `ops_vulkan/shaders/gdn_chunk_scan.comp` follows the
    - An attention head width off the lane grid or over 256: the naive kernel.
    - The GDN conv, `gdn.convStep`: 4 scalar taps per channel, shared with the reference.
    - The GDN per-head scalars (`sigmoid(b)`, `softplus`, the decay): scalar `@exp` and `@log`.
-   - The Q4_0, Q4_1, and Q6_K linears, `dequantQ80`, and `embedLookup`: naive.
+   - The Q4_1 and Q6_K linears, `dequantQ80`, and `embedLookup`: naive.
    - The Hadamard rotation under a block of 8 values: `hadamard.zig`.
 6. **Build mirror.** `resolveOpsBackend` in `build.zig` does not read `requires`.
    `simdBackendSupportedBy` mirrors what the two SIMD backends declare, and the two must agree.

@@ -280,15 +280,21 @@ fn runHost(
 ) !void {
     const b = t.boot;
     const ctx = b.ctx;
-    const window = b.plan.window;
+    // A device boot sizes a plain window, so a fallback to the host takes the window of the CPU
+    // runner here. The placement of that fallback holds the same window.
+    const input = b.device_input.input;
+    const window = resolve_mod.hostWindow(.run, input, b.loaded.card, b.kvDtype(), b.plan.window);
 
     // Plan the KV and log the placement.
     const plan = if (comptime Family.run_logs_every_placement)
-        logHostPlan(b)
+        logHostPlan(b, window)
     else
         kv_budget.pinned(1, window.base);
 
     std.debug.assert(plan.window == window.base);
+    if (placement) |p| {
+        if (p == .ok) std.debug.assert(p.ok.plan.window == window.base);
+    }
 
     if (comptime !Family.run_logs_every_placement) {
         boot_lines.logSessionWindow(window);
@@ -475,8 +481,7 @@ fn runHybrid(
 }
 
 /// Log the placement and the window of the host plan, and return the plan. The base window stands.
-fn logHostPlan(b: *const Boot) kv_budget.KvPlan {
-    const window = b.plan.window;
+fn logHostPlan(b: *const Boot, window: resolve_mod.Window) kv_budget.KvPlan {
     const host = resolve_mod.runHost(b.loaded.card, b.device_input.model, b.kvDtype(), window);
     logLayerSplit(host.report.?);
     boot_lines.logSessionWindow(window);
