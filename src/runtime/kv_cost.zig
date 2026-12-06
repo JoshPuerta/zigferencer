@@ -5,7 +5,9 @@
 //!
 //! Layer kinds. A Llama layer holds the same KV and no recurrent state. A Qwen3.5 full-attention
 //! layer holds KV rows a token. A GDN layer holds one recurrent state and one conv ring a slot,
-//! which stay f32 under any KV dtype. One product over the layer count cannot size this mix.
+//! which stay f32 under any KV dtype. One product over the layer count cannot size this mix. An
+//! Inkling-2 layer sums its visits: a global visit holds KV rows a token, and a window visit
+//! holds a ring of KV rows at any position. Each visit holds one f32 conv state.
 
 const std = @import("std");
 const dtype = @import("../core/dtype.zig");
@@ -18,17 +20,19 @@ const qwen_layer = @import("qwen_layer.zig");
 
 // -- api --------------------------------------------------------------------
 
-/// The per-layer size of the model the card states: Qwen3.5 with GDN layers, else Llama.
+/// The per-layer size of the model the card states.
 pub fn costVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_budget.KvCostVector {
-    return if (card.gdn != null) qwenCostVector(
-        card,
-        kv_dtype,
-    ) else llamaCostVector(card, kv_dtype);
+    return switch (card.arch) {
+        .llama => llamaCostVector(card, kv_dtype),
+        .qwen35 => qwenCostVector(card, kv_dtype),
+        .inkling2_loop => inklingCostVector(card, kv_dtype),
+    };
 }
 
 /// The Llama vector is uniform, and its fixed column is zero.
 pub fn llamaCostVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_budget.KvCostVector {
     std.debug.assert(card.gdn == null);
+    std.debug.assert(card.inkling == null);
 
     const vector = kv_budget.KvCostVector.uniform(
         card.n_layers,
@@ -55,6 +59,30 @@ pub fn qwenCostVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_budget
         } else {
             vector.set(li, 0, gdn_bytes);
         }
+    }
+
+    validate(vector, card, kv_dtype);
+    return vector;
+}
+
+/// The Inkling-2 vector by physical layer: each entry is the cost of one visit times the visits
+/// of the layer.
+pub fn inklingCostVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_budget.KvCostVector {
+    const k = card.inkling.?;
+    std.debug.assert(card.gdn == null);
+
+    const shape = card.kvShape().windowed.?;
+    const row_pair: u64 = 2 * kv_dtype.rowBytes(card.n_kv_heads * card.head_dim);
+    var vector = kv_budget.KvCostVector.uniform(card.n_layers, 0);
+    var li: u32 = 0;
+    while (li < card.n_layers) : (li += 1) {
+        const visits: u64 = k.loop.layerVisits(li);
+        const visit = shape.visitCost(row_pair, k.isGlobal(li));
+        vector.set(
+            li,
+            visits * visit.kv_bytes_per_token,
+            visits * visit.fixed_state_bytes_per_slot,
+        );
     }
 
     validate(vector, card, kv_dtype);
@@ -157,6 +185,57 @@ test "costVector: the 2B card sizes attention and GDN apart, and the dtype moves
             }
         }
     }
+}
+
+test "costVector: Inkling-2-Mini holds 8 global visits a token and 40 rings at any window" {
+    const card = testCard(.inkling2_loop);
+    // The scalar terms: window 1024, 8 KV heads of 128, conv state of 3 steps of 6656 values.
+    const ring_rows: u64 = 1024 - 1 + limits.step_rows_max;
+    const conv_bytes: u64 = 3 * (2 * 1024 + 2 * 2304) * 4;
+    try std.testing.expectEqual(@as(u64, 1287), ring_rows);
+    try std.testing.expectEqual(@as(u64, 79_872), conv_bytes);
+
+    for ([_]dtype.KvDtype{ .f32, .f16 }) |kv_dtype| {
+        const row_pair: u64 = 2 * 1024 * @as(u64, if (kv_dtype == .f16) 2 else 4);
+        const want: kv_budget.KvCostModel = .{
+            .kv_bytes_per_token = 8 * row_pair,
+            .fixed_state_bytes_per_slot = 40 * ring_rows * row_pair + 48 * conv_bytes,
+        };
+        const vector = costVector(card, kv_dtype);
+        try std.testing.expectEqual(want, vector.total());
+        try std.testing.expectEqual(want, kv_budget.costModel(card.kvShape(), kv_dtype));
+
+        // Layers 5 and 23 run once, layers 11 and 17 run 3 laps, and each visit is global.
+        // Layers 0 and 6 are window layers outside and inside the core.
+        const entries = vector.layers();
+        try std.testing.expectEqual(row_pair, entries[5].kv_bytes_per_token);
+        try std.testing.expectEqual(conv_bytes, entries[5].fixed_bytes_per_slot);
+        try std.testing.expectEqual(3 * row_pair, entries[11].kv_bytes_per_token);
+        try std.testing.expectEqual(3 * conv_bytes, entries[11].fixed_bytes_per_slot);
+        try std.testing.expectEqual(@as(u32, 0), entries[0].kv_bytes_per_token);
+        const ring_visit = ring_rows * row_pair + conv_bytes;
+        try std.testing.expectEqual(ring_visit, entries[0].fixed_bytes_per_slot);
+        try std.testing.expectEqual(@as(u32, 0), entries[6].kv_bytes_per_token);
+        try std.testing.expectEqual(3 * ring_visit, entries[6].fixed_bytes_per_slot);
+    }
+
+    // The rings of the 40 window visits at f16 KV: 40 * 1287 * 4096 bytes, 201 MiB.
+    const rings_f16: u64 = 40 * ring_rows * 4_096;
+    try std.testing.expectEqual(@as(u64, 210_862_080), rings_f16);
+    try std.testing.expectEqual(@as(u64, 201), rings_f16 >> 20);
+}
+
+test "costVector: an Inkling-2 window past the ring grows the global visits alone" {
+    const costs = costVector(testCard(.inkling2_loop), .f16);
+    const fixed = costs.total().fixed_state_bytes_per_slot;
+    const short = kv_budget.slotSpanBytes(.{ .n_slots = 1, .window = 512, .costs = costs }, 0, 24);
+    const long_kv: kv_budget.KvStructure = .{ .n_slots = 1, .window = 32_768, .costs = costs };
+    const long = kv_budget.slotSpanBytes(long_kv, 0, 24);
+    // A window past the 1287 ring rows adds 8 global row pairs a token, and the rings stay.
+    try std.testing.expectEqual(@as(u64, 512) * 32_768 + fixed, short);
+    try std.testing.expectEqual((32_768 - 512) * 8 * @as(u64, 4_096), long - short);
+    // The global KV at 32768 positions is 1024 MiB.
+    try std.testing.expectEqual(@as(u64, 1 << 30), long - fixed);
 }
 
 test "draftCost: drafting off holds nothing, and a block adds its KV and its rows" {

@@ -428,10 +428,11 @@ fn servePlacement(
     const slots = hybridSlots(shape.structural_slots, shape.slots_req != null) catch
         return .{ .placement = .{ .refused = .{ .hybrid_slots = shape.structural_slots } } };
     const c = caps(card, m, d.vram, d.driver, window.ceiling, slots, kv_dtype);
-    const cost = kv_budget.costModel(card.kvShape(), kv_dtype);
+    const kv_shape = card.kvShape();
+    const cost = kv_budget.costModel(kv_shape, kv_dtype);
     const clamped = clampDefault(
         slots,
-        card.kvShape().kv_row_elems,
+        kv_shape.kv_row_elems,
         kv_dtype,
         d.buffer_limits,
         window.base,
@@ -532,12 +533,13 @@ fn serveFused(
     const m = resources.model.?;
     const d = resources.device.?;
     const min_slots = entryValues(&card).fused_min_slots;
-    const cost = kv_budget.costModel(card.kvShape(), kv_dtype);
+    const kv_shape = card.kvShape();
+    const cost = kv_budget.costModel(kv_shape, kv_dtype);
     // The flag checks fixed every count at one or more, so a floor of one keeps each count.
     std.debug.assert(shape.batch >= 1);
     std.debug.assert(shape.structural_slots >= 1);
     if (shape.slots_req) |s| std.debug.assert(s >= 1);
-    const kv_row_elems = card.kvShape().kv_row_elems;
+    const kv_row_elems = kv_shape.kv_row_elems;
     var out: Fused = undefined;
     if (shape.slots_req != null or shape.kv_vram_bytes != null or shape.kv_vram_rest) {
         // Plan a VRAM budget. `--kv-vram` states X, and X sets the slot count. `--vram-slots`
@@ -702,8 +704,7 @@ fn sessionPlacement(
     } else {
         layer_choice.selects = placementKindFor(flag, split.host_layers, n_layers);
         switch (layer_choice.selects.?) {
-            // The host placement runs at the base window. Only the device clamps it. A CPU
-            // runner that drafts also holds the block KV.
+            // The host placement runs at the base window. Only the device clamps it.
             .cpu => return .{
                 .layer_choice = layer_choice,
                 .placement = .{
@@ -713,7 +714,7 @@ fn sessionPlacement(
                             input,
                             card,
                             kv_dtype,
-                            resolve.hostWindow(.run, input, card, kv_dtype, window),
+                            window,
                             resources,
                         ),
                     },
@@ -1215,6 +1216,7 @@ test "clampSession: the cut is recorded once, and a named window passes" {
     card.n_kv_heads = 2;
     card.head_dim = 256;
     card.gdn = null;
+    card.inkling = null;
     const run: Window = .{
         .base = 174_592,
         .ceiling = limits.max_model_ctx,

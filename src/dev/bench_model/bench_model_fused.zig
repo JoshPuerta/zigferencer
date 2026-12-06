@@ -63,8 +63,7 @@ pub fn bench(comptime Family: type, b: *const Bench) !void {
 pub fn place(b: *const Bench, ctxp: *vulkan_ctx_mod.Context) !device_placement.Fused {
     const f = try boot_resources.fusedOn(b.ctx.io, b.device_input, ctxp);
     _ = try boot_lines.logFused(b.ctx.io, b.model.pub_name, f, true, false, b.kvDtype());
-    const window = f.plan.window;
-    _ = boot_lines.logDrafts(b.loaded.card, b.kvDtype(), b.plan.drafts, .bench_device, window);
+    _ = boot_lines.logDrafts(b.loaded.card, b.kvDtype(), b.plan.drafts, .device, f.plan.window);
     return f;
 }
 

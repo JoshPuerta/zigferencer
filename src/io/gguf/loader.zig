@@ -14,8 +14,7 @@
 //! `debug`, because the test runner fails a test that logs an error.
 //!
 //! Next-token blocks. A file can hold next-token prediction blocks after the trunk. The card counts
-//! the trunk alone. The loader binds the tensors of the blocks. The CPU runner reads them when
-//! drafting is on, and the other runners skip them.
+//! the trunk alone. The loader binds the tensors of the blocks, and no runner reads them.
 //!
 //! Per-layer arrays. A file can hold a head count as an array of one value per layer. The runners
 //! size every layer alike, so the loader reads one value and refuses an array of unequal values.
@@ -173,6 +172,14 @@ pub const LoopParams = struct {
 
         return n_layers + (self.laps - 1) * (self.stop - self.start);
     }
+
+    /// The visits of physical layer `layer` in one token: `laps` for a core layer, else 1.
+    pub fn layerVisits(self: LoopParams, layer: u32) u32 {
+        assert(self.start < self.stop);
+        assert(self.laps >= 1);
+
+        return if (layer >= self.start and layer < self.stop) self.laps else 1;
+    }
 };
 
 /// The values of an Inkling-2 card past the shared ones. Present only for `.inkling2_loop`.
@@ -301,12 +308,15 @@ pub const ModelCard = struct {
     /// The rotation of the folded matrices. Null: the file folds no matrix.
     hadamard_rotation: ?HadamardRotation = null,
 
-    /// The dimensions that size the KV, as a plain value for the planner. The shape counts layers
-    /// and not visits, so every caller refuses an Inkling-2 card first.
+    /// The dimensions that size the KV, as a plain value for the planner. An Inkling-2 card
+    /// counts its visits in the windowed form.
     pub fn kvShape(self: ModelCard) kv_budget.KvShape {
+        assert(self.gdn == null or self.inkling == null);
+
         return .{
             .n_layers = self.n_layers,
             .kv_row_elems = self.n_kv_heads * self.head_dim,
+            .windowed = if (self.inkling) |k| windowedShape(self, k) else null,
             .recurrent = if (self.gdn) |g| .{
                 .full_attention_interval = g.full_attention_interval,
                 .conv_kernel = g.conv_kernel,
@@ -317,6 +327,42 @@ pub const ModelCard = struct {
         };
     }
 };
+
+/// The visits of an Inkling-2 card by kind. The conv state of a visit holds `conv_taps - 1` past
+/// steps of four streams: the K and V projections and the attention and MoE outputs.
+fn windowedShape(card: ModelCard, k: InklingParams) kv_budget.KvShape.Windowed {
+    assert(card.n_layers <= limits.max_layers);
+    assert(k.conv_taps >= 2);
+
+    var window_visits: u32 = 0;
+    var global_visits: u32 = 0;
+    var layer: u32 = 0;
+    while (layer < card.n_layers) : (layer += 1) {
+        const visits = k.loop.layerVisits(layer);
+        if (k.isGlobal(layer)) {
+            global_visits += visits;
+        } else {
+            window_visits += visits;
+        }
+    }
+    assert(window_visits + global_visits == k.loop.visits(card.n_layers));
+
+    return .{
+        .window = k.sliding_window,
+        .ring_rows = kv_budget.KvShape.Windowed.ringRows(k.sliding_window),
+        .window_visits = window_visits,
+        .global_visits = global_visits,
+        // The card check refuses a conv state past 32 bits.
+        .conv_elems = @intCast(convElems(card, k)),
+    };
+}
+
+/// The f32 values of the conv state of one visit, as u64 because no card check bounds
+/// `embedding_length`. `checkInklingState` refuses a count past 32 bits before `kvShape` casts it.
+fn convElems(card: ModelCard, k: InklingParams) u64 {
+    const kv_row: u64 = @as(u64, card.n_kv_heads) * card.head_dim;
+    return @as(u64, k.conv_taps - 1) * (2 * kv_row + 2 * @as(u64, card.embedding_length));
+}
 
 pub const TensorRef = struct {
     name: []const u8,
@@ -1293,6 +1339,55 @@ fn checkInkling(
 
     try checkInklingTables(card, k, file, refusal_level);
     try checkInklingLoop(card, k.loop, file, refusal_level);
+    try checkInklingState(card, k, file, refusal_level);
+}
+
+/// The planner sizes the state of one slot at f32 KV under the two ceilings of `limits.zig`. A
+/// layer holds the rings and the conv states of all its visits.
+fn checkInklingState(
+    card: ModelCard,
+    k: InklingParams,
+    file: []const u8,
+    comptime refusal_level: std.log.Level,
+) Error!void {
+    assert(k.sliding_window >= 1);
+    assert(k.loop.visits(card.n_layers) <= limits.max_layer_visits);
+
+    const conv_elems = convElems(card, k);
+    if (conv_elems > std.math.maxInt(u32)) {
+        refuse(refusal_level, "{s}: the conv state of one visit holds {d} values, past 32 bits", .{
+            file, conv_elems,
+        });
+        return error.BadKeyValue;
+    }
+
+    const shape = card.kvShape().windowed.?;
+    const row_pair: u64 = 2 * dtype.KvDtype.f32.rowBytes(card.n_kv_heads * card.head_dim);
+    var sum: u64 = 0;
+    var layer: u32 = 0;
+    while (layer < card.n_layers) : (layer += 1) {
+        const visit = shape.visitCost(row_pair, k.isGlobal(layer));
+        const bytes = @as(u64, k.loop.layerVisits(layer)) * visit.fixed_state_bytes_per_slot;
+        if (bytes > limits.max_fixed_state_bytes_per_layer) {
+            refuse(
+                refusal_level,
+                "{s}: the window rings and conv states of layer {d} hold {d} bytes a slot, " ++
+                    "past the limit of {d} bytes a layer",
+                .{ file, layer, bytes, limits.max_fixed_state_bytes_per_layer },
+            );
+            return error.BadKeyValue;
+        }
+        sum += bytes;
+    }
+    if (sum > limits.max_fixed_state_bytes) {
+        refuse(
+            refusal_level,
+            "{s}: the window rings and conv states of all layers hold {d} bytes a slot, " ++
+                "past the limit of {d} bytes in all",
+            .{ file, sum, limits.max_fixed_state_bytes },
+        );
+        return error.BadKeyValue;
+    }
 }
 
 /// The Inkling-2 table rules: the embedding rows, the window, the bias table, the conv taps, and
@@ -1328,6 +1423,19 @@ fn checkInklingTables(
         refuse(refusal_level, "{s}: the card value {s} is {d}, past the context limit of {d}", .{
             file, s.key, s.value, limits.max_model_ctx,
         });
+        return error.BadKeyValue;
+    }
+
+    // A runner indexes the ring of a window visit by position, so the ring stays within the
+    // engine bound. The spans check above keeps the sum inside a u32.
+    const ring_rows = @as(u64, k.sliding_window) - 1 + limits.step_rows_max;
+    if (ring_rows > limits.max_model_ctx) {
+        refuse(
+            refusal_level,
+            "{s}: the window ring of attention.sliding_window {d} holds {d} rows, past the " ++
+                "context limit of {d}",
+            .{ file, k.sliding_window, ring_rows, limits.max_model_ctx },
+        );
         return error.BadKeyValue;
     }
 
@@ -2342,7 +2450,7 @@ test "cardFromParsed: each card rule refuses a file value that breaks it" {
 }
 
 /// One case for each Inkling-2 card rule, and the bounds that a rule keeps.
-fn inklingCardCases() [55]CardCase {
+fn inklingCardCases() [62]CardCase {
     const E = struct {
         fn ropeEight(c: *ModelCard) void {
             c.rope_dim_count = 8;
@@ -2473,6 +2581,14 @@ fn inklingCardCases() [55]CardCase {
         fn windowAtContext(c: *ModelCard) void {
             c.inkling.?.sliding_window = limits.max_model_ctx;
         }
+        fn windowAtRingLimit(c: *ModelCard) void {
+            c.inkling.?.sliding_window = limits.max_model_ctx + 1 - limits.step_rows_max;
+            const rows = kv_budget.KvShape.Windowed.ringRows(c.inkling.?.sliding_window);
+            assert(rows == limits.max_model_ctx);
+        }
+        fn windowPastRingLimit(c: *ModelCard) void {
+            c.inkling.?.sliding_window = limits.max_model_ctx + 2 - limits.step_rows_max;
+        }
         fn floorAtContext(c: *ModelCard) void {
             c.inkling.?.log_scale_floor = limits.max_model_ctx;
         }
@@ -2509,6 +2625,33 @@ fn inklingCardCases() [55]CardCase {
         fn layersAtLimitNextn(c: *ModelCard) void {
             c.n_layers = limits.max_layers;
             c.nextn_layers = 1;
+        }
+        fn ringAtLayerLimit(c: *ModelCard) void {
+            // Core layer 2 holds 2 rings of 131068 rows at 4096 f32 bytes a row pair and 2 conv
+            // states of 13056 bytes: 1073735168 bytes, the largest sum under 2^30.
+            c.head_dim = 256;
+            c.inkling.?.sliding_window = 131_068 + 1 - limits.step_rows_max;
+        }
+        fn ringPastLayerLimit(c: *ModelCard) void {
+            ringAtLayerLimit(c);
+            c.inkling.?.sliding_window += 1;
+        }
+        fn ringAtLayerExact(c: *ModelCard) void {
+            // Core layer 2 holds 2 rings of 262138 rows at 2048 f32 bytes a row pair and 2 conv
+            // states of 3 * 1024 * 4 bytes: 2 * (536858624 + 12288) = 2^30 bytes exactly.
+            c.head_dim = 128;
+            c.embedding_length = 256;
+            c.inkling.?.sliding_window = 262_138 + 1 - limits.step_rows_max;
+        }
+        fn ringsPastSum(c: *ModelCard) void {
+            // 66 window visits of 262144 rows at 256 bytes a row pair and a 1536-byte conv
+            // state: 4429286400 bytes, past 2^32, and each layer stays under 2^30.
+            c.n_layers = limits.max_layers;
+            c.inkling.?.window_layers = .initFull();
+            c.inkling.?.sliding_window = limits.max_model_ctx + 1 - limits.step_rows_max;
+        }
+        fn convPast32Bits(c: *ModelCard) void {
+            c.embedding_length = 1 << 31;
         }
         fn allWindow(c: *ModelCard) void {
             c.inkling.?.window_layers = .initFull();
@@ -2561,7 +2704,9 @@ fn inklingCardCases() [55]CardCase {
         .{ .arch = ink, .edit = &E.kvHeadsOffGroups, .want = bad },
         .{ .arch = ink, .edit = &E.allWindow, .want = null },
         .{ .arch = ink, .edit = &E.rowsAtLimit, .want = null },
-        .{ .arch = ink, .edit = &E.windowAtContext, .want = null },
+        .{ .arch = ink, .edit = &E.windowAtContext, .want = bad },
+        .{ .arch = ink, .edit = &E.windowAtRingLimit, .want = null },
+        .{ .arch = ink, .edit = &E.windowPastRingLimit, .want = bad },
         .{ .arch = ink, .edit = &E.floorAtContext, .want = null },
         .{ .arch = ink, .edit = &E.floorPastContext, .want = bad },
         .{ .arch = ink, .edit = &E.rankAtLimit, .want = null },
@@ -2574,6 +2719,11 @@ fn inklingCardCases() [55]CardCase {
         .{ .arch = ink, .edit = &E.layersOffBlock, .want = bad },
         .{ .arch = ink, .edit = &E.layersAtLimit, .want = null },
         .{ .arch = ink, .edit = &E.layersAtLimitNextn, .want = bad },
+        .{ .arch = ink, .edit = &E.ringPastLayerLimit, .want = bad },
+        .{ .arch = ink, .edit = &E.ringAtLayerLimit, .want = null },
+        .{ .arch = ink, .edit = &E.convPast32Bits, .want = bad },
+        .{ .arch = ink, .edit = &E.ringAtLayerExact, .want = null },
+        .{ .arch = ink, .edit = &E.ringsPastSum, .want = bad },
     };
 }
 

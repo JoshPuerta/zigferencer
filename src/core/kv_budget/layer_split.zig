@@ -721,8 +721,9 @@ fn fixedRam(ram: LayerSplit.Ram) u64 {
     return ram.prefix +| ram.host_kv +| ram.swap_stages +| ram.drafts;
 }
 
-/// The widest window the usable RAM holds at split `k`. `constant` is the fixed term that the
-/// window does not move. The draft state grows with the window by its block KV region.
+/// The widest window the usable RAM holds at split `k`, the engine bound when no term grows with
+/// the window. `constant` is the fixed term that the window does not move. The draft state grows
+/// with the window by its block KV region.
 fn ramFitWindow(
     kv: KvStructure,
     k: u32,
@@ -748,8 +749,9 @@ fn ramFitWindow(
         u64,
         kv.n_slots,
     ) * host_fixed + blobs * whole.fixed_state_bytes_per_slot) +| constant +| drafts.fixed;
-    if (per_position == 0) return null;
     if (ram_usable < fixed) return null;
+    // A host prefix of window layers alone holds the same bytes at every window.
+    if (per_position == 0) return limits.max_model_ctx;
 
     const widest = (ram_usable - fixed) / per_position;
     if (widest < limits.min_kv_window) return null;
@@ -814,6 +816,7 @@ const plan_text = @import("plan_text.zig");
 const llama8bCaps = test_anchors.llama8bCaps;
 const qwen2bCosts = test_anchors.qwen2bCosts;
 const ramAnchorKv = test_anchors.ramAnchorKv;
+const inkling2MiniCosts = test_anchors.inkling2MiniCosts;
 const blob_refusal_text_max = plan_text.blob_refusal_text_max;
 const formatBlobRefusal = plan_text.formatBlobRefusal;
 
@@ -1329,6 +1332,26 @@ test "ramFitWindow: the stage pair is a constant term, so the fit never moves wi
     try std.testing.expectEqual(
         @as(?u32, null),
         ramFitWindow(kv, 15, 0, .{}, usable_ram + 1, usable_ram),
+    );
+}
+
+test "ramFitWindow: a host prefix with no per-token term fits every window or none" {
+    const kv: KvStructure = .{ .n_slots = 1, .window = 4_096, .costs = inkling2MiniCosts() };
+    // Layers 0 to 4 hold one ring each and no KV a token.
+    const prefix_fixed: u64 = 5 * 5_351_424;
+    try std.testing.expectEqual(
+        @as(?u32, limits.max_model_ctx),
+        ramFitWindow(kv, 5, 0, .{}, 0, prefix_fixed),
+    );
+    try std.testing.expectEqual(
+        @as(?u32, null),
+        ramFitWindow(kv, 5, 0, .{}, 0, prefix_fixed - 1),
+    );
+    // Layer 5 is global, so a prefix of 6 layers grows by one row pair a position.
+    const fixed_6 = prefix_fixed + 79_872;
+    try std.testing.expectEqual(
+        @as(?u32, 1_000),
+        ramFitWindow(kv, 6, 0, .{}, 0, fixed_6 + 1_000 * 4_096),
     );
 }
 

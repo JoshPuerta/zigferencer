@@ -273,7 +273,7 @@ pub fn LogitsRecorder(comptime Runner: type) type {
         .pointer => |p| p.child,
         else => @compileError("LogitsRecorder takes a runner pointer type"),
     };
-    const inner_drafts = zigferencer.runner_surface.hasDraftEntries(Inner);
+    const inner_drafts = @hasDecl(Inner, "draftStep") and @hasDecl(Inner, "commitDrafts");
 
     return struct {
         const Self = @This();
@@ -985,11 +985,11 @@ test "LogitsRecorder: an EOS in a draft round and a full match at the cap keep t
     const ids = stream.ids.buf[0..stream.ids.n];
 
     // Every planned draft matches its forced id, so each draft round after the first pick takes
-    // `run_rows` tokens, and the drafts of pick `j` sit at `j % run_rows` in 1, 2, and 3. An EOS at
-    // 1 or 2 has a matched draft after it, which the draft round must drop.
-    const run_rows = 1 + limits.draft_rows_default;
-    const eos_at: u32 = for (run_rows + 1..ids.len) |j| {
-        const inside = j % run_rows == 1 or j % run_rows == 2;
+    // `round` tokens, and the drafts of pick `j` sit at `j % round` in 1, 2, and 3. An EOS at 1 or
+    // 2 has a matched draft after it, which the draft round must drop.
+    const round = 1 + limits.draft_rows_default;
+    const eos_at: u32 = for (round + 1..ids.len) |j| {
+        const inside = j % round == 1 or j % round == 2;
         const first = std.mem.findScalar(u32, ids[0..j], ids[j]) == null;
         if (inside and first) break @intCast(j);
     } else return error.NoEosCandidate;
@@ -1016,8 +1016,8 @@ test "LogitsRecorder: an EOS in a draft round and a full match at the cap keep t
 
     // Each cap from one full draft round to the next ends with a full match at the cap, with the
     // last draft round cut to the tokens that the cap leaves.
-    var cap: u32 = 1 + run_rows;
-    while (cap <= 1 + 2 * run_rows) : (cap += 1) {
+    var cap: u32 = 1 + round;
+    while (cap <= 1 + 2 * round) : (cap += 1) {
         errdefer std.debug.print("cap {d}\n", .{cap});
         const capped_spec: TurnSpec = .{ .mode = .none, .forced = &forced, .max_tokens = cap };
         const capped = try recordTurn(arena, &loaded, &pool, capped_spec, want_path);

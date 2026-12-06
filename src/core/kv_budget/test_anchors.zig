@@ -1,6 +1,6 @@
 //! The test fixtures that more than one planner file reads: the Llama-3.1-8B caps and cost model,
-//! the Qwen3.5-2B cost vector, and the KV structure of the RAM anchors. Only tests read these
-//! names.
+//! the Qwen3.5-2B and Inkling-2-Mini cost vectors, and the KV structure of the RAM anchors. Only
+//! tests read these names.
 
 const slot_cost = @import("slot_cost.zig");
 const kv_plan = @import("kv_plan.zig");
@@ -43,6 +43,24 @@ pub fn qwen2bCosts() KvCostVector {
             costs.set(i, 4_096, 0);
         } else {
             costs.set(i, 0, 1_122_304);
+        }
+    }
+
+    return costs;
+}
+
+/// The Inkling-2-Mini vector at f16 KV: 24 layers, a core of layers 6 to 17 that runs 3 laps,
+/// and global layers 5, 11, 17, and 23. A global visit holds a 4096-byte row pair a token and a
+/// 79872-byte conv state. A window visit holds a ring of 1287 row pairs and a conv state.
+pub fn inkling2MiniCosts() KvCostVector {
+    var costs = KvCostVector.uniform(24, 0);
+    var i: u32 = 0;
+    while (i < 24) : (i += 1) {
+        const visits: u64 = if (i >= 6 and i < 18) 3 else 1;
+        if (i % 6 == 5) {
+            costs.set(i, visits * 4_096, visits * 79_872);
+        } else {
+            costs.set(i, 0, visits * (1_287 * 4_096 + 79_872));
         }
     }
 

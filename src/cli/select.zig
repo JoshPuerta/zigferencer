@@ -240,9 +240,6 @@ fn readWindows(ctx: context.Context, path: []const u8, m: *const registry.Model)
     ) catch return null;
     defer loaded.close();
 
-    // A looped card has no `kvShape`, so the menu shows no window for it.
-    if (loaded.card.inkling != null) return null;
-
     const cost = kv_budget.costModel(loaded.card.kvShape(), m.kv_dtype_default);
     const ceiling = limits.contextCeiling(loaded.card.context_length, m.context_limit);
     const windows = kv_budget.defaultWindows(cost, ceiling);

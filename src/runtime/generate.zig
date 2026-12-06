@@ -27,8 +27,8 @@
 //!   - `draftStep(slot, token, pos, from) ![]f32`, the draft logits after `token` at `pos`. `from`
 //!     is `.last_hidden` for the first draft and `.chained` for the others.
 //!   - `stepBatch(rows) !void`, one verify run on slot 0, with the logits rows at `logits`.
-//!   - `commitDrafts(slot, matched) !void` after each verify run that succeeds, before any other
-//!     step. The loop also calls it after a failed pick or sink call.
+//!   - `commitDrafts(slot, matched) !void` after each verify run, a failed one too, before any
+//!     other step.
 //! A runner can also declare `feedFor(index, pick) u32`, the id that it takes for the emitted token
 //! `index` in place of `pick`. The draft loop feeds that id and matches each draft against it, so a
 //! run with forced ids keeps the plain stream of those ids. The plain loop leaves the id to `step`.
@@ -42,7 +42,6 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const draft_round = @import("draft_round.zig");
 const limits = @import("../core/limits.zig");
-const runner_surface = @import("runner_surface.zig");
 const sampler = @import("sampler.zig");
 const step_row = @import("step_row.zig");
 const StepRow = step_row.StepRow;
@@ -107,7 +106,7 @@ pub fn decode(
     std.debug.assert(max_seq > 0);
     std.debug.assert(last_logits_in.len > 0);
 
-    if (comptime runner_surface.hasDraftEntries(Pointee(@TypeOf(runner)))) {
+    if (comptime hasDrafts(@TypeOf(runner))) {
         if (runner.draft_rows_max > 0) {
             return decodeDrafts(
                 runner,
@@ -458,6 +457,11 @@ fn commitAfterError(runner: anytype, matched: u32) void {
 fn feedFor(runner: anytype, index: u32, pick: u32) u32 {
     if (comptime @hasDecl(Pointee(@TypeOf(runner)), "feedFor")) return runner.feedFor(index, pick);
     return pick;
+}
+
+/// True when the runner type declares the draft entries.
+fn hasDrafts(comptime T: type) bool {
+    return @hasDecl(Pointee(T), "draftStep") and @hasDecl(Pointee(T), "commitDrafts");
 }
 
 /// Greedy argmax with its wall time folded into `stat`. A row with a NaN, a +inf, or no finite
@@ -818,7 +822,7 @@ const DraftFake = struct {
         self.runs += 1;
     }
 
-    pub fn commitDrafts(self: *DraftFake, slot: u32, matched: u32) !void {
+    fn commitDrafts(self: *DraftFake, slot: u32, matched: u32) !void {
         std.debug.assert(slot == 0);
         std.debug.assert(matched < self.run_len);
 
@@ -829,7 +833,7 @@ const DraftFake = struct {
         self.run_len = 0;
     }
 
-    pub fn draftStep(self: *DraftFake, slot: u32, token: u32, pos: u32, from: From) ![]f32 {
+    fn draftStep(self: *DraftFake, slot: u32, token: u32, pos: u32, from: From) ![]f32 {
         std.debug.assert(slot == 0);
         std.debug.assert(self.run_len == 0);
         std.debug.assert(pos < self.max_seq);

@@ -45,9 +45,7 @@ pub const SessionWindow = resolve_mod.Window;
 const WindowSource = enum { flag, ceiling, budget };
 
 /// The runner that decodes a boot. Only the CPU runner of `run` and `bench-model` takes drafts.
-/// `bench_device` is a GPU runner of `bench-model`, which refuses a split that keeps every layer on
-/// the host.
-pub const DraftPlace = enum { cpu, device, bench_device, serve };
+pub const DraftPlace = enum { cpu, device, serve };
 
 /// What a boot does with the drafts that the flag or the file asks for.
 pub const DraftChoice = enum {
@@ -337,7 +335,7 @@ pub fn draftChoice(drafts: resolve_mod.Drafts, place: DraftPlace) DraftChoice {
 
     if (drafts.asked == 0) return .off;
     return switch (place) {
-        .device, .bench_device => .plain_device,
+        .device => .plain_device,
         .serve => .plain_serve,
         .cpu => blk: {
             assert(drafts.cpu_rows == drafts.asked);
@@ -367,28 +365,10 @@ pub fn logDrafts(
                 @as(u64, window) * cost.kv_bytes_per_token / mib,
             });
         },
-        .plain_device => {
-            const cpu_way = if (place == .bench_device)
-                "a CPU build drafts"
-            else
-                "--gpu-layers 0 drafts on the CPU runner";
-            const text = "drafts: the GPU runners take no draft row, so this run decodes " ++
-                "plain. {s}";
-            // A flag that the boot drops gets a warning, so a scripted flag does not look honored.
-            if (drafts.explicit) {
-                log.warn(text, .{cpu_way});
-            } else {
-                log.info(text, .{cpu_way});
-            }
-        },
-        .plain_serve => {
-            const text = "drafts: a session blob holds no draft state, so serve decodes plain";
-            if (drafts.explicit) {
-                log.warn(text, .{});
-            } else {
-                log.info(text, .{});
-            }
-        },
+        .plain_device => log.info("drafts: the GPU runners take no draft row, so this run " ++
+            "decodes plain. --gpu-layers 0 drafts on the CPU runner", .{}),
+        .plain_serve => log.info("drafts: a session blob holds no draft state, so serve " ++
+            "decodes plain", .{}),
     }
 
     const rows: u32 = if (choice == .on) drafts.cpu_rows else 0;
@@ -536,7 +516,6 @@ test "draftChoice: only the CPU runner drafts, and every plain boot with asked d
     try std.testing.expectEqual(DraftChoice.plain_device, draftChoice(on, .device));
     try std.testing.expectEqual(DraftChoice.plain_serve, draftChoice(served, .serve));
     try std.testing.expectEqual(DraftChoice.plain_device, draftChoice(served, .device));
-    try std.testing.expectEqual(DraftChoice.plain_device, draftChoice(on, .bench_device));
 
     // `run --prompt-cache` keeps the drafts on the CPU runner, which ignores the cache. The fused
     // runner, which honors the cache, decodes plain.

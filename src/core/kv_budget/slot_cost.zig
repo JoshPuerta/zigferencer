@@ -44,6 +44,9 @@ pub const KvShape = struct {
     /// The layer mix of a hybrid family. Null for a family whose every layer
     /// holds KV.
     recurrent: ?Recurrent = null,
+    /// The visits of a looped family with window layers. Null for a family
+    /// that visits each layer once. At most one of the two forms is set.
+    windowed: ?Windowed = null,
 
     /// Layer `i` holds KV when `(i + 1) % full_attention_interval == 0`. Every
     /// other layer holds one recurrent state and one conv ring per slot.
@@ -54,17 +57,68 @@ pub const KvShape = struct {
         group_count: u32,
         time_step_rank: u32,
     };
+
+    /// A global visit holds a KV row pair per token. A window visit holds a
+    /// ring of `ring_rows` row pairs at any position. Every visit holds one
+    /// f32 conv state.
+    pub const Windowed = struct {
+        /// The positions that a window visit attends to, the current one included.
+        window: u32,
+        /// The KV row pairs of the ring of one window visit, `ringRows(window)`.
+        ring_rows: u32,
+        window_visits: u32,
+        global_visits: u32,
+        /// The f32 elements of the conv state of one visit.
+        conv_elems: u32,
+
+        /// The ring of a window visit. The planner sizes the ring before a
+        /// runner picks its step width, so the ring takes the step ceiling.
+        pub fn ringRows(window: u32) u32 {
+            std.debug.assert(window >= 1);
+            std.debug.assert(window <= limits.max_model_ctx + 1 - limits.step_rows_max);
+
+            // A step of `b` rows at position `p` reads the positions
+            // `p - window + 1` to `p + b - 1`. So a ring of `window - 1 + b`
+            // rows holds each of them in its own KV row.
+            const rows = window - 1 + limits.step_rows_max;
+            std.debug.assert(rows <= limits.max_model_ctx);
+            return rows;
+        }
+
+        /// What one visit of one slot costs. A global visit adds a row pair
+        /// per token. A window visit holds its ring as fixed bytes, so its
+        /// size does not grow with the window of the plan.
+        pub fn visitCost(self: Windowed, row_pair: u64, global: bool) KvCostModel {
+            std.debug.assert(self.ring_rows == ringRows(self.window));
+            std.debug.assert(row_pair >= 1);
+
+            const conv_bytes: u64 = @as(u64, self.conv_elems) * @sizeOf(f32);
+            // A ring holds `ring_rows` at every window of the plan, also a window below the ring.
+            // The cost form is linear in the window, so it cannot state the smaller of the two.
+            const cost: KvCostModel = if (global) .{
+                .kv_bytes_per_token = row_pair,
+                .fixed_state_bytes_per_slot = conv_bytes,
+            } else .{
+                .kv_bytes_per_token = 0,
+                .fixed_state_bytes_per_slot = @as(u64, self.ring_rows) * row_pair + conv_bytes,
+            };
+            std.debug.assert(cost.fixed_state_bytes_per_slot >= conv_bytes);
+
+            return cost;
+        }
+    };
 };
 
-/// What one layer of one slot costs. Two kinds of layer exist: an attention
-/// layer adds bytes per token, and a recurrent layer holds a fixed slab whatever
-/// the position. A layer of either kind states the other field as zero.
+/// What one layer of one slot costs: bytes per token, and fixed bytes at any
+/// position. An attention layer or a recurrent layer states one of the two and
+/// zero. A layer of a windowed family sums its visits, so a global layer holds
+/// bytes per token and the fixed conv bytes of its visits.
 pub const LayerKvCost = struct {
     /// KV bytes one token adds to this layer. Zero on a stateless or recurrent
     /// layer.
     kv_bytes_per_token: u32 = 0,
-    /// Fixed per-slot bytes this layer holds at any position, the recurrent
-    /// state slab. Zero on an attention layer.
+    /// Fixed per-slot bytes this layer holds at any position: the recurrent
+    /// slab, or the rings and conv states of the visits.
     fixed_bytes_per_slot: u32 = 0,
 };
 
@@ -149,15 +203,28 @@ pub const KvStructure = struct {
 // -- api --------------------------------------------------------------------
 
 /// What one KV slot costs, from the model dimensions, before any runner exists. A uniform family
-/// stores one K row and one V row per layer per token. A hybrid family stores them on its
-/// full-attention layers alone. Its recurrent state stays f32 under any KV dtype.
+/// stores a K row and a V row per layer per token, a hybrid family on its full-attention layers
+/// alone, and its recurrent state stays f32. A windowed family sums the costs of its visits.
 pub fn costModel(shape: KvShape, kv_dtype: dtype.KvDtype) KvCostModel {
     std.debug.assert(shape.n_layers >= 1);
     std.debug.assert(shape.n_layers <= limits.max_layers);
     std.debug.assert(shape.kv_row_elems >= 1);
+    std.debug.assert(shape.recurrent == null or shape.windowed == null);
 
     const row_pair: u64 = 2 * kv_dtype.rowBytes(shape.kv_row_elems);
-    const cost: KvCostModel = if (shape.recurrent) |r| blk: {
+    const cost: KvCostModel = if (shape.windowed) |w| blk: {
+        std.debug.assert(w.window_visits + w.global_visits >= shape.n_layers);
+        std.debug.assert(w.window_visits + w.global_visits <= limits.max_layer_visits);
+
+        const global = w.visitCost(row_pair, true);
+        const window = w.visitCost(row_pair, false);
+        break :blk .{
+            .kv_bytes_per_token = @as(u64, w.global_visits) * global.kv_bytes_per_token,
+            .fixed_state_bytes_per_slot = @as(u64, w.global_visits) *
+                global.fixed_state_bytes_per_slot +
+                @as(u64, w.window_visits) * window.fixed_state_bytes_per_slot,
+        };
+    } else if (shape.recurrent) |r| blk: {
         std.debug.assert(r.full_attention_interval >= 1);
         std.debug.assert(r.conv_kernel >= 1);
 
@@ -177,7 +244,9 @@ pub fn costModel(shape: KvShape, kv_dtype: dtype.KvDtype) KvCostModel {
 
     std.debug.assert(cost.kv_bytes_per_token <= max_kv_bytes_per_token);
     std.debug.assert(cost.fixed_state_bytes_per_slot <= max_fixed_state_bytes);
-    if (shape.recurrent == null) std.debug.assert(cost.fixed_state_bytes_per_slot == 0);
+    if (shape.recurrent == null and shape.windowed == null) {
+        std.debug.assert(cost.fixed_state_bytes_per_slot == 0);
+    }
 
     return cost;
 }
@@ -207,6 +276,17 @@ pub fn perSlotBytes(cost: KvCostModel, window: u32) u64 {
 const test_anchors = @import("test_anchors.zig");
 const llama_8b_cost = test_anchors.llama_8b_cost;
 const qwen2bCosts = test_anchors.qwen2bCosts;
+const inkling2MiniCosts = test_anchors.inkling2MiniCosts;
+
+test "slotSpanBytes: a window below the ring keeps the whole ring" {
+    const costs = inkling2MiniCosts();
+    // 40 rings of 1287 row pairs of 4096 bytes and 48 conv states.
+    const fixed: u64 = 40 * 1_287 * 4_096 + 48 * 79_872;
+    try std.testing.expectEqual(fixed, costs.total().fixed_state_bytes_per_slot);
+    // Window 64 is below the 1287 ring rows, and the ring stays whole.
+    const span = slotSpanBytes(.{ .n_slots = 1, .window = 64, .costs = costs }, 0, 24);
+    try std.testing.expectEqual(64 * 8 * 4_096 + fixed, span);
+}
 
 test "KvCostVector: the column sums are the whole-model cost model" {
     // Llama-3.1-8B: 32 layers at 8192 bytes a token each, and no fixed state.

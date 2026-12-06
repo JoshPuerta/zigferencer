@@ -181,8 +181,7 @@ pub fn CpuRunner(comptime Family: type) type {
         n_slots: u32,
         /// Max rows in one `stepBatch`, the row-scratch capacity. At least `n_slots`.
         max_rows: u32,
-        /// Max prompt rows in one prefill chunk: the `max_rows` option, at least `n_slots`, clamped
-        /// to the stack row array. The draft rows do not widen it.
+        /// Max prompt rows in one prefill chunk: `max_rows`, clamped to the stack row array.
         prefill_batch_max: u32,
         max_seq: u32,
 
@@ -323,13 +322,6 @@ pub fn CpuRunner(comptime Family: type) type {
             // of each slot and the draft rows of the one verify run of a step.
             const rows_cap: u32 = @max(n_slots + draft_rows_max, options.max_rows);
             assert(rows_cap <= limits.step_rows_max);
-            // The draft rows widen the scratch, not the prefill chunk that the caller asked for.
-            const prefill_batch_max: u32 = @min(
-                @max(n_slots, options.max_rows),
-                limits.max_prefill_chunk,
-            );
-            assert(prefill_batch_max >= 1);
-            assert(prefill_batch_max <= rows_cap);
 
             // Find the weights that no layer owns, then the weights of each layer.
             const refs = loaded.tensors;
@@ -395,7 +387,7 @@ pub fn CpuRunner(comptime Family: type) type {
                 .kv_dtype = kv_dtype,
                 .n_slots = n_slots,
                 .max_rows = rows_cap,
-                .prefill_batch_max = prefill_batch_max,
+                .prefill_batch_max = @min(rows_cap, limits.max_prefill_chunk),
                 .max_seq = plan.window,
                 .gdn_state = gdn_state,
                 .gdn_conv_state = gdn_conv_state,
