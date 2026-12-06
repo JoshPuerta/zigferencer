@@ -10,7 +10,11 @@
 const std = @import("std");
 const dtype = @import("../core/dtype.zig");
 const kv_budget = @import("../core/kv_budget.zig");
+const limits = @import("../core/limits.zig");
 const loader = @import("../io/gguf/loader.zig");
+const layer_kernels = @import("layer_kernels.zig");
+const llama_layer = @import("llama_layer.zig");
+const qwen_layer = @import("qwen_layer.zig");
 
 // -- api --------------------------------------------------------------------
 
@@ -55,6 +59,55 @@ pub fn qwenCostVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_budget
 
     validate(vector, card, kv_dtype);
     return vector;
+}
+
+/// True when the card holds a next-token block that the CPU runner of its family runs.
+pub fn hasNextTokenBlock(card: loader.ModelCard) bool {
+    return switch (card.arch) {
+        .llama => layer_kernels.hasNextTokenBlock(llama_layer, &card),
+        .qwen35 => layer_kernels.hasNextTokenBlock(qwen_layer, &card),
+    };
+}
+
+/// The host bytes of the draft state of a CPU runner with `draft_rows` draft rows and `n_slots`
+/// slots, zero with drafting off. The runner checks its allocation against it at init. The step
+/// scratch, which holds the verify rows and the pair, stays outside the plan for every runner.
+pub fn draftCost(
+    card: loader.ModelCard,
+    kv_dtype: dtype.KvDtype,
+    n_slots: u32,
+    draft_rows: u32,
+) kv_budget.DraftCost {
+    std.debug.assert(n_slots >= 1);
+    std.debug.assert(draft_rows <= limits.max_draft_rows);
+    if (draft_rows == 0) return .{};
+
+    const f32_bytes: u64 = @sizeOf(f32);
+    const k: u64 = draft_rows;
+    const vocab: u64 = card.vocab_size;
+    // The logits rows of the draft rows of one verify run.
+    var fixed: u64 = k * vocab * f32_bytes;
+    if (card.gdn) |g| {
+        // One set of draft slabs, the size of the recurrent state of one slot, and the kept
+        // `qkv`, `z`, `alpha`, and `beta` rows of each draft row of each recurrent layer.
+        const slabs = qwenCostVector(card, kv_dtype).total().fixed_state_bytes_per_slot;
+        const key_dim: u64 = @as(u64, g.group_count) * g.state_size;
+        const value_dim: u64 = @as(u64, g.time_step_rank) * g.state_size;
+        const kept_row: u64 = 2 * key_dim + 2 * value_dim + 2 * @as(u64, g.time_step_rank);
+        const n_gdn: u64 = card.n_layers - card.n_layers / g.full_attention_interval;
+        fixed += slabs + k * n_gdn * kept_row * f32_bytes;
+    }
+
+    var kv_per_token: u64 = 0;
+    if (hasNextTokenBlock(card)) {
+        // The block holds one attention layer of KV in each slot, the hidden rows of each slot,
+        // and the output row and the logits row of a draft step.
+        const d: u64 = card.embedding_length;
+        kv_per_token = 2 * kv_dtype.rowBytes(card.n_kv_heads * card.head_dim);
+        fixed += @as(u64, n_slots) * (1 + k) * d * f32_bytes + (d + vocab) * f32_bytes;
+    }
+
+    return .{ .kv_bytes_per_token = kv_per_token, .fixed = fixed };
 }
 
 // -- helpers ----------------------------------------------------------------
@@ -102,4 +155,29 @@ test "costVector: the 2B card sizes attention and GDN apart, and the dtype moves
             }
         }
     }
+}
+
+test "draftCost: drafting off holds nothing, and a block adds its KV and its rows" {
+    const card = testCard(.qwen35);
+    try std.testing.expectEqual(kv_budget.DraftCost{}, draftCost(card, .f32, 1, 0));
+
+    // With no block, the draft rows hold the draft slabs, the kept inputs, and the logits rows.
+    const plain = draftCost(card, .f16, 1, 3);
+    try std.testing.expectEqual(@as(u64, 0), plain.kv_bytes_per_token);
+    const slabs = costVector(card, .f16).total().fixed_state_bytes_per_slot;
+    try std.testing.expect(plain.fixed > slabs);
+
+    // The block adds one attention layer of KV a token and its rows, and the dtype moves the KV.
+    var block_card = card;
+    block_card.nextn_layers = 1;
+    const block = draftCost(block_card, .f16, 2, 3);
+    const attn_bytes: u64 = 2 * dtype.KvDtype.f16.rowBytes(card.n_kv_heads * card.head_dim);
+    try std.testing.expectEqual(attn_bytes, block.kv_bytes_per_token);
+    const d: u64 = card.embedding_length;
+    const rows: u64 = (2 * 4 * d + d + card.vocab_size) * @sizeOf(f32);
+    try std.testing.expectEqual(plain.fixed + rows, block.fixed);
+    try std.testing.expectEqual(
+        2 * block.kv_bytes_per_token,
+        draftCost(block_card, .f32, 2, 3).kv_bytes_per_token,
+    );
 }

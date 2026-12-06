@@ -115,6 +115,8 @@ pub fn resolveSplit(b: *const Bench, ctxp: *vulkan_ctx_mod.Context) !device_plac
 
     const plan = hybrid.plan.?;
     boot_lines.logSessionWindow(hybrid.window);
+    const window = hybrid.window.base;
+    _ = boot_lines.logDrafts(b.loaded.card, b.kvDtype(), b.plan.drafts, .bench_device, window);
 
     var span_buffer: [kv_budget.layer_split_text_max]u8 = undefined;
     log.info("{s}", .{kv_budget.formatLayerSplit(plan, &span_buffer)});

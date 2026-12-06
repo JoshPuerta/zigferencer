@@ -92,6 +92,8 @@ const Flags = struct {
     chat: bool = false,
     /// A hit skips prefill. A miss keeps the end-of-prompt snapshot, on disk too.
     prompt_cache: bool = false,
+    /// Null takes the default of the file.
+    draft_max: ?u32 = null,
     engine: flags_mod.EngineFlags = .{},
 
     pub const docs_from = flags_mod.EngineDocs;
@@ -117,6 +119,7 @@ const Flags = struct {
             .text = "reuse a cached prompt to skip prefill. Persist on miss\n(qwen35 fused. " ++
                 "Cache dir $ZIGFERENCER_CACHE_DIR)",
         },
+        .draft_max = flags_mod.draft_max_doc,
         .thinking = args.Doc{
             .group = "thinking (qwen35)",
             .text = "thinking mode under --chat",
@@ -163,6 +166,7 @@ pub fn run(ctx: context.Context) !void {
     const input: resolve_mod.Input = .{
         .engine = flags.engine,
         .prompt_cache = flags.prompt_cache,
+        .draft_max = flags.draft_max,
     };
     var opened = try boot_resources.openModel(ctx, flags.pub_name, .run, input);
     defer opened.loaded.close();
@@ -275,21 +279,29 @@ fn runHost(
 ) !void {
     const b = t.boot;
     const ctx = b.ctx;
-    const window = b.plan.window;
+    // A device boot sizes a plain window, so a fallback to the host takes the window of the CPU
+    // runner here. The placement of that fallback holds the same window.
+    const input = b.device_input.input;
+    const window = resolve_mod.hostWindow(.run, input, b.loaded.card, b.kvDtype(), b.plan.window);
 
     // Plan the KV and log the placement.
     const plan = if (comptime Family.run_logs_every_placement)
-        logHostPlan(b)
+        logHostPlan(b, window)
     else
         kv_budget.pinned(1, window.base);
 
     std.debug.assert(plan.window == window.base);
+    if (placement) |p| {
+        if (p == .ok) std.debug.assert(p.ok.plan.window == window.base);
+    }
 
     if (comptime !Family.run_logs_every_placement) {
         boot_lines.logSessionWindow(window);
     }
 
     try boot_resources.hostRamPlan(ctx.io, &b.device_input, b.kvDtype(), window, placement);
+    const card = b.loaded.card;
+    const draft_rows = boot_lines.logDrafts(card, b.kvDtype(), b.plan.drafts, .cpu, window.base);
 
     // Build the runner. One prompt chunk of slot 0 is the most rows a step holds.
     const t_init = Io.Clock.Timestamp.now(ctx.io, .awake);
@@ -299,6 +311,7 @@ fn runHost(
         .pool = t.pool,
         .policy = b.policy,
         .kv_dtype = b.kvDtype(),
+        .draft_rows_max = draft_rows,
     });
     log.info("{s} cpu runner ready in {d:.0} ms", .{ Family.name, time.msSince(ctx.io, t_init) });
 
@@ -334,6 +347,8 @@ fn runFusedOn(
     if (f.report) |report| {
         logLayerSplit(report);
     }
+
+    _ = boot_lines.logDrafts(b.loaded.card, kv_dtype, b.plan.drafts, .device, f.plan.window);
 
     const runner = try Family.Fused.init(ctx.gpa, ctxp, b.loaded, f.plan, kv_dtype);
     defer runner.deinit();
@@ -437,6 +452,7 @@ fn runHybrid(
     }
 
     boot_lines.logSessionWindow(h.window);
+    _ = boot_lines.logDrafts(b.loaded.card, b.kvDtype(), b.plan.drafts, .device, h.window.base);
 
     // Build the hybrid runner.
     log.info("initializing GPU: context + suffix weight upload to VRAM...", .{});
@@ -464,8 +480,7 @@ fn runHybrid(
 }
 
 /// Log the placement and the window of the host plan, and return the plan. The base window stands.
-fn logHostPlan(b: *const Boot) kv_budget.KvPlan {
-    const window = b.plan.window;
+fn logHostPlan(b: *const Boot, window: resolve_mod.Window) kv_budget.KvPlan {
     const host = resolve_mod.runHost(b.loaded.card, b.device_input.model, b.kvDtype(), window);
     logLayerSplit(host.report.?);
     boot_lines.logSessionWindow(window);

@@ -95,6 +95,7 @@ const dtype = @import("../core/dtype.zig");
 const limits = @import("../core/limits.zig");
 const attn_cpu = @import("../core/attn_cpu.zig");
 const kv_budget = @import("../core/kv_budget.zig");
+const kv_cost = @import("kv_cost.zig");
 const core_log = @import("../core/utils/log.zig");
 const time = @import("../core/utils/time.zig");
 const loader = @import("../io/gguf/loader.zig");
@@ -180,7 +181,8 @@ pub fn CpuRunner(comptime Family: type) type {
         n_slots: u32,
         /// Max rows in one `stepBatch`, the row-scratch capacity. At least `n_slots`.
         max_rows: u32,
-        /// Max prompt rows in one prefill chunk: `max_rows`, clamped to the stack row array.
+        /// Max prompt rows in one prefill chunk: the `max_rows` option, at least `n_slots`, clamped
+        /// to the stack row array. The draft rows do not widen it.
         prefill_batch_max: u32,
         max_seq: u32,
 
@@ -309,7 +311,8 @@ pub fn CpuRunner(comptime Family: type) type {
             assert(draft_rows_max <= limits.max_draft_rows);
             if (draft_rows_max > 0) assert(with_head);
             // A verify run needs no block, so drafting on a file with no block holds none.
-            const n_blocks: u32 = @intFromBool(draft_rows_max > 0 and hasBlock(&c));
+            const block = layer_kernels.hasNextTokenBlock(Family, &c);
+            const n_blocks: u32 = @intFromBool(draft_rows_max > 0 and block);
 
             try linear_dispatch.requireWeights(loaded.tensors, n_layers + n_blocks, .cpu);
             try weight_check.checkWeights(Family, &c, loaded.tensors);
@@ -320,6 +323,13 @@ pub fn CpuRunner(comptime Family: type) type {
             // of each slot and the draft rows of the one verify run of a step.
             const rows_cap: u32 = @max(n_slots + draft_rows_max, options.max_rows);
             assert(rows_cap <= limits.step_rows_max);
+            // The draft rows widen the scratch, not the prefill chunk that the caller asked for.
+            const prefill_batch_max: u32 = @min(
+                @max(n_slots, options.max_rows),
+                limits.max_prefill_chunk,
+            );
+            assert(prefill_batch_max >= 1);
+            assert(prefill_batch_max <= rows_cap);
 
             // Find the weights that no layer owns, then the weights of each layer.
             const refs = loaded.tensors;
@@ -385,7 +395,7 @@ pub fn CpuRunner(comptime Family: type) type {
                 .kv_dtype = kv_dtype,
                 .n_slots = n_slots,
                 .max_rows = rows_cap,
-                .prefill_batch_max = @min(rows_cap, limits.max_prefill_chunk),
+                .prefill_batch_max = prefill_batch_max,
                 .max_seq = plan.window,
                 .gdn_state = gdn_state,
                 .gdn_conv_state = gdn_conv_state,
@@ -1065,14 +1075,9 @@ pub fn CpuRunner(comptime Family: type) type {
             return n_kv;
         }
 
-        /// True when the file holds a next-token block that the family runs.
-        fn hasBlock(card: *const loader.ModelCard) bool {
-            return card.nextn_layers > 0 and Family.next_token_weights.len > 0;
-        }
-
         /// Refuse a draft step on a card without a next-token block that the family runs.
         fn requireBlock(card: *const loader.ModelCard) error{MissingTensor}!void {
-            if (hasBlock(card)) return;
+            if (layer_kernels.hasNextTokenBlock(Family, card)) return;
 
             const level: std.log.Level = if (builtin.is_test) .debug else .err;
             const text = "a draft step needs a next-token block, and the file holds {d}";
@@ -1184,28 +1189,60 @@ pub fn CpuRunner(comptime Family: type) type {
             return attn_cpu.partialLen(card.n_heads, card.head_dim) * rows;
         }
 
-        /// The bytes of the draft state of a runner with drafting on. It does not grow with the
-        /// slot count.
+        /// Log the draft state of a runner with drafting on, and check its bytes against
+        /// `kv_cost.draftCost`, the figure that the RAM plan counts.
         fn logDraftInit(self: *const Self) void {
             if (self.draft_rows_max == 0) return;
 
+            const f32_bytes = @sizeOf(f32);
             var slab_bytes: u64 = 0;
             var kept_bytes: u64 = 0;
             for (self.gdn_draft_state, self.gdn_draft_conv, self.gdn_draft_inputs) |s, c, kept| {
-                slab_bytes += (s.len + c.len) * @sizeOf(f32);
-                kept_bytes += kept.len * @sizeOf(f32);
+                slab_bytes += (s.len + c.len) * f32_bytes;
+                kept_bytes += kept.len * f32_bytes;
             }
 
+            // The block KV region is the last layer of each KV slab.
+            var block_kv_bytes: u64 = 0;
+            if (self.block_layers.len > 0) {
+                for (self.kv_slots) |*slot| {
+                    block_kv_bytes += slot.sizeBytes() / slot.n_layers;
+                }
+            }
+
+            const vocab: u64 = self.card.vocab_size;
+            const logits_bytes = (self.logits.len - self.n_slots * vocab) * f32_bytes;
+            const row_bytes = (self.last_hidden.len + self.draft_hidden.len +
+                self.draft_logits.len) * f32_bytes;
+            const total = slab_bytes + kept_bytes + block_kv_bytes + logits_bytes + row_bytes;
+            const cost = kv_cost.draftCost(
+                self.card,
+                self.kv_dtype,
+                self.n_slots,
+                self.draft_rows_max,
+            );
+            assert(total == cost.bytesAt(self.n_slots, self.max_seq));
+            const block_kv_want = @as(u64, self.n_slots) * self.max_seq * cost.kv_bytes_per_token;
+            assert(block_kv_bytes == block_kv_want);
+
+            const mib = 1024.0 * 1024.0;
             log.debug(
-                "init drafts: {d} draft rows, draft slabs {d:.1} MiB, kept inputs {d:.1} MiB",
+                "init drafts: {d} draft rows, {d:.1} MiB = block kv {d:.1} + " ++
+                    "draft slabs {d:.1} + kept inputs {d:.1} + logits rows {d:.1} + " ++
+                    "hidden rows {d:.1} MiB",
                 .{
                     self.draft_rows_max,
-                    @as(f64, @floatFromInt(slab_bytes)) / (1024.0 * 1024.0),
-                    @as(f64, @floatFromInt(kept_bytes)) / (1024.0 * 1024.0),
+                    @as(f64, @floatFromInt(total)) / mib,
+                    @as(f64, @floatFromInt(block_kv_bytes)) / mib,
+                    @as(f64, @floatFromInt(slab_bytes)) / mib,
+                    @as(f64, @floatFromInt(kept_bytes)) / mib,
+                    @as(f64, @floatFromInt(logits_bytes)) / mib,
+                    @as(f64, @floatFromInt(row_bytes)) / mib,
                 },
             );
         }
 
+        /// Log the runner. The KV figure counts the trunk, and `logDraftInit` counts the block.
         fn logInit(self: *const Self, n_kv: u32) void {
             const row_bytes = self.kv_dtype.rowBytes(self.card.n_kv_heads * self.card.head_dim);
             const kv_bytes: u64 = 2 * @as(u64, self.n_slots) * n_kv * self.max_seq * row_bytes;
@@ -1262,7 +1299,6 @@ fn allocScratch(
 
 const builtin = @import("builtin");
 const cpu_profile = @import("cpu_profile.zig");
-const kv_cost = @import("kv_cost.zig");
 const test_fakes = @import("testing/test_fakes.zig");
 const test_fixtures = @import("../core/test_fixtures.zig");
 const llama_layer = @import("llama_layer.zig");

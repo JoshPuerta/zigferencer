@@ -5,10 +5,11 @@
 //! bytes. The step epilogue (`.keys`) writes the block KV rows that a draft step (`.full`) writes
 //! for the same pair, in bytes. Each slot keeps the final-norm rows of its last run. A step of
 //! several slots gives each slot the logits, hidden rows, and block KV rows of a runner with that
-//! slot alone, in bytes. The draft logits stay inside a stated bound of a scalar f64 form of the
-//! block that reads the weights from the closed forms of `test_gguf`, not from the runner. The
-//! rotated twin gives the draft logits of the same f64 block, because the rotation is exact in
-//! real numbers.
+//! slot alone, in bytes. Drafting on keeps the prefill chunk that the caller asks for, so it
+//! prefills in the chunks of drafting off. The draft logits stay inside a stated bound of a scalar
+//! f64 form of the block that reads the weights from the closed forms of `test_gguf`, not from the
+//! runner. The rotated twin gives the draft logits of the same f64 block, because the rotation is
+//! exact in real numbers.
 
 const std = @import("std");
 const loader = @import("../io/gguf/loader.zig");
@@ -18,6 +19,7 @@ const kv_budget = @import("../core/kv_budget.zig");
 const qwen_layer = @import("qwen_layer.zig");
 const test_gguf = @import("testing/test_gguf.zig");
 const CpuRunner = @import("cpu_runner.zig").CpuRunner;
+const generate = @import("generate.zig");
 const Pool = @import("pool.zig").Pool;
 
 const assert = std.debug.assert;
@@ -307,6 +309,71 @@ fn expectSlotsMatch(both: *Runner, twins: *[2]Runner, runs: [2]Run, rows: []cons
     }
 
     assert(n_rows == rows.len);
+}
+
+/// A runner that counts the prefill chunks that `generate.prefillChunks` gives it.
+const ChunkCounter = struct {
+    inner: *Runner,
+    max_seq: u32,
+    prefill_batch_max: u32,
+    chunks: u32 = 0,
+
+    fn of(inner: *Runner) ChunkCounter {
+        return .{
+            .inner = inner,
+            .max_seq = inner.max_seq,
+            .prefill_batch_max = inner.prefill_batch_max,
+        };
+    }
+
+    pub fn prefillBatch(self: *ChunkCounter, ids: []const u32, pos: u32) ![]f32 {
+        self.chunks += 1;
+        return self.inner.prefillBatch(ids, pos);
+    }
+
+    pub fn prefillBatchNoLogits(self: *ChunkCounter, ids: []const u32, pos: u32) !void {
+        self.chunks += 1;
+        return self.inner.prefillBatchNoLogits(ids, pos);
+    }
+};
+
+test "--prefill-chunk 1, 2, and 3 with drafting on prefill in chunks of that size" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    var pool: Pool = undefined;
+    try pool.init(testing.io, 1, 0);
+    defer pool.deinit();
+
+    // The scratch of 3 drafts holds 4 rows, which is wider than each chunk here.
+    const file = try File.init(arena, .{ .nextn_layers = 1 });
+    for ([_]u32{ 1, 2, 3 }) |chunk| {
+        var runners: [2]Runner = undefined;
+        for (&runners, [_]u32{ 0, 3 }) |*r, draft_rows_max| {
+            r.* = try Runner.init(arena, &file.loaded, .{
+                .plan = kv_budget.pinned(1, window),
+                .max_rows = chunk,
+                .pool = &pool,
+                .policy = .{ .n_threads = 1 },
+                .kv_dtype = .f32,
+                .draft_rows_max = draft_rows_max,
+            });
+        }
+
+        var off: ChunkCounter = .of(&runners[0]);
+        var on: ChunkCounter = .of(&runners[1]);
+        try testing.expectEqual(chunk, on.prefill_batch_max);
+        const want = try generate.prefillChunks(&off, &sequence);
+        const want_logits = try arena.dupe(f32, want.last_logits);
+        const got = try generate.prefillChunks(&on, &sequence);
+
+        const chunks: u32 = std.math.divCeil(u32, sequence.len, chunk) catch unreachable;
+        try testing.expectEqual(chunks, off.chunks);
+        try testing.expectEqual(chunks, on.chunks);
+        try testing.expectEqual(want.pos, got.pos);
+        try testing.expectEqualSlices(f32, want_logits, got.last_logits);
+    }
 }
 
 test "a draft step needs a next-token block, and a verify run does not" {

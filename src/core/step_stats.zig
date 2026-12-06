@@ -42,6 +42,11 @@ pub const Stat = struct {
         self.count += other.count;
     }
 
+    /// Sum in milliseconds.
+    pub fn sumMs(self: Stat) f64 {
+        return nsToMs(self.sum_ns);
+    }
+
     /// Mean in milliseconds. An empty summary has mean zero.
     pub fn avgMs(self: Stat) f64 {
         if (self.count == 0) return 0;
@@ -104,6 +109,8 @@ pub const DraftCounts = struct {
     drafts: u64 = 0,
     matched: u64 = 0,
     matched_at: [limits.max_draft_rows]u64 = @splat(0),
+    /// The host time of each draft step, so a report can give the share of the block in a round.
+    draft_step: Stat = .{},
 
     /// Fold one draft round of `drafts` drafts, of which the first `matched` matched.
     pub fn add(self: *DraftCounts, drafts: u32, matched: u32) void {
@@ -128,6 +135,8 @@ pub const DraftCounts = struct {
         for (&self.matched_at, other.matched_at) |*m, o| {
             m.* += o;
         }
+
+        self.draft_step.merge(other.draft_step);
     }
 };
 

@@ -139,6 +139,10 @@ pub fn formatRamRefusal(buf: []u8, r: RamRefusal) []const u8 {
             r.host_kv / mib, r.swap_stages / mib, r.blobs / mib, r.prefix / mib,
         },
     ) catch unreachable;
+    if (r.drafts > 0) {
+        w.print("The draft state holds {d} MiB. ", .{r.drafts / mib}) catch unreachable;
+    }
+
     w.print("The plan serves {d} {s} x {d} positions at gpu {d}/{d} layers. ", .{
         r.n_slots, slotWord(r.n_slots), r.window, r.gpu_layers, r.n_layers,
     }) catch unreachable;
@@ -550,6 +554,12 @@ test "formatRamRefusal: the widest text and both advice forms" {
             "No window fits this split. Use fewer slots, a lower --kv-ram, or a smaller model.",
         formatRamRefusal(&buf, crowded),
     );
+    // The draft state of a CPU runner names its own share.
+    var drafted = crowded;
+    drafted.drafts = 300 * mib;
+    const drafted_text = formatRamRefusal(&buf, drafted);
+    const drafts_clause = "The draft state holds 300 MiB. ";
+    try std.testing.expect(std.mem.find(u8, drafted_text, drafts_clause) != null);
     var lone = crowded;
     lone.n_slots = 1;
     lone.prefix = 0;
@@ -580,6 +590,7 @@ test "formatRamRefusal: the widest text and both advice forms" {
         .gpu_layers = std.math.maxInt(u32),
         .n_layers = std.math.maxInt(u32),
         .residency = true,
+        .drafts = wide,
         .fit = std.math.maxInt(u32) - 1,
     };
     try std.testing.expect(formatRamRefusal(&buf, widest).len <= ram_refusal_text_max);

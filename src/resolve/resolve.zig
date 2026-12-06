@@ -16,6 +16,7 @@
 //!   whole-model split           falls through     the placement it selects  refuses
 //!                               to the placement
 //!   thinking refusals           `on`              `on` and a budget         none (auto)
+//!   drafts of the CPU runner    flag or file      none (plain)              flag or file
 //!
 //! Refusal order. Every refusal that needs no model file is in `early`, so it lands before the
 //! load.
@@ -85,6 +86,8 @@ pub const Input = struct {
     serve: ServeShape = .{},
     /// `run --prompt-cache`. The qwen fused placement sizes the cache in its RAM plan.
     prompt_cache: bool = false,
+    /// `--draft-max`, the drafts of each draft round. Null takes the default of the file.
+    draft_max: ?u32 = null,
 };
 
 /// What the CLI measures once per boot.
@@ -120,6 +123,17 @@ pub const Early = struct {
     kv_dtype: dtype.KvDtype,
 };
 
+/// The drafts of a boot. A device runner decodes plain, so only the CPU runner reads them.
+pub const Drafts = struct {
+    /// The drafts of each draft round that the flag or the file asks for. Zero: drafting off.
+    asked: u32 = 0,
+    /// The draft rows of a CPU runner: `asked`, or zero for `serve`, because a session blob holds
+    /// no draft state. The CPU runner ignores `--prompt-cache`, so that flag keeps the rows.
+    cpu_rows: u32 = 0,
+    /// True when `--draft-max` set `asked`. A boot that drops such a count warns.
+    explicit: bool = false,
+};
+
 /// The all-host placement: the plan, and the RAM plan of the split that keeps
 /// every layer on the host.
 pub const HostPlacement = struct {
@@ -139,6 +153,7 @@ pub const RunHost = struct {
 pub const BootPlan = struct {
     early: Early,
     window: Window,
+    drafts: Drafts = .{},
     /// The all-host placement, or null for a device placement.
     cpu: ?Result(HostPlacement),
     /// The device placement, when the boot opens a device and `Resources` states it.
@@ -150,6 +165,10 @@ pub const Refusal = union(enum) {
     thinking_unsupported,
     thinking_budget_unsupported,
     window_out_of_range: u32,
+    /// A `--draft-max` value past `limits.max_draft_rows`.
+    draft_max_out_of_range: u32,
+    /// A positive `--draft-max` on a file with no next-token block.
+    draft_no_block: u32,
     cpu_slots: struct { slots: u16, sessions: u16 },
     host_ram: kv_budget.RamRefusal,
     blob_ram: kv_budget.BlobRefusal,
@@ -204,6 +223,10 @@ pub fn early(kind: Kind, input: Input, entry: Entry) Result(Early) {
         return .{ .refused = .thinking_budget_unsupported };
     }
 
+    if (input.draft_max) |n| {
+        if (n > limits.max_draft_rows) return .{ .refused = .{ .draft_max_out_of_range = n } };
+    }
+
     const kv_dtype = flags.kv_dtype orelse entry.kv_dtype_default;
     return .{ .ok = .{ .chat_kind = chat_kind, .kv_dtype = kv_dtype } };
 }
@@ -226,6 +249,9 @@ pub fn resolve(
         limits.contextCeiling(card.context_length, entry.context_limit),
         limits.kvSlabWindowMax(card.kvShape().kv_row_elems),
     );
+    const drafts = draftsOf(kind, input, card) catch
+        return .{ .refused = .{ .draft_no_block = input.draft_max.? } };
+
     const cost = kv_budget.costModel(card.kvShape(), e.kv_dtype);
     const session_bytes = if (kind == .serve)
         limits.serve_session_kv_bytes
@@ -235,16 +261,22 @@ pub fn resolve(
     const default_window = kv_budget.defaultWindow(cost, ceiling, session_bytes);
     const base = baseWindow(input.engine.max_seq, ceiling, default_window) catch
         return .{ .refused = .{ .window_out_of_range = ceiling } };
-    const window: Window = .{
+    const device_window: Window = .{
         .base = base,
         .ceiling = ceiling,
         .flag = input.engine.max_seq,
         .session_bytes = session_bytes,
     };
+    // A device boot decodes plain and holds no block KV. A device boot of `run` that falls back
+    // to the host takes `hostWindow` at its placement.
+    const window = if (needsDevice(kind, input.engine))
+        device_window
+    else
+        hostWindow(kind, input, card, e.kv_dtype, device_window);
     std.debug.assert(window.base <= window.ceiling);
 
     // Pick the host placement or the device placement.
-    var out: BootPlan = .{ .early = e, .window = window, .cpu = null };
+    var out: BootPlan = .{ .early = e, .window = window, .drafts = drafts, .cpu = null };
     if (!needsDevice(kind, input.engine)) {
         out.cpu = hostPlacement(kind, input, card, e.kv_dtype, window, resources);
     } else if (resources.device != null) {
@@ -347,7 +379,13 @@ pub fn hostPlacement(
         .window = plan.window,
         .costs = kv_cost.costVector(card, kv_dtype),
     };
-    const host: kv_budget.HostRequest = .{ .ram_split = plan.ram, .residency = residency };
+    // A boot that `resolve` accepted names a valid draft count.
+    const drafts = draftsOf(kind, input, card) catch unreachable;
+    const host: kv_budget.HostRequest = .{
+        .ram_split = plan.ram,
+        .residency = residency,
+        .drafts = kv_cost.draftCost(card, kv_dtype, plan.n_slots, drafts.cpu_rows),
+    };
     const named = kind == .serve and shape.kv_ram_bytes != null;
     const ram_plan = kv_budget.planRam(
         kv,
@@ -402,6 +440,53 @@ pub fn runHost(
 
     std.debug.assert(plan.window == w.base);
     return .{ .plan = plan, .report = device_placement.report(c, card, m, kv_dtype, plan) };
+}
+
+/// The window of a CPU runner of a boot that `resolve` accepted, from its plain window `w`. A CPU
+/// runner that drafts holds the block KV beside the trunk KV, so a default window fits both in the
+/// session bytes. A named window stands. The result of a result is the same window.
+pub fn hostWindow(
+    kind: Kind,
+    input: Input,
+    card: loader.ModelCard,
+    kv_dtype: dtype.KvDtype,
+    w: Window,
+) Window {
+    std.debug.assert(w.base >= 1);
+    std.debug.assert(w.base <= w.ceiling);
+    if (w.flag != null) return w;
+
+    // A boot that `resolve` accepted names a valid draft count.
+    const drafts = draftsOf(kind, input, card) catch unreachable;
+    if (drafts.cpu_rows == 0) return w;
+
+    var cost = kv_budget.costModel(card.kvShape(), kv_dtype);
+    const block = kv_cost.draftCost(card, kv_dtype, 1, drafts.cpu_rows);
+    cost.kv_bytes_per_token += block.kv_bytes_per_token;
+    var out = w;
+    out.base = kv_budget.defaultWindow(cost, w.ceiling, w.session_bytes);
+    std.debug.assert(out.base >= 1);
+    std.debug.assert(out.base <= w.base);
+    return out;
+}
+
+/// The drafts of a boot of `kind` on `card`. `--draft-max` sets the count, and with no flag a file
+/// with a next-token block takes `limits.draft_rows_default`. A positive count on a file with no
+/// block has nothing to draft with. `early` refused a count past the bound.
+pub fn draftsOf(kind: Kind, input: Input, card: loader.ModelCard) error{NoBlock}!Drafts {
+    const block = kv_cost.hasNextTokenBlock(card);
+    const asked = input.draft_max orelse if (block) limits.draft_rows_default else 0;
+    std.debug.assert(asked <= limits.max_draft_rows);
+    if (asked > 0 and !block) return error.NoBlock;
+
+    const out: Drafts = .{
+        .asked = asked,
+        .cpu_rows = if (kind == .serve) 0 else asked,
+        .explicit = input.draft_max != null,
+    };
+    std.debug.assert(out.cpu_rows <= out.asked);
+    if (out.asked > 0) std.debug.assert(block);
+    return out;
 }
 
 /// The window before any device fit: the `--max-seq` value, or else the default window.
@@ -766,6 +851,112 @@ test "resolve: a RAM figure below the host KV refuses with the host tag" {
     // An absent figure checks nothing, so the same boot resolves.
     try std.testing.expect(
         resolve(.run, .{}, qwen_entry, qwenCard(), .{ .ram_free = null }) == .ok,
+    );
+}
+
+test "resolve: the draft count follows the flag and the file, and the RAM plan counts it" {
+    if (comptime build_options.use_vulkan_fused_ops) {
+        return error.SkipZigTest;
+    }
+
+    var block_card = qwenCard();
+    block_card.nextn_layers = 1;
+    const plain_card = qwenCard();
+    const resources: Resources = .{ .ram_free = null };
+    const DraftCase = struct {
+        kind: Kind,
+        input: Input,
+        block: bool,
+        /// The asked count and the CPU rows, or null for the refusal of a file with no block.
+        want: ?Drafts,
+    };
+    const flag_zero: Drafts = .{ .explicit = true };
+    const d = limits.draft_rows_default;
+    const cases = [_]DraftCase{
+        .{ .kind = .run, .input = .{}, .block = true, .want = .{ .asked = d, .cpu_rows = d } },
+        .{ .kind = .run, .input = .{}, .block = false, .want = .{} },
+        .{ .kind = .run, .input = .{ .draft_max = 0 }, .block = true, .want = flag_zero },
+        .{ .kind = .run, .input = .{ .draft_max = 0 }, .block = false, .want = flag_zero },
+        .{
+            .kind = .bench,
+            .input = .{ .draft_max = limits.max_draft_rows },
+            .block = true,
+            .want = .{
+                .asked = limits.max_draft_rows,
+                .cpu_rows = limits.max_draft_rows,
+                .explicit = true,
+            },
+        },
+        .{ .kind = .run, .input = .{ .draft_max = 2 }, .block = false, .want = null },
+        .{ .kind = .bench, .input = .{ .draft_max = 1 }, .block = false, .want = null },
+        // The CPU runner ignores the prompt cache, so the flag keeps the drafts.
+        .{
+            .kind = .run,
+            .input = .{ .prompt_cache = true },
+            .block = true,
+            .want = .{ .asked = d, .cpu_rows = d },
+        },
+        // A session blob holds no draft state, so serve decodes plain.
+        .{ .kind = .serve, .input = .{}, .block = true, .want = .{ .asked = d, .cpu_rows = 0 } },
+    };
+    for (cases, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const card = if (c.block) block_card else plain_card;
+        const got = resolve(c.kind, c.input, qwen_entry, card, resources);
+        const want = c.want orelse {
+            try std.testing.expectEqual(c.input.draft_max.?, got.refused.draft_no_block);
+            continue;
+        };
+
+        const plan = got.ok;
+        try std.testing.expectEqual(want, plan.drafts);
+        if (c.kind == .serve) continue;
+
+        // The RAM plan holds the draft state of the CPU rows at the window, and nothing without.
+        const ram = plan.cpu.?.ok.ram_plan.ram;
+        const cost = kv_cost.draftCost(card, plan.early.kv_dtype, 1, want.cpu_rows);
+        try std.testing.expectEqual(cost.bytesAt(1, plan.window.base), ram.drafts);
+        try std.testing.expectEqual(want.cpu_rows > 0, ram.drafts > 0);
+        try std.testing.expectEqual(want.cpu_rows > 0, cost.kv_bytes_per_token > 0);
+    }
+
+    // The default window of a CPU runner that drafts fits the block KV in the session bytes. A
+    // 27B-like card at f16 holds 16 attention layers of 4096 bytes a token, and the block adds one.
+    // So 2 GiB holds 32768 positions plain, and 2 GiB / 69632 = 30840, 30720 in whole granules.
+    var big = block_card;
+    big.n_layers = 64;
+    big.n_heads = 24;
+    big.n_kv_heads = 4;
+    big.embedding_length = 5120;
+    big.feed_forward_length = 17408;
+    big.gdn.?.time_step_rank = 48;
+    big.gdn.?.inner_size = 6144;
+    const big_plain = resolve(.run, .{ .draft_max = 0 }, qwen_entry, big, resources).ok;
+    try std.testing.expectEqual(@as(u32, 32_768), big_plain.window.base);
+    const big_drafts = resolve(.run, .{}, qwen_entry, big, resources).ok;
+    try std.testing.expectEqual(limits.draft_rows_default, big_drafts.drafts.cpu_rows);
+    try std.testing.expectEqual(@as(u32, 30_720), big_drafts.window.base);
+    const block_kv = kv_cost.draftCost(big, .f16, 1, limits.draft_rows_default).kv_bytes_per_token;
+    try std.testing.expectEqual(@as(u64, 4096), block_kv);
+    // A named window stands.
+    const named = resolve(.run, .{ .engine = .{ .max_seq = 32_768 } }, qwen_entry, big, resources);
+    try std.testing.expectEqual(@as(u32, 32_768), named.ok.window.base);
+
+    // A device boot of `run` that falls back to the host gets the window of a host boot from its
+    // plain window. A second pass keeps it, and `serve` keeps the plain window.
+    const device_window = big_plain.window;
+    const big_dtype = big_plain.early.kv_dtype;
+    const fallback = hostWindow(.run, .{}, big, big_dtype, device_window);
+    try std.testing.expectEqual(big_drafts.window, fallback);
+    try std.testing.expectEqual(fallback, hostWindow(.run, .{}, big, big_dtype, fallback));
+    const served = hostWindow(.serve, .{}, big, big_dtype, device_window);
+    try std.testing.expectEqual(device_window, served);
+
+    // A count past the bound refuses before the load.
+    const over: Input = .{ .draft_max = limits.max_draft_rows + 1 };
+    try std.testing.expectEqual(
+        limits.max_draft_rows + 1,
+        early(.run, over, qwen_entry).refused.draft_max_out_of_range,
     );
 }
 

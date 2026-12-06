@@ -177,6 +177,11 @@ pub fn buildAndServe(
     const sched_cfg = schedulerConfig(&boot, wire, think);
     logSamplerRam(samplerRam(opened.loaded.card.vocab_size, serve.max_sessions));
     boot_lines.logPrecision(&opened.loaded, boot.kvDtype());
+    const plan = boot.plan;
+    const card = opened.loaded.card;
+    const window = plan.window.base;
+    const draft_rows = boot_lines.logDrafts(card, boot.kvDtype(), plan.drafts, .serve, window);
+    std.debug.assert(draft_rows == 0);
 
     // Serve with the family of the architecture.
     switch (opened.loaded.card.arch) {

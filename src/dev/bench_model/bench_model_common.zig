@@ -77,6 +77,8 @@ pub const Options = struct {
     logits_out: ?[]const u8 = null,
     /// Feed the ids of this logits file in place of the argmax ids.
     force_tokens: ?[]const u8 = null,
+    /// Null takes the default of the file.
+    draft_max: ?u32 = null,
 
     pub const docs_from = flags_mod.EngineDocs;
     pub const positional = "pub_name";
@@ -112,7 +114,8 @@ pub const Options = struct {
         .json = args.Doc{
             .group = "common",
             .text = "machine-readable output (tools/gate.py).\n" ++
-                "Each run adds itl_by_depth, the mean ITL per 512 KV positions",
+                "Each run adds itl_by_depth, the mean ITL per 512 KV positions.\n" ++
+                "With drafts on, it counts and times draft rounds",
         },
         .prompt_tokens = args.Doc{
             .group = "prompt shape",
@@ -142,6 +145,7 @@ pub const Options = struct {
                 "The token hash still takes the argmax ids",
             .value = "FILE",
         },
+        .draft_max = flags_mod.draft_max_doc,
         .profile_cpu_decode = args.Doc{
             .group = "profiling (cpu, trace build only: -Dtrace=true)",
             .text = "per-op CPU decode timer. Print the parallel and serial shares, exit",
@@ -185,7 +189,8 @@ pub const PlanInfo = struct {
 };
 
 /// One bucket of the ITL depth curve: the decode steps that wrote a position
-/// in `pos .. pos + itl_bucket_positions`, and their summed wall time.
+/// in `pos .. pos + itl_bucket_positions`, and their summed wall time. With drafts on, a step is a
+/// draft round at the position of its first row.
 pub const DepthBucket = struct {
     pos: u32,
     steps: u32,
@@ -247,6 +252,9 @@ pub const RunResult = struct {
     itl_by_depth: []const DepthBucket,
     plan: PlanInfo = .{},
     host: step_stats.DecodeHost = .{},
+    /// The drafts of each draft round of the runner, and the counts of its draft rounds.
+    draft_max: u32 = 0,
+    draft: step_stats.DraftCounts = .{},
 };
 
 // -- api --------------------------------------------------------------------

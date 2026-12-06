@@ -34,7 +34,7 @@ pub fn run(ctx: context.Context) !void {
     const opt = try args.parseInto(common.Options, ctx) orelse return;
     try common.refuseBadFlags(ctx.io, opt);
 
-    const input: resolve_mod.Input = .{ .engine = opt.engine };
+    const input: resolve_mod.Input = .{ .engine = opt.engine, .draft_max = opt.draft_max };
     return common.loadAndRun(ctx, opt, .bench, input, benchFamily, {});
 }
 

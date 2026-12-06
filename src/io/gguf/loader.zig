@@ -14,7 +14,8 @@
 //! `debug`, because the test runner fails a test that logs an error.
 //!
 //! Next-token blocks. A file can hold next-token prediction blocks after the trunk. The card counts
-//! the trunk alone. The loader binds the tensors of the blocks, and no runner reads them.
+//! the trunk alone. The loader binds the tensors of the blocks. The CPU runner reads them when
+//! drafting is on, and the other runners skip them.
 //!
 //! Rotation. A file with `prism.hadamard.*` keys gets a `HadamardRotation` on its card. The loader
 //! marks each folded matrix with its `input_rotation`, and it refuses a list that does not match

@@ -28,6 +28,7 @@ const assert = std.debug.assert;
 const args = zigferencer.cli.args;
 const limits = zigferencer.limits;
 const step_stats = zigferencer.step_stats;
+const StepRow = zigferencer.step_row.StepRow;
 
 // -- constants --------------------------------------------------------------
 
@@ -265,12 +266,14 @@ pub fn promptHash(ids: []const u32) u64 {
 }
 
 /// A runner wrapper that writes all logits it sees to `out` and feeds the ids of `forced` in place
-/// of the ids that `decode` picks. `Runner` is the runner pointer type.
+/// of the ids that `decode` picks. `Runner` is the runner pointer type. A runner with draft entries
+/// gets them through the wrapper, so the draft loop of `decode` writes the file of the plain loop.
 pub fn LogitsRecorder(comptime Runner: type) type {
     const Inner = switch (@typeInfo(Runner)) {
         .pointer => |p| p.child,
         else => @compileError("LogitsRecorder takes a runner pointer type"),
     };
+    const inner_drafts = zigferencer.runner_surface.hasDraftEntries(Inner);
 
     return struct {
         const Self = @This();
@@ -280,32 +283,90 @@ pub fn LogitsRecorder(comptime Runner: type) type {
         inner: Runner,
         out: ?*Writer,
         forced: ?[]const u32,
-        /// The logits of the last runner call, the logits of the prefill at the start.
-        logits: []f32,
+        /// The logits of the last row that `decode` picked from, the logits of the prefill at the
+        /// start. The next fed id writes them.
+        held: []f32,
+        /// The positions the runner stepped, one for each written entry.
         steps: u32 = 0,
+        /// The draft rows of the inner runner, and its logits rows, which the draft loop reads.
+        draft_rows_max: u32,
+        logits: []f32,
+        /// The tokens of the last verify run, so its commit writes the fed id of each kept row.
+        run_tokens: [1 + limits.max_draft_rows]u32 = undefined,
+        run_len: u32 = 0,
 
         pub fn init(inner: Runner, first_logits: []f32, out: ?*Writer, forced: ?[]const u32) Self {
             assert(first_logits.len > 0);
             if (out) |w| assert(w.header.vocab == first_logits.len);
 
-            return .{ .inner = inner, .out = out, .forced = forced, .logits = first_logits };
+            return .{
+                .inner = inner,
+                .out = out,
+                .forced = forced,
+                .held = first_logits,
+                .draft_rows_max = if (inner_drafts) inner.draft_rows_max else 0,
+                .logits = if (inner_drafts) inner.logits else &.{},
+            };
         }
 
         /// Write the held logits with the id this call feeds, then step the runner with that id.
         pub fn step(self: *Self, id: u32, pos: u32) Error![]f32 {
-            const fed = if (self.forced) |f| blk: {
-                assert(self.steps < f.len);
-                break :blk f[self.steps];
-            } else id;
-            assert(fed < self.logits.len);
+            const fed = self.feedFor(self.steps, id);
+            try self.write(fed);
 
-            if (self.out) |w| {
-                try w.writeEntry(fed, self.logits);
+            self.held = try self.inner.step(fed, pos);
+            self.steps += 1;
+            return self.held;
+        }
+
+        /// The forced id of the emitted token `index`, or `pick` with no forced ids.
+        pub fn feedFor(self: *const Self, index: u32, pick: u32) u32 {
+            const f = self.forced orelse return pick;
+            assert(index < f.len);
+            return f[index];
+        }
+
+        /// One verify run of the draft loop. Its first row feeds the held logits. Only the commit
+        /// knows the rows that the run keeps, so the commit writes their logits.
+        pub fn stepBatch(self: *Self, rows: []const StepRow) !void {
+            if (comptime !inner_drafts) unreachable;
+            assert(rows.len >= 1);
+            assert(rows.len <= self.run_tokens.len);
+            assert(!rows[0].draft);
+            if (self.forced) |f| assert(rows[0].token == f[self.steps]);
+
+            try self.write(rows[0].token);
+            try self.inner.stepBatch(rows);
+            for (rows, self.run_tokens[0..rows.len]) |r, *t| {
+                t.* = r.token;
             }
 
-            self.logits = try self.inner.step(fed, pos);
-            self.steps += 1;
-            return self.logits;
+            self.run_len = @intCast(rows.len);
+        }
+
+        /// Commit the first `matched` draft rows, then write the logits of each kept row before the
+        /// last with the id that the next kept row feeds. The last kept row holds the next logits.
+        pub fn commitDrafts(self: *Self, slot: u32, matched: u32) !void {
+            if (comptime !inner_drafts) unreachable;
+            assert(slot == 0);
+            assert(matched < self.run_len);
+
+            try self.inner.commitDrafts(slot, matched);
+            const vocab = self.held.len;
+            for (self.run_tokens[1..][0..matched], 0..) |fed, i| {
+                if (self.forced) |f| assert(fed == f[self.steps + 1 + i]);
+                self.held = self.logits[i * vocab ..][0..vocab];
+                try self.write(fed);
+            }
+
+            self.held = self.logits[matched * vocab ..][0..vocab];
+            self.steps += 1 + matched;
+            self.run_len = 0;
+        }
+
+        pub fn draftStep(self: *Self, slot: u32, token: u32, pos: u32, from: anytype) ![]f32 {
+            if (comptime !inner_drafts) unreachable;
+            return self.inner.draftStep(slot, token, pos, from);
         }
 
         pub fn decodeHost(self: *Self) ?*step_stats.DecodeHost {
@@ -317,9 +378,15 @@ pub fn LogitsRecorder(comptime Runner: type) type {
         pub fn finish(self: *Self) Io.Writer.Error!void {
             const w = self.out orelse return;
 
-            try w.writeEntry(last_entry_id, self.logits);
+            try w.writeEntry(last_entry_id, self.held);
             try w.flush();
             assert(w.entries == self.steps + 1);
+        }
+
+        fn write(self: *Self, fed: u32) Io.Writer.Error!void {
+            assert(fed < self.held.len);
+            const w = self.out orelse return;
+            try w.writeEntry(fed, self.held);
         }
     };
 }
@@ -615,4 +682,355 @@ test "Reader: refuses a fed id outside the vocab and a last entry without the en
     defer r.close(io);
     try testing.expectError(error.BadFedId, r.fedId(0));
     try testing.expectError(error.BadFedId, r.fedId(1));
+}
+
+// -- tests: the draft loop on a real runner ---------------------------------
+
+const QwenCpu = zigferencer.family.Of(.qwen35).Cpu;
+const QwenLayer = zigferencer.family.Of(.qwen35).Layer;
+
+/// The prompt, the window, and the decode length of the draft loop tests. The last verify run of
+/// the turn stays inside the window.
+const draft_prompt = [_]u32{ 2, 5, 3, 7, 4, 6 };
+const draft_window: u32 = 64;
+const draft_tokens: u32 = 24;
+
+comptime {
+    assert(draft_prompt.len + draft_tokens + limits.max_draft_rows <= draft_window);
+}
+
+/// The emitted ids of one turn.
+const TurnIds = struct {
+    buf: [draft_tokens]u32 = undefined,
+    n: u32 = 0,
+
+    pub fn onToken(self: *TurnIds, id: u32) !void {
+        self.buf[self.n] = id;
+        self.n += 1;
+    }
+};
+
+/// The drafts of a test: each draft equals the fed id of its position at a set rate, and a seeded
+/// random id otherwise. So the turn commits every matched count, which the block of a small test
+/// file does not reach.
+const PlannedDrafts = struct {
+    runner: *QwenCpu,
+    draft_rows_max: u32,
+    logits: []f32,
+    /// The fed ids of the turn. Entry `i` feeds position `first_pos + i`.
+    fed: []const u32,
+    first_pos: u32,
+    right_pct: u32,
+    prng: std.Random.DefaultPrng,
+    draft_logits: []f32,
+
+    pub fn step(self: *PlannedDrafts, id: u32, pos: u32) ![]f32 {
+        return self.runner.step(id, pos);
+    }
+
+    pub fn stepBatch(self: *PlannedDrafts, rows: []const StepRow) !void {
+        return self.runner.stepBatch(rows);
+    }
+
+    pub fn commitDrafts(self: *PlannedDrafts, slot: u32, matched: u32) !void {
+        return self.runner.commitDrafts(slot, matched);
+    }
+
+    /// The draft logits after the token at `pos`: all the weight on the draft of `pos + 1`.
+    pub fn draftStep(self: *PlannedDrafts, slot: u32, token: u32, pos: u32, from: anytype) ![]f32 {
+        _ = token;
+        _ = from;
+        assert(slot == 0);
+        assert(pos >= self.first_pos);
+
+        const random = self.prng.random();
+        const next = pos + 1 - self.first_pos;
+        const right = next < self.fed.len and random.uintLessThan(u32, 100) < self.right_pct;
+        const vocab: u32 = @intCast(self.draft_logits.len);
+        const draft = if (right) self.fed[next] else random.uintLessThan(u32, vocab);
+        @memset(self.draft_logits, 0);
+        self.draft_logits[draft] = 1;
+        return self.draft_logits;
+    }
+};
+
+/// Where the drafts of a turn come from: none, the next-token block, or a plan over `fed`.
+const DraftMode = union(enum) {
+    none,
+    block,
+    planned: []const u32,
+};
+
+/// One turn of a test. A null `eos` ignores the end of sequence.
+const TurnSpec = struct {
+    mode: DraftMode,
+    forced: ?[]const u32 = null,
+    max_tokens: u32 = draft_tokens,
+    eos: ?u32 = null,
+    /// The rate of planned drafts that equal the fed id, in percent.
+    right_pct: u32 = 60,
+};
+
+/// One recorded turn: the emitted ids and the counts of its draft rounds.
+const RecordedTurn = struct {
+    ids: TurnIds,
+    draft: step_stats.DraftCounts,
+};
+
+/// Load the small test file with a next-token block from `tmp`.
+fn loadBlockFile(arena: Allocator, tmp: *testing.TmpDir) !zigferencer.loader.Loaded {
+    const built = try zigferencer.test_gguf.build(arena, QwenLayer, .{ .nextn_layers = 1 });
+    try writeFile(tmp, "block.gguf", built.bytes);
+    var path_buf: [128]u8 = undefined;
+    const path = try tmpPath(tmp, "block.gguf", &path_buf);
+    return zigferencer.loader.loadWith(testing.io, arena, path, .{
+        .prefault = false,
+        .quiet = true,
+    });
+}
+
+/// Prefill the prompt on a fresh runner, then decode the turn of `spec` through a recorder into
+/// `path`.
+fn recordTurn(
+    arena: Allocator,
+    loaded: *const zigferencer.loader.Loaded,
+    pool: *zigferencer.pool.Pool,
+    spec: TurnSpec,
+    path: []const u8,
+) !RecordedTurn {
+    assert(spec.max_tokens <= draft_tokens);
+    assert(spec.right_pct <= 100);
+
+    const io = testing.io;
+    const mode = spec.mode;
+    const forced = spec.forced;
+    var runner = try QwenCpu.init(arena, loaded, .{
+        .plan = zigferencer.kv_budget.pinned(1, draft_window),
+        .max_rows = 8,
+        .pool = pool,
+        .policy = .{ .n_threads = 1 },
+        .kv_dtype = .f32,
+        .draft_rows_max = if (mode == .none) 0 else limits.draft_rows_default,
+    });
+    const prefilled = try generate.prefillChunks(&runner, &draft_prompt);
+    const header: Header = .{
+        .vocab = loaded.card.vocab_size,
+        .prompt_len = draft_prompt.len,
+        .first_pos = prefilled.pos,
+        .prompt_hash = promptHash(&draft_prompt),
+    };
+    const buffer = try arena.alloc(u8, io_buffer_bytes);
+    var out = try Writer.create(io, path, header, buffer);
+    defer out.close(io);
+
+    var turn: RecordedTurn = .{ .ids = .{}, .draft = .{} };
+    const t0 = Io.Clock.Timestamp.now(io, .awake);
+    const eos = spec.eos orelse loaded.card.vocab_size;
+    const ignore_eos = spec.eos == null;
+    const g = switch (mode) {
+        .none, .block => blk: {
+            var rec = LogitsRecorder(*QwenCpu).init(&runner, prefilled.last_logits, &out, forced);
+            const g = try generate.decode(
+                &rec,
+                prefilled.last_logits,
+                prefilled.pos,
+                spec.max_tokens,
+                draft_window,
+                eos,
+                ignore_eos,
+                io,
+                t0,
+                &turn.ids,
+            );
+            try rec.finish();
+            break :blk g;
+        },
+        .planned => |fed| blk: {
+            var planned: PlannedDrafts = .{
+                .runner = &runner,
+                .draft_rows_max = runner.draft_rows_max,
+                .logits = runner.logits,
+                .fed = fed,
+                .first_pos = prefilled.pos,
+                .right_pct = spec.right_pct,
+                .prng = .init(0xd4af7),
+                .draft_logits = try arena.alloc(f32, loaded.card.vocab_size),
+            };
+            var rec = LogitsRecorder(*PlannedDrafts)
+                .init(&planned, prefilled.last_logits, &out, forced);
+            const g = try generate.decode(
+                &rec,
+                prefilled.last_logits,
+                prefilled.pos,
+                spec.max_tokens,
+                draft_window,
+                eos,
+                ignore_eos,
+                io,
+                t0,
+                &turn.ids,
+            );
+            try rec.finish();
+            break :blk g;
+        },
+    };
+
+    assert(g.tokens_generated == turn.ids.n);
+    if (ignore_eos) assert(g.tokens_generated == spec.max_tokens);
+    turn.draft = g.draft;
+    return turn;
+}
+
+fn expectSameFile(arena: Allocator, want_path: []const u8, got_path: []const u8) !void {
+    const dir = Io.Dir.cwd();
+    const want = try dir.readFileAlloc(testing.io, want_path, arena, .unlimited);
+    const got = try dir.readFileAlloc(testing.io, got_path, arena, .unlimited);
+    try testing.expect(want.len > header_bytes);
+    try testing.expectEqualSlices(u8, want, got);
+}
+
+test "LogitsRecorder: a run with drafts writes the bytes of the run with no drafts" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var loaded = try loadBlockFile(arena, &tmp);
+    defer loaded.close();
+
+    var pool: zigferencer.pool.Pool = undefined;
+    try zigferencer.thread_policy.initPool(&pool, testing.io, .{ .n_threads = 1 });
+    defer pool.deinit();
+
+    var paths: [6][128]u8 = undefined;
+    const names = [_][]const u8{ "plain", "block", "planned", "forced", "forced-d", "forced-b" };
+    var p: [names.len][]const u8 = undefined;
+    for (names, &paths, &p) |name, *buf, *path| {
+        path.* = try tmpPath(&tmp, name, buf);
+    }
+
+    // The drafts of the block and the planned drafts each give the bytes of the plain turn.
+    const plain = try recordTurn(arena, &loaded, &pool, .{ .mode = .none }, p[0]);
+    try testing.expectEqual(@as(u64, 0), plain.draft.draft_rounds);
+    const block = try recordTurn(arena, &loaded, &pool, .{ .mode = .block }, p[1]);
+    try expectSameFile(arena, p[0], p[1]);
+    try testing.expectEqualSlices(u32, &plain.ids.buf, &block.ids.buf);
+    try testing.expect(block.draft.draft_rounds > 0);
+
+    const planned_mode: DraftMode = .{ .planned = &plain.ids.buf };
+    const planned = try recordTurn(arena, &loaded, &pool, .{ .mode = planned_mode }, p[2]);
+    try expectSameFile(arena, p[0], p[2]);
+    try testing.expectEqualSlices(u32, &plain.ids.buf, &planned.ids.buf);
+    try testing.expect(planned.draft.matched > 0);
+    try testing.expect(planned.draft.matched < planned.draft.drafts);
+
+    // Forced ids that differ from the picks: the drafts match the forced ids, and the hash ids
+    // stay the picks of the plain turn with the same forced ids.
+    var forced: [draft_tokens]u32 = undefined;
+    var prng: std.Random.DefaultPrng = .init(0xf0cced);
+    for (&forced) |*id| {
+        id.* = prng.random().uintLessThan(u32, loaded.card.vocab_size);
+    }
+
+    const forced_plain_spec: TurnSpec = .{ .mode = .none, .forced = &forced };
+    const forced_plain = try recordTurn(arena, &loaded, &pool, forced_plain_spec, p[3]);
+    const forced_spec: TurnSpec = .{ .mode = .{ .planned = &forced }, .forced = &forced };
+    const forced_drafts = try recordTurn(arena, &loaded, &pool, forced_spec, p[4]);
+    try expectSameFile(arena, p[3], p[4]);
+    try testing.expectEqualSlices(u32, &forced_plain.ids.buf, &forced_drafts.ids.buf);
+    try testing.expect(forced_drafts.draft.matched > 0);
+    const forced_block_spec: TurnSpec = .{ .mode = .block, .forced = &forced };
+    const forced_block = try recordTurn(arena, &loaded, &pool, forced_block_spec, p[5]);
+    try expectSameFile(arena, p[3], p[5]);
+    try testing.expectEqualSlices(u32, &forced_plain.ids.buf, &forced_block.ids.buf);
+
+    var r_buffer: [256]u8 = undefined;
+    var r = try Reader.open(testing.io, p[4], &r_buffer);
+    defer r.close(testing.io);
+    try testing.expectEqual(@as(u64, draft_tokens + 1), r.entries);
+    for (forced, 0..) |id, i| {
+        try testing.expectEqual(id, try r.fedId(i));
+    }
+}
+
+test "LogitsRecorder: an EOS in a draft round and a full match at the cap keep the bytes" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var loaded = try loadBlockFile(arena, &tmp);
+    defer loaded.close();
+
+    var pool: zigferencer.pool.Pool = undefined;
+    try zigferencer.thread_policy.initPool(&pool, testing.io, .{ .n_threads = 1 });
+    defer pool.deinit();
+
+    var want_buf: [128]u8 = undefined;
+    var got_buf: [128]u8 = undefined;
+    const want_path = try tmpPath(&tmp, "want", &want_buf);
+    const got_path = try tmpPath(&tmp, "got", &got_buf);
+
+    // The picks of the small test file repeat one id, so random forced ids vary the picks.
+    var forced: [draft_tokens]u32 = undefined;
+    var prng: std.Random.DefaultPrng = .init(0xe05);
+    for (&forced) |*id| {
+        id.* = prng.random().uintLessThan(u32, loaded.card.vocab_size);
+    }
+
+    const stream_spec: TurnSpec = .{ .mode = .none, .forced = &forced };
+    const stream = try recordTurn(arena, &loaded, &pool, stream_spec, want_path);
+    const ids = stream.ids.buf[0..stream.ids.n];
+
+    // Every planned draft matches its forced id, so each draft round after the first pick takes
+    // `run_rows` tokens, and the drafts of pick `j` sit at `j % run_rows` in 1, 2, and 3. An EOS at
+    // 1 or 2 has a matched draft after it, which the draft round must drop.
+    const run_rows = 1 + limits.draft_rows_default;
+    const eos_at: u32 = for (run_rows + 1..ids.len) |j| {
+        const inside = j % run_rows == 1 or j % run_rows == 2;
+        const first = std.mem.findScalar(u32, ids[0..j], ids[j]) == null;
+        if (inside and first) break @intCast(j);
+    } else return error.NoEosCandidate;
+
+    const eos = ids[eos_at];
+    const plain_spec: TurnSpec = .{ .mode = .none, .forced = &forced, .eos = eos };
+    const plain = try recordTurn(arena, &loaded, &pool, plain_spec, want_path);
+    try testing.expectEqual(eos_at + 1, plain.ids.n);
+    const modes = [_]DraftMode{ .{ .planned = &forced }, .block };
+    for (modes) |mode| {
+        const spec: TurnSpec = .{
+            .mode = mode,
+            .forced = &forced,
+            .eos = eos,
+            .right_pct = 100,
+        };
+        const got = try recordTurn(arena, &loaded, &pool, spec, got_path);
+        try expectSameFile(arena, want_path, got_path);
+        try testing.expectEqualSlices(u32, ids[0 .. eos_at + 1], got.ids.buf[0..got.ids.n]);
+        if (mode == .planned) {
+            try testing.expect(got.draft.matched < got.draft.drafts);
+        }
+    }
+
+    // Each cap from one full draft round to the next ends with a full match at the cap, with the
+    // last draft round cut to the tokens that the cap leaves.
+    var cap: u32 = 1 + run_rows;
+    while (cap <= 1 + 2 * run_rows) : (cap += 1) {
+        errdefer std.debug.print("cap {d}\n", .{cap});
+        const capped_spec: TurnSpec = .{ .mode = .none, .forced = &forced, .max_tokens = cap };
+        const capped = try recordTurn(arena, &loaded, &pool, capped_spec, want_path);
+        const spec: TurnSpec = .{
+            .mode = .{ .planned = &forced },
+            .forced = &forced,
+            .max_tokens = cap,
+            .right_pct = 100,
+        };
+        const got = try recordTurn(arena, &loaded, &pool, spec, got_path);
+        try expectSameFile(arena, want_path, got_path);
+        try testing.expectEqualSlices(u32, capped.ids.buf[0..cap], got.ids.buf[0..cap]);
+        try testing.expect(got.draft.draft_rounds > 0);
+        try testing.expectEqual(got.draft.drafts, got.draft.matched);
+    }
 }

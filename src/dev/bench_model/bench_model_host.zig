@@ -19,6 +19,7 @@ const SlabArena = zigferencer.slab_arena.SlabArena;
 
 const Bench = common.Bench;
 const RunResult = common.RunResult;
+const log = std.log.scoped(.run);
 
 // -- api --------------------------------------------------------------------
 
@@ -34,6 +35,8 @@ pub fn bench(comptime Family: type, b: *const Bench) !void {
     const max_seq = b.plan.window.base;
     boot_lines.logSessionWindow(b.plan.window);
     try boot_resources.hostRamPlan(ctx.io, b.device_input, b.kvDtype(), b.plan.window, b.plan.cpu);
+    const card = b.loaded.card;
+    const draft_rows = boot_lines.logDrafts(card, b.kvDtype(), b.plan.drafts, .cpu, max_seq);
 
     const v = try vocab_mod.buildFromParsed(ctx.arena, b.loaded.parsed);
     const prompt_ids = try exec.promptIds(b, &v, max_seq);
@@ -41,6 +44,10 @@ pub fn bench(comptime Family: type, b: *const Bench) !void {
     // Hand a CPU profile run to its own path.
     if (comptime core_log.hot) {
         if (b.opt.profile_cpu_decode) {
+            if (draft_rows > 0) {
+                log.info("drafts: the decode profile times plain steps", .{});
+            }
+
             return profile.bench(Family, b, &pool, prompt_ids, max_seq);
         }
     }
@@ -59,9 +66,11 @@ pub fn bench(comptime Family: type, b: *const Bench) !void {
             .pool = &pool,
             .policy = b.policy,
             .kv_dtype = b.kvDtype(),
+            .draft_rows_max = draft_rows,
         });
         result.* = try exec.runOnce(&runner, turn, ctx);
         result.plan = .{ .kv_dtype = b.kvDtype() };
+        result.draft_max = draft_rows;
     }
 
     return exec.printReport(b, prompt_ids.len, results);

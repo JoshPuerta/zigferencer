@@ -79,6 +79,21 @@ pub const EngineDocs = struct {
     };
 };
 
+/// The help of `--draft-max`, which `run` and `bench-model` share. `resolve.draftsOf` holds the
+/// rule of the default and the refusal.
+pub const draft_max_doc: Doc = .{
+    .group = "drafts (CPU runner)",
+    .text = std.fmt.comptimePrint(
+        "drafts of the next-token block in each draft round, 0..{d}.\n" ++
+            "0 decodes plain. A GPU runner decodes plain",
+        .{limits.max_draft_rows},
+    ),
+    .default = std.fmt.comptimePrint(
+        "{d} on a file with a next-token block, else 0",
+        .{limits.draft_rows_default},
+    ),
+};
+
 /// The options that `serve` and `serve-openai` share.
 pub const ServeFlags = struct {
     engine: EngineFlags = .{},

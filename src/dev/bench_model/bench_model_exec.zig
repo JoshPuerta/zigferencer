@@ -146,6 +146,7 @@ pub fn runOnce(runner: anytype, turn: Turn, ctx: context.Context) !RunResult {
         .tokens_generated = generated.tokens_generated,
         .itl_by_depth = try depth.collect(ctx.arena),
         .host = generated.host,
+        .draft = generated.draft,
     };
 }
 

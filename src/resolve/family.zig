@@ -192,6 +192,9 @@ fn formatHybridTag(
 
 // -- tests ------------------------------------------------------------------
 
+const kv_cost = @import("../runtime/kv_cost.zig");
+const testCard = @import("../runtime/testing/test_fakes.zig").testCard;
+
 test "runner surface: every family entry holds the session surface" {
     // A comptime block of a container runs only when the build analyzes the container.
     inline for (comptime std.enums.values(loader.Arch)) |arch| {
@@ -245,4 +248,25 @@ test "hybrid surface: the marker follows the CPU runner, and the slot reset exis
         try std.testing.expect(@hasDecl(Of(arch).Hybrid, "resetSlotState"));
         try std.testing.expect(@hasDecl(Of(arch).Hybrid, "decodeHost"));
     }
+}
+
+test "next-token block: the RAM plan and the CPU runner read one rule in every family" {
+    inline for (comptime std.enums.values(loader.Arch)) |arch| {
+        const Layer = Of(arch).Layer;
+        for ([_]u32{ 0, 1 }) |nextn| {
+            var card = testCard(arch);
+            card.nextn_layers = nextn;
+            const block = layer_kernels.hasNextTokenBlock(Layer, &card);
+            try std.testing.expectEqual(block, kv_cost.hasNextTokenBlock(card));
+            try std.testing.expectEqual(nextn > 0 and Layer.next_token_weights.len > 0, block);
+        }
+    }
+
+    // Only the qwen35 family runs a block.
+    var qwen = testCard(.qwen35);
+    qwen.nextn_layers = 1;
+    try std.testing.expect(kv_cost.hasNextTokenBlock(qwen));
+    var llama = testCard(.llama);
+    llama.nextn_layers = 1;
+    try std.testing.expect(!kv_cost.hasNextTokenBlock(llama));
 }

@@ -7,6 +7,8 @@ const Io = std.Io;
 const build_options = @import("build_options");
 
 const thread_policy = zigferencer.thread_policy;
+const limits = zigferencer.limits;
+const assert = std.debug.assert;
 const step_stats = zigferencer.step_stats;
 const context = zigferencer.cli.context;
 const common = @import("bench_model_common.zig");
@@ -72,6 +74,7 @@ pub fn printTable(
         .{ rs.mean, rs.stddev, rs.min, rs.max },
     );
     try printHostSteps(w, results);
+    try printDrafts(w, results);
 
     // Check that every run of one binary produced the same hash.
     var all_match: bool = true;
@@ -125,7 +128,9 @@ pub fn printJson(
                 r.ttft_ms, r.itl_ms, r.tok_s, r.tokens_generated, r.tokens_hash,
             },
         );
-        try printDepthJson(w, r.itl_by_depth);
+        try printDepthJson(w, r.itl_by_depth, r.draft_max > 0);
+        try w.writeAll(",");
+        try printDraftJson(w, r.draft_max, r.draft);
         try w.writeAll("}");
     }
 
@@ -168,9 +173,87 @@ fn printHostSteps(w: *Io.Writer, results: []const RunResult) !void {
     );
 }
 
+/// The draft rounds of every run, merged, in three lines. A plain run prints nothing. The `itl_ms`
+/// lines above give the time for each token, because a draft round steps one position a token.
+/// The draft-step time over the decode time gives the share of the block in the decode.
+fn printDrafts(w: *Io.Writer, results: []const RunResult) !void {
+    const draft_max = results[0].draft_max;
+    if (draft_max == 0) return;
+
+    var counts: step_stats.DraftCounts = .{};
+    for (results) |r| {
+        assert(r.draft_max == draft_max);
+        counts.merge(r.draft);
+    }
+
+    try w.print(
+        "drafts:   max {d}  draft_rounds={d}  drafts={d}  matched={d}  match_rate={d:.3}  " ++
+            "tokens_per_draft_round={d:.3}\n",
+        .{
+            draft_max,
+            counts.draft_rounds,
+            counts.drafts,
+            counts.matched,
+            matchRate(counts),
+            tokensPerRound(counts),
+        },
+    );
+    try w.writeAll("matched:  ");
+    for (counts.matched_at[0..draft_max], 1..) |m, i| {
+        try w.print("draft {d}={d}{s}", .{ i, m, if (i < draft_max) "  " else "\n" });
+    }
+
+    const s = counts.draft_step;
+    try w.print(
+        "draft_step_ms: total={d:.3}  per_step={d:.3}  steps={d}\n",
+        .{ s.sumMs(), s.avgMs(), s.count },
+    );
+}
+
+/// The draft rounds of one run as one JSON member. A plain run holds zeros and an empty list.
+fn printDraftJson(w: *Io.Writer, draft_max: u32, counts: step_stats.DraftCounts) !void {
+    assert(draft_max <= limits.max_draft_rows);
+    if (draft_max == 0) assert(counts.draft_rounds == 0);
+
+    try w.print(
+        "\"drafts\":{{\"draft_max\":{d},\"draft_rounds\":{d},\"drafts\":{d},\"matched\":{d}," ++
+            "\"matched_at\":[",
+        .{ draft_max, counts.draft_rounds, counts.drafts, counts.matched },
+    );
+    for (counts.matched_at[0..draft_max], 0..) |m, i| {
+        if (i > 0) {
+            try w.writeAll(",");
+        }
+
+        try w.print("{d}", .{m});
+    }
+
+    const s = counts.draft_step;
+    try w.print(
+        "],\"match_rate\":{d:.3},\"tokens_per_draft_round\":{d:.3},\"draft_steps\":{d}," ++
+            "\"draft_step_ms\":{d:.3},\"draft_step_ms_per_step\":{d:.3}}}",
+        .{ matchRate(counts), tokensPerRound(counts), s.count, s.sumMs(), s.avgMs() },
+    );
+}
+
+/// The matched share of the drafts. Zero with no draft.
+fn matchRate(c: step_stats.DraftCounts) f64 {
+    if (c.drafts == 0) return 0;
+    return @as(f64, @floatFromInt(c.matched)) / @as(f64, @floatFromInt(c.drafts));
+}
+
+/// The emitted tokens of a draft round: the pick of the pending row and one for each match.
+fn tokensPerRound(c: step_stats.DraftCounts) f64 {
+    if (c.draft_rounds == 0) return 0;
+    const tokens = c.draft_rounds + c.matched;
+    return @as(f64, @floatFromInt(tokens)) / @as(f64, @floatFromInt(c.draft_rounds));
+}
+
 /// The ITL depth curve as one JSON member. The keys avoid `itl_ms` and `ttft_ms`, because the
-/// sweep scripts grep every match of those.
-fn printDepthJson(w: *Io.Writer, buckets: []const DepthBucket) !void {
+/// sweep scripts grep every match of those. The sink gets one time for each verify run, so with
+/// `draft_rounds` set each bucket counts draft rounds, and `mean_ms` is the mean of a draft round.
+fn printDepthJson(w: *Io.Writer, buckets: []const DepthBucket, draft_rounds: bool) !void {
+    const count_key = if (draft_rounds) "draft_rounds" else "steps";
     try w.writeAll("\"itl_by_depth\":[");
     for (buckets, 0..) |b, i| {
         if (i > 0) {
@@ -178,8 +261,8 @@ fn printDepthJson(w: *Io.Writer, buckets: []const DepthBucket) !void {
         }
 
         try w.print(
-            "{{\"pos\":{d},\"steps\":{d},\"mean_ms\":{d:.3}}}",
-            .{ b.pos, b.steps, b.meanMs() },
+            "{{\"pos\":{d},\"{s}\":{d},\"mean_ms\":{d:.3}}}",
+            .{ b.pos, count_key, b.steps, b.meanMs() },
         );
     }
 
@@ -242,7 +325,7 @@ test "printDepthJson: one member on one line, no key the sweep scripts grep" {
         .{ .pos = 0, .steps = 4, .ns = 10_000_000 },
         .{ .pos = 512, .steps = 2, .ns = 7_000_000 },
     };
-    try printDepthJson(&w, &buckets);
+    try printDepthJson(&w, &buckets, false);
     const out = w.buffered();
     try std.testing.expectEqualStrings(
         \\"itl_by_depth":[{"pos":0,"steps":4,"mean_ms":2.500},{"pos":512,"steps":2,"mean_ms":3.500}]
@@ -253,8 +336,16 @@ test "printDepthJson: one member on one line, no key the sweep scripts grep" {
 
     var empty_buf: [empty_test_bytes]u8 = undefined;
     var empty: Io.Writer = .fixed(&empty_buf);
-    try printDepthJson(&empty, &.{});
+    try printDepthJson(&empty, &.{}, false);
     try std.testing.expectEqualStrings("\"itl_by_depth\":[]", empty.buffered());
+
+    // With drafts on, each bucket names its count as draft rounds.
+    var rounds_buf: [json_test_bytes]u8 = undefined;
+    var rounds: Io.Writer = .fixed(&rounds_buf);
+    try printDepthJson(&rounds, buckets[0..1], true);
+    try std.testing.expectEqualStrings(
+        \\"itl_by_depth":[{"pos":0,"draft_rounds":4,"mean_ms":2.500}]
+    , rounds.buffered());
 }
 
 test "printHostSteps: merged host steps print one line each, an untimed run prints none" {
@@ -299,4 +390,89 @@ test "printHostSteps: merged host steps print one line each, an untimed run prin
             "host_ring: hits=31  misses=1  speculated=32  wasted=1\n",
         ) != null,
     );
+}
+
+test "printDraftJson: the counts, one matched entry for each draft index, and zeros when plain" {
+    var buf: [json_test_bytes]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    var counts: step_stats.DraftCounts = .{};
+    counts.add(3, 3);
+    counts.add(3, 1);
+    counts.add(2, 0);
+    counts.add(3, 2);
+    counts.draft_step.add(2_000_000);
+    counts.draft_step.add(4_000_000);
+    try printDraftJson(&w, 3, counts);
+    try std.testing.expectEqualStrings(
+        \\"drafts":{"draft_max":3,"draft_rounds":4,"drafts":11,"matched":6,"matched_at":[3,2,1],"match_rate":0.545,"tokens_per_draft_round":2.500,"draft_steps":2,"draft_step_ms":6.000,"draft_step_ms_per_step":3.000}
+    , w.buffered());
+    try std.testing.expect(std.mem.find(u8, w.buffered(), "\"itl_ms\":") == null);
+
+    var plain: Io.Writer = .fixed(&buf);
+    try printDraftJson(&plain, 0, .{});
+    try std.testing.expectEqualStrings(
+        \\"drafts":{"draft_max":0,"draft_rounds":0,"drafts":0,"matched":0,"matched_at":[],"match_rate":0.000,"tokens_per_draft_round":0.000,"draft_steps":0,"draft_step_ms":0.000,"draft_step_ms_per_step":0.000}
+    , plain.buffered());
+}
+
+test "printJson: each run holds its draft member, and the line parses as JSON" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var out: Io.Writer.Allocating = .init(arena_state.allocator());
+    var r: RunResult = .{
+        .ttft_ms = 1,
+        .itl_ms = 2,
+        .tokens_hash = 0x9192f7aec927fc36,
+        .tokens_generated = 16,
+        .itl_by_depth = &.{},
+        .draft_max = 3,
+    };
+    r.draft.add(3, 2);
+    r.draft.draft_step.add(5_000_000);
+    try printJson(&out.writer, "m", 5, 16, &.{ r, r }, .{ .n_threads = 1 });
+
+    const line = out.written();
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena_state.allocator(), line, .{});
+    const runs = parsed.value.object.get("runs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), runs.len);
+    for (runs) |run| {
+        const d = run.object.get("drafts").?.object;
+        try std.testing.expectEqual(@as(i64, 3), d.get("draft_max").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), d.get("matched").?.integer);
+        try std.testing.expectEqual(@as(usize, 3), d.get("matched_at").?.array.items.len);
+        try std.testing.expectEqual(@as(i64, 1), d.get("draft_steps").?.integer);
+        try std.testing.expectEqual(@as(f64, 5), d.get("draft_step_ms").?.float);
+    }
+}
+
+test "printDrafts: a run with drafts prints the counts, the matches, and the draft-step time" {
+    var buf: [512]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    var r: RunResult = .{
+        .ttft_ms = 1,
+        .itl_ms = 2,
+        .tokens_hash = 0,
+        .tokens_generated = 16,
+        .itl_by_depth = &.{},
+        .draft_max = 2,
+    };
+    r.draft.add(2, 1);
+    r.draft.draft_step.add(3_000_000);
+    r.draft.draft_step.add(1_000_000);
+    try printDrafts(&w, &.{ r, r });
+    try std.testing.expectEqualStrings(
+        "drafts:   max 2  draft_rounds=2  drafts=4  matched=2  match_rate=0.500  " ++
+            "tokens_per_draft_round=2.000\n" ++
+            "matched:  draft 1=2  draft 2=0\n" ++
+            "draft_step_ms: total=8.000  per_step=2.000  steps=4\n",
+        w.buffered(),
+    );
+
+    // A plain run prints no line.
+    var plain: Io.Writer = .fixed(&buf);
+    r.draft_max = 0;
+    r.draft = .{};
+    try printDrafts(&plain, &.{r});
+    try std.testing.expectEqual(@as(usize, 0), plain.buffered().len);
 }

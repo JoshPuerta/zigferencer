@@ -66,12 +66,14 @@ pub const LayerSplit = struct {
         /// Both swap stages at high water: one chunk of `limits.swap_stage_chunk_bytes` each, or
         /// one slot span when smaller. Zero without a residency pool.
         swap_stages: u64,
+        /// The draft state of a CPU runner with drafting on, `HostRequest.drafts` at the window.
+        drafts: u64 = 0,
 
         /// The anonymous host bytes the split uses: the figure the RAM
         /// check compares with the usable RAM. The sum saturates, because Y is
         /// an operator figure, and a saturated sum still refuses.
         pub fn hostBytes(self: Ram) u64 {
-            return self.blobs +| self.prefix +| self.host_kv +| self.swap_stages;
+            return self.blobs +| self.prefix +| self.host_kv +| self.swap_stages +| self.drafts;
         }
     };
 
@@ -170,6 +172,26 @@ pub const HostRequest = struct {
     ram_split: KvPlan.Ram,
     /// True for a caller with a residency pool, the only one that grows the two swap stages.
     residency: bool,
+    /// The draft state of a CPU runner with drafting on. Zero for every other runner.
+    drafts: DraftCost = .{},
+};
+
+/// The host bytes of the draft state of a CPU runner with drafting on: the KV region of the
+/// next-token block, and the buffers of a verify run and of a draft step. `kv_cost.draftCost`
+/// sizes it from the card, and the runner allocates the same bytes.
+pub const DraftCost = struct {
+    /// The KV bytes that one token adds to the block region of one slot.
+    kv_bytes_per_token: u64 = 0,
+    /// The bytes that the window does not move: the draft slabs, the kept inputs, the hidden
+    /// rows, the logits rows of the draft rows, and the output rows of a draft step.
+    fixed: u64 = 0,
+
+    /// The bytes of `n_slots` slots at `window` positions.
+    pub fn bytesAt(self: DraftCost, n_slots: u32, window: u32) u64 {
+        std.debug.assert(n_slots >= 1);
+
+        return @as(u64, n_slots) * window * self.kv_bytes_per_token + self.fixed;
+    }
 };
 
 /// The figures a RAM refusal names, at the split the planner took. The byte
@@ -184,6 +206,7 @@ pub const RamRefusal = struct {
     swap_stages: u64,
     blobs: u64,
     prefix: u64,
+    drafts: u64 = 0,
     n_slots: u32,
     window: u32,
     gpu_layers: u32,
@@ -440,6 +463,7 @@ pub fn ramRefusal(kv: KvStructure, k: u32, host: HostRequest, ram_free: u64) Ram
             kv,
             k,
             0,
+            host.drafts,
             ram.swap_stages +| ram.blobs +| ram.prefix,
             adviceUsable(usable_ram),
         ),
@@ -457,6 +481,7 @@ pub fn ramRefusal(kv: KvStructure, k: u32, host: HostRequest, ram_free: u64) Ram
         .swap_stages = ram.swap_stages,
         .blobs = ram.blobs,
         .prefix = ram.prefix,
+        .drafts = ram.drafts,
         .n_slots = kv.n_slots,
         .window = kv.window,
         .gpu_layers = n_layers - k,
@@ -667,7 +692,14 @@ fn blobRefusalAt(
 
     // Advise the window that fits. The blobs grow with the window, and the stage pair does not.
     const fit_window = adviceFit(
-        ramFitWindow(kv, k, evictable + 1, ram.swap_stages +| ram.prefix, advice_usable),
+        ramFitWindow(
+            kv,
+            k,
+            evictable + 1,
+            host.drafts,
+            ram.swap_stages +| ram.prefix,
+            advice_usable,
+        ),
     );
     if (fit_window) |f| std.debug.assert(f < kv.window);
 
@@ -684,14 +716,21 @@ fn blobRefusalAt(
 }
 
 /// The host vector terms beside the blobs of an unset `--kv-ram`: the
-/// prefix cache, the host KV, and the stage pair.
+/// prefix cache, the host KV, the stage pair, and the draft state.
 fn fixedRam(ram: LayerSplit.Ram) u64 {
-    return ram.prefix +| ram.host_kv +| ram.swap_stages;
+    return ram.prefix +| ram.host_kv +| ram.swap_stages +| ram.drafts;
 }
 
 /// The widest window the usable RAM holds at split `k`. `constant` is the fixed term that the
-/// window does not move.
-fn ramFitWindow(kv: KvStructure, k: u32, blobs: u64, constant: u64, ram_usable: u64) ?u32 {
+/// window does not move. The draft state grows with the window by its block KV region.
+fn ramFitWindow(
+    kv: KvStructure,
+    k: u32,
+    blobs: u64,
+    drafts: DraftCost,
+    constant: u64,
+    ram_usable: u64,
+) ?u32 {
     std.debug.assert(k <= kv.costs.n_layers);
     std.debug.assert(blobs <= limits.max_logical_sessions + 1);
 
@@ -703,11 +742,12 @@ fn ramFitWindow(kv: KvStructure, k: u32, blobs: u64, constant: u64, ram_usable: 
     }
 
     const whole = kv.costs.total();
-    const per_position = @as(u64, kv.n_slots) * host_token + blobs * whole.kv_bytes_per_token;
+    const slot_token = host_token + drafts.kv_bytes_per_token;
+    const per_position = @as(u64, kv.n_slots) * slot_token + blobs * whole.kv_bytes_per_token;
     const fixed = (@as(
         u64,
         kv.n_slots,
-    ) * host_fixed + blobs * whole.fixed_state_bytes_per_slot) +| constant;
+    ) * host_fixed + blobs * whole.fixed_state_bytes_per_slot) +| constant +| drafts.fixed;
     if (per_position == 0) return null;
     if (ram_usable < fixed) return null;
 
@@ -746,6 +786,7 @@ fn ramAtChunk(
             chunk,
             slotSpanBytes(kv, k, n_layers),
         ) else 0,
+        .drafts = host.drafts.bytesAt(kv.n_slots, kv.window),
     };
 }
 
@@ -1070,7 +1111,7 @@ test "planRam: the blob anchors, E = 0 needs 8704 MiB and E = 1 refuses with bot
     // of headroom, 59729, in whole granules: 59648.
     try std.testing.expectEqual(
         @as(?u32, 60_143),
-        ramFitWindow(kv, 15, 2, 1152 * mib, limits.ramUsable(ram_anchor_free)),
+        ramFitWindow(kv, 15, 2, .{}, 1152 * mib, limits.ramUsable(ram_anchor_free)),
     );
     try std.testing.expectEqual(@as(?u32, 59_648), r.fit_window);
     // 10880 MiB holds no blob of 16384 MiB, so the text names the slot count.
@@ -1269,22 +1310,25 @@ test "ramFitWindow: the stage pair is a constant term, so the fit never moves wi
     // On a host with 8 GiB free, only the host prefix grows with the window:
     // 15 layers of 4096 bytes.
     const usable_ram = limits.ramUsable(8 << 30);
-    try std.testing.expectEqual(@as(?u32, 120_149), ramFitWindow(kv, 15, 0, stages, usable_ram));
+    try std.testing.expectEqual(
+        @as(?u32, 120_149),
+        ramFitWindow(kv, 15, 0, .{}, stages, usable_ram),
+    );
     // A larger constant lowers the fit by its bytes over the per-position
     // size, and adds no per-position term.
     try std.testing.expectEqual(
         @as(?u32, 102_673),
-        ramFitWindow(kv, 15, 0, stages + (1 << 30), usable_ram),
+        ramFitWindow(kv, 15, 0, .{}, stages + (1 << 30), usable_ram),
     );
     // Two growing blobs add the whole model per position.
     try std.testing.expectEqual(
         @as(?u32, 60_143),
-        ramFitWindow(kv, 15, 2, stages + (1 << 30), limits.ramUsable(ram_anchor_free)),
+        ramFitWindow(kv, 15, 2, .{}, stages + (1 << 30), limits.ramUsable(ram_anchor_free)),
     );
     // A constant past the usable RAM holds no window.
     try std.testing.expectEqual(
         @as(?u32, null),
-        ramFitWindow(kv, 15, 0, usable_ram + 1, usable_ram),
+        ramFitWindow(kv, 15, 0, .{}, usable_ram + 1, usable_ram),
     );
 }
 
@@ -2069,6 +2113,7 @@ fn checkRamSweep(sweep: *RamSweep, seed: u64) anyerror!void {
             stack.kv,
             vram_plan.host_layers,
             0,
+            .{},
             refusal.swap_stages +| refusal.blobs +| refusal.prefix,
             ram_usable,
         );

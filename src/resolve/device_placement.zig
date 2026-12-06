@@ -702,7 +702,8 @@ fn sessionPlacement(
     } else {
         layer_choice.selects = placementKindFor(flag, split.host_layers, n_layers);
         switch (layer_choice.selects.?) {
-            // The host placement runs at the base window. Only the device clamps it.
+            // The host placement runs at the base window. Only the device clamps it. A CPU
+            // runner that drafts also holds the block KV.
             .cpu => return .{
                 .layer_choice = layer_choice,
                 .placement = .{
@@ -712,7 +713,7 @@ fn sessionPlacement(
                             input,
                             card,
                             kv_dtype,
-                            window,
+                            resolve.hostWindow(.run, input, card, kv_dtype, window),
                             resources,
                         ),
                     },

@@ -398,6 +398,14 @@ pub fn calledOps(comptime F: type, card: *const loader.ModelCard) std.EnumSet(La
     return ops;
 }
 
+/// True when `card` holds a next-token block that the layer file `F` runs. The CPU runner and the
+/// RAM plan read this one rule, so they agree on each file.
+pub fn hasNextTokenBlock(comptime F: type, card: *const loader.ModelCard) bool {
+    assert(card.arch == F.arch);
+
+    return card.nextn_layers > 0 and F.next_token_weights.len > 0;
+}
+
 // -- helpers ----------------------------------------------------------------
 
 /// Check that `F` declares each `{ name, type }` pair of `decls` with exactly that type.

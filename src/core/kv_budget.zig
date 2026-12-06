@@ -61,6 +61,7 @@ pub const derivedX = kv_plan.derivedX;
 pub const LayerSplit = layer_split.LayerSplit;
 pub const GpuLayers = layer_split.GpuLayers;
 pub const HostRequest = layer_split.HostRequest;
+pub const DraftCost = layer_split.DraftCost;
 pub const RamRefusal = layer_split.RamRefusal;
 pub const BlobTier = layer_split.BlobTier;
 pub const RamPlan = layer_split.RamPlan;

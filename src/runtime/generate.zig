@@ -27,8 +27,11 @@
 //!   - `draftStep(slot, token, pos, from) ![]f32`, the draft logits after `token` at `pos`. `from`
 //!     is `.last_hidden` for the first draft and `.chained` for the others.
 //!   - `stepBatch(rows) !void`, one verify run on slot 0, with the logits rows at `logits`.
-//!   - `commitDrafts(slot, matched) !void` after each verify run, a failed one too, before any
-//!     other step.
+//!   - `commitDrafts(slot, matched) !void` after each verify run that succeeds, before any other
+//!     step. The loop also calls it after a failed pick or sink call.
+//! A runner can also declare `feedFor(index, pick) u32`, the id that it takes for the emitted token
+//! `index` in place of `pick`. The draft loop feeds that id and matches each draft against it, so a
+//! run with forced ids keeps the plain stream of those ids. The plain loop leaves the id to `step`.
 //! Each draft round equals `taken` plain steps, so the stream, `pos_end`, and `steps` equal those
 //! of the plain loop. Each stop keeps its plain form. The token cap ends with a verify run of the
 //! pending token alone and no pick. The sink gets one `onStep` for each verify run, with the
@@ -39,6 +42,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const draft_round = @import("draft_round.zig");
 const limits = @import("../core/limits.zig");
+const runner_surface = @import("runner_surface.zig");
 const sampler = @import("sampler.zig");
 const step_row = @import("step_row.zig");
 const StepRow = step_row.StepRow;
@@ -103,7 +107,7 @@ pub fn decode(
     std.debug.assert(max_seq > 0);
     std.debug.assert(last_logits_in.len > 0);
 
-    if (comptime hasDrafts(@TypeOf(runner))) {
+    if (comptime runner_surface.hasDraftEntries(Pointee(@TypeOf(runner)))) {
         if (runner.draft_rows_max > 0) {
             return decodeDrafts(
                 runner,
@@ -317,8 +321,9 @@ fn decodeDrafts(
             .window_left = max_seq - pos,
             .emit_left = max_tokens - n,
         });
-        const k = try draftTokens(runner, id, pos, drafts[0..count]);
-        rows[0] = .{ .slot = 0, .token = id, .pos = pos, .want_logits = true };
+        const fed = feedFor(runner, n - 1, id);
+        const k = try draftTokens(runner, fed, pos, drafts[0..count], io, &counts.draft_step);
+        rows[0] = .{ .slot = 0, .token = fed, .pos = pos, .want_logits = true };
         for (drafts[0..k], rows[1..][0..k], 1..) |d, *r, i| {
             r.* = .{
                 .slot = 0,
@@ -366,7 +371,7 @@ fn decodeDrafts(
             n += 1;
             const at_eos = !ignore_eos and id == eos_id;
             const draft = if (i < k) drafts[i] else draft_round.no_draft;
-            m = draft_round.onToken(m, k, draft, id, !at_eos);
+            m = draft_round.onToken(m, k, draft, feedFor(runner, n - 1, id), !at_eos);
         }
 
         const matched = m.taken - 1;
@@ -408,22 +413,34 @@ fn decodeDrafts(
 
 /// Draft up to `out.len` tokens after the pending `id` at `pos`, and return the count. Draft
 /// logits that are not finite end the drafts, so the draft round runs with the drafts made so far.
-fn draftTokens(runner: anytype, id: u32, pos: u32, out: []u32) !u32 {
+/// `stat` gets the host time of each draft step.
+fn draftTokens(
+    runner: anytype,
+    id: u32,
+    pos: u32,
+    out: []u32,
+    io: Io,
+    stat: *step_stats.Stat,
+) !u32 {
     std.debug.assert(out.len <= limits.max_draft_rows);
+    const count_in = stat.count;
 
     var token = id;
     var made: u32 = 0;
     while (made < out.len) : (made += 1) {
+        const t0 = Io.Clock.Timestamp.now(io, .awake);
         const logits = if (made == 0)
             try runner.draftStep(0, token, pos, .last_hidden)
         else
             try runner.draftStep(0, token, pos + made, .chained);
+        stat.add(time.elapsedNs(t0, Io.Clock.Timestamp.now(io, .awake)));
         sampler.checkLogits(logits) catch break;
         token = sampler.greedy(logits);
         out[made] = token;
     }
 
     std.debug.assert(made <= out.len);
+    std.debug.assert(stat.count - count_in >= made);
     return made;
 }
 
@@ -437,9 +454,10 @@ fn commitAfterError(runner: anytype, matched: u32) void {
     };
 }
 
-/// True when the runner type declares the draft entries.
-fn hasDrafts(comptime T: type) bool {
-    return @hasDecl(Pointee(T), "draftStep") and @hasDecl(Pointee(T), "commitDrafts");
+/// The id that the runner takes for the emitted token `index`: `pick`, or the id of its `feedFor`.
+fn feedFor(runner: anytype, index: u32, pick: u32) u32 {
+    if (comptime @hasDecl(Pointee(@TypeOf(runner)), "feedFor")) return runner.feedFor(index, pick);
+    return pick;
 }
 
 /// Greedy argmax with its wall time folded into `stat`. A row with a NaN, a +inf, or no finite
@@ -800,7 +818,7 @@ const DraftFake = struct {
         self.runs += 1;
     }
 
-    fn commitDrafts(self: *DraftFake, slot: u32, matched: u32) !void {
+    pub fn commitDrafts(self: *DraftFake, slot: u32, matched: u32) !void {
         std.debug.assert(slot == 0);
         std.debug.assert(matched < self.run_len);
 
@@ -811,7 +829,7 @@ const DraftFake = struct {
         self.run_len = 0;
     }
 
-    fn draftStep(self: *DraftFake, slot: u32, token: u32, pos: u32, from: From) ![]f32 {
+    pub fn draftStep(self: *DraftFake, slot: u32, token: u32, pos: u32, from: From) ![]f32 {
         std.debug.assert(slot == 0);
         std.debug.assert(self.run_len == 0);
         std.debug.assert(pos < self.max_seq);

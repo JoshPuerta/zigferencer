@@ -115,6 +115,7 @@ pub const kv_cost = @import("runtime/kv_cost.zig");
 pub const parallel = @import("runtime/parallel.zig");
 pub const pool = @import("runtime/pool.zig");
 pub const prompt_cache = @import("runtime/prompt_cache.zig");
+pub const runner_surface = @import("runtime/runner_surface.zig");
 pub const sampler = @import("runtime/sampler.zig");
 pub const session = @import("runtime/session.zig");
 pub const step_row = @import("runtime/step_row.zig");
