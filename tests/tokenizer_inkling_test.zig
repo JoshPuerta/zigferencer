@@ -15,8 +15,8 @@
 //! Chat. The wrapped prompts equal a hand render of the template of the file. They hold control
 //! tokens, so the reference parses specials.
 //!
-//! Fixture. The test reads the file from the models directory. Without the directory or the file
-//! it skips, because the file is not in the registry.
+//! Fixture. The test finds the file through `test_fixtures.path`. It parses only a prefix of the
+//! file, because the vocab needs the header alone.
 
 const std = @import("std");
 const zigferencer = @import("zigferencer");
@@ -27,8 +27,7 @@ const chat = zigferencer.chat;
 
 // -- fixtures ---------------------------------------------------------------
 
-const model_dir = "AtomicChat_Inkling-2-Mini-Uncensored-GGUF";
-const model_file = "Inkling-2-Mini-Uncensored-AD-IQ2_M.gguf";
+const model = "Inkling-2-Mini-Uncensored-AD-IQ2_M";
 
 const Case = struct { text: []const u8, ids: []const u32 };
 const p1_text = "The capital of France is";
@@ -268,17 +267,12 @@ const chat_conversation_ids = [_]u32{
 /// A file with a longer header fails the parse as truncated.
 const header_max = 32 << 20;
 
-/// The vocab of the file, or a skip when the models directory or the file is absent. It parses a
-/// prefix of the file, because the loader refuses an architecture it cannot run.
+/// The vocab of the file. `test_fixtures.path` decides between a skip and a failure when the file
+/// is absent.
 fn loadVocab(arena: std.mem.Allocator) !vocab_mod.Vocab {
     const io = std.testing.io;
-    const root = std.testing.environ.getAlloc(arena, "ZIGFERENCER_MODELS_DIR") catch |err|
-        switch (err) {
-            error.EnvironmentVariableMissing => return error.SkipZigTest,
-            else => return err,
-        };
-    const path = try std.Io.Dir.path.join(arena, &.{ root, model_dir, model_file });
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return error.SkipZigTest;
+    const path = try zigferencer.test_fixtures.path(arena, model);
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
 
     const prefix = try arena.alloc(u8, header_max);

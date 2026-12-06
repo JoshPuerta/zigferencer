@@ -179,11 +179,10 @@ fn ServerTask(comptime ServerT: type) type {
 // -- api --------------------------------------------------------------------
 
 pub fn run(ctx: context.Context) !void {
-    // Parse the flags. The fused build runs no CPU op, so its pool starts no workers.
+    // Parse the flags.
     const flags = try args.parseInto(Flags, ctx) orelse return;
     try checkFlags(ctx.io, &flags);
     const thread_flags = flags.engine.threads.policyFlags();
-    const policy = try boot_resources.resolvePolicy(ctx.io, thread_flags, !fused_build);
 
     // Load the model, and fix the window and the KV type as `serve` does. This boot resolves on a
     // one-slot input, so it does not call `openModel`, which resolves on the input as given.
@@ -207,7 +206,10 @@ pub fn run(ctx: context.Context) !void {
         );
     }
 
-    // One pool serves every CPU op of the command.
+    // One pool serves every CPU op of the command. A family with a fused runner runs no CPU op in
+    // the fused build, so its pool starts no workers.
+    const runs_cpu_ops = runsCpuOps(loaded.card.arch);
+    const policy = try boot_resources.resolvePolicy(ctx.io, thread_flags, runs_cpu_ops);
     var pool: Pool = undefined;
     try thread_policy.initPool(&pool, ctx.io, policy);
     defer pool.deinit();
@@ -248,7 +250,6 @@ pub fn run(ctx: context.Context) !void {
         .max_tokens = flags.max_tokens,
     };
     switch (loaded.card.arch) {
-        .inkling2_loop => |arch| return family.refuseNoEntry(arch),
         inline else => |arch| return benchFamily(family.Of(arch), &curve),
     }
 }
@@ -360,8 +361,16 @@ fn printIntro(
     try w.flush();
 }
 
+/// Whether the curve of `arch` runs CPU ops in this build. A family with no GPU runner runs its
+/// CPU runner in every build.
+fn runsCpuOps(arch: loader.Arch) bool {
+    switch (arch) {
+        inline else => |a| return !fused_build or !family.hasGpuRunner(family.Of(a)),
+    }
+}
+
 fn benchFamily(comptime Family: type, c: *const Curve) !void {
-    if (comptime fused_build) return fusedCurve(Family, c);
+    if (comptime family.hasGpuRunner(Family)) return fusedCurve(Family, c);
     return cpuCurve(Family, c);
 }
 
@@ -740,6 +749,12 @@ test "textOfTokens: the server encoding of the text holds the asked count" {
             try std.testing.expectEqual(@as(usize, n), ids.len);
         }
     }
+}
+
+test "runsCpuOps: a family with no GPU runner always gets CPU workers" {
+    try std.testing.expect(runsCpuOps(.inkling2_loop));
+    const qwen_runs = !fused_build or !family.hasGpuRunner(family.Of(.qwen35));
+    try std.testing.expectEqual(qwen_runs, runsCpuOps(.qwen35));
 }
 
 test "sessionCounts: the powers of two below the most, then the most" {

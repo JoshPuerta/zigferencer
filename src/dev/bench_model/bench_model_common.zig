@@ -284,7 +284,6 @@ pub fn loadAndRun(
     };
 
     switch (opened.loaded.card.arch) {
-        .inkling2_loop => |arch| return family.refuseNoEntry(arch),
         inline else => |arch| return handler(family.Of(arch), &bench, extra),
     }
 }

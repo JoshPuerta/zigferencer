@@ -9,10 +9,12 @@
 //! No command needs an edit after that.
 //!
 //! Comptime. `Of` returns the entry of an architecture, so a new architecture fails the build until
-//! its entry exists. An architecture that the loader reads and that has no entry fails `hasEntry`.
-//! Each dispatch site refuses it with `refuseNoEntry`, before it names `Of`.
+//! its entry exists. An entry without a GPU runner sets `Fused` and `Hybrid` to `void`. A device
+//! dispatch site names them only behind `hasGpuRunner`, and the boot refuses a device placement of
+//! such a family with `checkGpuRunner` before it opens a device.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 const dtype = @import("../core/dtype.zig");
@@ -20,6 +22,10 @@ const kv_budget = @import("../core/kv_budget.zig");
 const loader = @import("../io/gguf/loader.zig");
 const runner_surface = @import("../runtime/runner_surface.zig");
 const CpuRunner = @import("../runtime/cpu_runner.zig").CpuRunner;
+const cpu_profile = @import("../runtime/cpu_profile.zig");
+const InklingRunner = @import("../runtime/inkling/runner.zig").InklingRunner;
+const inkling_weights = @import("../runtime/inkling/weights.zig");
+const weight_check = @import("../runtime/weight_check.zig");
 const layer_kernels = @import("../runtime/layer_kernels.zig");
 const llama_layer = @import("../runtime/llama_layer.zig");
 const qwen_layer = @import("../runtime/qwen_layer.zig");
@@ -32,6 +38,9 @@ const hybrid_runner = if (fused_build) @import("../runtime/hybrid_runner.zig") e
 
 const log = std.log.scoped(.family);
 
+/// The test runner fails a test that logs an error, and a refusal test expects the line.
+const refusal_level: std.log.Level = if (builtin.is_test) .debug else .err;
+
 // -- types ------------------------------------------------------------------
 
 /// The entry of `arch`. The return value is a namespace, so each entry can hold
@@ -40,25 +49,34 @@ pub fn Of(comptime arch: loader.Arch) type {
     return switch (arch) {
         .llama => Llama,
         .qwen35 => Qwen,
-        .inkling2_loop => @compileError("the architecture inkling2_loop has no family entry"),
+        .inkling2_loop => Inkling,
     };
 }
 
-/// Whether `arch` has a family entry, and so a runner, in this build.
-pub fn hasEntry(comptime arch: loader.Arch) bool {
-    return arch != .inkling2_loop;
+/// Whether the entry `Family` has a GPU runner in this build. A CPU build has none.
+pub fn hasGpuRunner(comptime Family: type) bool {
+    comptime std.debug.assert((Family.Fused == void) == (Family.Hybrid == void));
+    return Family.Fused != void;
 }
 
-/// Refuse a loaded architecture without a family entry, with one line and a typed error.
-pub fn refuseNoEntry(arch: loader.Arch) error{UnsupportedArchitecture} {
-    log.err("the architecture {t} has no runner in this build", .{arch});
+/// Refuse a device placement of `arch`, with one line and a typed error.
+pub fn refuseNoGpuRunner(arch: loader.Arch) error{UnsupportedArchitecture} {
+    const fmt = "the architecture {t} has no GPU runner. " ++
+        "--gpu-layers 0 runs it on the CPU backend of this build";
+    switch (refusal_level) {
+        .err => log.err(fmt, .{arch}),
+        else => log.debug(fmt, .{arch}),
+    }
+
     return error.UnsupportedArchitecture;
 }
 
-/// Refuse `arch` when it has no family entry. A command calls it before it opens a device.
-pub fn checkEntry(arch: loader.Arch) error{UnsupportedArchitecture}!void {
+/// Refuse `arch` when its entry has no GPU runner. A GPU build calls it before it opens a device.
+pub fn checkGpuRunner(arch: loader.Arch) error{UnsupportedArchitecture}!void {
+    std.debug.assert(fused_build);
+
     switch (arch) {
-        inline else => |a| if (comptime !hasEntry(a)) return refuseNoEntry(a),
+        inline else => |a| if (comptime !hasGpuRunner(Of(a))) return refuseNoGpuRunner(a),
     }
 }
 
@@ -69,6 +87,14 @@ const Llama = struct {
     pub const Hybrid = if (fused_build) hybrid_runner.HybridRunner(@This()) else void;
     pub const Layer = llama_layer;
     pub const profile_family = llama_layer.profile_family;
+
+    /// Refuse a weight that the card does not describe.
+    pub fn checkWeights(
+        card: *const loader.ModelCard,
+        tensors: []const loader.TensorRef,
+    ) weight_check.Error!void {
+        return weight_check.checkWeights(Layer, card, tensors);
+    }
 
     // A build that names the entry checks its runners. The llama runners hold no recurrent state.
     comptime {
@@ -129,6 +155,14 @@ const Qwen = struct {
     pub const Layer = qwen_layer;
     pub const profile_family = qwen_layer.profile_family;
 
+    /// Refuse a weight that the card does not describe.
+    pub fn checkWeights(
+        card: *const loader.ModelCard,
+        tensors: []const loader.TensorRef,
+    ) weight_check.Error!void {
+        return weight_check.checkWeights(Layer, card, tensors);
+    }
+
     // A build that names the entry checks its runners. The qwen runners hold the GDN state.
     comptime {
         runner_surface.requireSurface(Cpu, kv_budget.KvPlan);
@@ -178,6 +212,37 @@ const Qwen = struct {
     }
 };
 
+const Inkling = struct {
+    pub const name = "inkling";
+    pub const Cpu = InklingRunner;
+    // The family has no GPU runner in any build. The boot refuses a device placement.
+    pub const Fused = void;
+    pub const Hybrid = void;
+    pub const profile_family: cpu_profile.Family = .inkling;
+
+    // A build that names the entry checks its runner. The runner holds the conv states.
+    comptime {
+        runner_surface.requireSurface(Cpu, kv_budget.KvPlan);
+        runner_surface.requireRecurrentState(Cpu);
+    }
+
+    /// No fused plan exists for the family. The placement reads the value of every entry.
+    pub const fused_min_slots: u32 = 1;
+
+    pub const prompt_cache = false;
+
+    /// `run` logs a placement line for a split only, as the other recurrent family does.
+    pub const run_logs_every_placement = false;
+
+    /// Refuse a weight that the card does not describe, or that no kernel of the build reads.
+    pub fn checkWeights(
+        card: *const loader.ModelCard,
+        tensors: []const loader.TensorRef,
+    ) weight_check.Error!void {
+        return inkling_weights.checkWeights(card, tensors);
+    }
+};
+
 // -- helpers ----------------------------------------------------------------
 
 /// Bytes of the widest hybrid tag of an entry: the literal frame, the widest u32 layer count, the
@@ -220,7 +285,6 @@ const testCard = @import("../runtime/testing/test_fakes.zig").testCard;
 test "runner surface: every family entry holds the session surface" {
     // A comptime block of a container runs only when the build analyzes the container.
     inline for (comptime std.enums.values(loader.Arch)) |arch| {
-        if (comptime !hasEntry(arch)) continue;
         _ = &Of(arch).Cpu;
     }
 }
@@ -268,15 +332,33 @@ test "hybrid surface: the marker follows the CPU runner, and the slot reset exis
     try std.testing.expect(!Of(.llama).Hybrid.has_recurrent_state);
     try std.testing.expect(Of(.qwen35).Hybrid.has_recurrent_state);
     inline for (comptime std.enums.values(loader.Arch)) |arch| {
-        if (comptime !hasEntry(arch)) continue;
+        if (comptime !hasGpuRunner(Of(arch))) continue;
         try std.testing.expect(@hasDecl(Of(arch).Hybrid, "resetSlotState"));
         try std.testing.expect(@hasDecl(Of(arch).Hybrid, "decodeHost"));
     }
 }
 
+test "gpu runner: a GPU build refuses a device placement of a family without one" {
+    if (comptime !fused_build) return error.SkipZigTest;
+
+    try checkGpuRunner(.llama);
+    try checkGpuRunner(.qwen35);
+    try std.testing.expect(!hasGpuRunner(Of(.inkling2_loop)));
+    try std.testing.expectError(error.UnsupportedArchitecture, checkGpuRunner(.inkling2_loop));
+}
+
+test "gpu runner: a CPU build holds no GPU runner in any family" {
+    if (comptime fused_build) return error.SkipZigTest;
+
+    inline for (comptime std.enums.values(loader.Arch)) |arch| {
+        try std.testing.expect(!hasGpuRunner(Of(arch)));
+    }
+}
+
 test "next-token block: the RAM plan and the CPU runner read one rule in every family" {
     inline for (comptime std.enums.values(loader.Arch)) |arch| {
-        if (comptime !hasEntry(arch)) continue;
+        // A family without a layer file runs no next-token block.
+        if (comptime !@hasDecl(Of(arch), "Layer")) continue;
         const Layer = Of(arch).Layer;
         for ([_]u32{ 0, 1 }) |nextn| {
             var card = testCard(arch);

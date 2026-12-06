@@ -181,6 +181,16 @@ const models = [_]Model{
             },
         },
     },
+    // A looped mixture of experts with IQ2_XXS, IQ4_NL, and Q4_K weights. The naive CPU backend
+    // runs it, and every other build refuses it at boot. The URL pins one repo commit. The KV
+    // stays f32 until a parity run shows equal ids at f16.
+    .{
+        .pub_name = "Inkling-2-Mini-Uncensored-AD-IQ2_M",
+        .local_path = "AtomicChat_Inkling-2-Mini-Uncensored-GGUF",
+        .file_name = "Inkling-2-Mini-Uncensored-AD-IQ2_M.gguf",
+        .download_url = "https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF/resolve/08c8d66f208fc48bb0d801cd5374e38fc691cfd3/Inkling-2-Mini-Uncensored-AD-IQ2_M.gguf",
+        .chat_template_kind = .inkling,
+    },
 };
 
 // The card values cross the wire in every `hello_ack`, and the client

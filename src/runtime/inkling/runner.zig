@@ -13,7 +13,10 @@
 //! position p sits at row `ringPos(p) = p mod ring_rows`. The conv state of a visit holds 4
 //! streams (K, V, the attention output, the MoE output), each the 3 inputs before the current
 //! token, lag-major. Nothing else persists between steps: the depth buffers, the messages, and the
-//! router values live inside one step.
+//! router values live inside one step. A slot steps only at its next position. A rewind would find
+//! ring rows that later positions overwrote, because the ring is indexed by `pos mod ring_rows`,
+//! and conv states that already advanced. A step that starts a slot anywhere else, a rewind
+//! included, returns `error.PositionNotNext`. `resetSlotState` sets the next position to 0.
 //!
 //! Ring. A step of B rows of one slot that starts at position s writes positions `s..s+B-1`, and
 //! its rows read positions down to `s - W + 1` for a window of W. With `ring_rows >= W - 1 + B`,
@@ -285,6 +288,8 @@ pub const InklingRunner = struct {
     window_kv: []KvCache,
     /// The conv state of each (slot, visit), at `(slot * visits + visit) * widths.conv`.
     conv_state: []f32,
+    /// The position that the next step of each slot must start at.
+    next_pos: []u32,
 
     scratch: Scratch,
     /// The compact logits rows, one for each slot.
@@ -293,7 +298,7 @@ pub const InklingRunner = struct {
     /// A reused slot inherits the conv states of the previous conversation unless it is reset.
     pub const has_recurrent_state: bool = true;
 
-    pub const Error = step_row.Error || weights_mod.Error;
+    pub const Error = step_row.Error || weights_mod.Error || error{PositionNotNext};
 
     /// What `init` takes beside the arena and the model.
     pub const Options = struct {
@@ -307,6 +312,9 @@ pub const InklingRunner = struct {
         kv_dtype: dtype.KvDtype,
         /// The KV rows of each window region. Null: the planner size of the header.
         ring_rows: ?u32 = null,
+        /// The runner holds no draft state. The loader refuses a file with a next-token block, so
+        /// a boot passes zero.
+        draft_rows_max: u32 = 0,
     };
 
     // -- init ---------------------------------------------------------------
@@ -317,6 +325,7 @@ pub const InklingRunner = struct {
         assert(n_slots >= 1);
         assert(n_slots <= limits.max_batch);
         assert(options.pool.threads() == @max(options.policy.n_threads, 1));
+        assert(options.draft_rows_max == 0);
 
         const c = loaded.card;
         try weights_mod.requireCard(&c);
@@ -337,6 +346,8 @@ pub const InklingRunner = struct {
         const n_visits: usize = plan.visits.len;
         const conv_state = try arena.alloc(f32, n_slots * n_visits * widths.conv);
         @memset(conv_state, 0);
+        const next_pos = try arena.alloc(u32, n_slots);
+        @memset(next_pos, 0);
         const runner: Self = .{
             .card = c,
             .params = k,
@@ -354,6 +365,7 @@ pub const InklingRunner = struct {
             .global_kv = try allocKv(arena, &c, n_slots, plan.global_count, max_seq, options),
             .window_kv = try allocKv(arena, &c, n_slots, plan.window_count, ring_rows, options),
             .conv_state = conv_state,
+            .next_pos = next_pos,
             .scratch = try .init(arena, widths, rows_cap),
             .logits = try arena.alloc(f32, @as(usize, n_slots) * c.vocab_size),
         };
@@ -376,6 +388,18 @@ pub const InklingRunner = struct {
     /// The compact logits rows: one for each slot.
     pub fn logitRowsMax(self: *const Self) u32 {
         return self.n_slots;
+    }
+
+    /// The bytes of every KV region of every slot. The conv states are not KV.
+    pub fn kvBytes(self: *const Self) u64 {
+        var total: u64 = 0;
+        for ([_][]KvCache{ self.global_kv, self.window_kv }) |regions| {
+            for (regions) |*region| {
+                total += region.sizeBytes();
+            }
+        }
+
+        return total;
     }
 
     /// The KV row of position `pos` in a window region.
@@ -418,8 +442,17 @@ pub const InklingRunner = struct {
         const run = try step_row.verifyRun(rows, 0);
         assert(run == null);
         assert(n_logits <= self.logitRowsMax());
-        for (rows) |r| {
+        for (rows, 0..) |r, i| {
             assert(r.token < self.card.vocab_size);
+            // The rows of a slot ascend by one, so the first row of a slot names its start.
+            const starts_slot = i == 0 or rows[i - 1].slot != r.slot;
+            if (starts_slot and r.pos != self.next_pos[r.slot]) {
+                log.warn(
+                    "slot {d} steps at position {d}, but its next position is {d}",
+                    .{ r.slot, r.pos, self.next_pos[r.slot] },
+                );
+                return error.PositionNotNext;
+            }
         }
 
         log.debug(
@@ -429,6 +462,14 @@ pub const InklingRunner = struct {
         switch (self.kv_dtype) {
             .f32 => self.forward(f32, probe, rows),
             .f16 => self.forward(f16, probe, rows),
+        }
+
+        // The last row of a slot sets its next position.
+        for (rows, 0..) |r, i| {
+            const ends_slot = i + 1 == rows.len or rows[i + 1].slot != r.slot;
+            if (ends_slot) {
+                self.next_pos[r.slot] = r.pos + 1;
+            }
         }
     }
 
@@ -455,16 +496,25 @@ pub const InklingRunner = struct {
         assert(slot < self.n_slots);
 
         @memset(self.slotConv(slot), 0);
+        self.next_pos[slot] = 0;
     }
 
     /// Copy the state of a slot for a session fork: the KV rows of positions `0..pos` and the
-    /// whole conv states, which have no position axis. A window region past one lap of its ring
-    /// copies every ring row.
-    pub fn cloneSlotState(self: *Self, source: u32, target: u32, pos: u32) error{}!void {
+    /// whole conv states. A window region past one lap of its ring copies every ring row. A clone
+    /// at a position other than the next one of the source returns `error.PositionNotNext`.
+    pub fn cloneSlotState(
+        self: *Self,
+        source: u32,
+        target: u32,
+        pos: u32,
+    ) error{PositionNotNext}!void {
         assert(source < self.n_slots);
         assert(target < self.n_slots);
         assert(source != target);
         assert(pos <= self.max_seq);
+
+        if (pos != self.next_pos[source]) return error.PositionNotNext;
+        self.next_pos[target] = pos;
 
         if (self.global_kv.len > 0) {
             self.global_kv[target].copyFrom(&self.global_kv[source], pos);
@@ -1552,6 +1602,72 @@ test "InklingRunner: a clone continues as its source, and a reset slot runs as a
         const want = decoded[0][pos * test_vocab ..][0..test_vocab];
         try expectSameBits(want, r.logits[0..test_vocab]);
     }
+}
+
+test "InklingRunner: a slot steps only at its next position, and a refused step changes nothing" {
+    if (!naive_build) return error.SkipZigTest;
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    // Each refusal logs one warn line, which is the expected path here.
+    const level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = level;
+
+    const arena = arena_state.allocator();
+    const loaded = try loadFile(arena);
+    var decoded: [sequence.len * test_vocab]f32 = undefined;
+    {
+        var t: TestRunner = undefined;
+        try t.init(arena, &loaded, .{});
+        defer t.deinit();
+        try decodeAll(&t.runner, &sequence, &decoded);
+    }
+
+    var t: TestRunner = undefined;
+    try t.init(arena, &loaded, .{ .n_slots = 2 });
+    defer t.deinit();
+    const r = &t.runner;
+
+    // A fresh slot starts at 0 only.
+    try testing.expectError(error.PositionNotNext, r.step(sequence[1], 1));
+
+    const half: u32 = sequence.len / 2;
+    var pos: u32 = 0;
+    while (pos < half) : (pos += 1) {
+        _ = try r.step(sequence[pos], pos);
+    }
+
+    // A rewind, a repeat of the last position, and a skip each refuse. A batch with one bad slot
+    // refuses whole, and a clone at a position other than the next one refuses too.
+    const bad_starts = [_]u32{ 0, half - 1, half + 1 };
+    for (bad_starts) |at| {
+        try testing.expectError(error.PositionNotNext, r.step(sequence[at], at));
+    }
+
+    const pair = [_]StepRow{
+        .{ .slot = 0, .token = sequence[half], .pos = half, .want_logits = true },
+        .{ .slot = 1, .token = sequence[1], .pos = 1, .want_logits = true },
+    };
+    try testing.expectError(error.PositionNotNext, r.stepBatch(&pair));
+    try testing.expectError(error.PositionNotNext, r.cloneSlotState(0, 1, half - 1));
+
+    // A prefill chunk that skips a position refuses on both paths.
+    const skipped = sequence[half + 1 ..][0..2];
+    try testing.expectError(error.PositionNotNext, r.prefillBatch(skipped, half + 1));
+    try testing.expectError(error.PositionNotNext, r.prefillBatchNoLogits(skipped, half + 1));
+
+    // The refused calls changed no state: the decode goes on with the bits of a run without them.
+    while (pos < sequence.len) : (pos += 1) {
+        const logits = try r.step(sequence[pos], pos);
+        try expectSameBits(decoded[pos * test_vocab ..][0..test_vocab], logits);
+    }
+
+    // A reset slot starts at 0 again.
+    try r.resetSlotState(0);
+    const first = try r.step(sequence[0], 0);
+    try expectSameBits(decoded[0..test_vocab], first);
 }
 
 /// The init of a runner on the tiny file after `edit` changes its tensor table or card.

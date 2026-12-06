@@ -116,6 +116,12 @@ pub fn resolveLoaded(
     entry: resolve_mod.Entry,
     loaded: *const loader.Loaded,
 ) !LoadedBoot {
+    if (comptime fused_build) {
+        if (wantsDevice(input)) {
+            try family.checkGpuRunner(loaded.card.arch);
+        }
+    }
+
     try checkLoaded(loaded);
     const model_needs = modelNeeds(loaded);
     const ram_free = hostRamFree(ctx.io);
@@ -171,14 +177,8 @@ pub fn openModel(
 /// Refuse a weight that the card does not describe, before any measure or allocation. Every boot
 /// calls it right after the load.
 pub fn checkLoaded(loaded: *const loader.Loaded) weight_check.Error!void {
-    // The first check of every boot, so an architecture without a runner stops here.
     switch (loaded.card.arch) {
-        .inkling2_loop => |arch| return family.refuseNoEntry(arch),
-        inline else => |arch| try weight_check.checkWeights(
-            family.Of(arch).Layer,
-            &loaded.card,
-            loaded.tensors,
-        ),
+        inline else => |arch| try family.Of(arch).checkWeights(&loaded.card, loaded.tensors),
     }
 }
 
@@ -265,9 +265,12 @@ pub fn modelNeeds(loaded: *const loader.Loaded) resolve_mod.ModelNeeds {
 
     if (comptime fused_build) {
         switch (card.arch) {
-            // `checkLoaded` refuses an architecture without an entry before this measure.
-            .inkling2_loop => {},
-            inline else => |arch| measureFused(family.Of(arch), loaded, &m),
+            inline else => |arch| {
+                const Family = family.Of(arch);
+                if (comptime family.hasGpuRunner(Family)) {
+                    measureFused(Family, loaded, &m);
+                }
+            },
         }
     }
 
@@ -327,6 +330,15 @@ pub fn vramFigure(ctxp: anytype) u64 {
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/// Whether the flags of a GPU build ask for a device placement: no `--gpu-layers`, or a count
+/// other than zero.
+fn wantsDevice(input: resolve_mod.Input) bool {
+    // This differs from `resolve.needsDevice` on purpose: `needsDevice` is true for `.bench`, so a
+    // merge would make a bench ask for a placement.
+    const layers = input.engine.gpu_layers orelse return true;
+    return !layers.isZeroCount();
+}
 
 /// Measure the fused runner of `Family`. The runner caps and the resolve caps must agree.
 fn measureFused(

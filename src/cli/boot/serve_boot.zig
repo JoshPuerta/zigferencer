@@ -185,7 +185,6 @@ pub fn buildAndServe(
 
     // Serve with the family of the architecture.
     switch (opened.loaded.card.arch) {
-        .inkling2_loop => |arch| return family.refuseNoEntry(arch),
         inline else => |arch| return serveFamily(family.Of(arch), &boot, sched_cfg, launcher),
     }
 }
@@ -283,7 +282,7 @@ fn serveFamily(
         log.info("--gpu-layers 0: the {s} CPU runner decodes every layer", .{Family.name});
     }
 
-    if (comptime fused_build) {
+    if (comptime family.hasGpuRunner(Family)) {
         if (!cpu_pinned) {
             switch (try serveOnDevice(Family, b, cfg, launcher)) {
                 .done => return,
@@ -639,7 +638,10 @@ fn logSamplerRam(s: SamplerRam) void {
     });
 }
 
+/// The KV bytes of a runner in MiB. A runner with KV regions of its own states their size.
 fn kvMiB(runner: anytype) u64 {
+    if (comptime @hasDecl(@TypeOf(runner.*), "kvBytes")) return runner.kvBytes() >> 20;
+
     var total: usize = 0;
     for (runner.kv_slots) |*slot| {
         total += slot.sizeBytes();

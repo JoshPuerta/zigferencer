@@ -43,6 +43,7 @@ const limits = zigferencer.limits;
 const dtype = zigferencer.dtype;
 const kv_budget = zigferencer.kv_budget;
 const resolve_mod = zigferencer.resolve;
+const family = zigferencer.family;
 const sampler = zigferencer.sampler;
 const thread_policy = zigferencer.thread_policy;
 const Pool = zigferencer.pool.Pool;
@@ -247,6 +248,7 @@ fn reportFault(io: std.Io, err: anyerror) anyerror {
 }
 
 fn listFamily(comptime Family: type, b: *const common.Bench, out: Out) !void {
+    if (comptime !family.hasGpuRunner(Family)) return family.refuseNoGpuRunner(b.loaded.card.arch);
     if (out.host_layers) |host_layers| return listSuffix(Family, b, out, host_layers);
     if (b.opt.engine.gpu_layers == null) return listFused(Family, b, out);
     return listHybrid(Family, b, out);

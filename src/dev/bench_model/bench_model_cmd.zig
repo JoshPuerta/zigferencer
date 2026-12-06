@@ -21,6 +21,7 @@ const args = zigferencer.cli.args;
 const common = @import("bench_model_common.zig");
 const host = @import("bench_model_host.zig");
 const resolve_mod = zigferencer.resolve;
+const family = zigferencer.family;
 
 const fused_build = build_options.use_vulkan_fused_ops;
 
@@ -42,7 +43,7 @@ pub fn run(ctx: context.Context) !void {
 
 /// Pick the path of this build and these flags.
 fn benchFamily(comptime Family: type, b: *const common.Bench, _: void) !void {
-    if (comptime fused_build) {
+    if (comptime family.hasGpuRunner(Family)) {
         if (b.opt.engine.gpu_layers == null) return fused.bench(Family, b);
         return hybrid_path.bench(Family, b);
     } else {

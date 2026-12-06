@@ -1,9 +1,11 @@
-//! The per-op CPU decode profile, shared by the CPU runners of both families.
+//! The per-op CPU decode profile, shared by the CPU runners of every family.
 //!
-//! Lines. The ops of `layer_op.LayerOp` are the lines of both families, and a report groups them by
-//! `OpClass`. A family times a fixed set of ops, and that set partitions one decode step: the timed
-//! brackets do not overlap, and together they cover the step. `CpuProfile` records its family, so
-//! the report prints only the lines of the family. Every Llama op is also a Qwen op.
+//! Lines. The ops of `layer_op.LayerOp` are the lines of every family, and a report groups them by
+//! `OpClass`. A family times a fixed set of ops, and the timed brackets do not overlap. For the
+//! llama and qwen families the set partitions one decode step: together the brackets cover the
+//! step. The inkling runner times only the ops of the enum with the same meaning, so its
+//! depth mixes, router, and conv steps stay outside every bracket. `CpuProfile` records its family,
+//! so the report prints only the lines of the family. Every Llama op is also a Qwen op.
 //!
 //! Source. The runners open one `span.begin` scope per op. A caller installs `CpuProfile.sums`
 //! with `span.installSums` on the decode thread, and each closed op scope adds its time there.
@@ -20,7 +22,7 @@ const OpKey = layer_op.OpKey;
 // -- types ------------------------------------------------------------------
 
 /// The runner family a profile belongs to. Each family times its own subset of the ops.
-pub const Family = enum { llama, qwen };
+pub const Family = enum { llama, qwen, inkling };
 
 /// Per-op CPU-time accumulator. The caller installs `sums` and sets `steps`.
 pub const CpuProfile = struct {
@@ -75,21 +77,23 @@ pub fn isParallel(op: LayerOp) bool {
 pub fn usedBy(op: LayerOp, family: Family) bool {
     return switch (op) {
         .embed,
-        .attn_norm,
         .attn_proj,
-        .rope,
         .kv_commit,
         .attention,
         .o_proj,
-        .mixer_residual,
-        .ffn_norm,
         .gate_up_proj,
-        .swiglu,
-        .down_proj,
-        .ffn_residual,
         .final_norm,
         .lm_head,
         => true,
+        // The inkling expert loop times its down projection inside `gate_up_proj`.
+        .attn_norm,
+        .rope,
+        .mixer_residual,
+        .ffn_norm,
+        .swiglu,
+        .down_proj,
+        .ffn_residual,
+        => family != .inkling,
         .gdn_proj,
         .gdn,
         .gdn_out,
@@ -107,6 +111,7 @@ pub fn usedBy(op: LayerOp, family: Family) bool {
 test "cpu profile: each family times a fixed op set" {
     var llama: u32 = 0;
     var qwen: u32 = 0;
+    var inkling: u32 = 0;
     for (std.enums.values(LayerOp)) |op| {
         // Only the GPU transfers and the GPU rotation pass are dead on the CPU.
         const gpu_only = op == .stage_in or op == .readback or op == .hadamard_rotate;
@@ -120,10 +125,17 @@ test "cpu profile: each family times a fixed op set" {
         if (usedBy(op, .qwen)) {
             qwen += 1;
         }
+
+        if (usedBy(op, .inkling)) {
+            // An inkling line has the meaning of the Llama line of the same name.
+            try std.testing.expect(usedBy(op, .llama));
+            inkling += 1;
+        }
     }
 
     try std.testing.expectEqual(@as(u32, 15), llama);
     try std.testing.expectEqual(@as(u32, 22), qwen);
+    try std.testing.expectEqual(@as(u32, 8), inkling);
 }
 
 test "cpu profile: the parallel lines are the matmul, attention, and recurrent classes" {

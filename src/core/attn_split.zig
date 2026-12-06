@@ -700,6 +700,12 @@ test "fits: every registry model at its declared context fits the spec-minimum l
             .head_dim = 256,
             .ctx = 262_144,
         },
+        .{
+            .name = "Inkling-2-Mini-Uncensored-AD-IQ2_M",
+            .n_heads = 24,
+            .head_dim = 128,
+            .ctx = 262_144,
+        },
     };
     try testing.expectEqual(registry.all().len, pinned.len);
     for (registry.all()) |m| {

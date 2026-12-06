@@ -183,7 +183,6 @@ pub fn run(ctx: context.Context) !void {
     };
 
     switch (opened.loaded.card.arch) {
-        .inkling2_loop => |arch| return family.refuseNoEntry(arch),
         inline else => |arch| return runFamily(family.Of(arch), &boot),
     }
 }
@@ -219,11 +218,13 @@ fn runFamily(comptime Family: type, b: *const Boot) !void {
 
     // Run the placement, and fall back to the host runner.
     var host = b.plan.cpu;
-    if (comptime fused_build) {
+    const cpu_pinned = if (gpu_layers) |g| g.isZeroCount() else false;
+    if (cpu_pinned) {
+        log.info("--gpu-layers 0: the {s} CPU runner decodes every layer", .{Family.name});
+    }
+    if (comptime family.hasGpuRunner(Family)) {
         const layers = gpu_layers orelse return runFused(Family, &turn);
-        if (layers.isZeroCount()) {
-            log.info("--gpu-layers 0: the {s} CPU runner decodes every layer", .{Family.name});
-        } else {
+        if (!cpu_pinned) {
             switch (try attemptDevice(Family, &turn, layers.pin())) {
                 .done => return,
                 .all_host => |placement| host = placement,
