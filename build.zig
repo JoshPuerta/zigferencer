@@ -64,6 +64,20 @@ const attention_split_defines = [_][]const u8{
     attn_queries_define,
 };
 const attention_split_f16_defines = [_][]const u8{kv_f16_define} ++ attention_split_defines;
+/// The split pass includes its `main`, so an edit of the body rebuilds every variant.
+const attention_split_includes = [_][]const u8{"attention_split_body.glsl"};
+
+/// The Inkling form of the split and merge passes: the window, the ring, the relative bias, and the
+/// sink. `InklingAttention` and `attn_split.relSplitCount` read the same constants.
+const attn_rel_defines = [_][]const u8{
+    "REL_BIAS",
+    print("REL_SPLITS_MAX={d}u", .{limits.attn_rel_splits_max}),
+    print("REL_SPLIT_MIN={d}u", .{limits.attn_rel_split_min}),
+    print("REL_RANK_MAX={d}", .{limits.rel_bias_rank_max}),
+};
+const attention_split_rel_defines = attention_split_defines ++ attn_rel_defines;
+const attention_split_rel_f16_defines = attention_split_f16_defines ++ attn_rel_defines;
+const attention_merge_rel_defines = attention_defines ++ attn_rel_defines;
 const inkling_prep_f16_defines = [_][]const u8{kv_f16_define};
 
 const q8_batch_defines = [_][]const u8{
@@ -213,8 +227,17 @@ const vulkan_shaders = [_]Shader{
     .variant("attention_f16", "attention", &attention_f16_defines),
     .variant("attention_batch_f16", "attention_batch", &attention_f16_defines),
     .variant("attention_multi_stream_f16", "attention_multi_stream", &attention_f16_defines),
-    .{ .name = "attention_split", .defines = &attention_split_defines },
-    .variant("attention_split_f16", "attention_split", &attention_split_f16_defines),
+    .{
+        .name = "attention_split",
+        .defines = &attention_split_defines,
+        .includes = &attention_split_includes,
+    },
+    .{
+        .name = "attention_split_f16",
+        .source = "attention_split",
+        .defines = &attention_split_f16_defines,
+        .includes = &attention_split_includes,
+    },
     .{ .name = "attention_merge", .defines = &attention_defines },
     .{ .name = "memory_roof_read" },
     .{ .name = "hadamard_rotate", .defines = &hadamard_defines, .includes = &hadamard_includes },
@@ -230,6 +253,19 @@ const vulkan_shaders = [_]Shader{
     .{ .name = "moe_sum_conv" },
     .{ .name = "moe_topk", .defines = &moe_topk_defines },
     .{ .name = "moe_groups", .defines = &moe_groups_defines },
+    .{
+        .name = "attention_split_rel",
+        .source = "attention_split",
+        .defines = &attention_split_rel_defines,
+        .includes = &attention_split_includes,
+    },
+    .{
+        .name = "attention_split_rel_f16",
+        .source = "attention_split",
+        .defines = &attention_split_rel_f16_defines,
+        .includes = &attention_split_includes,
+    },
+    .variant("attention_merge_rel", "attention_merge", &attention_merge_rel_defines),
 } ++ spanFamily("linear_q2_0_group", "linear_q2_0_span", &.{"GROUPED"}) ++
     spanFamily("linear_iq4_nl_group", "linear_iq4_nl_group", &.{}) ++
     spanFamily("linear_iq2_xxs_group", "linear_iq2_xxs_group", &.{}) ++
@@ -278,6 +314,7 @@ const vulkan_integration_tests = [_][]const u8{
     "tests/vulkan_attention_test.zig",
     "tests/vulkan_prefill_kernels_test.zig",
     "tests/vulkan_inkling_kernels_test.zig",
+    "tests/vulkan_inkling_attention_test.zig",
 };
 
 /// The tests that reach a fused or a hybrid runner. `src/main.zig` re-exports those runners under

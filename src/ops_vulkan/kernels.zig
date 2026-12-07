@@ -32,6 +32,7 @@ const moe = @import("kernels/moe.zig");
 const planes = @import("kernels/planes.zig");
 const linear_group = @import("kernels/linear_group.zig");
 const linear_head = @import("kernels/linear_head.zig");
+const inkling_attn = @import("kernels/inkling_attn.zig");
 const memory_roof = @import("kernels/memory_roof.zig");
 const pipeline_stats_mod = @import("kernels/pipeline_stats.zig");
 
@@ -149,6 +150,9 @@ pub const InklingConvRes = inkling.InklingConvRes;
 pub const MoeSumConv = inkling.MoeSumConv;
 pub const LinearHead = linear_head.LinearHead;
 pub const inklingConvScale = inkling.convScale;
+pub const InklingAttention = inkling_attn.InklingAttention;
+pub const checkInklingAttention = inkling_attn.check;
+pub const guardInklingHeads = inkling_attn.guardHeads;
 
 // The device timestamps, the memory roof probe, and the pipeline statistics.
 pub const GpuProfile = @import("gpu_profile.zig").GpuProfile;
@@ -173,6 +177,7 @@ test {
     _ = linear;
     _ = gdn;
     _ = inkling;
+    _ = inkling_attn;
     _ = memory_roof;
     _ = pipeline_stats_mod;
 }

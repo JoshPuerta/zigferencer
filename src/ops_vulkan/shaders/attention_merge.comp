@@ -16,8 +16,14 @@
 //   Every split holds at least one position, so each l_j is at least 1. The split with m_j = M
 //   adds l_j * exp(0), so L is at least 1 and the division never meets a zero.
 //
+//   REL_BIAS. The merge starts from the sink record (m = 0, l = 1, a = 0), because the bias
+//   table holds the sink logit. So M = max(0, max_j m_j) and L = exp(-M) + sum_j l_j * w_j, with
+//   the splits of `relSplitCount(span)` of row z. The output is gated per element:
+//
+//     out = (sum_j a_j * w_j) / L * (1 / (1 + exp(-g)))      g = gate[z][h][d]
+//
 // Schedule
-//   grid       (n_heads, C, 1), with C = ceil(head_dim / 64)
+//   grid       (n_heads, C, 1), with C = ceil(head_dim / 64). REL_BIAS: (n_heads, C, n_rows).
 //   workgroup  64 lanes. Workgroup (h, c) serves elements [c * 64, c * 64 + 64) of head h.
 //   lane       Lane l owns output element d = c * 64 + l and runs one chain over j.
 //
@@ -68,9 +74,12 @@
 //   is the `precise` exp of the difference that an inline exp takes, so the tile changes no bit.
 //
 // Bindings
-//   0     readonly   f32  partials[rows * n_heads * max_splits * (head_dim + 2)]
-//   1     writeonly  f32  out[n_rows_total * n_heads * head_dim]
-//   push  uint n_heads, head_dim, t_len, scratch_row, max_splits, out_row
+//   0     readonly   f32    partials[rows * n_heads * max_splits * (head_dim + 2)]
+//   1     writeonly  f32    out[n_rows_total * n_heads * head_dim]
+//   2     readonly   uvec4  rows[n_rows]   REL_BIAS only: slot, position, tau, 0
+//   3     readonly   f32    gate[]         REL_BIAS only: row z at gate_off + z * gate_rstride
+//   push  uint n_heads, head_dim, t_len, scratch_row, max_splits, out_row. REL_BIAS: n_heads,
+//         head_dim, window, max_splits, out_off, out_rstride, gate_off, gate_rstride
 //
 //   Record (scratch_row, h, j) has the layout that `attention_split.comp` states: acc[head_dim],
 //   then m, then l. The output row is out_row. The host records a shader barrier between the
@@ -78,12 +87,16 @@
 //
 // Defines
 //   ATTN_SPLIT  positions of one split, from `limits.attn_split_len`. It gives n_splits.
+//   REL_BIAS    the Inkling form, with REL_SPLITS_MAX and REL_SPLIT_MIN from `limits`
 
 #version 450
 
 // -- configuration ----------------------------------------------------------
 #ifndef ATTN_SPLIT
 #error "ATTN_SPLIT must come from the build (limits.attn_split_len)"
+#endif
+#if defined(REL_BIAS) && !(defined(REL_SPLITS_MAX) && defined(REL_SPLIT_MIN))
+#error "REL_SPLITS_MAX and REL_SPLIT_MIN must come from the build (limits)"
 #endif
 
 // Splits per weight tile.
@@ -100,6 +113,27 @@ layout(std430, set = 0, binding = 1) writeonly buffer OutBuf {
     float data[];
 } out_buf;
 
+#ifdef REL_BIAS
+layout(std430, set = 0, binding = 2) readonly buffer RowsBuf {
+    uvec4 data[];
+} rows_buf;
+
+layout(std430, set = 0, binding = 3) readonly buffer GateBuf {
+    float data[];
+} gate_buf;
+
+// `InklingAttention.MergePush` holds the same fields in the same order.
+layout(push_constant) uniform Params {
+    uint n_heads;
+    uint head_dim;
+    uint window;
+    uint max_splits;
+    uint out_off;
+    uint out_rstride;
+    uint gate_off;
+    uint gate_rstride;
+} params;
+#else
 layout(push_constant) uniform Params {
     uint n_heads;
     uint head_dim;
@@ -108,10 +142,20 @@ layout(push_constant) uniform Params {
     uint max_splits;
     uint out_row;
 } params;
+#endif
 
 shared float s_max[64];
 shared float s_w[W_TILE];
 shared float s_big_l;
+
+// -- helpers ----------------------------------------------------------------
+#ifdef REL_BIAS
+// The split count of `attention_split.comp` under REL_BIAS, from the row alone.
+uint relSplitCount(uint seen) {
+    uint span = (params.window == 0u) ? seen : min(seen, params.window);
+    return min(REL_SPLITS_MAX, (span + REL_SPLIT_MIN - 1u) / REL_SPLIT_MIN);
+}
+#endif
 
 // -- main -------------------------------------------------------------------
 void main() {
@@ -125,8 +169,14 @@ void main() {
     uint d = gl_WorkGroupID.y * 64u + local;
     bool live = d < head_dim;
     uint rec = head_dim + 2u;
+#ifdef REL_BIAS
+    uint zrow = gl_WorkGroupID.z;
+    uint n_splits = relSplitCount(rows_buf.data[zrow].y + 1u);
+    uint base = (zrow * params.n_heads + h) * params.max_splits * rec;
+#else
     uint n_splits = (params.t_len + uint(ATTN_SPLIT) - 1u) / uint(ATTN_SPLIT);
     uint base = (params.scratch_row * params.n_heads + h) * params.max_splits * rec;
+#endif
 
     // Pass 1: M = max_j m_j, a lane partial and one scan of the 64 slots.
     float lane_m = -3.402823466e+38;
@@ -142,9 +192,17 @@ void main() {
         big_m = max(big_m, s_max[i]);
     }
 
+#ifdef REL_BIAS
+    // The sink logit 0 joins the maximum.
+    big_m = max(big_m, 0.0);
+#endif
+
     // Pass 2: L and the element chain of this lane, one tile of weights at a time.
     precise float big_l = 0.0;
     precise float acc = 0.0;
+#ifdef REL_BIAS
+    big_l = exp(-big_m);
+#endif
 
     for (uint t0 = 0u; t0 < n_splits; t0 += W_TILE) {
         uint t_n = min(W_TILE, n_splits - t0);
@@ -176,7 +234,16 @@ void main() {
 
     float inv_l = 1.0 / s_big_l;
 
+#ifdef REL_BIAS
+    if (live) {
+        uint at = h * head_dim + d;
+        float g = gate_buf.data[params.gate_off + zrow * params.gate_rstride + at];
+        float o = acc * inv_l;
+        out_buf.data[params.out_off + zrow * params.out_rstride + at] = o * (1.0 / (1.0 + exp(-g)));
+    }
+#else
     if (live) {
         out_buf.data[(params.out_row * params.n_heads + h) * head_dim + d] = acc * inv_l;
     }
+#endif
 }

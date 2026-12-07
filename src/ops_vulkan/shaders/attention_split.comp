@@ -3,7 +3,8 @@
 // What
 //   The host runs this pass for a decode or prefill row of more than ATTN_SPLIT positions. A
 //   shorter row takes a resident kernel. The pass writes one partial record for each split and
-//   each query head, and `attention_merge.comp` combines the records of the row.
+//   each query head, and `attention_merge.comp` combines the records of the row. Under REL_BIAS
+//   the pass serves every row of an Inkling visit in one dispatch, with the bias of a distance.
 //
 // Math
 //   Split j owns the positions [j * ATTN_SPLIT, min((j + 1) * ATTN_SPLIT, t_len)).
@@ -16,10 +17,11 @@
 //
 //   `attention_merge.comp` holds the combine. It is associative and commutative in exact
 //   arithmetic, so every split of the row gives the same softmax. In f32 the order sets the
-//   rounding, and the merge fixes the order.
+//   rounding, and the merge fixes the order. REL_BIAS moves the positions, the splits, and the
+//   scores, as the header of `attention_split_body.glsl` states.
 //
 // Schedule
-//   grid       (n_kv_heads * qgroups, n_splits, 1)
+//   grid       (n_kv_heads * qgroups, n_splits, 1). Under REL_BIAS: (.., max splits, n_rows).
 //   workgroup  64 lanes. Workgroup (x, j) serves split j and one run of n_q query heads.
 //   lane       Each pass assigns the lanes in its own way, as the pass table shows.
 //
@@ -37,11 +39,6 @@
 //       ...     |         |         | ... |         |
 //               +---------+---------+-----+---------+
 //
-//     pass 1  stage q   lane l copies elements l + 64 i of the q rows into LDS
-//     pass 2  scores    lane l takes positions tt and tt + 64, with tt = l + 128 i
-//     pass 3  m and l   lane l folds positions l + 64 i, then one LDS tree per query
-//     pass 4  V sums    lane l owns elements [l * w, l * w + w) and walks every position
-//
 // Memory
 //   LDS at ATTN_SPLIT = 256, ATTN_D_MAX = 256, and ATTN_QUERIES = 4. The driver limit is 32 KiB.
 //
@@ -58,15 +55,9 @@
 //   Waves: 64 lanes are two wave32 waves. The query heads of one run share their K and V rows,
 //   so the workgroup reads each row once for all of them. One workgroup per head over the whole
 //   row, as in the resident kernel, gives too few workgroups to fill the device at depth.
-//   Pass 2: for each 128-byte line of its two K rows, a lane issues 8 wide loads per row before
-//   any arithmetic, so 16 loads are in flight at once, 8 on each line. Each element then feeds the
-//   score chains of every query. A head that is not whole lines ends in single wide loads.
-//   Pass 3: LDS only. Each tree step folds every query column before its barrier.
-//   Pass 4: w is 4 past head_dim 128, 2 past 64, and 1 otherwise, so 64 lanes cover each head up
-//   to 256 and the lanes of a wave read one contiguous run of a V row. A lane loads its w
-//   elements of a row once and feeds the w chains of every query.
-//   Registers: 16 wide K loads, 16 score chains, and up to 32 V chains stay in named registers,
-//   chosen by uniform guards on n_q. A dynamic index into a per-lane array spills to scratch.
+//   Loads: the host asserts head_dim <= ATTN_D_MAX, so the q row fits in LDS. It asserts that
+//   head_dim and the KV row stride are multiples of 8, and that the K binding offset is a
+//   multiple of 16 bytes. A K row then starts on a 16-byte boundary and holds whole wide loads.
 //
 // Numerics
 //   Tolerance: `AttentionSplit` declares `.relative = 1e-3`. The LDS trees and the split reorder
@@ -81,16 +72,17 @@
 //   1     readonly   KV_VEC   k_cache[N_STREAMS * stream_stride_elems / VEC_ELEMS]
 //   2     readonly   KV_ELEM  v_cache[N_STREAMS * stream_stride_elems]
 //   3     writeonly  f32      partials[rows * n_heads * max_splits * (head_dim + 2)]
+//   4     readonly   uvec4    rows[n_rows]    REL_BIAS only: slot, position, tau, 0
+//   5     readonly   f32      r[]             REL_BIAS only: rank row of head h at h * rank
+//   6     readonly   f32      sink[]          REL_BIAS only: sink logit of head h at h
+//   7     readonly   f32      rel[extent * rank]   REL_BIAS only
 //   push  uint n_heads, n_kv_heads, head_dim, t_len, stream_stride_elems, q_row_base,
-//         kv_stream_base, scratch_row, max_splits
+//         kv_stream_base, scratch_row, max_splits. REL_BIAS: the `Params` block below.
 //
 //   The q row is q_row_base, and the K and V slab is kv_stream_base. A single-stream caller
 //   passes both as 0. Row k of a record group passes k as scratch_row and the group stride as
-//   max_splits, so the records of a group stay inside the scratch at any group size.
-//
-//   The host asserts head_dim <= ATTN_D_MAX, so the q row fits in LDS. It asserts that head_dim
-//   and stream_stride_elems are multiples of 8, and that the K binding offset is a multiple of
-//   16 bytes. A K row then starts on a 16-byte boundary and holds whole wide loads.
+//   max_splits, so the records of a group stay inside the scratch at any group size. Under
+//   REL_BIAS row z of the step reads q, r, and sink at off + z * rstride, and writes scratch row z.
 //
 // Defines
 //   ATTN_SPLIT    positions of one split, from `limits.attn_split_len`
@@ -98,6 +90,9 @@
 //   ATTN_QUERIES  query heads of one workgroup, from `limits.attn_split_queries`, 1 to 8
 //   KV_F16        set for the f16 blob. Only the K and V storage type moves, and the loads widen
 //                 to float at the read. A uvec4 wide load holds 8 halves, a vec4 holds 4 floats.
+//   REL_BIAS      the Inkling form, with REL_SPLITS_MAX and REL_SPLIT_MIN from
+//                 `limits.attn_rel_splits_max` and `attn_rel_split_min`, and REL_RANK_MAX from
+//                 `limits.rel_bias_rank_max`
 
 #version 450
 
@@ -149,27 +144,64 @@
     FEED_Q(2u, s2a, s2b, d) FEED_Q(3u, s3a, s3b, d) \
     FEED_Q(4u, s4a, s4b, d) FEED_Q(5u, s5a, s5b, d) \
     FEED_Q(6u, s6a, s6b, d) FEED_Q(7u, s7a, s7b, d)
+#ifdef REL_BIAS
+// A score adds the bias of its distance to the row position, in the order of `inkling.biasTable`.
+#define STORE_Q(i, sa, sb) if (n_q > (i)) { \
+    precise float bia = sa * scale + relBias((i), row_pos - (t0 + tt)); \
+    scores[(i) * uint(ATTN_SPLIT) + tt] = bia; \
+    if (tb < tn) { \
+        precise float bib = sb * scale + relBias((i), row_pos - (t0 + tb)); \
+        scores[(i) * uint(ATTN_SPLIT) + tb] = bib; } }
+#else
 #define STORE_Q(i, sa, sb) if (n_q > (i)) { \
     scores[(i) * uint(ATTN_SPLIT) + tt] = sa * scale; \
     if (tb < tn) scores[(i) * uint(ATTN_SPLIT) + tb] = sb * scale; }
+#endif
 
 // The V walk feeds the w chains of each query from one load of the V elements of the lane. The
 // record of query i starts rec_stride elements after the record of query i - 1.
 #define V4(i, x0, x1, x2, x3) if (n_q > (i)) { \
     float p = scores[(i) * uint(ATTN_SPLIT) + tt]; \
     x0 += p * v01.x; x1 += p * v01.y; x2 += p * v23.x; x3 += p * v23.y; }
+#define V2(i, x0, x1) if (n_q > (i)) { \
+    float p = scores[(i) * uint(ATTN_SPLIT) + tt]; \
+    x0 += p * v01.x; x1 += p * v01.y; }
+#define V1(i, x0) if (n_q > (i)) { x0 += scores[(i) * uint(ATTN_SPLIT) + tt] * v0; }
+#ifdef REL_BIAS
+// A tile continues the value sums of the earlier tiles of its split, scaled by the rescale c.
+#define L4(i, x0, x1, x2, x3) if (n_q > (i)) { \
+    uint r = (i) * uint(ATTN_D_MAX) + d0; float c = c_lds[(i)]; \
+    x0 = acc_lds[r] * c; x1 = acc_lds[r + 1u] * c; \
+    x2 = acc_lds[r + 2u] * c; x3 = acc_lds[r + 3u] * c; }
+#define L2(i, x0, x1) if (n_q > (i)) { \
+    uint r = (i) * uint(ATTN_D_MAX) + d0; float c = c_lds[(i)]; \
+    x0 = acc_lds[r] * c; x1 = acc_lds[r + 1u] * c; }
+#define L1(i, x0) if (n_q > (i)) { x0 = acc_lds[(i) * uint(ATTN_D_MAX) + d0] * c_lds[(i)]; }
+#define W4(i, x0, x1, x2, x3) if (n_q > (i)) { \
+    uint r = (i) * uint(ATTN_D_MAX) + d0; \
+    acc_lds[r] = x0; acc_lds[r + 1u] = x1; acc_lds[r + 2u] = x2; acc_lds[r + 3u] = x3; }
+#define W2(i, x0, x1) if (n_q > (i)) { \
+    uint r = (i) * uint(ATTN_D_MAX) + d0; \
+    acc_lds[r] = x0; acc_lds[r + 1u] = x1; }
+#define W1(i, x0) if (n_q > (i)) { acc_lds[(i) * uint(ATTN_D_MAX) + d0] = x0; }
+// Position t of the walk sits at ring row t mod slot_rows of the slot.
+#define KV_ROW(t) ((t0 + (t)) % params.slot_rows)
+#define SPLIT_PAST_ROW (split >= n_splits)
+#else
+#define L4(i, x0, x1, x2, x3)
+#define L2(i, x0, x1)
+#define L1(i, x0)
 #define W4(i, x0, x1, x2, x3) if (n_q > (i)) { \
     uint r = rec0 + (i) * rec_stride + d0; \
     part_buf.data[r] = x0; part_buf.data[r + 1u] = x1; \
     part_buf.data[r + 2u] = x2; part_buf.data[r + 3u] = x3; }
-#define V2(i, x0, x1) if (n_q > (i)) { \
-    float p = scores[(i) * uint(ATTN_SPLIT) + tt]; \
-    x0 += p * v01.x; x1 += p * v01.y; }
 #define W2(i, x0, x1) if (n_q > (i)) { \
     uint r = rec0 + (i) * rec_stride + d0; \
     part_buf.data[r] = x0; part_buf.data[r + 1u] = x1; }
-#define V1(i, x0) if (n_q > (i)) { x0 += scores[(i) * uint(ATTN_SPLIT) + tt] * v0; }
 #define W1(i, x0) if (n_q > (i)) { part_buf.data[rec0 + (i) * rec_stride + d0] = x0; }
+#define KV_ROW(t) (t0 + (t))
+#define SPLIT_PAST_ROW (t0 >= params.t_len)
+#endif
 
 #ifndef ATTN_SPLIT
 #error "ATTN_SPLIT must come from the build (limits.attn_split_len)"
@@ -185,6 +217,11 @@
 #endif
 #if (ATTN_QUERIES < 1) || (ATTN_QUERIES > 8)
 #error "ATTN_QUERIES must be 1 to 8, one named register set per query"
+#endif
+#ifdef REL_BIAS
+#if !defined(REL_SPLITS_MAX) || !defined(REL_SPLIT_MIN) || !defined(REL_RANK_MAX)
+#error "REL_SPLITS_MAX, REL_SPLIT_MIN, and REL_RANK_MAX must come from the build (limits)"
+#endif
 #endif
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -206,6 +243,42 @@ layout(std430, set = 0, binding = 3) writeonly buffer PartBuf {
     float data[];
 } part_buf;
 
+#ifdef REL_BIAS
+layout(std430, set = 0, binding = 4) readonly buffer RowsBuf {
+    uvec4 data[];
+} rows_buf;
+
+layout(std430, set = 0, binding = 5) readonly buffer RBuf {
+    float data[];
+} r_buf;
+
+layout(std430, set = 0, binding = 6) readonly buffer SinkBuf {
+    float data[];
+} sink_buf;
+
+layout(std430, set = 0, binding = 7) readonly buffer RelBuf {
+    float data[];
+} rel_buf;
+
+// `InklingAttention.SplitPush` holds the same fields in the same order.
+layout(push_constant) uniform Params {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint rank;
+    uint extent;
+    uint window;
+    uint slot_rows;
+    uint q_off;
+    uint q_rstride;
+    uint r_off;
+    uint r_rstride;
+    uint sink_off;
+    uint sink_rstride;
+    uint max_splits;
+    float score_scale;
+} params;
+#else
 layout(push_constant) uniform Params {
     uint n_heads;
     uint n_kv_heads;
@@ -217,261 +290,49 @@ layout(push_constant) uniform Params {
     uint scratch_row;
     uint max_splits;
 } params;
+#endif
 
 shared float scores[ATTN_QUERIES * ATTN_SPLIT];
 shared float q_lds[ATTN_QUERIES * ATTN_D_MAX];
 shared float reduce_lds[ATTN_QUERIES * 64];
 shared float m_lds[ATTN_QUERIES];
+#ifdef REL_BIAS
+shared float acc_lds[ATTN_QUERIES * ATTN_D_MAX];
+shared float r_lds[ATTN_QUERIES * REL_RANK_MAX];
+// One entry per named register set in `t_lds` and `c_lds`, so a constant index of a guarded
+// macro stays in range after inlining.
+shared float t_lds[8];
+shared float c_lds[8];
+shared float run_m[ATTN_QUERIES];
+shared float run_l[ATTN_QUERIES];
+#endif
+
+// -- helpers ----------------------------------------------------------------
+#ifdef REL_BIAS
+// The positions a row of `seen` positions attends to: the window, or all with window 0.
+uint relSpan(uint seen) {
+    return (params.window == 0u) ? seen : min(seen, params.window);
+}
+
+// `attn_split.relSplitCount` on the host computes the same count.
+uint relSplitCount(uint span) {
+    return min(REL_SPLITS_MAX, (span + REL_SPLIT_MIN - 1u) / REL_SPLIT_MIN);
+}
+
+// The table entry of query qi at distance dist: the rank dot, then minus the sink.
+float relBias(uint qi, uint dist) {
+    precise float acc = 0.0;
+    if (dist < params.extent) {
+        uint base = dist * params.rank;
+        for (uint k = 0u; k < params.rank; ++k) {
+            acc += rel_buf.data[base + k] * r_lds[qi * uint(REL_RANK_MAX) + k];
+        }
+    }
+
+    precise float entry = acc - t_lds[qi];
+    return entry;
+}
+#endif
 
 // -- main -------------------------------------------------------------------
-void main() {
-    uint x = gl_WorkGroupID.x;
-    uint split = gl_WorkGroupID.y;
-    uint local = gl_LocalInvocationID.x;
-    uint t0 = split * uint(ATTN_SPLIT);
-    uint group_size = params.n_heads / params.n_kv_heads;
-    uint qgroups = (group_size + uint(ATTN_QUERIES) - 1u) / uint(ATTN_QUERIES);
-
-    // Both exits are uniform over the workgroup, so every barrier below sits in uniform control
-    // flow. The second exit keeps the kernel total for any grid.
-    if (x >= params.n_kv_heads * qgroups) return;
-    if (t0 >= params.t_len) return;
-
-    uint head_dim = params.head_dim;
-    uint tn = min(uint(ATTN_SPLIT), params.t_len - t0);
-    uint kv_h = x / qgroups;
-    uint sub = x - kv_h * qgroups;
-    uint h0 = kv_h * group_size + sub * uint(ATTN_QUERIES);
-    uint n_q = min(uint(ATTN_QUERIES), group_size - sub * uint(ATTN_QUERIES));
-    uint q_off = (params.q_row_base * params.n_heads + h0) * head_dim;
-    uint kv_base = params.kv_stream_base * params.stream_stride_elems;
-    float scale = 1.0 / sqrt(float(head_dim));
-
-    // Pass 1: copy the q rows of the n_q heads, which lie next to each other in q, into LDS.
-    for (uint e = local; e < n_q * head_dim; e += 64u) {
-        uint qi = e / head_dim;
-        q_lds[qi * uint(ATTN_D_MAX) + (e - qi * head_dim)] = q_buf.data[q_off + e];
-    }
-    barrier();
-
-    // Pass 2: scores[qi][tt] = dot(q_{h0 + qi}, k_cache[t0 + tt, kv_h]) * scale.
-    for (uint tt = local; tt < tn; tt += 128u) {
-        uint tb = tt + 64u;
-        uint ka = (kv_base + (t0 + tt) * params.n_kv_heads * head_dim + kv_h * head_dim) /
-            VEC_ELEMS;
-        uint kb = (kv_base + (t0 + min(tb, tn - 1u)) * params.n_kv_heads * head_dim +
-            kv_h * head_dim) / VEC_ELEMS;
-
-        precise float s0a = 0.0, s0b = 0.0, s1a = 0.0, s1b = 0.0;
-        precise float s2a = 0.0, s2b = 0.0, s3a = 0.0, s3b = 0.0;
-        precise float s4a = 0.0, s4b = 0.0, s5a = 0.0, s5b = 0.0;
-        precise float s6a = 0.0, s6b = 0.0, s7a = 0.0, s7b = 0.0;
-
-        uint d = 0u;
-        for (; d + LINE_ELEMS <= head_dim; d += LINE_ELEMS) {
-            uint va = ka + d / VEC_ELEMS;
-            uint vb = kb + d / VEC_ELEMS;
-
-            KV_VEC a0 = k_buf.data[va];
-            KV_VEC a1 = k_buf.data[va + 1u];
-            KV_VEC a2 = k_buf.data[va + 2u];
-            KV_VEC a3 = k_buf.data[va + 3u];
-            KV_VEC a4 = k_buf.data[va + 4u];
-            KV_VEC a5 = k_buf.data[va + 5u];
-            KV_VEC a6 = k_buf.data[va + 6u];
-            KV_VEC a7 = k_buf.data[va + 7u];
-            KV_VEC b0 = k_buf.data[vb];
-            KV_VEC b1 = k_buf.data[vb + 1u];
-            KV_VEC b2 = k_buf.data[vb + 2u];
-            KV_VEC b3 = k_buf.data[vb + 3u];
-            KV_VEC b4 = k_buf.data[vb + 4u];
-            KV_VEC b5 = k_buf.data[vb + 5u];
-            KV_VEC b6 = k_buf.data[vb + 6u];
-            KV_VEC b7 = k_buf.data[vb + 7u];
-
-            FEED_VEC(d, a0, b0)
-            FEED_VEC(d + VEC_ELEMS, a1, b1)
-            FEED_VEC(d + 2u * VEC_ELEMS, a2, b2)
-            FEED_VEC(d + 3u * VEC_ELEMS, a3, b3)
-            FEED_VEC(d + 4u * VEC_ELEMS, a4, b4)
-            FEED_VEC(d + 5u * VEC_ELEMS, a5, b5)
-            FEED_VEC(d + 6u * VEC_ELEMS, a6, b6)
-            FEED_VEC(d + 7u * VEC_ELEMS, a7, b7)
-        }
-
-        // The tail of a head takes single wide loads, and the chains continue in ascending d.
-        for (; d < head_dim; d += VEC_ELEMS) {
-            KV_VEC a = k_buf.data[ka + d / VEC_ELEMS];
-            KV_VEC b = k_buf.data[kb + d / VEC_ELEMS];
-            FEED_VEC(d, a, b)
-        }
-
-        STORE_Q(0u, s0a, s0b)
-        STORE_Q(1u, s1a, s1b)
-        STORE_Q(2u, s2a, s2b)
-        STORE_Q(3u, s3a, s3b)
-        STORE_Q(4u, s4a, s4b)
-        STORE_Q(5u, s5a, s5b)
-        STORE_Q(6u, s6a, s6b)
-        STORE_Q(7u, s7a, s7b)
-    }
-    barrier();
-
-    // Pass 3: per query, the maximum m and the shifted sum l, each a lane partial and an LDS tree.
-    for (uint qi = 0u; qi < n_q; ++qi) {
-        uint row = qi * uint(ATTN_SPLIT);
-        float my_max = -3.402823466e+38;
-        for (uint tt = local; tt < tn; tt += 64u) {
-            if (scores[row + tt] > my_max) {
-                my_max = scores[row + tt];
-            }
-        }
-
-        reduce_lds[qi * 64u + local] = my_max;
-    }
-    barrier();
-
-    for (uint k = 32u; k > 0u; k >>= 1u) {
-        for (uint qi = 0u; qi < n_q; ++qi) {
-            uint col = qi * 64u;
-            if (local < k && reduce_lds[col + local + k] > reduce_lds[col + local]) {
-                reduce_lds[col + local] = reduce_lds[col + local + k];
-            }
-        }
-        barrier();
-    }
-
-    if (local < n_q) m_lds[local] = reduce_lds[local * 64u];
-    barrier();
-
-    for (uint qi = 0u; qi < n_q; ++qi) {
-        uint row = qi * uint(ATTN_SPLIT);
-        float m = m_lds[qi];
-        float my_sum = 0.0;
-        for (uint tt = local; tt < tn; tt += 64u) {
-            float e = exp(scores[row + tt] - m);
-            scores[row + tt] = e;
-            my_sum += e;
-        }
-
-        reduce_lds[qi * 64u + local] = my_sum;
-    }
-    barrier();
-
-    for (uint k = 32u; k > 0u; k >>= 1u) {
-        for (uint qi = 0u; qi < n_q; ++qi) {
-            uint col = qi * 64u;
-            if (local < k) {
-                reduce_lds[col + local] += reduce_lds[col + local + k];
-            }
-        }
-        barrier();
-    }
-
-    // Pass 4: acc[qi][d] = sum_tt scores[qi][tt] * v_cache[t0 + tt, kv_h, d], then each record.
-    uint rec_stride = params.max_splits * (head_dim + 2u);
-    uint rec0 = ((params.scratch_row * params.n_heads + h0) * params.max_splits + split) *
-        (head_dim + 2u);
-
-    if (head_dim > 128u) {
-        uint d0 = local * 4u;
-        if (d0 < head_dim) {
-            precise float acc00 = 0.0, acc01 = 0.0, acc02 = 0.0, acc03 = 0.0;
-            precise float acc10 = 0.0, acc11 = 0.0, acc12 = 0.0, acc13 = 0.0;
-            precise float acc20 = 0.0, acc21 = 0.0, acc22 = 0.0, acc23 = 0.0;
-            precise float acc30 = 0.0, acc31 = 0.0, acc32 = 0.0, acc33 = 0.0;
-            precise float acc40 = 0.0, acc41 = 0.0, acc42 = 0.0, acc43 = 0.0;
-            precise float acc50 = 0.0, acc51 = 0.0, acc52 = 0.0, acc53 = 0.0;
-            precise float acc60 = 0.0, acc61 = 0.0, acc62 = 0.0, acc63 = 0.0;
-            precise float acc70 = 0.0, acc71 = 0.0, acc72 = 0.0, acc73 = 0.0;
-
-            for (uint tt = 0u; tt < tn; ++tt) {
-                uint v_off = kv_base + (t0 + tt) * params.n_kv_heads * head_dim + kv_h * head_dim;
-                vec2 v01 = KV_LOAD2(v_buf, v_off + d0);
-                vec2 v23 = KV_LOAD2(v_buf, v_off + d0 + 2u);
-                V4(0u, acc00, acc01, acc02, acc03)
-                V4(1u, acc10, acc11, acc12, acc13)
-                V4(2u, acc20, acc21, acc22, acc23)
-                V4(3u, acc30, acc31, acc32, acc33)
-                V4(4u, acc40, acc41, acc42, acc43)
-                V4(5u, acc50, acc51, acc52, acc53)
-                V4(6u, acc60, acc61, acc62, acc63)
-                V4(7u, acc70, acc71, acc72, acc73)
-            }
-
-            W4(0u, acc00, acc01, acc02, acc03)
-            W4(1u, acc10, acc11, acc12, acc13)
-            W4(2u, acc20, acc21, acc22, acc23)
-            W4(3u, acc30, acc31, acc32, acc33)
-            W4(4u, acc40, acc41, acc42, acc43)
-            W4(5u, acc50, acc51, acc52, acc53)
-            W4(6u, acc60, acc61, acc62, acc63)
-            W4(7u, acc70, acc71, acc72, acc73)
-        }
-    } else if (head_dim > 64u) {
-        uint d0 = local * 2u;
-        if (d0 < head_dim) {
-            precise float acc00 = 0.0, acc01 = 0.0, acc10 = 0.0, acc11 = 0.0;
-            precise float acc20 = 0.0, acc21 = 0.0, acc30 = 0.0, acc31 = 0.0;
-            precise float acc40 = 0.0, acc41 = 0.0, acc50 = 0.0, acc51 = 0.0;
-            precise float acc60 = 0.0, acc61 = 0.0, acc70 = 0.0, acc71 = 0.0;
-
-            for (uint tt = 0u; tt < tn; ++tt) {
-                uint v_off = kv_base + (t0 + tt) * params.n_kv_heads * head_dim + kv_h * head_dim;
-                vec2 v01 = KV_LOAD2(v_buf, v_off + d0);
-                V2(0u, acc00, acc01)
-                V2(1u, acc10, acc11)
-                V2(2u, acc20, acc21)
-                V2(3u, acc30, acc31)
-                V2(4u, acc40, acc41)
-                V2(5u, acc50, acc51)
-                V2(6u, acc60, acc61)
-                V2(7u, acc70, acc71)
-            }
-
-            W2(0u, acc00, acc01)
-            W2(1u, acc10, acc11)
-            W2(2u, acc20, acc21)
-            W2(3u, acc30, acc31)
-            W2(4u, acc40, acc41)
-            W2(5u, acc50, acc51)
-            W2(6u, acc60, acc61)
-            W2(7u, acc70, acc71)
-        }
-    } else {
-        uint d0 = local;
-        if (d0 < head_dim) {
-            precise float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
-            precise float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
-
-            for (uint tt = 0u; tt < tn; ++tt) {
-                uint v_off = kv_base + (t0 + tt) * params.n_kv_heads * head_dim + kv_h * head_dim;
-                float v0 = KV_LOAD(v_buf, v_off + d0);
-                V1(0u, acc0)
-                V1(1u, acc1)
-                V1(2u, acc2)
-                V1(3u, acc3)
-                V1(4u, acc4)
-                V1(5u, acc5)
-                V1(6u, acc6)
-                V1(7u, acc7)
-            }
-
-            W1(0u, acc0)
-            W1(1u, acc1)
-            W1(2u, acc2)
-            W1(3u, acc3)
-            W1(4u, acc4)
-            W1(5u, acc5)
-            W1(6u, acc6)
-            W1(7u, acc7)
-        }
-    }
-
-    // Lane qi writes m and l of query qi. The sum tree left l in the first slot of each column.
-    if (local < n_q) {
-        uint r = rec0 + local * rec_stride + head_dim;
-        part_buf.data[r] = m_lds[local];
-        part_buf.data[r + 1u] = reduce_lds[local * 64u];
-    }
-}
+#include "attention_split_body.glsl"

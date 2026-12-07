@@ -628,6 +628,23 @@ pub const linear_q6_k_softcap_rows8_spv: [
         "linear_q6_k_softcap_rows8.spv",
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_softcap_rows8.spv").*;
+pub const attention_split_rel_spv: [
+    @embedFile(
+        "attention_split_rel.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("attention_split_rel.spv").*;
+
+pub const attention_split_rel_f16_spv: [
+    @embedFile(
+        "attention_split_rel_f16.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("attention_split_rel_f16.spv").*;
+
+pub const attention_merge_rel_spv: [
+    @embedFile(
+        "attention_merge_rel.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("attention_merge_rel.spv").*;
 
 /// The name of each SPIR-V blob, keyed by its address. A trace build reads it to name the shader
 /// of a recorded dispatch, and a build without trace holds an empty table.
@@ -736,6 +753,9 @@ pub const spv_names: []const SpvName = if (core_log.hot) &.{
     .{ .code = &linear_q6_k_softcap_rows6_spv, .name = "linear_q6_k_softcap_rows6" },
     .{ .code = &linear_q6_k_softcap_rows7_spv, .name = "linear_q6_k_softcap_rows7" },
     .{ .code = &linear_q6_k_softcap_rows8_spv, .name = "linear_q6_k_softcap_rows8" },
+    .{ .code = &attention_split_rel_spv, .name = "attention_split_rel" },
+    .{ .code = &attention_split_rel_f16_spv, .name = "attention_split_rel_f16" },
+    .{ .code = &attention_merge_rel_spv, .name = "attention_merge_rel" },
 } else &.{};
 
 // -- types ------------------------------------------------------------------

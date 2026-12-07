@@ -74,6 +74,14 @@ pub const attn_max_head_dim: u32 = 256;
 /// grows with the window.
 pub const attn_cpu_tile: u32 = 2048;
 
+/// The most splits of one row of the GPU Inkling attention. The build feeds it as REL_SPLITS_MAX.
+/// It sizes the records of a row: 32 splits of 24 heads of 130 floats on Inkling-2-Mini.
+pub const attn_rel_splits_max: u32 = 32;
+
+/// The fewest positions of one split of the GPU Inkling attention below the split ceiling. The
+/// build feeds it as REL_SPLIT_MIN. A window of 1024 then runs 16 splits of 64 positions.
+pub const attn_rel_split_min: u32 = 64;
+
 /// The part ceiling of one CPU attention row. A row splits into `min(attn_cpu_parts, tiles)` parts
 /// of contiguous tiles. One KV group over one part is the unit of thread parallelism. The count is
 /// a function of `t_len` alone, so the result does not depend on the thread count. The partial
@@ -882,6 +890,11 @@ comptime {
     // The split pass holds the scores, q rows, and LDS trees in the 32 KiB the driver allows.
     std.debug.assert(attn_split_queries >= 1);
     std.debug.assert(attn_split_queries <= attn_split_queries_max);
+    // A split of the Inkling attention is never empty while the split count stays at most one
+    // more than the split minimum (`attn_split.relSplitRange`).
+    std.debug.assert(attn_rel_splits_max >= 1);
+    std.debug.assert(attn_rel_split_min >= 1);
+    std.debug.assert(attn_rel_splits_max <= attn_rel_split_min + 1);
     std.debug.assert(
         attn_split_queries * (attn_split_len + attn_max_head_dim + 64 + 1) * @sizeOf(
             f32,

@@ -19,6 +19,13 @@
 //! and the record groups that share the scratch. A group takes its first row, then the next while
 //! (rows in group) * (largest splitCount in group) <= budget. The plan names no backend.
 //! `runtime/gpu/attn_record.zig` walks it through the attention kernel set of the build.
+//!
+//! Inkling splits. A row of the Inkling attention at `pos` attends to the span `[first, pos]`: the
+//! last `window` positions, or every position with no window. The span walks
+//! n = min(`attn_rel_splits_max`, ceil(span / `attn_rel_split_min`)) splits of L = ceil(span / n)
+//! positions, and split j owns the offsets `[j * L, min((j + 1) * L, span))` of the span. The
+//! count and the length depend on the span alone. No split is empty, because n - 1 is at most
+//! `attn_rel_split_min`, so (n - 1)^2 < span. A split longer than `attn_split_len` walks tiles.
 
 const std = @import("std");
 const prop = @import("utils/prop.zig");
@@ -130,6 +137,12 @@ pub const Scratch = struct {
 pub const RowSite = struct {
     slot: u32,
     t_len: u32,
+};
+
+/// The offsets `[lo, hi)` of one split inside the span of an Inkling attention row.
+pub const RelSplit = struct {
+    lo: u32,
+    hi: u32,
 };
 
 /// One row of a plan. Query row `row` reads stream `slot` over `t_len`
@@ -278,6 +291,46 @@ pub fn usesSplit(t_len: u32) bool {
     const uses = t_len > limits.attn_split_len;
     assert(uses == (splitCount(t_len) >= 2));
     return uses;
+}
+
+/// The positions that an Inkling attention row at `pos` attends to: the last `window` positions,
+/// or every position when `window` is 0 (a global visit).
+pub fn relSpan(pos: u32, window: u32) u32 {
+    assert(pos < limits.max_model_ctx);
+
+    const seen = pos + 1;
+    const span = if (window == 0) seen else @min(seen, window);
+    assert(span >= 1);
+    assert(span <= seen);
+    return span;
+}
+
+/// The splits of an Inkling attention row of `span` positions:
+/// `min(attn_rel_splits_max, ceil(span / attn_rel_split_min))`.
+pub fn relSplitCount(span: u32) u32 {
+    assert(span >= 1);
+    assert(span <= limits.max_model_ctx);
+
+    const by_len = (span + limits.attn_rel_split_min - 1) / limits.attn_rel_split_min;
+    const count = @min(limits.attn_rel_splits_max, by_len);
+    assert(count >= 1);
+    assert(count <= limits.attn_rel_splits_max);
+    return count;
+}
+
+/// Split `j` of an Inkling attention row of `span` positions, as offsets into the span.
+pub fn relSplitRange(span: u32, j: u32) RelSplit {
+    const count = relSplitCount(span);
+    assert(j < count);
+
+    const len = (span + count - 1) / count;
+    // The splits cover the span, and the last split starts inside it.
+    assert(@as(u64, count) * len >= span);
+    assert(@as(u64, count - 1) * len < span);
+    const lo = j * len;
+    const split: RelSplit = .{ .lo = lo, .hi = @min(lo + len, span) };
+    assert(split.lo < split.hi);
+    return split;
 }
 
 /// The first device limit the scratch breaks (`limits.bufferFits`). The scratch is bound whole at
@@ -565,6 +618,50 @@ test "splitCount: the splits of every row up to four splits cover it, and none i
 
         try testing.expectEqual(count >= 2, usesSplit(t_len));
     }
+}
+
+/// Check that the splits of `span` tile it in order: each split starts where the last one ended,
+/// none is empty, and the last one ends at the span.
+fn expectRelPartition(span: u32) !void {
+    const count = relSplitCount(span);
+    try testing.expect(count <= limits.attn_rel_splits_max);
+    var next: u32 = 0;
+    var j: u32 = 0;
+    while (j < count) : (j += 1) {
+        const split = relSplitRange(span, j);
+        try testing.expectEqual(next, split.lo);
+        try testing.expect(split.hi > split.lo);
+        next = split.hi;
+    }
+
+    try testing.expectEqual(span, next);
+}
+
+test "relSplitRange: the splits of every span partition it in order, and none is empty" {
+    // Every span up to 32 splits of 300 positions, then the spans near the engine bound.
+    var span: u32 = 1;
+    while (span <= 32 * 300) : (span += 1) {
+        try expectRelPartition(span);
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x7E15_9117);
+    for (0..2000) |_| {
+        try expectRelPartition(prng.random().intRangeAtMost(u32, 1, limits.max_model_ctx));
+    }
+
+    try expectRelPartition(limits.max_model_ctx);
+    // A full window of 1024 runs 16 splits of 64, and 32768 positions run 32 splits of 1024.
+    try testing.expectEqual(@as(u32, 16), relSplitCount(1024));
+    try testing.expectEqual(@as(u32, 64), relSplitRange(1024, 15).hi - relSplitRange(1024, 15).lo);
+    try testing.expectEqual(@as(u32, 32), relSplitCount(32768));
+    try testing.expectEqual(@as(u32, 1024), relSplitRange(32768, 0).hi);
+}
+
+test "relSpan: a window row sees the last window positions, a global row every position" {
+    try testing.expectEqual(@as(u32, 1), relSpan(0, 1024));
+    try testing.expectEqual(@as(u32, 1024), relSpan(1023, 1024));
+    try testing.expectEqual(@as(u32, 1024), relSpan(5000, 1024));
+    try testing.expectEqual(@as(u32, 5001), relSpan(5000, 0));
 }
 
 test "offset: every coordinate of a small box gets its own element below the scratch" {
