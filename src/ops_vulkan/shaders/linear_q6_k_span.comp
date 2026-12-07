@@ -1,0 +1,201 @@
+// linear_q6_k_span: the Q6_K matvec of a step of 1 to 8 rows, (R, K) f32 input times (N, K)
+// weight to (R, N) f32, in one dispatch, with an optional softcap in the store.
+//
+// What
+//   This is the head of the Inkling-2 files. Lane L of a wave owns the input vec4s L, L + 32,
+//   ... of one k segment, for each output of its output group: the span map of `span_body.glsl`.
+//   The upload splits each block into planes, so the lanes of a wave read adjacent plane bytes.
+//   A lane decodes each vec4 once for all the rows, so the weights cross the bus once a step.
+//   Under SOFTCAP the store writes `cap * tanh(z / cap)`, else the raw sum.
+//
+// Math
+//   A block holds 256 elements in 210 bytes: ql 128, qh 64, 16 int8 scales, and an f16 d. The
+//   upload splits the d plane (2 bytes), the ql plane (128 bytes, 32 words), the qh plane (64
+//   bytes, 16 words), and the scale plane (16 bytes, 4 words) and keeps every byte. Element i of
+//   a block, with h = i / 128, c = (i % 128) / 32, l = i % 32, takes nibble c / 2 of ql byte
+//   64h + 32 (c % 2) + l, bits 2c and 2c + 1 of qh byte 32h + l, and scale 8h + 2c + l / 16.
+//   Input vec4 v holds elements 4v + b, b < 4, of block v / 64. With w = v % 64:
+//
+//     h = w / 32,  c = (w % 32) / 8,  q = w % 8,  l = 4q + b
+//     ql word 16h + 8 (c % 2) + q of the block, byte b, nibble c / 2
+//     qh word 8h + q of the block, byte b, bits 2c and 2c + 1
+//     scale word 2h + c / 2 of the block, byte 2 (c % 2) + q / 4
+//
+//   So the 4 elements of a vec4 share one ql word, one qh word, and one scale. With
+//   code_b = low_b + 16 high_b and level_b = code_b - 32:
+//
+//     dot(r, j, v)     = sum_b level_b * x4[r][v].b, b ascending
+//     partial(r, j, L) = sum of (d * scale) * dot(r, j, v) over the vec4s v of lane L, ascending
+//     out[r][j]        = the tree sum of `span_body.glsl` over the partials of j
+//
+// Schedule
+//   grid       (min(G, GRID_X), ceil(G / GRID_X), 1), with G = ceil(n / (4 / segments * OUTPUTS))
+//   workgroup  128 lanes as 4 waves of 32, with the map of `span_body.glsl`.
+//   lane       Lane L of a wave owns the vec4s L, L + 32, ... of its k segment.
+//
+//   The push constant `segments` is 1, 2, or 4. `limits.spanSegments` gives it from k and n alone.
+//
+// Memory
+//   LDS: the lines of `span_body.glsl`.
+//
+//     lds_partials  [OUTPUTS * ROWS * 132] f32  16.5 KiB at ROWS = 8
+//
+// Hardware
+//   Pass 1: a wave step reads 32 adjacent input vec4s, 512 bytes of a row. Eight adjacent lanes
+//   share c, so for each output the wave reads 64 adjacent ql bytes (each word for 2 lanes),
+//   32 adjacent qh bytes (each word for 4 lanes), 8 adjacent scale bytes, and one d.
+//   Tails: an output past n reads the planes of output n - 1 and writes nothing.
+//
+// Numerics
+//   Tolerance: `LinearHead.Variant.plain` declares `.relative = 1e-5` against the f64 sum.
+//   Every multiply and add is `precise`. The product d * scale is exact in f32: 11 significant
+//   bits times at most 8. A level times an input rounds once, and the scale multiplies the dot
+//   of 4 terms. With the segments from k and n alone, row r gets the one-row bits.
+//   Softcap: tanh has a slope of at most 1, so the sum error passes to the output unchanged. The
+//   device tanh adds its own error, and `LinearHead.Variant.softcap` states the bound.
+//
+// Bindings
+//   0     readonly   vec4  input[ROWS * k / 4]
+//   1     readonly   f16   d[weight_rows * k / 256], the d plane
+//   2     readonly   uint  ql[weight_rows * k / 8], the ql plane
+//   3     readonly   uint  qh[weight_rows * k / 16], the qh plane
+//   4     readonly   uint  scales[weight_rows * k / 64], the scale plane
+//   5     writeonly  f32   out[ROWS * n]
+//   push  uint k, uint n, uint segments, float cap
+//
+// Defines
+//   GRID_X     workgroups on the x axis, from `limits.reduce_grid_x`
+//   OUTPUTS    outputs of one output group, from `limits.span_outputs`
+//   ROWS       rows of one dispatch, 1 to `limits.span_rows_max`, one blob for each count
+//   INPUT_F32  the f32 input form, the only input form of the build
+//   SOFTCAP    the store writes `cap * tanh(z / cap)`
+
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    vec4 data[];
+} input_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer DBuf {
+    float16_t data[];
+} d_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer QlBuf {
+    uint data[];
+} ql_buf;
+
+layout(std430, set = 0, binding = 3) readonly buffer QhBuf {
+    uint data[];
+} qh_buf;
+
+layout(std430, set = 0, binding = 4) readonly buffer ScalesBuf {
+    uint data[];
+} scales_buf;
+
+layout(std430, set = 0, binding = 5) writeonly buffer OutBuf {
+    float data[];
+} out_buf;
+
+layout(push_constant) uniform Params {
+    uint k;
+    uint n;
+    uint segments;
+    float cap;
+} params;
+
+// -- helpers ----------------------------------------------------------------
+
+// The level code - 32 of byte b of the ql and qh words, at nibble shift `low` and pair shift
+// `high`.
+float level_at(uint ql, uint qh, int b, int low, int high) {
+    uint code = bitfieldExtract(ql, 8 * b + low, 4) | (bitfieldExtract(qh, 8 * b + high, 2) << 4);
+    return float(int(code) - 32);
+}
+
+// The sum of 4 levels times 4 inputs, in element order.
+float level_dot4(vec4 c, vec4 a) {
+    precise float sum = c.x * a.x;
+    sum += c.y * a.y;
+    sum += c.z * a.z;
+    sum += c.w * a.w;
+    return sum;
+}
+
+// The partial after the term of one vec4: `scale` times its dot.
+float add_term(float partial, float scale, float dot) {
+    precise float sum = partial;
+    sum += scale * dot;
+    return sum;
+}
+
+// The block scale d times the int8 scale of a run. Both factors are exact in f32.
+float run_scale(float16_t d, int scale) {
+    precise float product = float(d) * float(scale);
+    return product;
+}
+
+// The stored value of a sum.
+float head_value(float z) {
+#ifdef SOFTCAP
+    precise float scaled = z / params.cap;
+    precise float capped = params.cap * tanh(scaled);
+    return capped;
+#else
+    return z;
+#endif
+}
+
+// -- main -------------------------------------------------------------------
+#define SPAN_SETUP \
+    uint vecs = params.k / 4u; \
+    uint blocks = params.k / 256u;
+
+#define SPAN_UNITS vecs
+
+// The decode of input vec4 v for each output, then the terms of each row.
+#define SPAN_UNIT(v) \
+    uint block_at = v / 64u; \
+    uint w = v % 64u; \
+    uint half_at = w / 32u; \
+    uint quarter = (w % 32u) / 8u; \
+    uint q = w % 8u; \
+    uint ql_at = block_at * 32u + 16u * half_at + 8u * (quarter % 2u) + q; \
+    uint qh_at = block_at * 16u + 8u * half_at + q; \
+    uint scale_at = block_at * 4u + 2u * half_at + quarter / 2u; \
+    int low_shift = int(4u * (quarter / 2u)); \
+    int high_shift = int(2u * quarter); \
+    int scale_shift = int(8u * (2u * (quarter % 2u) + q / 4u)); \
+    vec4 levels[OUTPUTS]; \
+    float scale[OUTPUTS]; \
+    for (uint o = 0u; o < OUTPUTS; ++o) { \
+        uint row = min(j0 + o, params.n - 1u); \
+        uint ql = ql_buf.data[row * (params.k / 8u) + ql_at]; \
+        uint qh = qh_buf.data[row * (params.k / 16u) + qh_at]; \
+        uint scales = scales_buf.data[row * (params.k / 64u) + scale_at]; \
+        int s = bitfieldExtract(int(scales), scale_shift, 8); \
+        scale[o] = run_scale(d_buf.data[row * blocks + block_at], s); \
+        levels[o] = vec4( \
+            level_at(ql, qh, 0, low_shift, high_shift), \
+            level_at(ql, qh, 1, low_shift, high_shift), \
+            level_at(ql, qh, 2, low_shift, high_shift), \
+            level_at(ql, qh, 3, low_shift, high_shift)); \
+    } \
+    for (uint r = 0u; r < ROWS; ++r) { \
+        vec4 a = input_buf.data[r * vecs + v]; \
+        for (uint o = 0u; o < OUTPUTS; ++o) { \
+            partial[r][o] = add_term(partial[r][o], scale[o], level_dot4(levels[o], a)); \
+        } \
+    }
+
+#define SPAN_STORE(g, r, o) \
+    uint j = (wg * groups + g) * OUTPUTS + o; \
+    if (j < params.n) { \
+        out_buf.data[r * params.n + j] = head_value(lds_partials[local * line_len]); \
+    }
+
+#include "span_body.glsl"

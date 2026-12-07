@@ -533,6 +533,102 @@ pub const linear_iq2_xxs_situ_rows8_spv: [
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_situ_rows8.spv").*;
 
+pub const linear_q6_k_span_rows1_spv: [
+    @embedFile(
+        "linear_q6_k_span_rows1.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_span_rows1.spv").*;
+
+pub const linear_q6_k_span_rows2_spv: [
+    @embedFile(
+        "linear_q6_k_span_rows2.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_span_rows2.spv").*;
+
+pub const linear_q6_k_span_rows3_spv: [
+    @embedFile(
+        "linear_q6_k_span_rows3.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_span_rows3.spv").*;
+
+pub const linear_q6_k_span_rows4_spv: [
+    @embedFile(
+        "linear_q6_k_span_rows4.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_span_rows4.spv").*;
+
+pub const linear_q6_k_span_rows5_spv: [
+    @embedFile(
+        "linear_q6_k_span_rows5.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_span_rows5.spv").*;
+
+pub const linear_q6_k_span_rows6_spv: [
+    @embedFile(
+        "linear_q6_k_span_rows6.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_span_rows6.spv").*;
+
+pub const linear_q6_k_span_rows7_spv: [
+    @embedFile(
+        "linear_q6_k_span_rows7.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_span_rows7.spv").*;
+
+pub const linear_q6_k_span_rows8_spv: [
+    @embedFile(
+        "linear_q6_k_span_rows8.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_span_rows8.spv").*;
+
+pub const linear_q6_k_softcap_rows1_spv: [
+    @embedFile(
+        "linear_q6_k_softcap_rows1.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_softcap_rows1.spv").*;
+
+pub const linear_q6_k_softcap_rows2_spv: [
+    @embedFile(
+        "linear_q6_k_softcap_rows2.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_softcap_rows2.spv").*;
+
+pub const linear_q6_k_softcap_rows3_spv: [
+    @embedFile(
+        "linear_q6_k_softcap_rows3.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_softcap_rows3.spv").*;
+
+pub const linear_q6_k_softcap_rows4_spv: [
+    @embedFile(
+        "linear_q6_k_softcap_rows4.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_softcap_rows4.spv").*;
+
+pub const linear_q6_k_softcap_rows5_spv: [
+    @embedFile(
+        "linear_q6_k_softcap_rows5.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_softcap_rows5.spv").*;
+
+pub const linear_q6_k_softcap_rows6_spv: [
+    @embedFile(
+        "linear_q6_k_softcap_rows6.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_softcap_rows6.spv").*;
+
+pub const linear_q6_k_softcap_rows7_spv: [
+    @embedFile(
+        "linear_q6_k_softcap_rows7.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_softcap_rows7.spv").*;
+
+pub const linear_q6_k_softcap_rows8_spv: [
+    @embedFile(
+        "linear_q6_k_softcap_rows8.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q6_k_softcap_rows8.spv").*;
+
 /// The name of each SPIR-V blob, keyed by its address. A trace build reads it to name the shader
 /// of a recorded dispatch, and a build without trace holds an empty table.
 pub const spv_names: []const SpvName = if (core_log.hot) &.{
@@ -624,6 +720,22 @@ pub const spv_names: []const SpvName = if (core_log.hot) &.{
     .{ .code = &linear_iq2_xxs_situ_rows6_spv, .name = "linear_iq2_xxs_situ_rows6" },
     .{ .code = &linear_iq2_xxs_situ_rows7_spv, .name = "linear_iq2_xxs_situ_rows7" },
     .{ .code = &linear_iq2_xxs_situ_rows8_spv, .name = "linear_iq2_xxs_situ_rows8" },
+    .{ .code = &linear_q6_k_span_rows1_spv, .name = "linear_q6_k_span_rows1" },
+    .{ .code = &linear_q6_k_span_rows2_spv, .name = "linear_q6_k_span_rows2" },
+    .{ .code = &linear_q6_k_span_rows3_spv, .name = "linear_q6_k_span_rows3" },
+    .{ .code = &linear_q6_k_span_rows4_spv, .name = "linear_q6_k_span_rows4" },
+    .{ .code = &linear_q6_k_span_rows5_spv, .name = "linear_q6_k_span_rows5" },
+    .{ .code = &linear_q6_k_span_rows6_spv, .name = "linear_q6_k_span_rows6" },
+    .{ .code = &linear_q6_k_span_rows7_spv, .name = "linear_q6_k_span_rows7" },
+    .{ .code = &linear_q6_k_span_rows8_spv, .name = "linear_q6_k_span_rows8" },
+    .{ .code = &linear_q6_k_softcap_rows1_spv, .name = "linear_q6_k_softcap_rows1" },
+    .{ .code = &linear_q6_k_softcap_rows2_spv, .name = "linear_q6_k_softcap_rows2" },
+    .{ .code = &linear_q6_k_softcap_rows3_spv, .name = "linear_q6_k_softcap_rows3" },
+    .{ .code = &linear_q6_k_softcap_rows4_spv, .name = "linear_q6_k_softcap_rows4" },
+    .{ .code = &linear_q6_k_softcap_rows5_spv, .name = "linear_q6_k_softcap_rows5" },
+    .{ .code = &linear_q6_k_softcap_rows6_spv, .name = "linear_q6_k_softcap_rows6" },
+    .{ .code = &linear_q6_k_softcap_rows7_spv, .name = "linear_q6_k_softcap_rows7" },
+    .{ .code = &linear_q6_k_softcap_rows8_spv, .name = "linear_q6_k_softcap_rows8" },
 } else &.{};
 
 // -- types ------------------------------------------------------------------

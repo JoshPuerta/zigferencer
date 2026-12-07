@@ -1,4 +1,5 @@
-//! The resident IQ2_XXS and IQ4_NL weights of the grouped expert linears, split into planes.
+//! The resident IQ2_XXS and IQ4_NL weights of the grouped expert linears and the Q6_K weight of
+//! the head, split into planes.
 //!
 //! Planes. The upload splits each block field into its own array, a plane, and keeps every byte.
 //! A plane holds the field of every block in block order, so the field of block b of row j sits
@@ -9,6 +10,8 @@
 //!            group g of a block (8 bytes at 2 + 8g): bytes 0..3 to the index plane at 4g,
 //!            bytes 4..7 (the sign word) to the sign plane at 4g
 //!   IQ4_NL   18 bytes per 32 values: d plane 2, code plane 16
+//!   Q6_K     210 bytes per 256 values: d plane 2 (block bytes 208..209), ql plane 128 (bytes
+//!            0..127), qh plane 64 (bytes 128..191), scale plane 16 (bytes 192..207)
 //!
 //! Each plane of a tensor is one view. A view starts at a multiple of the storage offset
 //! alignment, so a plane keeps the 4-byte alignment that its `uint` reads need.
@@ -29,7 +32,7 @@ const UploadStage = @import("weights.zig").UploadStage;
 // -- constants --------------------------------------------------------------
 
 /// The most planes of one form.
-pub const planes_max = 3;
+pub const planes_max = 4;
 
 // -- types ------------------------------------------------------------------
 
@@ -37,11 +40,12 @@ pub const planes_max = 3;
 pub const PlaneForm = enum {
     iq2_xxs,
     iq4_nl,
+    q6_k,
 
     /// The values of one block.
     pub fn blockValues(form: PlaneForm) usize {
         return switch (form) {
-            .iq2_xxs => 256,
+            .iq2_xxs, .q6_k => 256,
             .iq4_nl => 32,
         };
     }
@@ -51,6 +55,7 @@ pub const PlaneForm = enum {
         return switch (form) {
             .iq2_xxs => 66,
             .iq4_nl => 18,
+            .q6_k => 210,
         };
     }
 
@@ -59,6 +64,15 @@ pub const PlaneForm = enum {
         return switch (form) {
             .iq2_xxs => &.{ 2, 32, 32 },
             .iq4_nl => &.{ 2, 16 },
+            .q6_k => &.{ 2, 128, 64, 16 },
+        };
+    }
+
+    /// The offset of the d field in a block of the file.
+    fn dOffset(form: PlaneForm) usize {
+        return switch (form) {
+            .iq2_xxs, .iq4_nl => 0,
+            .q6_k => 208,
         };
     }
 };
@@ -285,7 +299,7 @@ pub fn splitPlanes(form: PlaneForm, src: []const u8, outs: []const []u8) void {
 
     for (0..blocks) |b| {
         const block = src[b * form.blockBytes() ..][0..form.blockBytes()];
-        outs[0][b * 2 ..][0..2].* = block[0..2].*;
+        outs[0][b * 2 ..][0..2].* = block[form.dOffset()..][0..2].*;
         switch (form) {
             .iq2_xxs => for (0..8) |g| {
                 const group = block[2 + 8 * g ..][0..8];
@@ -293,6 +307,11 @@ pub fn splitPlanes(form: PlaneForm, src: []const u8, outs: []const []u8) void {
                 outs[2][b * 32 + 4 * g ..][0..4].* = group[4..8].*;
             },
             .iq4_nl => outs[1][b * 16 ..][0..16].* = block[2..18].*,
+            .q6_k => {
+                outs[1][b * 128 ..][0..128].* = block[0..128].*;
+                outs[2][b * 64 ..][0..64].* = block[128..192].*;
+                outs[3][b * 16 ..][0..16].* = block[192..208].*;
+            },
         }
     }
 }
@@ -305,10 +324,15 @@ pub fn planeSource(form: PlaneForm, i: usize, at: usize) struct { block: usize, 
     const block = at / sizes[i];
     const within = at % sizes[i];
     const offset = switch (i) {
-        0 => within,
+        0 => form.dOffset() + within,
         else => switch (form) {
             .iq2_xxs => 2 + 8 * (within / 4) + 4 * (i - 1) + within % 4,
             .iq4_nl => 2 + within,
+            .q6_k => @as(usize, switch (i) {
+                1 => 0,
+                2 => 128,
+                else => 192,
+            }) + within,
         },
     };
     std.debug.assert(offset < form.blockBytes());
@@ -318,7 +342,7 @@ pub fn planeSource(form: PlaneForm, i: usize, at: usize) struct { block: usize, 
 // -- tests ------------------------------------------------------------------
 
 test "splitPlanes: every byte of a block lands in one plane once, at planeSource" {
-    inline for (.{ PlaneForm.iq2_xxs, PlaneForm.iq4_nl }) |form| {
+    inline for (comptime std.enums.values(PlaneForm)) |form| {
         const blocks = 3;
         var src: [blocks * form.blockBytes()]u8 = undefined;
         // Each byte holds its own index, so a plane byte names its source.
@@ -327,7 +351,7 @@ test "splitPlanes: every byte of a block lands in one plane once, at planeSource
         }
 
         const sizes = comptime form.planeBytes();
-        var storage: [blocks * 66]u8 = undefined;
+        var storage: [blocks * form.blockBytes()]u8 = undefined;
         var outs: [sizes.len][]u8 = undefined;
         var at: usize = 0;
         for (sizes, 0..) |bytes, i| {

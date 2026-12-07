@@ -133,10 +133,9 @@ fn spanVariant(name: []const u8, source: []const u8, defines: []const []const u8
     return .{ .name = name, .source = source, .defines = defines, .includes = &span_includes };
 }
 
-/// The grouped span kernels at each row count, one blob per count from 1 to
-/// `limits.span_rows_max`. Blob `<stem>_rows<R>` compiles `<source>.comp` with the span defines and
-/// `extra`.
-fn groupFamily(
+/// A span kernel at each row count, one blob per count from 1 to `limits.span_rows_max`. Blob
+/// `<stem>_rows<R>` compiles `<source>.comp` with the span defines and `extra`.
+fn spanFamily(
     comptime stem: []const u8,
     comptime source: []const u8,
     comptime extra: []const []const u8,
@@ -231,10 +230,12 @@ const vulkan_shaders = [_]Shader{
     .{ .name = "moe_sum_conv" },
     .{ .name = "moe_topk", .defines = &moe_topk_defines },
     .{ .name = "moe_groups", .defines = &moe_groups_defines },
-} ++ groupFamily("linear_q2_0_group", "linear_q2_0_span", &.{"GROUPED"}) ++
-    groupFamily("linear_iq4_nl_group", "linear_iq4_nl_group", &.{}) ++
-    groupFamily("linear_iq2_xxs_group", "linear_iq2_xxs_group", &.{}) ++
-    groupFamily("linear_iq2_xxs_situ", "linear_iq2_xxs_group", &.{"SITU"});
+} ++ spanFamily("linear_q2_0_group", "linear_q2_0_span", &.{"GROUPED"}) ++
+    spanFamily("linear_iq4_nl_group", "linear_iq4_nl_group", &.{}) ++
+    spanFamily("linear_iq2_xxs_group", "linear_iq2_xxs_group", &.{}) ++
+    spanFamily("linear_iq2_xxs_situ", "linear_iq2_xxs_group", &.{"SITU"}) ++
+    spanFamily("linear_q6_k_span", "linear_q6_k_span", &.{}) ++
+    spanFamily("linear_q6_k_softcap", "linear_q6_k_span", &.{"SOFTCAP"});
 
 // -- constants: integration tests -------------------------------------------
 
@@ -271,6 +272,7 @@ const vulkan_integration_tests = [_][]const u8{
     "tests/vulkan_kv_commit_f16_test.zig",
     "tests/vulkan_linear_q8_0_test.zig",
     "tests/vulkan_moe_test.zig",
+    "tests/vulkan_q6_k_head_test.zig",
     "tests/vulkan_hadamard_rotate_test.zig",
     "tests/vulkan_gdn_head_order_test.zig",
     "tests/vulkan_attention_test.zig",
