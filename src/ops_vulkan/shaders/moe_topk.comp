@@ -1,0 +1,172 @@
+// moe_topk: the router top k of each row of a step and the route weights of its picks.
+//
+// What
+//   This is `routeTopK` and `routeWeights` of `ops/moe.zig` for the rows of a step. A row takes
+//   the sigmoid of its router logits, adds the bias to make the keys, and picks the first k
+//   experts of the rank order. The weights come from the unbiased probabilities.
+//
+// Math
+//   For expert e of a row, with logit z_e and bias b_e:
+//
+//     p_e     = 1 / (1 + exp(-z_e))
+//     key_e   = p_e + b_e
+//     rank(e) = #{j : key_j > key_e} + #{j < e : key_j == key_e}
+//
+//   The rank order puts a higher key first and, on equal keys, the lower id first. That is the
+//   order of `routeTopK`, and it is total, so rank is a bijection of the experts onto [0, E).
+//
+//   A NaN key (the CPU asserts finite keys, the device cannot) ranks below every other key, a
+//   finite key and an infinite key alike. Two NaN keys keep the lower id first. So the order
+//   stays total, rank stays a bijection, and every pick below E is written. A NaN key can win
+//   only in a row where the number of picks exceeds the number of non-NaN keys. The lane then
+//   writes NaN weights for that pick, and no read leaves its array.
+//
+//   Expert e with rank(e) < k writes ids[rank(e)] = e. The weights, in rank order:
+//
+//     sum  = p_ids[0] + p_ids[1] + ... + p_ids[k - 1]    left to right
+//     w_i  = p_ids[i] / (sum + 1e-20) * scale
+//
+// Schedule
+//   grid       (rows, 1, 1). Workgroup r owns row r.
+//   workgroup  128 lanes. Lane L owns the experts L and L + 128.
+//
+//     pass 1  keys     each lane writes p and the key of its experts to LDS
+//     pass 2  ranks    each lane counts the keys before its experts and writes the picks
+//     pass 3  weights  lane 0 sums the k picked p in rank order and writes the k weights
+//
+// Memory
+//   LDS at EXPERTS_MAX = 256 and USED_MAX = 16. The driver limit is 32 KiB.
+//
+//     lds_keys   [256] f32   1 KiB  the key of each expert
+//     lds_probs  [256] f32   1 KiB  p of each expert
+//     lds_nan    [256] u32   1 KiB  1 when the key of the expert is NaN
+//     lds_ids    [16] u32    64 B   the picks in rank order
+//
+// Hardware
+//   Pass 2: every lane reads the same key at each step, so the LDS read is one broadcast. A lane
+//   does at most 2 * 256 compares.
+//
+// Numerics
+//   Every multiply, add, and divide is `precise`. The ids are a function of the keys alone, so a
+//   key with the CPU bits gives the CPU ids. `exp` of the device differs from the CPU `@exp`,
+//   so p can differ by some ulp. The weights then differ by the same order.
+//   Tolerance: `MoeTopK` declares `.relative = 1e-6` on the weights against `routeWeights`.
+//
+// Bindings
+//   0     readonly   f32   logits[logits_off + rows * experts]
+//   1     readonly   f32   bias[experts]
+//   2     writeonly  u32   ids[ids_off + rows * used]
+//   3     writeonly  f32   weights[weights_off + rows * used]
+//   push  uint experts, uint used, float scale, uint logits_off, uint ids_off, uint weights_off
+//
+// Defines
+//   EXPERTS_MAX  the most experts, from `limits.moe_experts_max`, 2 per lane at most
+//   USED_MAX     the most picks of a row, from `limits.moe_used_max`
+
+#version 450
+
+// -- configuration ----------------------------------------------------------
+// The shader table gives the same values to the host wrapper that refuses a larger router.
+#if !defined(EXPERTS_MAX) || !defined(USED_MAX)
+#error "EXPERTS_MAX and USED_MAX must come from the build (the vulkan_shaders table)"
+#endif
+
+#define LANES 128u
+// The term that keeps the weight division finite, as `weight_eps` of `ops/moe.zig`.
+#define WEIGHT_EPS 1e-20
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer LogitsBuf {
+    float data[];
+} logits_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer BiasBuf {
+    float data[];
+} bias_buf;
+
+layout(std430, set = 0, binding = 2) writeonly buffer IdsBuf {
+    uint data[];
+} ids_buf;
+
+layout(std430, set = 0, binding = 3) writeonly buffer WeightsBuf {
+    float data[];
+} weights_buf;
+
+layout(push_constant) uniform Params {
+    uint experts;
+    uint used;
+    float scale;
+    uint logits_off;
+    uint ids_off;
+    uint weights_off;
+} params;
+
+shared float lds_keys[EXPERTS_MAX];
+shared float lds_probs[EXPERTS_MAX];
+shared uint lds_nan[EXPERTS_MAX];
+shared uint lds_ids[USED_MAX];
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint local = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint experts = params.experts;
+    uint used = params.used;
+
+    // Every pick has a defined value before pass 3 reads it.
+    for (uint i = local; i < USED_MAX; i += LANES) {
+        lds_ids[i] = 0u;
+    }
+
+    // Pass 1: the probability and the key of each expert of this lane. A NaN key is stored as
+    // the lowest key with a flag, so the compare of pass 2 never sees a NaN.
+    for (uint e = local; e < experts; e += LANES) {
+        precise float denom = 1.0 + exp(-logits_buf.data[params.logits_off + row * experts + e]);
+        precise float p = 1.0 / denom;
+        precise float key = p + bias_buf.data[e];
+        bool is_nan = isnan(key);
+        lds_probs[e] = p;
+        lds_keys[e] = is_nan ? -1.0 / 0.0 : key;
+        lds_nan[e] = is_nan ? 1u : 0u;
+    }
+    barrier();
+
+    // Pass 2: the rank of each expert of this lane. An expert in the first k writes its id.
+    for (uint e = local; e < experts; e += LANES) {
+        float key = lds_keys[e];
+        uint nan = lds_nan[e];
+        uint rank = 0u;
+        for (uint j = 0u; j < experts; ++j) {
+            float other = lds_keys[j];
+            uint other_nan = lds_nan[j];
+            bool before = other_nan < nan
+                || (other_nan == nan && (other > key || (other == key && j < e)));
+            if (before) {
+                rank += 1u;
+            }
+        }
+
+        if (rank < used) {
+            lds_ids[rank] = e;
+            ids_buf.data[params.ids_off + row * used + rank] = e;
+        }
+    }
+    barrier();
+
+    // Pass 3: the sum of the picked p in rank order, then each weight.
+    if (local == 0u) {
+        precise float sum = 0.0;
+        for (uint i = 0u; i < used; ++i) {
+            sum += lds_probs[lds_ids[i]];
+        }
+
+        precise float denom = sum + WEIGHT_EPS;
+        for (uint i = 0u; i < used; ++i) {
+            precise float w = lds_probs[lds_ids[i]] / denom;
+            w = w * params.scale;
+            weights_buf.data[params.weights_off + row * used + i] = w;
+        }
+    }
+}

@@ -1,0 +1,434 @@
+//! The grouped span linears of the expert layers: one dispatch runs every (expert, pair) of a
+//! step over the span map of `span_body.glsl`.
+//!
+//! Grid. The x axis walks the output groups of one expert matrix, and the y axis walks the group
+//! slots of the step: slot s takes the expert at `used[1 + s]` and its pairs at
+//! `order[offsets[e] ..]`. A slot past the used count exits. So the host needs no readback of the
+//! routes, and the y axis takes `min(experts, pairs)` slots.
+//!
+//! Rows. The pairs of one expert run in chunks of R rows, with R the blob of the dispatch. An
+//! expert holds at most one pair per step row, so R is the step rows, at most `rows_max`. Each
+//! pair sums as a row alone, and the k segments come from the matrix shape and the picks per row,
+//! so a pair has the bits of a step of one row.
+
+const std = @import("std");
+const vk = @import("vulkan");
+const limits = @import("../../core/limits.zig");
+const core_log = @import("../../core/utils/log.zig");
+const time = @import("../../core/utils/time.zig");
+const op_requires = @import("../../core/op_requires.zig");
+const quant_decode = @import("../../ops/quant_decode.zig");
+const vulkan_ctx = @import("../vulkan_ctx.zig");
+
+const spirv = @import("spirv.zig");
+const Pipeline = @import("pipeline.zig").Pipeline;
+const max_workgroups_x = @import("pipeline.zig").max_workgroups_x;
+const HostBuffer = @import("memory.zig").HostBuffer;
+const DeviceBuffer = @import("memory.zig").DeviceBuffer;
+const Copy = @import("submit.zig").Copy;
+const runStagingCopies = @import("submit.zig").runStagingCopies;
+const Q80Weight = @import("weights.zig").Q80Weight;
+const PlaneWeight = @import("planes.zig").PlaneWeight;
+const moe = @import("moe.zig");
+const Staged = moe.Staged;
+
+// -- types ------------------------------------------------------------------
+
+/// The grouped span linear of one weight quant, with one pipeline per chunk row count.
+pub const LinearGroup = struct {
+    ctx: *const vulkan_ctx.Context,
+    quant: Quant,
+    /// The pipeline of each chunk row count, one row first.
+    pipelines: [rows_max]Pipeline,
+    /// The build time of each pipeline in nanoseconds, one row first.
+    build_ns: [rows_max]u64,
+    /// The decode table of the quant in device memory: the IQ2_XXS grid or the IQ4_NL levels.
+    table: DeviceBuffer,
+
+    pub const rows_max: u32 = limits.span_rows_max;
+
+    /// The SPIR-V of one quant at each chunk row count, its bindings, and its bound against the
+    /// f64 sum of the file weights.
+    pub const Quant = struct {
+        kind: Kind,
+        spvs: [rows_max][]align(@alignOf(u32)) const u8,
+        tolerance: op_requires.Tolerance,
+
+        pub const Kind = enum { q2_0, iq4_nl, iq2_xxs, iq2_xxs_situ };
+
+        /// The expert down linear of the Q2_0 layers.
+        pub const q2_0: Quant = .{
+            .kind = .q2_0,
+            .spvs = .{
+                &spirv.linear_q2_0_group_rows1_spv, &spirv.linear_q2_0_group_rows2_spv,
+                &spirv.linear_q2_0_group_rows3_spv, &spirv.linear_q2_0_group_rows4_spv,
+                &spirv.linear_q2_0_group_rows5_spv, &spirv.linear_q2_0_group_rows6_spv,
+                &spirv.linear_q2_0_group_rows7_spv, &spirv.linear_q2_0_group_rows8_spv,
+            },
+            // The span sum of `LinearSpan.Quant.q2_0`, with the same bound.
+            .tolerance = .{ .relative = 1e-5 },
+        };
+
+        /// The expert down linear of the IQ4_NL layers.
+        pub const iq4_nl: Quant = .{
+            .kind = .iq4_nl,
+            .spvs = .{
+                &spirv.linear_iq4_nl_group_rows1_spv, &spirv.linear_iq4_nl_group_rows2_spv,
+                &spirv.linear_iq4_nl_group_rows3_spv, &spirv.linear_iq4_nl_group_rows4_spv,
+                &spirv.linear_iq4_nl_group_rows5_spv, &spirv.linear_iq4_nl_group_rows6_spv,
+                &spirv.linear_iq4_nl_group_rows7_spv, &spirv.linear_iq4_nl_group_rows8_spv,
+            },
+            // The tests hold each output within this share of the largest output of the f64 sum.
+            .tolerance = .{ .relative = 1e-5 },
+        };
+
+        /// The expert gate-up linear without the activation, in the file row order.
+        pub const iq2_xxs: Quant = .{
+            .kind = .iq2_xxs,
+            .spvs = .{
+                &spirv.linear_iq2_xxs_group_rows1_spv, &spirv.linear_iq2_xxs_group_rows2_spv,
+                &spirv.linear_iq2_xxs_group_rows3_spv, &spirv.linear_iq2_xxs_group_rows4_spv,
+                &spirv.linear_iq2_xxs_group_rows5_spv, &spirv.linear_iq2_xxs_group_rows6_spv,
+                &spirv.linear_iq2_xxs_group_rows7_spv, &spirv.linear_iq2_xxs_group_rows8_spv,
+            },
+            // The tests hold each output within this share of the largest output of the f64 sum.
+            .tolerance = .{ .relative = 1e-5 },
+        };
+
+        /// The expert gate-up linear with SiTU in the store: `act` of width n / 2 per pair.
+        pub const iq2_xxs_situ: Quant = .{
+            .kind = .iq2_xxs_situ,
+            .spvs = .{
+                &spirv.linear_iq2_xxs_situ_rows1_spv, &spirv.linear_iq2_xxs_situ_rows2_spv,
+                &spirv.linear_iq2_xxs_situ_rows3_spv, &spirv.linear_iq2_xxs_situ_rows4_spv,
+                &spirv.linear_iq2_xxs_situ_rows5_spv, &spirv.linear_iq2_xxs_situ_rows6_spv,
+                &spirv.linear_iq2_xxs_situ_rows7_spv, &spirv.linear_iq2_xxs_situ_rows8_spv,
+            },
+            // The tests hold each act within this share of the largest act of SiTU over the f64
+            // sums. The device `tanh` and `exp` add to the bound of the sum.
+            .tolerance = .{ .relative = 1e-5 },
+        };
+
+        /// The bindings of the kernel: the input, the weight views, the output, the offsets, the
+        /// order, the used list, and the decode table of an IQ quant.
+        pub fn bindings(quant: Quant) u32 {
+            return switch (quant.kind) {
+                .q2_0 => 7,
+                .iq4_nl => 8,
+                .iq2_xxs, .iq2_xxs_situ => 9,
+            };
+        }
+
+        /// The weight views of the quant: scales and codes, or the planes.
+        fn weightViews(quant: Quant) u32 {
+            return quant.bindings() - 5 - @intFromBool(quant.kind != .q2_0);
+        }
+
+        /// The values of one weight block.
+        pub fn blockValues(quant: Quant) u32 {
+            return switch (quant.kind) {
+                .q2_0 => 64,
+                .iq4_nl => 32,
+                .iq2_xxs, .iq2_xxs_situ => 256,
+            };
+        }
+    };
+
+    /// The weight of one dispatch: the resident Q2_0 weight or the planes of an IQ weight. Its
+    /// rows are the outputs of every expert, expert-major.
+    pub const Weight = union(enum) {
+        q2_0: *const Q80Weight,
+        planes: *const PlaneWeight,
+
+        fn rows(weight: Weight) u32 {
+            return switch (weight) {
+                .q2_0 => |w| w.out_features,
+                .planes => |w| w.rows,
+            };
+        }
+
+        fn inFeatures(weight: Weight) u32 {
+            return switch (weight) {
+                .q2_0 => |w| w.in_features,
+                .planes => |w| w.in_features,
+            };
+        }
+    };
+
+    /// The shape of one dispatch.
+    pub const Shape = struct {
+        /// The width of an input row and of an expert row.
+        k: u32,
+        /// The outputs of one expert matrix.
+        n: u32,
+        /// The experts of the weight tensor.
+        experts: u32,
+        /// The rows of the step. The chunk blob takes `min(rows, rows_max)` rows.
+        rows: u32,
+        /// The picks of each row. Pair p is `row * used + rank`.
+        used: u32,
+        /// Pair p reads input row `p / pair_div`: `used` for the gate-up, 1 for the down.
+        pair_div: u32,
+        beta: f32 = 1,
+        linear_beta: f32 = 1,
+
+        /// The k segments of the matrix: a function of the matrix and the picks per row alone.
+        pub fn segments(shape: Shape) u32 {
+            return limits.spanSegments(shape.k, shape.n * shape.used);
+        }
+
+        /// The group slots of the grid y axis.
+        pub fn slots(shape: Shape) u32 {
+            return @min(shape.experts, shape.rows * shape.used);
+        }
+    };
+
+    /// Must match the `Params` block of the grouped kernels. The Q2_0 and IQ4_NL kernels read the
+    /// first four words, and the push range covers all six.
+    const PushConsts = extern struct {
+        k: u32,
+        n: u32,
+        segments: u32,
+        pair_div: u32,
+        beta: f32,
+        linear_beta: f32,
+    };
+
+    pub const InitError = Pipeline.InitError || PlaneWeight.InitError;
+
+    /// The target needs of the form at `quant`.
+    pub fn requires(quant: Quant) op_requires.OpRequires {
+        return .{ .arch = .any, .runtime = .vulkan, .tolerance = quant.tolerance };
+    }
+
+    pub fn init(ctx: *const vulkan_ctx.Context, quant: Quant) InitError!LinearGroup {
+        var pipelines: [rows_max]Pipeline = undefined; // each entry written by the loop below
+        var build_ns: [rows_max]u64 = undefined; // each entry written by the loop below
+        var built: u32 = 0;
+        errdefer for (pipelines[0..built]) |*p| {
+            p.deinit(ctx);
+        };
+        while (built < rows_max) : (built += 1) {
+            const t0 = core_log.now();
+            pipelines[built] = try Pipeline.init(
+                ctx,
+                quant.spvs[built],
+                quant.bindings(),
+                @sizeOf(PushConsts),
+            );
+            build_ns[built] = time.rawElapsedNs(t0, core_log.now());
+        }
+
+        var table: DeviceBuffer = .{ .ctx = ctx };
+        errdefer table.deinit();
+        try uploadTable(ctx, quant.kind, &table);
+
+        return .{
+            .ctx = ctx,
+            .quant = quant,
+            .pipelines = pipelines,
+            .build_ns = build_ns,
+            .table = table,
+        };
+    }
+
+    pub fn deinit(self: *LinearGroup) void {
+        self.table.deinit();
+        for (&self.pipelines) |*p| {
+            p.deinit(self.ctx);
+        }
+    }
+
+    /// The set layout that each pipeline of the kernel shares.
+    pub fn setLayout(self: *const LinearGroup) vk.DescriptorSetLayout {
+        return self.pipelines[0].set_layout;
+    }
+
+    /// The view of the decode table, the last binding of an IQ quant. Q2_0 has none.
+    pub fn tableView(self: *const LinearGroup) ?vk.DescriptorBufferInfo {
+        if (self.quant.kind == .q2_0) return null;
+
+        return .{ .buffer = self.table.buffer, .offset = 0, .range = self.table.capacity };
+    }
+
+    /// Record one dispatch over every group slot of a step. The caller binds the set, inserts the
+    /// barriers, and owns the buffer extents. Check arrays that it builds with `checkGroupArrays`.
+    /// The offsets, the order, and the used list come from `MoeGroups` of the step.
+    pub fn recordInto(
+        self: *const LinearGroup,
+        cb: vk.CommandBuffer,
+        set: vk.DescriptorSet,
+        shape: Shape,
+    ) void {
+        assertShape(self.quant, shape);
+
+        const segments = shape.segments();
+        const groups = limits.spanGroups(shape.n, segments);
+        // The grouped kernels read the x index alone, so the groups must fit one axis.
+        std.debug.assert(groups <= limits.reduce_grid_x);
+        std.debug.assert(groups <= max_workgroups_x);
+
+        const rows = @min(shape.rows, rows_max);
+        const pc: PushConsts = .{
+            .k = shape.k,
+            .n = shape.n,
+            .segments = segments,
+            .pair_div = shape.pair_div,
+            .beta = shape.beta,
+            .linear_beta = shape.linear_beta,
+        };
+        moe.recordPipeline(self.ctx, cb, &self.pipelines[rows - 1], set, std.mem.asBytes(&pc));
+        self.ctx.vkd.cmdDispatch(cb, groups, shape.slots(), 1);
+    }
+
+    /// Run one dispatch on host data and wait. `input` holds the input rows, the groups come from
+    /// the CPU, and `out` holds one output row per pair. For the per-op tests.
+    pub fn runOneShot(
+        self: *const LinearGroup,
+        weight: Weight,
+        input: []const f32,
+        offsets: []const u32,
+        order: []const u32,
+        used: []const u32,
+        shape: Shape,
+        out: []f32,
+    ) !void {
+        assertShape(self.quant, shape);
+        if (weight.inFeatures() != shape.k) return error.InputShapeMismatch;
+        if (weight.rows() != shape.experts * shape.n) return error.InputShapeMismatch;
+        if (input.len % shape.k != 0) return error.InputShapeMismatch;
+        if (offsets.len != shape.experts + 1) return error.InputShapeMismatch;
+        if (order.len != shape.rows * shape.used) return error.InputShapeMismatch;
+        if (used.len != shape.experts + 1) return error.InputShapeMismatch;
+        try checkGroupArrays(shape, input.len / shape.k, offsets, order, used);
+        const width = if (self.quant.kind == .iq2_xxs_situ) shape.n / 2 else shape.n;
+        if (out.len != order.len * width) return error.OutputShapeMismatch;
+
+        var staged: [9]Staged = undefined; // entries 0..bindings written below
+        var at: usize = 0;
+        staged[at] = .{ .host = .{ .in = std.mem.sliceAsBytes(input) } };
+        at += 1;
+        switch (weight) {
+            .q2_0 => |w| {
+                std.debug.assert(self.quant.kind == .q2_0);
+                staged[at] = .{ .device = w.scales };
+                staged[at + 1] = .{ .device = w.quants };
+            },
+            .planes => |w| {
+                std.debug.assert(self.quant.kind != .q2_0);
+                for (0..self.quant.weightViews()) |i| {
+                    staged[at + i] = .{ .device = w.plane(i) };
+                }
+            },
+        }
+        at += self.quant.weightViews();
+        const out_bytes = std.mem.sliceAsBytes(out);
+        staged[at] = .{ .host = .{ .in = out_bytes, .out = out_bytes } };
+        staged[at + 1] = .{ .host = .{ .in = std.mem.sliceAsBytes(offsets) } };
+        staged[at + 2] = .{ .host = .{ .in = std.mem.sliceAsBytes(order) } };
+        staged[at + 3] = .{ .host = .{ .in = std.mem.sliceAsBytes(used) } };
+        at += 4;
+        if (self.tableView()) |view| {
+            staged[at] = .{ .device = view };
+            at += 1;
+        }
+        std.debug.assert(at == self.quant.bindings());
+
+        const rows = @min(shape.rows, rows_max);
+        try moe.dispatchStaged(self.ctx, &self.pipelines[rows - 1], staged[0..at], self, shape);
+    }
+};
+
+// -- api --------------------------------------------------------------------
+
+/// Check the arrays of a dispatch against the shape: the input rows cover every pair, each order
+/// entry is below `rows * used`, the offsets rise from 0 to the pair count, and the used list
+/// stays within the slots and the experts. The order array is not checked as a permutation.
+pub fn checkGroupArrays(
+    shape: LinearGroup.Shape,
+    input_rows: usize,
+    offsets: []const u32,
+    order: []const u32,
+    used: []const u32,
+) error{InvalidGroupArrays}!void {
+    const pairs = @as(usize, shape.rows) * shape.used;
+    if (shape.pair_div == 0) return error.InvalidGroupArrays;
+    if (input_rows < std.math.divCeil(usize, pairs, shape.pair_div) catch unreachable) {
+        return error.InvalidGroupArrays;
+    }
+    if (order.len != pairs) return error.InvalidGroupArrays;
+    for (order) |pair| {
+        if (pair >= pairs) return error.InvalidGroupArrays;
+    }
+    if (offsets.len != @as(usize, shape.experts) + 1) return error.InvalidGroupArrays;
+    if (offsets[0] != 0 or offsets[shape.experts] != pairs) return error.InvalidGroupArrays;
+    for (offsets[0..shape.experts], offsets[1..]) |lo, hi| {
+        if (lo > hi) return error.InvalidGroupArrays;
+    }
+    if (used.len != @as(usize, shape.experts) + 1) return error.InvalidGroupArrays;
+    if (used[0] > shape.slots()) return error.InvalidGroupArrays;
+    for (used[1..][0..used[0]]) |expert| {
+        if (expert >= shape.experts) return error.InvalidGroupArrays;
+    }
+}
+
+// -- helpers ----------------------------------------------------------------
+
+fn assertShape(quant: LinearGroup.Quant, shape: LinearGroup.Shape) void {
+    std.debug.assert(shape.k >= quant.blockValues());
+    std.debug.assert(shape.k % quant.blockValues() == 0);
+    std.debug.assert(shape.k % 64 == 0);
+    std.debug.assert(shape.n >= 1);
+    std.debug.assert(shape.experts >= 1);
+    std.debug.assert(shape.experts <= limits.moe_experts_max);
+    std.debug.assert(shape.rows >= 1);
+    std.debug.assert(shape.used >= 1);
+    std.debug.assert(shape.used <= limits.moe_used_max);
+    std.debug.assert(shape.rows * shape.used <= limits.moe_group_pairs_max);
+    std.debug.assert(shape.pair_div == 1 or shape.pair_div == shape.used);
+    // The last code word or plane word of the last expert must stay below 2^31.
+    const words_last = @as(u64, shape.experts) * shape.n * (shape.k / 4);
+    std.debug.assert(words_last <= limits.max_kv_index_elems);
+    if (quant.kind == .iq2_xxs or quant.kind == .iq2_xxs_situ) {
+        // An output group holds 2 gate rows and 2 up rows.
+        std.debug.assert(shape.n % 4 == 0);
+        std.debug.assert(std.math.isFinite(shape.beta) and shape.beta > 0);
+        std.debug.assert(std.math.isFinite(shape.linear_beta) and shape.linear_beta > 0);
+    }
+}
+
+/// Upload the decode table of `kind`: the IQ2_XXS grid as 256 entries of 8 f32 magnitudes, or
+/// the 16 IQ4_NL levels as f32. Q2_0 takes one word, because a buffer of zero bytes is not valid.
+fn uploadTable(
+    ctx: *const vulkan_ctx.Context,
+    kind: LinearGroup.Quant.Kind,
+    table: *DeviceBuffer,
+) !void {
+    var values: [256 * 8]f32 = undefined;
+    const count: usize = switch (kind) {
+        .q2_0 => 1,
+        .iq4_nl => 16,
+        .iq2_xxs, .iq2_xxs_situ => 256 * 8,
+    };
+    switch (kind) {
+        .q2_0 => values[0] = 0,
+        .iq4_nl => for (values[0..16], quant_decode.iq4nl_levels) |*v, level| {
+            v.* = @floatFromInt(level);
+        },
+        .iq2_xxs, .iq2_xxs_situ => for (quant_decode.iq2xxs_grid, 0..) |entry, i| {
+            for (entry, 0..) |magnitude, j| {
+                values[i * 8 + j] = @floatFromInt(magnitude);
+            }
+        },
+    }
+
+    const bytes = count * @sizeOf(f32);
+    var staging: HostBuffer = .{ .ctx = ctx };
+    defer staging.deinit();
+    try staging.ensure(bytes);
+    @memcpy(staging.sliceTyped(f32, count), values[0..count]);
+
+    try table.ensure(bytes);
+    const copies = [_]Copy{.{ .src = staging.buffer, .dst = table.buffer, .size = bytes }};
+    try runStagingCopies(ctx, &copies);
+}

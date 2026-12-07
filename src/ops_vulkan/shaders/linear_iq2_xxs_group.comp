@@ -1,0 +1,227 @@
+// linear_iq2_xxs_group: the IQ2_XXS expert gate-up matvec over the pairs of a step, grouped by
+// expert, with SiTU in the store.
+//
+// What
+//   This is the gate-up linear of the experts. Each grid row y is one used expert, and its pairs
+//   run in chunks of ROWS through the span map of `span_body.glsl`. Output group w holds the gate
+//   rows 2w, 2w + 1 and the up rows n / 2 + 2w, n / 2 + 2w + 1, so the store applies SiTU.
+//
+// Math
+//   A block holds 256 elements in 66 bytes: d, then per 32 elements 4 grid index bytes and a word
+//   of 4 sign fields of 7 bits and the scale s in bits 28..31. The upload splits the d, index,
+//   and sign planes and keeps every byte. Input vec4 v (the half-group map) reads:
+//
+//     index byte v / 2,  half v % 2 of its grid entry,  sign word v / 8,  d of block v / 64
+//     field (v % 8) / 2 of the sign word: s7, signs = s7 | parity(s7) << 7
+//     w_b = (d (2s + 1) / 8) * grid[idx][4 (v % 2) + b] * (-1)^(bit 4 (v % 2) + b of signs)
+//
+//   Element 4v + b then has run v / 2, position 4 (v % 2) + b, and group v / 8: the IQ2_XXS map.
+//   The scale d (2s + 1) / 8 is exact: 11 bits times 5 bits, then a power of two.
+//
+//     dot(r, j, v)  = sum_b sign_b * grid_b * x4[r][v].b, b ascending
+//     partial       = sum of scale * dot over the vec4s of lane L, ascending, then the tree sum
+//     act[p][2w + o] = beta tanh(g / beta) * sigmoid(g) * (lin tanh(u / lin)), g and u of row
+//                      2w + o and n / 2 + 2w + o, o < 2
+//
+// Schedule
+//   grid       (spanGroups(n, segments), slots, 1). Workgroup (x, y) owns the output groups of x
+//              for the expert of group slot y.
+//   workgroup  128 lanes as 4 waves of 32, with the map of `span_body.glsl`.
+//   lane       Lane L of a wave owns the vec4s L, L + 32, ... of its k segment.
+//
+// Memory
+//   LDS: the lines of `span_body.glsl`, the pairs of a chunk, and the grid.
+//
+//     lds_partials  [OUTPUTS * ROWS * 132] f32  16.5 KiB at ROWS = 8
+//     lds_pairs     [ROWS] u32                  the pairs of the chunk
+//     lds_grid      [512] vec4                  8 KiB, the 256 grid entries as 2 vec4 halves
+//
+// Hardware
+//   Pass 1: the lanes of a wave read 32 adjacent input vec4s, 512 bytes of a row per load. Two
+//   adjacent lanes read one index byte and eight lanes one sign word. A lane loads one vec4 of the
+//   grid and flips the sign bits with an xor, so a weight stays exact.
+//   Tails: an output past n reads the codes of output n - 1 and writes nothing.
+//
+// Numerics
+//   Tolerance: `LinearGroup.Quant.iq2_xxs` declares `.relative = 1e-5` against the f64 sum.
+//   Every multiply and add is `precise`. A grid value times an input rounds once, and the scale
+//   multiplies the dot of 4 terms. SiTU takes the device `tanh` and `exp`, so the SiTU form
+//   keeps the bound that `LinearGroup.Quant.iq2_xxs_situ` states. A pair has the one-row bits.
+//
+// Bindings
+//   0     readonly   vec4  input[rows_in * k / 4]
+//   1     readonly   f16   scales[experts * n * k / 256], the d plane
+//   2     readonly   uint  index[experts * n * k / 32], the index plane
+//   3     readonly   uint  signs[experts * n * k / 32], the sign plane
+//   4     writeonly  f32   out[pairs * n], or act[pairs * n / 2] under SITU
+//   5     readonly   u32   offsets[experts + 1]
+//   6     readonly   u32   order[pairs]
+//   7     readonly   u32   used[1 + experts]
+//   8     readonly   vec4  grid[512], the magnitudes of the 256 grid entries
+//   push  uint k, uint n, uint segments, uint pair_div, float beta, float linear_beta
+//
+// Defines
+//   GRID_X, OUTPUTS, ROWS, INPUT_F32  as `linear_q2_0_span.comp`, OUTPUTS must be 4
+//   SITU       the store applies SiTU to the gate and up pair of each output
+
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// -- configuration ----------------------------------------------------------
+#define GROUPED
+#define GRID_VEC4S 512u
+
+// The output group holds 2 gate rows and 2 up rows.
+#if OUTPUTS != 4
+#error "OUTPUTS must be 4: an output group holds 2 gate rows and 2 up rows"
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    vec4 data[];
+} input_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer ScalesBuf {
+    float16_t data[];
+} scales_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer IndexBuf {
+    uint data[];
+} index_buf;
+
+layout(std430, set = 0, binding = 3) readonly buffer SignsBuf {
+    uint data[];
+} signs_buf;
+
+layout(std430, set = 0, binding = 4) writeonly buffer OutBuf {
+    float data[];
+} out_buf;
+
+layout(std430, set = 0, binding = 5) readonly buffer OffsetsBuf {
+    uint data[];
+} offsets_buf;
+
+layout(std430, set = 0, binding = 6) readonly buffer OrderBuf {
+    uint data[];
+} order_buf;
+
+layout(std430, set = 0, binding = 7) readonly buffer UsedBuf {
+    uint data[];
+} used_buf;
+
+layout(std430, set = 0, binding = 8) readonly buffer GridBuf {
+    vec4 data[];
+} grid_buf;
+
+layout(push_constant) uniform Params {
+    uint k;
+    uint n;
+    uint segments;
+    uint pair_div;
+    float beta;
+    float linear_beta;
+} params;
+
+shared vec4 lds_grid[GRID_VEC4S];
+
+// -- helpers ----------------------------------------------------------------
+
+// The weight row of output j: output group j / 4 holds 2 gate rows, then 2 up rows.
+uint paired_row(uint j) {
+    uint w = j / 4u;
+    uint o = j % 4u;
+    return o < 2u ? 2u * w + o : params.n / 2u + 2u * w + (o - 2u);
+}
+
+// The 4 grid values of half `side` of entry `index`, with the sign bits of `signs` applied.
+vec4 signed_half(uint index, uint side, uint signs) {
+    uvec4 bits = floatBitsToUint(lds_grid[2u * index + side]);
+    uint four = signs >> (4u * side);
+    bits ^= uvec4(four << 31u, (four >> 1u) << 31u, (four >> 2u) << 31u, (four >> 3u) << 31u);
+    return uintBitsToFloat(bits);
+}
+
+// The sum of 4 weights times 4 inputs, in element order.
+float level_dot4(vec4 c, vec4 a) {
+    precise float sum = c.x * a.x;
+    sum += c.y * a.y;
+    sum += c.z * a.z;
+    sum += c.w * a.w;
+    return sum;
+}
+
+// The partial after the term of one vec4: `scale` times its dot.
+float add_term(float partial, float scale, float dot) {
+    precise float sum = partial;
+    sum += scale * dot;
+    return sum;
+}
+
+// SiTU of one gate and up pair, in the order of `situ` of `ops/moe.zig`.
+float situ(float gate, float up) {
+    precise float soft_gate = params.beta * tanh(gate / params.beta);
+    precise float sig = 1.0 / (1.0 + exp(-gate));
+    precise float linear = params.linear_beta * tanh(up / params.linear_beta);
+    precise float act = soft_gate * sig;
+    act = act * linear;
+    return act;
+}
+
+// -- main -------------------------------------------------------------------
+// The grid goes to LDS once for each workgroup, before the first lane step.
+#define SPAN_SETUP \
+    for (uint i = local; i < GRID_VEC4S; i += 128u) { \
+        lds_grid[i] = grid_buf.data[i]; \
+    } \
+    barrier(); \
+    uint vecs = params.k / 4u; \
+    uint blocks = params.k / 256u;
+
+#define SPAN_UNITS vecs
+
+// The decode of input vec4 v for each output, then the terms of each chunk row.
+#define SPAN_UNIT(v) \
+    uint side = v % 2u; \
+    uint index_byte = v / 2u; \
+    int field = int(7u * ((v % 8u) / 2u)); \
+    vec4 weights[OUTPUTS]; \
+    float scale[OUTPUTS]; \
+    for (uint o = 0u; o < OUTPUTS; ++o) { \
+        uint row = expert * params.n + paired_row(min(j0 + o, params.n - 1u)); \
+        uint index_word = index_buf.data[row * (params.k / 32u) + index_byte / 4u]; \
+        uint index = bitfieldExtract(index_word, int(8u * (index_byte % 4u)), 8); \
+        uint sign_word = signs_buf.data[row * (params.k / 32u) + v / 8u]; \
+        uint s7 = bitfieldExtract(sign_word, field, 7); \
+        uint signs = s7 | ((uint(bitCount(s7)) & 1u) << 7u); \
+        weights[o] = signed_half(index, side, signs); \
+        precise float d_odd = float(scales_buf.data[row * blocks + v / 64u]) * \
+            float(2u * (sign_word >> 28u) + 1u); \
+        scale[o] = d_odd * 0.125; \
+    } \
+    for (uint r = 0u; r < ROWS; ++r) { \
+        vec4 a = input_buf.data[(lds_pairs[r] / params.pair_div) * vecs + v]; \
+        for (uint o = 0u; o < OUTPUTS; ++o) { \
+            partial[r][o] = add_term(partial[r][o], scale[o], level_dot4(weights[o], a)); \
+        } \
+    }
+
+#ifdef SITU
+// Line `local` of output o < 2 holds a gate, and line `local + 2` holds its up.
+#define SPAN_STORE(g, r, o) \
+    uint j = (wg * groups + g) * OUTPUTS + o; \
+    if (j < params.n && r < chunk_rows && o < 2u) { \
+        float act = situ(lds_partials[local * line_len], lds_partials[(local + 2u) * line_len]); \
+        out_buf.data[lds_pairs[r] * (params.n / 2u) + 2u * (j / 4u) + o] = act; \
+    }
+#else
+#define SPAN_STORE(g, r, o) \
+    uint j = (wg * groups + g) * OUTPUTS + o; \
+    if (j < params.n && r < chunk_rows) { \
+        out_buf.data[lds_pairs[r] * params.n + paired_row(j)] = lds_partials[local * line_len]; \
+    }
+#endif
+
+#include "span_body.glsl"

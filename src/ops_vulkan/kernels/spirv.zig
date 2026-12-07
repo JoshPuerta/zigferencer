@@ -329,6 +329,209 @@ pub const moe_sum_conv_spv: [
         "moe_sum_conv.spv",
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("moe_sum_conv.spv").*;
+pub const moe_topk_spv: [
+    @embedFile(
+        "moe_topk.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("moe_topk.spv").*;
+
+pub const moe_groups_spv: [
+    @embedFile(
+        "moe_groups.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("moe_groups.spv").*;
+
+pub const linear_q2_0_group_rows1_spv: [
+    @embedFile(
+        "linear_q2_0_group_rows1.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_group_rows1.spv").*;
+
+pub const linear_q2_0_group_rows2_spv: [
+    @embedFile(
+        "linear_q2_0_group_rows2.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_group_rows2.spv").*;
+
+pub const linear_q2_0_group_rows3_spv: [
+    @embedFile(
+        "linear_q2_0_group_rows3.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_group_rows3.spv").*;
+
+pub const linear_q2_0_group_rows4_spv: [
+    @embedFile(
+        "linear_q2_0_group_rows4.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_group_rows4.spv").*;
+
+pub const linear_q2_0_group_rows5_spv: [
+    @embedFile(
+        "linear_q2_0_group_rows5.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_group_rows5.spv").*;
+
+pub const linear_q2_0_group_rows6_spv: [
+    @embedFile(
+        "linear_q2_0_group_rows6.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_group_rows6.spv").*;
+
+pub const linear_q2_0_group_rows7_spv: [
+    @embedFile(
+        "linear_q2_0_group_rows7.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_group_rows7.spv").*;
+
+pub const linear_q2_0_group_rows8_spv: [
+    @embedFile(
+        "linear_q2_0_group_rows8.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_group_rows8.spv").*;
+
+pub const linear_iq4_nl_group_rows1_spv: [
+    @embedFile(
+        "linear_iq4_nl_group_rows1.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq4_nl_group_rows1.spv").*;
+
+pub const linear_iq4_nl_group_rows2_spv: [
+    @embedFile(
+        "linear_iq4_nl_group_rows2.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq4_nl_group_rows2.spv").*;
+
+pub const linear_iq4_nl_group_rows3_spv: [
+    @embedFile(
+        "linear_iq4_nl_group_rows3.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq4_nl_group_rows3.spv").*;
+
+pub const linear_iq4_nl_group_rows4_spv: [
+    @embedFile(
+        "linear_iq4_nl_group_rows4.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq4_nl_group_rows4.spv").*;
+
+pub const linear_iq4_nl_group_rows5_spv: [
+    @embedFile(
+        "linear_iq4_nl_group_rows5.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq4_nl_group_rows5.spv").*;
+
+pub const linear_iq4_nl_group_rows6_spv: [
+    @embedFile(
+        "linear_iq4_nl_group_rows6.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq4_nl_group_rows6.spv").*;
+
+pub const linear_iq4_nl_group_rows7_spv: [
+    @embedFile(
+        "linear_iq4_nl_group_rows7.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq4_nl_group_rows7.spv").*;
+
+pub const linear_iq4_nl_group_rows8_spv: [
+    @embedFile(
+        "linear_iq4_nl_group_rows8.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq4_nl_group_rows8.spv").*;
+
+pub const linear_iq2_xxs_group_rows1_spv: [
+    @embedFile(
+        "linear_iq2_xxs_group_rows1.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_group_rows1.spv").*;
+
+pub const linear_iq2_xxs_group_rows2_spv: [
+    @embedFile(
+        "linear_iq2_xxs_group_rows2.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_group_rows2.spv").*;
+
+pub const linear_iq2_xxs_group_rows3_spv: [
+    @embedFile(
+        "linear_iq2_xxs_group_rows3.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_group_rows3.spv").*;
+
+pub const linear_iq2_xxs_group_rows4_spv: [
+    @embedFile(
+        "linear_iq2_xxs_group_rows4.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_group_rows4.spv").*;
+
+pub const linear_iq2_xxs_group_rows5_spv: [
+    @embedFile(
+        "linear_iq2_xxs_group_rows5.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_group_rows5.spv").*;
+
+pub const linear_iq2_xxs_group_rows6_spv: [
+    @embedFile(
+        "linear_iq2_xxs_group_rows6.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_group_rows6.spv").*;
+
+pub const linear_iq2_xxs_group_rows7_spv: [
+    @embedFile(
+        "linear_iq2_xxs_group_rows7.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_group_rows7.spv").*;
+
+pub const linear_iq2_xxs_group_rows8_spv: [
+    @embedFile(
+        "linear_iq2_xxs_group_rows8.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_group_rows8.spv").*;
+
+pub const linear_iq2_xxs_situ_rows1_spv: [
+    @embedFile(
+        "linear_iq2_xxs_situ_rows1.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_situ_rows1.spv").*;
+
+pub const linear_iq2_xxs_situ_rows2_spv: [
+    @embedFile(
+        "linear_iq2_xxs_situ_rows2.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_situ_rows2.spv").*;
+
+pub const linear_iq2_xxs_situ_rows3_spv: [
+    @embedFile(
+        "linear_iq2_xxs_situ_rows3.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_situ_rows3.spv").*;
+
+pub const linear_iq2_xxs_situ_rows4_spv: [
+    @embedFile(
+        "linear_iq2_xxs_situ_rows4.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_situ_rows4.spv").*;
+
+pub const linear_iq2_xxs_situ_rows5_spv: [
+    @embedFile(
+        "linear_iq2_xxs_situ_rows5.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_situ_rows5.spv").*;
+
+pub const linear_iq2_xxs_situ_rows6_spv: [
+    @embedFile(
+        "linear_iq2_xxs_situ_rows6.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_situ_rows6.spv").*;
+
+pub const linear_iq2_xxs_situ_rows7_spv: [
+    @embedFile(
+        "linear_iq2_xxs_situ_rows7.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_situ_rows7.spv").*;
+
+pub const linear_iq2_xxs_situ_rows8_spv: [
+    @embedFile(
+        "linear_iq2_xxs_situ_rows8.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_iq2_xxs_situ_rows8.spv").*;
 
 /// The name of each SPIR-V blob, keyed by its address. A trace build reads it to name the shader
 /// of a recorded dispatch, and a build without trace holds an empty table.
@@ -387,6 +590,40 @@ pub const spv_names: []const SpvName = if (core_log.hot) &.{
     .{ .code = &inkling_prep_f16_spv, .name = "inkling_prep_f16" },
     .{ .code = &inkling_conv_res_spv, .name = "inkling_conv_res" },
     .{ .code = &moe_sum_conv_spv, .name = "moe_sum_conv" },
+    .{ .code = &moe_topk_spv, .name = "moe_topk" },
+    .{ .code = &moe_groups_spv, .name = "moe_groups" },
+    .{ .code = &linear_q2_0_group_rows1_spv, .name = "linear_q2_0_group_rows1" },
+    .{ .code = &linear_q2_0_group_rows2_spv, .name = "linear_q2_0_group_rows2" },
+    .{ .code = &linear_q2_0_group_rows3_spv, .name = "linear_q2_0_group_rows3" },
+    .{ .code = &linear_q2_0_group_rows4_spv, .name = "linear_q2_0_group_rows4" },
+    .{ .code = &linear_q2_0_group_rows5_spv, .name = "linear_q2_0_group_rows5" },
+    .{ .code = &linear_q2_0_group_rows6_spv, .name = "linear_q2_0_group_rows6" },
+    .{ .code = &linear_q2_0_group_rows7_spv, .name = "linear_q2_0_group_rows7" },
+    .{ .code = &linear_q2_0_group_rows8_spv, .name = "linear_q2_0_group_rows8" },
+    .{ .code = &linear_iq4_nl_group_rows1_spv, .name = "linear_iq4_nl_group_rows1" },
+    .{ .code = &linear_iq4_nl_group_rows2_spv, .name = "linear_iq4_nl_group_rows2" },
+    .{ .code = &linear_iq4_nl_group_rows3_spv, .name = "linear_iq4_nl_group_rows3" },
+    .{ .code = &linear_iq4_nl_group_rows4_spv, .name = "linear_iq4_nl_group_rows4" },
+    .{ .code = &linear_iq4_nl_group_rows5_spv, .name = "linear_iq4_nl_group_rows5" },
+    .{ .code = &linear_iq4_nl_group_rows6_spv, .name = "linear_iq4_nl_group_rows6" },
+    .{ .code = &linear_iq4_nl_group_rows7_spv, .name = "linear_iq4_nl_group_rows7" },
+    .{ .code = &linear_iq4_nl_group_rows8_spv, .name = "linear_iq4_nl_group_rows8" },
+    .{ .code = &linear_iq2_xxs_group_rows1_spv, .name = "linear_iq2_xxs_group_rows1" },
+    .{ .code = &linear_iq2_xxs_group_rows2_spv, .name = "linear_iq2_xxs_group_rows2" },
+    .{ .code = &linear_iq2_xxs_group_rows3_spv, .name = "linear_iq2_xxs_group_rows3" },
+    .{ .code = &linear_iq2_xxs_group_rows4_spv, .name = "linear_iq2_xxs_group_rows4" },
+    .{ .code = &linear_iq2_xxs_group_rows5_spv, .name = "linear_iq2_xxs_group_rows5" },
+    .{ .code = &linear_iq2_xxs_group_rows6_spv, .name = "linear_iq2_xxs_group_rows6" },
+    .{ .code = &linear_iq2_xxs_group_rows7_spv, .name = "linear_iq2_xxs_group_rows7" },
+    .{ .code = &linear_iq2_xxs_group_rows8_spv, .name = "linear_iq2_xxs_group_rows8" },
+    .{ .code = &linear_iq2_xxs_situ_rows1_spv, .name = "linear_iq2_xxs_situ_rows1" },
+    .{ .code = &linear_iq2_xxs_situ_rows2_spv, .name = "linear_iq2_xxs_situ_rows2" },
+    .{ .code = &linear_iq2_xxs_situ_rows3_spv, .name = "linear_iq2_xxs_situ_rows3" },
+    .{ .code = &linear_iq2_xxs_situ_rows4_spv, .name = "linear_iq2_xxs_situ_rows4" },
+    .{ .code = &linear_iq2_xxs_situ_rows5_spv, .name = "linear_iq2_xxs_situ_rows5" },
+    .{ .code = &linear_iq2_xxs_situ_rows6_spv, .name = "linear_iq2_xxs_situ_rows6" },
+    .{ .code = &linear_iq2_xxs_situ_rows7_spv, .name = "linear_iq2_xxs_situ_rows7" },
+    .{ .code = &linear_iq2_xxs_situ_rows8_spv, .name = "linear_iq2_xxs_situ_rows8" },
 } else &.{};
 
 // -- types ------------------------------------------------------------------

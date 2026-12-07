@@ -40,6 +40,7 @@
 //                     takes entry i + h, for h = 16 * segments down to 1, one barrier per level.
 //                     The 128 threads share the pairs of all lines of a level.
 //
+//   The main is `span_body.glsl`, and this file gives its decode hooks.
 //   The push constant `segments` is 1, 2, or 4. `limits.spanSegments` gives it from k and n alone.
 //   The tree depends on segments alone, so every ROWS blob adds a line in the same order.
 //
@@ -81,41 +82,28 @@
 //   0     readonly   vec4  input[ROWS * k / 4]
 //   1     readonly   f16   scales[(k / 64) * n]
 //   2     readonly   uint  codes[(k / 16) * n], interleaved at load
-//   3     writeonly  f32   out[ROWS * n]
-//   push  uint k, uint n, uint segments
+//   3     writeonly  f32   out[ROWS * n], or out[pairs * n] under GROUPED
+//   4     readonly   u32   offsets[experts + 1], GROUPED only
+//   5     readonly   u32   order[pairs], GROUPED only
+//   6     readonly   u32   used[1 + experts], GROUPED only
+//   push  uint k, uint n, uint segments, and uint pair_div under GROUPED
 //
 // Defines
 //   GRID_X     workgroups on the x axis, from `limits.reduce_grid_x`
 //   OUTPUTS    outputs of one output group, from `limits.span_outputs`
 //   ROWS       rows of one dispatch, 1 to `limits.span_rows_max`, one blob for each count
 //   INPUT_F32  the f32 input form, the only input form of the build
+//   GROUPED    the grouped form of `span_body.glsl`: grid row y is one group slot of the expert
+//              down linear, and pair p reads input row p / pair_div
 
 #version 450
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 // -- configuration ----------------------------------------------------------
-// The shader table gives the same values to the host dispatch that sizes the grid.
-#if !defined(GRID_X) || !defined(OUTPUTS) || !defined(ROWS)
-#error "GRID_X, OUTPUTS, and ROWS must come from the build (the vulkan_shaders table)"
-#endif
-
-#ifndef INPUT_F32
-#error "INPUT_F32 must come from the build: it is the only input form"
-#endif
-
-// Pass 2 gives one thread to each output of each row of each group, and the widest case has 4
-// groups at one segment.
-#if 4 * OUTPUTS * ROWS > 128
-#error "4 * OUTPUTS * ROWS must fit the 128 lanes of pass 2"
-#endif
-
-#define WAVES 4u
-#define LANES 32u
 // The code words of one interleave group. `repackQ20ToScalesQuants` in `weights.zig` writes
 // that layout, and the batch and GEMM kernels read it.
 #define GROUP_WORDS 32u
-#define LINE_MAX (WAVES * LANES + WAVES)
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -136,13 +124,28 @@ layout(std430, set = 0, binding = 3) writeonly buffer OutBuf {
     float data[];
 } out_buf;
 
+#ifdef GROUPED
+layout(std430, set = 0, binding = 4) readonly buffer OffsetsBuf {
+    uint data[];
+} offsets_buf;
+
+layout(std430, set = 0, binding = 5) readonly buffer OrderBuf {
+    uint data[];
+} order_buf;
+
+layout(std430, set = 0, binding = 6) readonly buffer UsedBuf {
+    uint data[];
+} used_buf;
+
+#endif
 layout(push_constant) uniform Params {
     uint k;
     uint n;
     uint segments;
+#ifdef GROUPED
+    uint pair_div;
+#endif
 } params;
-
-shared float lds_partials[OUTPUTS * ROWS * LINE_MAX];
 
 // -- helpers ----------------------------------------------------------------
 
@@ -173,104 +176,70 @@ float add_term(float partial, float scale, float dot) {
 }
 
 // -- main -------------------------------------------------------------------
-void main() {
-    uint local = gl_LocalInvocationID.x;
-    uint wave = local / LANES;
-    uint lane = local % LANES;
-    uint segments = params.segments;
-    uint groups = WAVES / segments;
-    uint group = wave / segments;
-    uint seg = wave % segments;
-    uint wg = gl_WorkGroupID.y * GRID_X + gl_WorkGroupID.x;
-    uint j0 = (wg * groups + group) * OUTPUTS;
+// The weight row of output j, and the input row of chunk row r.
+#ifdef GROUPED
+#define WEIGHT_ROW(j) (expert * params.n + (j))
+#define INPUT_ROW(r) (lds_pairs[r] / params.pair_div)
+#else
+#define WEIGHT_ROW(j) j
+#define INPUT_ROW(r) r
+#endif
 
-    // The host passes a k of whole blocks, so the segments split the words evenly.
-    uint words = params.k / 16u;
+// The decode of one code word: the 4 slots of each output, then the terms of each row.
+#define SPAN_SETUP \
+    uint words = params.k / 16u; \
     uint blocks = params.k / 64u;
-    uint seg_words = words / segments;
-    uint w_begin = seg * seg_words;
-    uint w_end = w_begin + seg_words;
 
-    float partial[ROWS][OUTPUTS];
-    for (uint r = 0u; r < ROWS; ++r) {
-        for (uint o = 0u; o < OUTPUTS; ++o) {
-            partial[r][o] = 0.0;
-        }
+#define SPAN_UNITS words
+
+#define SPAN_UNIT(word_at) \
+    uint group_word = word_at & ~(GROUP_WORDS - 1u); \
+    uint m = min(GROUP_WORDS, words - group_word); \
+    uint v0 = 4u * group_word + (word_at - group_word); \
+    uint v1 = v0 + m; \
+    uint v2 = v1 + m; \
+    uint v3 = v2 + m; \
+    vec4 levels[OUTPUTS][4]; \
+    vec4 scale[OUTPUTS]; \
+    for (uint o = 0u; o < OUTPUTS; ++o) { \
+        uint j = min(j0 + o, params.n - 1u); \
+        uint word = quants_buf.data[WEIGHT_ROW(j) * words + word_at]; \
+        uint scale_base = WEIGHT_ROW(j) * blocks; \
+        scale[o] = vec4( \
+            float(scales_buf.data[scale_base + v0 / 16u]), \
+            float(scales_buf.data[scale_base + v1 / 16u]), \
+            float(scales_buf.data[scale_base + v2 / 16u]), \
+            float(scales_buf.data[scale_base + v3 / 16u])); \
+        for (int s = 0; s < 4; ++s) { \
+            levels[o][s] = levels_at(word, 2 * s); \
+        } \
+    } \
+    for (uint r = 0u; r < ROWS; ++r) { \
+        uint base = INPUT_ROW(r) * (params.k / 4u); \
+        vec4 a0 = input_buf.data[base + v0]; \
+        vec4 a1 = input_buf.data[base + v1]; \
+        vec4 a2 = input_buf.data[base + v2]; \
+        vec4 a3 = input_buf.data[base + v3]; \
+        for (uint o = 0u; o < OUTPUTS; ++o) { \
+            float sum = add_term(partial[r][o], scale[o].x, level_dot4(levels[o][0], a0)); \
+            sum = add_term(sum, scale[o].y, level_dot4(levels[o][1], a1)); \
+            sum = add_term(sum, scale[o].z, level_dot4(levels[o][2], a2)); \
+            partial[r][o] = add_term(sum, scale[o].w, level_dot4(levels[o][3], a3)); \
+        } \
     }
 
-    // Pass 1: add the terms of the words of this lane.
-    for (uint w = w_begin + lane; w < w_end; w += LANES) {
-        uint group_word = w & ~(GROUP_WORDS - 1u);
-        uint m = min(GROUP_WORDS, words - group_word);
-        uint v0 = 4u * group_word + (w - group_word);
-        uint v1 = v0 + m;
-        uint v2 = v1 + m;
-        uint v3 = v2 + m;
-
-        vec4 levels[OUTPUTS][4];
-        vec4 scale[OUTPUTS];
-        for (uint o = 0u; o < OUTPUTS; ++o) {
-            uint j = min(j0 + o, params.n - 1u);
-            uint word = quants_buf.data[j * words + w];
-            uint scale_base = j * blocks;
-            scale[o] = vec4(
-                float(scales_buf.data[scale_base + v0 / 16u]),
-                float(scales_buf.data[scale_base + v1 / 16u]),
-                float(scales_buf.data[scale_base + v2 / 16u]),
-                float(scales_buf.data[scale_base + v3 / 16u]));
-            for (int s = 0; s < 4; ++s) {
-                levels[o][s] = levels_at(word, 2 * s);
-            }
-        }
-
-        for (uint r = 0u; r < ROWS; ++r) {
-            uint base = r * (params.k / 4u);
-            vec4 a0 = input_buf.data[base + v0];
-            vec4 a1 = input_buf.data[base + v1];
-            vec4 a2 = input_buf.data[base + v2];
-            vec4 a3 = input_buf.data[base + v3];
-            for (uint o = 0u; o < OUTPUTS; ++o) {
-                float sum = add_term(partial[r][o], scale[o].x, level_dot4(levels[o][0], a0));
-                sum = add_term(sum, scale[o].y, level_dot4(levels[o][1], a1));
-                sum = add_term(sum, scale[o].z, level_dot4(levels[o][2], a2));
-                partial[r][o] = add_term(sum, scale[o].w, level_dot4(levels[o][3], a3));
-            }
-        }
+#ifdef GROUPED
+#define SPAN_STORE(g, r, o) \
+    uint j = (wg * groups + g) * OUTPUTS + o; \
+    if (j < params.n && r < chunk_rows) { \
+        out_buf.data[lds_pairs[r] * params.n + j] = lds_partials[local * line_len]; \
     }
-
-    uint line_len = segments * LANES + 1u;
-    for (uint r = 0u; r < ROWS; ++r) {
-        for (uint o = 0u; o < OUTPUTS; ++o) {
-            uint line = (group * ROWS + r) * OUTPUTS + o;
-            lds_partials[line * line_len + seg * LANES + lane] = partial[r][o];
-        }
+#else
+#define SPAN_STORE(g, r, o) \
+    uint j = (wg * groups + g) * OUTPUTS + o; \
+    if (j < params.n) { \
+        out_buf.data[r * params.n + j] = lds_partials[local * line_len]; \
     }
-    barrier();
+#endif
 
-    // Pass 2: a tree over each line. Level h adds entry i + h into entry i for i < h, and h
-    // halves down to 1. The shape depends on segments alone, so every blob adds in one order.
-    uint lines = groups * ROWS * OUTPUTS;
-    uint level_shift = uint(findLSB(segments * LANES));
-    while (level_shift > 0u) {
-        level_shift -= 1u;
-        uint half_len = 1u << level_shift;
-        uint pairs = lines << level_shift;
-        for (uint t = local; t < pairs; t += WAVES * LANES) {
-            uint at = (t >> level_shift) * line_len + (t & (half_len - 1u));
-            precise float sum = lds_partials[at];
-            sum += lds_partials[at + half_len];
-            lds_partials[at] = sum;
-        }
-        barrier();
-    }
-
-    if (local < lines) {
-        uint g = local / (ROWS * OUTPUTS);
-        uint r = (local / OUTPUTS) % ROWS;
-        uint o = local % OUTPUTS;
-        uint j = (wg * groups + g) * OUTPUTS + o;
-        if (j < params.n) {
-            out_buf.data[r * params.n + j] = lds_partials[local * line_len];
-        }
-    }
-}
+#include "span_body.glsl"

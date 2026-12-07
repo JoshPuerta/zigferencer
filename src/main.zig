@@ -68,6 +68,7 @@ pub const moe = @import("ops/moe.zig");
 pub const ops = @import("ops/naive.zig");
 pub const ops_simd = @import("ops/simd.zig");
 pub const ops_simd_pf = @import("ops/simd_pf.zig");
+pub const quant_decode = @import("ops/quant_decode.zig");
 
 // Build-option aliases: empty namespaces when the build leaves the module out.
 pub const dispatch_list = if (build_options.use_vulkan and log.hot)

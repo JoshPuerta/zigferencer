@@ -1,0 +1,798 @@
+//! The MoE kernels of the fused runner against the CPU MoE math and the f64 sums of the weights.
+//!
+//! Top k. `MoeTopK` must pick the ids of `moe.routeTopK` on keys that both sides compute with the
+//! same bits. A tied case draws the logits and the bias from a few values, so many keys are equal
+//! on both sides, and the tie rule (a lower id first) decides most picks. The weights stay within
+//! the declared tolerance of `moe.routeWeights`.
+//!
+//! Groups. `MoeGroups` must give the offsets and the order of `moe.ExpertGroups.init` bit for
+//! bit, and the used list must hold the experts with a pair in ascending order.
+//!
+//! Grouped linears. Each output of a pair stays within the declared tolerance of the f64 sum of
+//! the file weights of its expert, relative to the largest output of the pair. A dispatch over
+//! every row of a step gives each pair the bits of a step of that row alone.
+//!
+//! Skips. Each test returns `error.SkipZigTest` when no Vulkan device is reachable.
+
+const std = @import("std");
+const zigferencer = @import("zigferencer");
+const vulkan_device = @import("vulkan_device.zig");
+
+const kernels = zigferencer.ops_vulkan;
+const moe = zigferencer.moe;
+const quant_decode = zigferencer.quant_decode;
+const limits = zigferencer.limits;
+const Context = zigferencer.vulkan_ctx.Context;
+
+// -- fixtures ---------------------------------------------------------------
+
+/// A context at a stable address: the kernels keep a pointer to it.
+fn openContext(arena: std.mem.Allocator) !*Context {
+    const ctx = try arena.create(Context);
+    ctx.* = try vulkan_device.openContext(arena);
+    return ctx;
+}
+
+/// Fill the router logits and the bias. A tied case draws both from a few values, so many keys
+/// are equal, and a key is a function of its (logit, bias) value pair alone on each side.
+fn fillRouter(r: std.Random, logits: []f32, bias: []f32, tied: bool) void {
+    for (logits) |*z| {
+        z.* = if (tied)
+            @as(f32, @floatFromInt(r.intRangeAtMost(i32, -2, 2))) * 0.75
+        else
+            (r.float(f32) * 2 - 1) * 6;
+    }
+    for (bias) |*b| {
+        b.* = if (tied)
+            @as(f32, @floatFromInt(r.intRangeAtMost(i32, 0, 1))) * 0.25
+        else
+            (r.float(f32) * 2 - 1) * 0.5;
+    }
+}
+
+/// Pick `used` distinct experts for each of `rows` rows.
+fn fillIds(r: std.Random, ids: []u32, experts: u32, used: u32) void {
+    std.debug.assert(ids.len % used == 0);
+    std.debug.assert(used <= experts);
+    var row: usize = 0;
+    while (row < ids.len / used) : (row += 1) {
+        const picks = ids[row * used ..][0..used];
+        for (picks, 0..) |*id, i| {
+            pick: while (true) {
+                id.* = r.uintLessThan(u32, experts);
+                for (picks[0..i]) |other| {
+                    if (other == id.*) continue :pick;
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// The used list of `groups`: the count, then the experts with a pair in ascending order.
+fn usedList(groups: moe.ExpertGroups, used: []u32) void {
+    var count: u32 = 0;
+    for (0..groups.offsets.len - 1) |e| {
+        if (groups.pairs(@intCast(e)).len == 0) continue;
+
+        used[1 + count] = @intCast(e);
+        count += 1;
+    }
+    used[0] = count;
+}
+
+/// Compare the top k of one step against `routeTopK` and `routeWeights`.
+fn checkTopK(
+    ctx: *const Context,
+    gpa: std.mem.Allocator,
+    seed: u64,
+    shape: kernels.MoeTopK.Shape,
+    tied: bool,
+) !void {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const r = prng.random();
+    const logits = try gpa.alloc(f32, shape.rows * shape.experts);
+    defer gpa.free(logits);
+    const bias = try gpa.alloc(f32, shape.experts);
+    defer gpa.free(bias);
+    fillRouter(r, logits, bias, tied);
+
+    const ids = try gpa.alloc(u32, shape.rows * shape.used);
+    defer gpa.free(ids);
+    const weights = try gpa.alloc(f32, ids.len);
+    defer gpa.free(weights);
+    @memset(ids, std.math.maxInt(u32));
+    @memset(weights, std.math.nan(f32));
+
+    var kernel = try kernels.MoeTopK.init(ctx);
+    defer kernel.deinit();
+    try kernel.runOneShot(logits, bias, shape, ids, weights);
+
+    const probs = try gpa.alloc(f32, shape.experts);
+    defer gpa.free(probs);
+    var want_ids: [limits.moe_used_max]u32 = undefined;
+    var want_weights: [limits.moe_used_max]f32 = undefined;
+    const tolerance = kernels.MoeTopK.requires.tolerance.relative;
+    for (0..shape.rows) |row| {
+        const want = want_ids[0..shape.used];
+        moe.routeTopK(logits[row * shape.experts ..][0..shape.experts], bias, probs, want);
+        moe.routeWeights(probs, want, shape.scale, want_weights[0..shape.used]);
+        const got = ids[row * shape.used ..][0..shape.used];
+        std.testing.expectEqualSlices(u32, want, got) catch |err| {
+            std.debug.print("top k row {d}: tied={} experts={d}\n", .{ row, tied, shape.experts });
+            return err;
+        };
+
+        var scale_max: f32 = 0;
+        for (want_weights[0..shape.used]) |w| {
+            scale_max = @max(scale_max, @abs(w));
+        }
+        for (want_weights[0..shape.used], weights[row * shape.used ..][0..shape.used]) |w, g| {
+            try std.testing.expect(@abs(g - w) <= tolerance * scale_max);
+        }
+    }
+}
+
+/// The order of the device: a NaN key ranks below every other key, a higher key comes first, and
+/// the lower id breaks a tie. `routeTopK` asserts finite keys, so this rule is the reference.
+fn nanLast(keys: []const f32, a: u32, b: u32) bool {
+    const a_nan = std.math.isNan(keys[a]);
+    const b_nan = std.math.isNan(keys[b]);
+    if (a_nan != b_nan) return b_nan;
+    if (a_nan) return a < b;
+    if (keys[a] != keys[b]) return keys[a] > keys[b];
+    return a < b;
+}
+
+/// Run the top k on rows with NaN logits, or with a NaN bias. The ids must equal the first picks
+/// of the `nanLast` order: a valid set (distinct, below the expert count), and a NaN key never
+/// ahead of a finite key. The weights are NaN when a pick has a NaN probability and equal to
+/// `routeWeights` otherwise.
+fn checkTopKNan(
+    ctx: *const Context,
+    gpa: std.mem.Allocator,
+    seed: u64,
+    shape: kernels.MoeTopK.Shape,
+    bias_nan: bool,
+) !void {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const r = prng.random();
+    const experts = shape.experts;
+    const logits = try gpa.alloc(f32, shape.rows * experts);
+    defer gpa.free(logits);
+    const bias = try gpa.alloc(f32, experts);
+    defer gpa.free(bias);
+    fillRouter(r, logits, bias, false);
+    const nan = std.math.nan(f32);
+    if (bias_nan) {
+        bias[0] = nan;
+        bias[experts - 1] = nan;
+    }
+    for (0..shape.rows) |row| {
+        const z = logits[row * experts ..][0..experts];
+        switch (row % 5) {
+            0 => z[r.uintLessThan(u32, experts)] = nan,
+            1 => for (0..10) |_| {
+                z[r.uintLessThan(u32, experts)] = nan;
+            },
+            2 => @memset(z, nan),
+            3 => for (z[0 .. experts - (shape.used - 2)]) |*v| {
+                v.* = nan;
+            },
+            else => {
+                z[0] = std.math.inf(f32);
+                z[experts - 1] = -std.math.inf(f32);
+            },
+        }
+    }
+
+    const ids = try gpa.alloc(u32, shape.rows * shape.used);
+    defer gpa.free(ids);
+    const weights = try gpa.alloc(f32, ids.len);
+    defer gpa.free(weights);
+    @memset(ids, std.math.maxInt(u32));
+    @memset(weights, 0);
+    var kernel = try kernels.MoeTopK.init(ctx);
+    defer kernel.deinit();
+    try kernel.runOneShot(logits, bias, shape, ids, weights);
+
+    const probs = try gpa.alloc(f32, experts);
+    defer gpa.free(probs);
+    const keys = try gpa.alloc(f32, experts);
+    defer gpa.free(keys);
+    const order = try gpa.alloc(u32, experts);
+    defer gpa.free(order);
+    var want_weights: [limits.moe_used_max]f32 = undefined;
+    const tolerance = kernels.MoeTopK.requires.tolerance.relative;
+    for (0..shape.rows) |row| {
+        for (probs, keys, bias, logits[row * experts ..][0..experts]) |*p, *key, b, z| {
+            p.* = 1.0 / (1.0 + @exp(-z));
+            key.* = p.* + b;
+        }
+        for (order, 0..) |*o, e| {
+            o.* = @intCast(e);
+        }
+        std.mem.sort(u32, order, keys, nanLast);
+        const got = ids[row * shape.used ..][0..shape.used];
+        std.testing.expectEqualSlices(u32, order[0..shape.used], got) catch |err| {
+            std.debug.print("nan top k row {d}: experts={d}\n", .{ row, experts });
+            return err;
+        };
+
+        var any_nan = false;
+        for (got) |id| {
+            any_nan = any_nan or std.math.isNan(probs[id]);
+        }
+        const got_weights = weights[row * shape.used ..][0..shape.used];
+        if (any_nan) {
+            for (got_weights) |w| {
+                try std.testing.expect(std.math.isNan(w));
+            }
+            continue;
+        }
+
+        moe.routeWeights(probs, got, shape.scale, want_weights[0..shape.used]);
+        var scale_max: f32 = 0;
+        for (want_weights[0..shape.used]) |w| {
+            scale_max = @max(scale_max, @abs(w));
+        }
+        for (want_weights[0..shape.used], got_weights) |w, g| {
+            try std.testing.expect(@abs(g - w) <= tolerance * scale_max);
+        }
+    }
+}
+
+/// Compare the groups of one step against `ExpertGroups.init` and the used list.
+fn checkGroups(
+    ctx: *const Context,
+    gpa: std.mem.Allocator,
+    seed: u64,
+    rows: u32,
+    experts: u32,
+    used: u32,
+) !void {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const ids = try gpa.alloc(u32, rows * used);
+    defer gpa.free(ids);
+    fillIds(prng.random(), ids, experts, used);
+
+    const offsets = try gpa.alloc(u32, experts + 1);
+    defer gpa.free(offsets);
+    const order = try gpa.alloc(u32, ids.len);
+    defer gpa.free(order);
+    const used_list = try gpa.alloc(u32, experts + 1);
+    defer gpa.free(used_list);
+    @memset(offsets, std.math.maxInt(u32));
+    @memset(order, std.math.maxInt(u32));
+    @memset(used_list, std.math.maxInt(u32));
+
+    var kernel = try kernels.MoeGroups.init(ctx);
+    defer kernel.deinit();
+    try kernel.runOneShot(ids, experts, offsets, order, used_list);
+
+    const want_offsets = try gpa.alloc(u32, experts + 1);
+    defer gpa.free(want_offsets);
+    const want_order = try gpa.alloc(u32, ids.len);
+    defer gpa.free(want_order);
+    const groups: moe.ExpertGroups = .init(ids, want_offsets, want_order);
+    try std.testing.expectEqualSlices(u32, want_offsets, offsets);
+    try std.testing.expectEqualSlices(u32, want_order, order);
+
+    const want_used = try gpa.alloc(u32, experts + 1);
+    defer gpa.free(want_used);
+    @memset(want_used, std.math.maxInt(u32));
+    usedList(groups, want_used);
+    try std.testing.expectEqualSlices(u32, want_used, used_list);
+}
+
+/// One grouped linear case: the quant, the matrix shape, and the step.
+const GroupCase = struct {
+    quant: kernels.LinearGroup.Quant,
+    k: u32,
+    n: u32,
+    experts: u32,
+    rows: u32,
+    used: u32,
+    /// The gate-up reads input row p / used, and the down reads input row p.
+    gate_up: bool,
+    /// Upload the planes through two arenas and a stage of 5 rows, so the upload takes passes.
+    arena: bool = false,
+    /// Hand-built picks, `rows * used` of them, in place of the seeded ones. A case with picks
+    /// must also pass the coverage check of `expectForcedCoverage`.
+    ids: []const u32 = &.{},
+    /// The case must leave a tail of output groups in the last workgroup (n / 4 is not a
+    /// multiple of the groups per workgroup).
+    tail: bool = false,
+};
+
+/// A case in the column order of `GroupCase`.
+fn groupCase(
+    quant: kernels.LinearGroup.Quant,
+    k: u32,
+    n: u32,
+    experts: u32,
+    rows: u32,
+    used: u32,
+    gate_up: bool,
+    arena: bool,
+) GroupCase {
+    return .{
+        .quant = quant,
+        .k = k,
+        .n = n,
+        .experts = experts,
+        .rows = rows,
+        .used = used,
+        .gate_up = gate_up,
+        .arena = arena,
+    };
+}
+
+/// The file bytes of one expert row of `k` values.
+fn rowBytes(kind: kernels.LinearGroup.Quant.Kind, k: usize) usize {
+    return switch (kind) {
+        .q2_0 => k / 64 * kernels.q2_0_block_bytes,
+        .iq4_nl => k / 32 * 18,
+        .iq2_xxs, .iq2_xxs_situ => k / 256 * 66,
+    };
+}
+
+/// Fill a random weight: each block takes an f16 scale in [0.005, 0.025) and random code bytes.
+fn fillWeight(r: std.Random, kind: kernels.LinearGroup.Quant.Kind, bytes: []u8) void {
+    const block_bytes: usize = switch (kind) {
+        .q2_0 => kernels.q2_0_block_bytes,
+        .iq4_nl => 18,
+        .iq2_xxs, .iq2_xxs_situ => 66,
+    };
+    std.debug.assert(bytes.len % block_bytes == 0);
+    r.bytes(bytes);
+    for (0..bytes.len / block_bytes) |b| {
+        const scale: f16 = @floatCast(0.005 + 0.02 * r.float(f32));
+        std.mem.writeInt(u16, bytes[b * block_bytes ..][0..2], @bitCast(scale), .little);
+    }
+}
+
+/// The f64 value of element i of one row of file bytes.
+fn weightValue(kind: kernels.LinearGroup.Quant.Kind, row: []const u8, i: usize) f64 {
+    switch (kind) {
+        .q2_0 => {
+            const block = row[i / 64 * kernels.q2_0_block_bytes ..][0..kernels.q2_0_block_bytes];
+            const scale: f16 = @bitCast(std.mem.readInt(u16, block[0..2], .little));
+            const e = i % 64;
+            const code: u2 = @truncate(block[2 + e / 4] >> @intCast(2 * (e % 4)));
+            return @as(f64, scale) * @as(f64, @floatFromInt(@as(i32, code) - 1));
+        },
+        .iq4_nl => return quant_decode.iq4NlValue(row[i / 32 * 18 ..][0..18], i % 32),
+        .iq2_xxs, .iq2_xxs_situ => {
+            return quant_decode.iq2XxsValue(row[i / 256 * 66 ..][0..66], i % 256);
+        },
+    }
+}
+
+/// The f64 sum of output j of expert e over one input row.
+fn exactOutput(case: GroupCase, weight: []const u8, e: u32, j: usize, input: []const f32) f64 {
+    const stride = rowBytes(case.quant.kind, case.k);
+    const row = weight[(@as(usize, e) * case.n + j) * stride ..][0..stride];
+    var sum: f64 = 0;
+    for (input, 0..) |x, i| {
+        sum += @as(f64, x) * weightValue(case.quant.kind, row, i);
+    }
+
+    return sum;
+}
+
+const situ_beta: f32 = 10;
+const situ_linear_beta: f32 = 12;
+
+fn situExact(gate: f64, up: f64) f64 {
+    const beta: f64 = situ_beta;
+    const lin: f64 = situ_linear_beta;
+    return beta * std.math.tanh(gate / beta) / (1 + @exp(-gate)) * (lin * std.math.tanh(up / lin));
+}
+
+/// The outputs of one pair: n raw outputs, or n / 2 acts under SiTU.
+fn pairWidth(case: GroupCase) usize {
+    return if (case.quant.kind == .iq2_xxs_situ) case.n / 2 else case.n;
+}
+
+/// The shape claims of a hand-built case: a slot past the used count, an expert with no pair below
+/// an expert with pairs, an expert with exactly `rows_max` pairs and one with `rows_max + 1`,
+/// and, when the case asks for it, a tail of output groups in the last workgroup.
+fn expectForcedCoverage(case: GroupCase, ids: []const u32) !void {
+    var counts: [64]u32 = @splat(0);
+    try std.testing.expect(case.experts <= counts.len);
+    for (ids) |id| {
+        try std.testing.expect(id < case.experts);
+        counts[id] += 1;
+    }
+
+    var used_count: u32 = 0;
+    var empty_below_used = false;
+    var rows_max_hit = false;
+    var rows_max_plus_one_hit = false;
+    var last_used: u32 = 0;
+    for (counts[0..case.experts], 0..) |c, e| {
+        if (c == 0) continue;
+
+        used_count += 1;
+        last_used = @intCast(e);
+        rows_max_hit = rows_max_hit or c == kernels.LinearGroup.rows_max;
+        rows_max_plus_one_hit = rows_max_plus_one_hit or c == kernels.LinearGroup.rows_max + 1;
+    }
+    for (counts[0..last_used]) |c| {
+        empty_below_used = empty_below_used or c == 0;
+    }
+
+    const slots = @min(case.experts, @as(u32, @intCast(ids.len)));
+    try std.testing.expect(used_count < slots);
+    try std.testing.expect(empty_below_used);
+    try std.testing.expect(rows_max_hit);
+    try std.testing.expect(rows_max_plus_one_hit);
+    if (case.tail) {
+        const segments = limits.spanSegments(case.k, case.n * case.used);
+        try std.testing.expect(case.n / 4 % (limits.span_waves / segments) != 0);
+    }
+}
+
+/// The picks of a hand-built step of `rows_max + 1` rows and 8 picks over 12 experts. Expert 0
+/// holds one pair of every row (`rows_max + 1`), expert 1 holds `rows_max` pairs, expert 3 holds
+/// one. Experts 2, 4, and 6 hold none. The slot count is 12, the used count is 9.
+fn forcedIds(ids: *[(kernels.LinearGroup.rows_max + 1) * 8]u32) []const u32 {
+    const rows = kernels.LinearGroup.rows_max + 1;
+    const pool = [_]u32{ 5, 7, 8, 9, 10, 11 };
+    for (0..rows) |row| {
+        const picks = ids[row * 8 ..][0..8];
+        picks[0] = 0;
+        picks[1] = if (row < rows - 1) 1 else 3;
+        @memcpy(picks[2..], &pool);
+    }
+    return ids;
+}
+
+/// A case on the hand-built picks of `forcedIds`. The SiTU case asks for the output tail.
+fn forcedCase(
+    quant: kernels.LinearGroup.Quant,
+    k: u32,
+    n: u32,
+    gate_up: bool,
+    ids: []const u32,
+) GroupCase {
+    return .{
+        .quant = quant,
+        .k = k,
+        .n = n,
+        .experts = 12,
+        .rows = kernels.LinearGroup.rows_max + 1,
+        .used = 8,
+        .gate_up = gate_up,
+        .ids = ids,
+        .tail = quant.kind == .iq2_xxs_situ,
+    };
+}
+
+/// Run the grouped linear over the rows of `ids`, with the groups from the CPU.
+fn runGroup(
+    kernel: *const kernels.LinearGroup,
+    weight: kernels.LinearGroup.Weight,
+    case: GroupCase,
+    gpa: std.mem.Allocator,
+    ids: []const u32,
+    input: []const f32,
+    out: []f32,
+) !void {
+    const rows: u32 = @intCast(ids.len / case.used);
+    const offsets = try gpa.alloc(u32, case.experts + 1);
+    defer gpa.free(offsets);
+    const order = try gpa.alloc(u32, ids.len);
+    defer gpa.free(order);
+    const used_list = try gpa.alloc(u32, case.experts + 1);
+    defer gpa.free(used_list);
+    @memset(used_list, 0);
+    usedList(.init(ids, offsets, order), used_list);
+
+    const shape: kernels.LinearGroup.Shape = .{
+        .k = case.k,
+        .n = case.n,
+        .experts = case.experts,
+        .rows = rows,
+        .used = case.used,
+        .pair_div = if (case.gate_up) case.used else 1,
+        .beta = situ_beta,
+        .linear_beta = situ_linear_beta,
+    };
+    @memset(out, std.math.nan(f32));
+    try kernel.runOneShot(weight, input, offsets, order, used_list, shape, out);
+}
+
+/// Run one grouped case: every pair within the tolerance of the f64 sum, and the bits of each
+/// row alone. Returns the largest relative error.
+fn checkGroupCase(ctx: *const Context, gpa: std.mem.Allocator, case: GroupCase, seed: u64) !f64 {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const r = prng.random();
+    const stride = rowBytes(case.quant.kind, case.k);
+    const weight_bytes = try gpa.alloc(u8, @as(usize, case.experts) * case.n * stride);
+    defer gpa.free(weight_bytes);
+    fillWeight(r, case.quant.kind, weight_bytes);
+
+    const pairs = case.rows * case.used;
+    const input_rows = if (case.gate_up) case.rows else pairs;
+    const input = try gpa.alloc(f32, input_rows * case.k);
+    defer gpa.free(input);
+    for (input) |*x| {
+        x.* = r.float(f32) * 2 - 1;
+    }
+
+    const ids = try gpa.alloc(u32, pairs);
+    defer gpa.free(ids);
+    if (case.ids.len == 0) {
+        fillIds(r, ids, case.experts, case.used);
+    } else {
+        try std.testing.expectEqual(pairs, case.ids.len);
+        @memcpy(ids, case.ids);
+        try expectForcedCoverage(case, ids);
+    }
+
+    var kernel = try kernels.LinearGroup.init(ctx, case.quant);
+    defer kernel.deinit();
+
+    var q20: kernels.Q80Weight = undefined;
+    var planes: kernels.PlaneWeight = undefined;
+    const rows_all = case.experts * case.n;
+    var small: kernels.VramArena = .init(ctx, gpa, .{
+        .storage_buffer_bit = true,
+        .transfer_dst_bit = true,
+    }, 1 << 20);
+    defer small.deinit();
+    var quants: kernels.VramArena = .init(ctx, gpa, .{
+        .storage_buffer_bit = true,
+        .transfer_dst_bit = true,
+    }, 1 << 20);
+    defer quants.deinit();
+    var stage: kernels.UploadStage = .init(ctx);
+    defer stage.deinit();
+    const weight: kernels.LinearGroup.Weight = switch (case.quant.kind) {
+        .q2_0 => blk: {
+            q20 = try kernels.Q80Weight.initQ20(ctx, weight_bytes, case.k, rows_all);
+            break :blk .{ .q2_0 = &q20 };
+        },
+        .iq4_nl, .iq2_xxs, .iq2_xxs_situ => blk: {
+            const form: kernels.PlaneForm = if (case.quant.kind == .iq4_nl) .iq4_nl else .iq2_xxs;
+            if (!case.arena) {
+                planes = try .initOwned(ctx, form, weight_bytes, case.k, rows_all);
+                break :blk .{ .planes = &planes };
+            }
+
+            const d_row = case.k / form.blockValues() * 2;
+            try stage.ensure(5 * d_row, 5 * (stride - d_row));
+            const bytes = weight_bytes;
+            planes = try .initInArenas(ctx, &stage, &small, &quants, form, bytes, case.k, rows_all);
+            break :blk .{ .planes = &planes };
+        },
+    };
+    defer switch (case.quant.kind) {
+        .q2_0 => q20.deinit(),
+        else => planes.deinit(),
+    };
+
+    const width = pairWidth(case);
+    const out = try gpa.alloc(f32, pairs * width);
+    defer gpa.free(out);
+    try runGroup(&kernel, weight, case, gpa, ids, input, out);
+
+    // Each row alone, as a step of one row.
+    const alone = try gpa.alloc(f32, case.used * width);
+    defer gpa.free(alone);
+    for (0..case.rows) |row| {
+        const row_ids = ids[row * case.used ..][0..case.used];
+        const row_input = if (case.gate_up)
+            input[row * case.k ..][0..case.k]
+        else
+            input[row * case.used * case.k ..][0 .. case.used * case.k];
+        try runGroup(&kernel, weight, case, gpa, row_ids, row_input, alone);
+        const got = out[row * case.used * width ..][0 .. case.used * width];
+        for (got, alone, 0..) |g, a, i| {
+            if (@as(u32, @bitCast(g)) == @as(u32, @bitCast(a))) continue;
+
+            std.debug.print("row {d} entry {d}: step={e} alone={e}\n", .{ row, i, g, a });
+            return error.GroupRowDiffersFromRowAlone;
+        }
+    }
+
+    // Each pair against the f64 sum of its expert.
+    const tolerance = case.quant.tolerance.relative;
+    const exact = try gpa.alloc(f64, case.n);
+    defer gpa.free(exact);
+    const want = try gpa.alloc(f64, width);
+    defer gpa.free(want);
+    var err_max: f64 = 0;
+    for (0..pairs) |p| {
+        const in_row = if (case.gate_up) p / case.used else p;
+        const x = input[in_row * case.k ..][0..case.k];
+        for (exact, 0..) |*v, j| {
+            v.* = exactOutput(case, weight_bytes, ids[p], j, x);
+        }
+        if (case.quant.kind == .iq2_xxs_situ) {
+            for (want, 0..) |*v, c| {
+                v.* = situExact(exact[c], exact[case.n / 2 + c]);
+            }
+        } else {
+            @memcpy(want, exact);
+        }
+
+        var scale_max: f64 = 0;
+        for (want) |v| {
+            scale_max = @max(scale_max, @abs(v));
+        }
+        for (want, out[p * width ..][0..width], 0..) |v, g, j| {
+            const err = @abs(@as(f64, g) - v) / scale_max;
+            err_max = @max(err_max, err);
+            if (err <= tolerance) continue;
+
+            std.debug.print("pair {d} j {d}: got={e} want={e} rel={e}\n", .{ p, j, g, v, err });
+            return error.GroupPastTolerance;
+        }
+    }
+
+    return err_max;
+}
+
+// -- tests ------------------------------------------------------------------
+
+test "MoeTopK: the ids of routeTopK on tied and random keys, and the route weights" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ctx = try openContext(arena_state.allocator());
+    defer ctx.deinit();
+
+    const gpa = std.testing.allocator;
+    // The Inkling-2 router, the widest router of two experts per lane, and a small one.
+    const shapes = [_]kernels.MoeTopK.Shape{
+        .{ .rows = 9, .experts = 128, .used = 8, .scale = 2.5 },
+        .{ .rows = 4, .experts = limits.moe_experts_max, .used = limits.moe_used_max, .scale = 1 },
+        .{ .rows = 3, .experts = 7, .used = 3, .scale = 1 },
+    };
+    for (shapes, 0..) |shape, i| {
+        try checkTopK(ctx, gpa, 0x7041 + i, shape, true);
+        try checkTopK(ctx, gpa, 0x7051 + i, shape, false);
+    }
+}
+
+test "MoeTopK: a NaN key ranks last and every pick is written" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ctx = try openContext(arena_state.allocator());
+    defer ctx.deinit();
+
+    const gpa = std.testing.allocator;
+    const shapes = [_]kernels.MoeTopK.Shape{
+        .{ .rows = 5, .experts = 128, .used = 8, .scale = 2.5 },
+        .{ .rows = 5, .experts = limits.moe_experts_max, .used = limits.moe_used_max, .scale = 1 },
+        .{ .rows = 5, .experts = 7, .used = 3, .scale = 1 },
+    };
+    for (shapes, 0..) |shape, i| {
+        try checkTopKNan(ctx, gpa, 0x7061 + i, shape, false);
+        try checkTopKNan(ctx, gpa, 0x7071 + i, shape, true);
+    }
+}
+
+test "MoeGroups: the offsets and the order of ExpertGroups, and the used list" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ctx = try openContext(arena_state.allocator());
+    defer ctx.deinit();
+
+    const gpa = std.testing.allocator;
+    // One row, a short step, a full prefill step, the most pairs, and few experts with many
+    // pairs each.
+    try checkGroups(ctx, gpa, 0x6701, 1, 128, 8);
+    try checkGroups(ctx, gpa, 0x6702, 3, 128, 8);
+    try checkGroups(ctx, gpa, 0x6703, 128, 128, 8);
+    try checkGroups(ctx, gpa, 0x6704, 128, limits.moe_experts_max, limits.moe_used_max);
+    try checkGroups(ctx, gpa, 0x6705, 100, 5, 2);
+}
+
+test "LinearGroup: hand-built picks reach the unused slots, the chunk edges, and the output tail" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ctx = try openContext(arena_state.allocator());
+    defer ctx.deinit();
+
+    const gpa = std.testing.allocator;
+    const Q = kernels.LinearGroup.Quant;
+    var ids_store: [(kernels.LinearGroup.rows_max + 1) * 8]u32 = undefined;
+    const ids = forcedIds(&ids_store);
+    // n = 4100 at 8 picks gives 1 segment and 4 output groups per workgroup, and 1025 groups
+    // leave 1 group in the last workgroup, so the store check and the clamp run.
+    const cases = [_]GroupCase{
+        forcedCase(Q.iq2_xxs_situ, 256, 4100, true, ids),
+        forcedCase(Q.iq4_nl, 64, 20, false, ids),
+        forcedCase(Q.q2_0, 64, 20, true, ids),
+    };
+    for (cases, 0..) |case, i| {
+        const err = try checkGroupCase(ctx, gpa, case, 0x6b00 + i);
+        std.debug.print("forced case {d} {t}: rel_max={e}\n", .{ i, case.quant.kind, err });
+    }
+}
+
+test "LinearGroup: checkGroupArrays refuses arrays that would leave a buffer" {
+    const shape: kernels.LinearGroup.Shape = .{
+        .k = 64,
+        .n = 4,
+        .experts = 3,
+        .rows = 2,
+        .used = 2,
+        .pair_div = 2,
+    };
+    const offsets = [_]u32{ 0, 1, 3, 4 };
+    const order = [_]u32{ 0, 2, 1, 3 };
+    const used = [_]u32{ 3, 0, 1, 2 };
+    try kernels.checkGroupArrays(shape, 2, &offsets, &order, &used);
+
+    const bad = error.InvalidGroupArrays;
+    try std.testing.expectError(
+        bad,
+        kernels.checkGroupArrays(shape, 1, &offsets, &order, &used),
+    );
+    const bad_order = [_]u32{ 0, 2, 1, 4 };
+    try std.testing.expectError(
+        bad,
+        kernels.checkGroupArrays(shape, 2, &offsets, &bad_order, &used),
+    );
+    const bad_end = [_]u32{ 0, 1, 3, 3 };
+    try std.testing.expectError(
+        bad,
+        kernels.checkGroupArrays(shape, 2, &bad_end, &order, &used),
+    );
+    const bad_mono = [_]u32{ 0, 3, 1, 4 };
+    try std.testing.expectError(
+        bad,
+        kernels.checkGroupArrays(shape, 2, &bad_mono, &order, &used),
+    );
+    const bad_used = [_]u32{ 3, 0, 1, 3 };
+    try std.testing.expectError(
+        bad,
+        kernels.checkGroupArrays(shape, 2, &offsets, &order, &bad_used),
+    );
+    const too_many = [_]u32{ 5, 0, 1, 2 };
+    try std.testing.expectError(
+        bad,
+        kernels.checkGroupArrays(shape, 2, &offsets, &order, &too_many),
+    );
+}
+
+test "LinearGroup: each pair keeps the tolerance of the f64 sum and the bits of its row alone" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ctx = try openContext(arena_state.allocator());
+    defer ctx.deinit();
+
+    const gpa = std.testing.allocator;
+    const Q = kernels.LinearGroup.Quant;
+    // The Inkling-2 widths: gate-up 2304 to 2 x 1152, down 1152 to 2304, at 8 picks (2 segments)
+    // and at 2 or 3 picks (4 segments). A case of 1 segment (n * used of 32768). Short cases of
+    // 10 and 11 rows run the chunk loop with a short last chunk. The columns: quant, k, n,
+    // experts, rows, used, gate-up input map, arena upload.
+    const cases = [_]GroupCase{
+        groupCase(Q.iq2_xxs_situ, 2304, 2304, 12, 2, 8, true, false),
+        groupCase(Q.iq4_nl, 1152, 2304, 12, 2, 8, false, false),
+        groupCase(Q.q2_0, 1152, 2304, 12, 1, 8, false, false),
+        groupCase(Q.iq2_xxs, 2304, 2304, 8, 3, 2, true, false),
+        groupCase(Q.iq2_xxs_situ, 2304, 2304, 8, 2, 3, true, false),
+        groupCase(Q.iq2_xxs, 256, 4096, 8, 2, 8, true, false),
+        groupCase(Q.iq4_nl, 1152, 2304, 6, 3, 2, false, false),
+        groupCase(Q.iq4_nl, 64, 20, 4, 11, 3, false, false),
+        groupCase(Q.iq4_nl, 128, 12, 3, 2, 2, false, true),
+        groupCase(Q.iq2_xxs, 512, 8, 5, 4, 2, true, true),
+        groupCase(Q.q2_0, 1152, 2304, 6, 3, 2, false, false),
+        groupCase(Q.q2_0, 128, 9, 3, 10, 2, true, false),
+    };
+    for (cases, 0..) |case, i| {
+        const err = try checkGroupCase(ctx, gpa, case, 0x6a00 + i);
+        std.debug.print("grouped case {d} {t}: segments={d} rel_max={e}\n", .{
+            i,
+            case.quant.kind,
+            limits.spanSegments(case.k, case.n * case.used),
+            err,
+        });
+    }
+}

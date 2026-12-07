@@ -193,6 +193,10 @@ pub const moe_used_max: u32 = 16;
 /// Inkling-2-Mini has 1152.
 pub const moe_expert_ffn_max: u32 = 16_384;
 
+/// The most (row, rank) pairs of one step on the GPU: 128 rows at `moe_used_max` picks each. The
+/// build feeds PAIRS_MAX of `moe_groups.comp` from it, and the host refuses a step with more.
+pub const moe_group_pairs_max: u32 = 128 * moe_used_max;
+
 /// The highest rank of a relative attention bias. The bias table of a layer holds rank times extent
 /// values, so with an extent at `max_model_ctx` one table holds at most 2^24 values.
 /// Inkling-2-Mini has rank 16.

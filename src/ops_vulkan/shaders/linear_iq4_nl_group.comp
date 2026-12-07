@@ -1,0 +1,178 @@
+// linear_iq4_nl_group: the IQ4_NL expert matvec over the pairs of a step, grouped by expert.
+//
+// What
+//   This is the down linear of the IQ4_NL expert layers. Each grid row y is one used expert,
+//   and its pairs run in chunks of ROWS through the span map of `span_body.glsl`. The weight of
+//   an expert crosses the bus once for each chunk. Pair p reads input row p / pair_div and
+//   writes output row p.
+//
+// Math
+//   A block holds 32 elements: an f16 scale d and 16 code bytes. Element i of a block takes
+//   nibble i / 16 of byte i % 16. The upload splits the d plane (one f16 per block) and the code
+//   plane (the 16 bytes, 4 words per block) and keeps every byte. Input vec4 v reads:
+//
+//     block  v / 8,  word v % 4 of the block,  nibble (v % 8) / 4 of each byte
+//     code_b = bits 8b + 4 * ((v % 8) / 4), 4 wide, of that word, for element 4v + b
+//
+//   So element 4v + b reads nibble (v % 8) / 4 of byte 4 (v % 4) + b of block v / 8: the map
+//   `i / 16`, `i % 16` of the format at i = 4 (v % 8) + b. With L the level table:
+//
+//     dot(r, j, v)     = sum_b L[code_b] * x4[r][v].b, b ascending
+//     partial(r, j, L) = sum of d(j, v / 8) * dot(r, j, v) over the vec4s v of lane L, ascending
+//     out[r][j]        = the tree sum of `span_body.glsl` over the partials of j
+//
+// Schedule
+//   grid       (spanGroups(n, segments), slots, 1). Workgroup (x, y) owns the output groups of x
+//              for the expert of group slot y.
+//   workgroup  128 lanes as 4 waves of 32, with the map of `span_body.glsl`.
+//   lane       Lane L of a wave owns the vec4s L, L + 32, ... of its k segment.
+//
+// Memory
+//   LDS: the lines of `span_body.glsl`, the pairs of a chunk, and the level table.
+//
+//     lds_partials  [OUTPUTS * ROWS * 132] f32  16.5 KiB at ROWS = 8
+//     lds_pairs     [ROWS] u32                  the pairs of the chunk
+//     lds_levels    [16] f32                    64 B, one bank for each level
+//
+// Hardware
+//   Pass 1: the lanes of a wave read 32 adjacent input vec4s, 512 bytes of a row per load. The
+//   code load reads 4 adjacent words of a block for 4 lanes and 128 bytes for the wave. The level
+//   lookup reads 16 banks of LDS, so the lanes of a wave conflict only on equal codes, which the
+//   hardware serves as a broadcast.
+//   Tails: an output past n reads the codes of output n - 1 and writes nothing.
+//
+// Numerics
+//   Tolerance: `LinearGroup.Quant.iq4_nl` declares `.relative = 1e-5` against the f64 sum.
+//   Every multiply and add is `precise`. A level times an input rounds once, and the scale
+//   multiplies the dot of 4 terms. Each pair sums as a row alone, so a pair has the bits of a
+//   step of one row.
+//
+// Bindings
+//   0     readonly   vec4  input[rows_in * k / 4]
+//   1     readonly   f16   scales[experts * n * k / 32], the d plane
+//   2     readonly   uint  codes[experts * n * k / 8], the code plane
+//   3     writeonly  f32   out[pairs * n]
+//   4     readonly   u32   offsets[experts + 1]
+//   5     readonly   u32   order[pairs]
+//   6     readonly   u32   used[1 + experts]
+//   7     readonly   f32   levels[16]
+//   push  uint k, uint n, uint segments, uint pair_div
+//
+// Defines
+//   GRID_X     workgroups on the x axis, from `limits.reduce_grid_x`
+//   OUTPUTS    outputs of one output group, from `limits.span_outputs`
+//   ROWS       pairs of one chunk, 1 to `limits.span_rows_max`, one blob for each count
+//   INPUT_F32  the f32 input form, the only input form of the build
+
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// -- configuration ----------------------------------------------------------
+#define GROUPED
+#define LEVELS 16u
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    vec4 data[];
+} input_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer ScalesBuf {
+    float16_t data[];
+} scales_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer CodesBuf {
+    uint data[];
+} codes_buf;
+
+layout(std430, set = 0, binding = 3) writeonly buffer OutBuf {
+    float data[];
+} out_buf;
+
+layout(std430, set = 0, binding = 4) readonly buffer OffsetsBuf {
+    uint data[];
+} offsets_buf;
+
+layout(std430, set = 0, binding = 5) readonly buffer OrderBuf {
+    uint data[];
+} order_buf;
+
+layout(std430, set = 0, binding = 6) readonly buffer UsedBuf {
+    uint data[];
+} used_buf;
+
+layout(std430, set = 0, binding = 7) readonly buffer LevelsBuf {
+    float data[];
+} levels_buf;
+
+layout(push_constant) uniform Params {
+    uint k;
+    uint n;
+    uint segments;
+    uint pair_div;
+} params;
+
+shared float lds_levels[LEVELS];
+
+// -- helpers ----------------------------------------------------------------
+
+// The sum of 4 levels times 4 inputs, in element order.
+float level_dot4(vec4 c, vec4 a) {
+    precise float sum = c.x * a.x;
+    sum += c.y * a.y;
+    sum += c.z * a.z;
+    sum += c.w * a.w;
+    return sum;
+}
+
+// The partial after the term of one vec4: `scale` times its dot.
+float add_term(float partial, float scale, float dot) {
+    precise float sum = partial;
+    sum += scale * dot;
+    return sum;
+}
+
+// -- main -------------------------------------------------------------------
+// The level table goes to LDS once for each workgroup, before the first lane step.
+#define SPAN_SETUP \
+    if (local < LEVELS) { \
+        lds_levels[local] = levels_buf.data[local]; \
+    } \
+    barrier(); \
+    uint vecs = params.k / 4u; \
+    uint blocks = params.k / 32u;
+
+#define SPAN_UNITS vecs
+
+// The decode of input vec4 v for each output, then the terms of each chunk row.
+#define SPAN_UNIT(v) \
+    int nibble = int(4u * ((v % 8u) / 4u)); \
+    uint word_at = (v / 8u) * 4u + v % 4u; \
+    vec4 levels[OUTPUTS]; \
+    float scale[OUTPUTS]; \
+    for (uint o = 0u; o < OUTPUTS; ++o) { \
+        uint row = expert * params.n + min(j0 + o, params.n - 1u); \
+        uint word = codes_buf.data[row * (params.k / 8u) + word_at]; \
+        scale[o] = float(scales_buf.data[row * blocks + v / 8u]); \
+        levels[o] = vec4( \
+            lds_levels[bitfieldExtract(word, nibble, 4)], \
+            lds_levels[bitfieldExtract(word, nibble + 8, 4)], \
+            lds_levels[bitfieldExtract(word, nibble + 16, 4)], \
+            lds_levels[bitfieldExtract(word, nibble + 24, 4)]); \
+    } \
+    for (uint r = 0u; r < ROWS; ++r) { \
+        vec4 a = input_buf.data[(lds_pairs[r] / params.pair_div) * vecs + v]; \
+        for (uint o = 0u; o < OUTPUTS; ++o) { \
+            partial[r][o] = add_term(partial[r][o], scale[o], level_dot4(levels[o], a)); \
+        } \
+    }
+
+#define SPAN_STORE(g, r, o) \
+    uint j = (wg * groups + g) * OUTPUTS + o; \
+    if (j < params.n && r < chunk_rows) { \
+        out_buf.data[lds_pairs[r] * params.n + j] = lds_partials[local * line_len]; \
+    }
+
+#include "span_body.glsl"

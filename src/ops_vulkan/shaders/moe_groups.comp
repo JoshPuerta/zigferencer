@@ -1,0 +1,186 @@
+// moe_groups: the pairs of a step sorted by expert, and the list of the used experts.
+//
+// What
+//   This is `ExpertGroups.init` of `ops/moe.zig` on the device. Pair p = row * used + rank names
+//   one pick, and ids[p] is its expert. The kernel writes the start of each expert, the pairs in
+//   expert order, and the used list that the grouped span linears walk on their grid y axis.
+//
+// Math
+//   Distribution counting (TAOCP 5.2, Algorithm D), with c_e the pairs of expert e:
+//
+//     offsets[e]   = c_0 + ... + c_(e-1),  offsets[E] = P
+//     order[offsets[e] + i] = the i-th pair p, ascending, with ids[p] = e
+//     used[0]      = #{e : c_e > 0}
+//     used[1 + s]  = the s-th expert e, ascending, with c_e > 0
+//
+//   Each expert places its own pairs in input order, so the order equals the CPU array bit for
+//   bit. The used list is the stable compaction of the experts with a pair.
+//
+// Schedule
+//   grid       (1, 1, 1). One workgroup owns the step.
+//   workgroup  128 lanes. Lane L owns the experts 2L and 2L + 1.
+//
+//     pass 1  load    the lanes copy ids to LDS, then each lane counts the pairs of its experts
+//     pass 2  scan    a Hillis-Steele scan of the lane totals, one barrier pair per level
+//     pass 3  place   each lane writes its offsets and used entries, then walks the pairs in
+//                     input order and places the pairs of its experts
+//
+//   A lane total packs the pair count in bits 0..15 and the used count in bits 16..31. The pair
+//   count is at most P <= 2048 and the used count at most 256, so neither field carries over.
+//
+// Memory
+//   LDS at PAIRS_MAX = 2048. The driver limit is 32 KiB.
+//
+//     lds_ids    [2048] u32  8 KiB    the expert of each pair
+//     lds_scan   [2][128] u32  1 KiB  the scan, double-buffered
+//
+// Hardware
+//   Pass 1 and pass 3: every lane reads the same id at each step, so the LDS read is one
+//   broadcast. A lane walks at most 2 * 2048 ids in all.
+//
+// Numerics
+//   Bit-exact: the kernel moves integers only, and no float enters.
+//
+// Bindings
+//   0     readonly   u32   ids[ids_off + pairs]
+//   1     writeonly  u32   offsets[experts + 1]
+//   2     writeonly  u32   order[pairs]
+//   3     writeonly  u32   used[1 + experts]
+//   push  uint pairs, uint experts, uint ids_off
+//
+// Defines
+//   PAIRS_MAX    the most pairs of a step, from `limits.moe_group_pairs_max`
+//   EXPERTS_MAX  the most experts, from `limits.moe_experts_max`, 2 per lane
+
+#version 450
+
+// -- configuration ----------------------------------------------------------
+// The shader table gives the same values to the host wrapper that refuses a larger step.
+#if !defined(PAIRS_MAX) || !defined(EXPERTS_MAX)
+#error "PAIRS_MAX and EXPERTS_MAX must come from the build (the vulkan_shaders table)"
+#endif
+
+// The build defines carry a `u` suffix that `#if` does not accept, so a failed bound is an
+// array of size 0 in an unused type: a compile error that names the bound that failed.
+struct PairsMaxMustFit16Bits {
+    int at[PAIRS_MAX <= 65535u ? 1 : 0];
+};
+
+struct ExpertsMaxMustBeAtMost256 {
+    int at[EXPERTS_MAX <= 256u ? 1 : 0];
+};
+
+#define LANES 128u
+#define COUNT_MASK 0xffffu
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer IdsBuf {
+    uint data[];
+} ids_buf;
+
+layout(std430, set = 0, binding = 1) writeonly buffer OffsetsBuf {
+    uint data[];
+} offsets_buf;
+
+layout(std430, set = 0, binding = 2) writeonly buffer OrderBuf {
+    uint data[];
+} order_buf;
+
+layout(std430, set = 0, binding = 3) writeonly buffer UsedBuf {
+    uint data[];
+} used_buf;
+
+layout(push_constant) uniform Params {
+    uint pairs;
+    uint experts;
+    uint ids_off;
+} params;
+
+shared uint lds_ids[PAIRS_MAX];
+shared uint lds_scan[2u * LANES];
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint local = gl_LocalInvocationID.x;
+    uint pairs = params.pairs;
+    uint experts = params.experts;
+    uint e0 = 2u * local;
+    uint e1 = e0 + 1u;
+
+    // Pass 1: load the ids, then count the pairs of the two experts of this lane.
+    for (uint p = local; p < pairs; p += LANES) {
+        lds_ids[p] = ids_buf.data[params.ids_off + p];
+    }
+    barrier();
+
+    uint count0 = 0u;
+    uint count1 = 0u;
+    for (uint p = 0u; p < pairs; ++p) {
+        uint e = lds_ids[p];
+        count0 += e == e0 ? 1u : 0u;
+        count1 += e == e1 ? 1u : 0u;
+    }
+
+    uint used0 = count0 > 0u ? 1u : 0u;
+    uint used1 = count1 > 0u ? 1u : 0u;
+    uint total = (count0 + count1) | ((used0 + used1) << 16u);
+    lds_scan[local] = total;
+    barrier();
+
+    // Pass 2: an inclusive scan of the lane totals. Level h reads buffer `from` and writes the
+    // other one, so no lane reads an entry that another lane writes in the same level.
+    uint from = 0u;
+    for (uint h = 1u; h < LANES; h <<= 1u) {
+        uint sum = lds_scan[from * LANES + local];
+        if (local >= h) {
+            sum += lds_scan[from * LANES + local - h];
+        }
+
+        lds_scan[(1u - from) * LANES + local] = sum;
+        from = 1u - from;
+        barrier();
+    }
+
+    // Pass 3: the exclusive starts of this lane, then the placement of its pairs.
+    uint before = lds_scan[from * LANES + local] - total;
+    uint start0 = before & COUNT_MASK;
+    uint start1 = start0 + count0;
+    uint slot0 = before >> 16u;
+    uint slot1 = slot0 + used0;
+    if (e0 < experts) {
+        offsets_buf.data[e0] = start0;
+        if (used0 == 1u) {
+            used_buf.data[1u + slot0] = e0;
+        }
+    }
+
+    if (e1 < experts) {
+        offsets_buf.data[e1] = start1;
+        if (used1 == 1u) {
+            used_buf.data[1u + slot1] = e1;
+        }
+    }
+
+    if (local == LANES - 1u) {
+        uint all = lds_scan[from * LANES + local];
+        offsets_buf.data[experts] = all & COUNT_MASK;
+        used_buf.data[0] = all >> 16u;
+    }
+
+    uint at0 = start0;
+    uint at1 = start1;
+    for (uint p = 0u; p < pairs; ++p) {
+        uint e = lds_ids[p];
+        if (e == e0) {
+            order_buf.data[at0] = p;
+            at0 += 1u;
+        }
+
+        if (e == e1) {
+            order_buf.data[at1] = p;
+            at1 += 1u;
+        }
+    }
+}

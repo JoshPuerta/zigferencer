@@ -114,6 +114,43 @@ fn spanDefines(comptime rows: u32) [4][]const u8 {
     };
 }
 
+/// The router bounds of the MoE kernels. They size the LDS arrays, and the wrappers refuse a
+/// larger router or step.
+const moe_topk_defines = [_][]const u8{
+    print("EXPERTS_MAX={d}u", .{limits.moe_experts_max}),
+    print("USED_MAX={d}u", .{limits.moe_used_max}),
+};
+const moe_groups_defines = [_][]const u8{
+    print("EXPERTS_MAX={d}u", .{limits.moe_experts_max}),
+    print("PAIRS_MAX={d}u", .{limits.moe_group_pairs_max}),
+};
+
+/// The shared main of the span kernels. Each span kernel includes it.
+const span_includes = [_][]const u8{"span_body.glsl"};
+
+/// A span kernel at one row count. `glslc` reports no include, so the entry names the body.
+fn spanVariant(name: []const u8, source: []const u8, defines: []const []const u8) Shader {
+    return .{ .name = name, .source = source, .defines = defines, .includes = &span_includes };
+}
+
+/// The grouped span kernels at each row count, one blob per count from 1 to
+/// `limits.span_rows_max`. Blob `<stem>_rows<R>` compiles `<source>.comp` with the span defines and
+/// `extra`.
+fn groupFamily(
+    comptime stem: []const u8,
+    comptime source: []const u8,
+    comptime extra: []const []const u8,
+) [limits.span_rows_max]Shader {
+    // Each blob formats its defines at comptime, which takes more branches than the default quota.
+    @setEvalBranchQuota(100_000);
+    var family: [limits.span_rows_max]Shader = undefined;
+    for (&family, 1..) |*shader, rows| {
+        const defines = spanDefines(rows) ++ extra[0..extra.len].*;
+        shader.* = spanVariant(print("{s}_rows{d}", .{ stem, rows }), source, &defines);
+    }
+    return family;
+}
+
 /// The GDN kernels of a file that folds `ssm_out` in the grouped head order.
 const grouped_heads_define = "GROUPED_HEADS";
 const gdn_grouped_defines = [_][]const u8{grouped_heads_define};
@@ -146,14 +183,14 @@ const vulkan_shaders = [_]Shader{
     .{ .name = "linear_q8_0_batch", .defines = &q8_batch_defines },
     .{ .name = "linear_q8_0_gemm", .defines = &gemm_defines },
     .{ .name = "linear_q4_0_batch", .defines = &q4_batch_defines },
-    .variant("linear_q2_0_span_rows1", "linear_q2_0_span", &spanDefines(1)),
-    .variant("linear_q2_0_span_rows2", "linear_q2_0_span", &spanDefines(2)),
-    .variant("linear_q2_0_span_rows3", "linear_q2_0_span", &spanDefines(3)),
-    .variant("linear_q2_0_span_rows4", "linear_q2_0_span", &spanDefines(4)),
-    .variant("linear_q2_0_span_rows5", "linear_q2_0_span", &spanDefines(5)),
-    .variant("linear_q2_0_span_rows6", "linear_q2_0_span", &spanDefines(6)),
-    .variant("linear_q2_0_span_rows7", "linear_q2_0_span", &spanDefines(7)),
-    .variant("linear_q2_0_span_rows8", "linear_q2_0_span", &spanDefines(8)),
+    spanVariant("linear_q2_0_span_rows1", "linear_q2_0_span", &spanDefines(1)),
+    spanVariant("linear_q2_0_span_rows2", "linear_q2_0_span", &spanDefines(2)),
+    spanVariant("linear_q2_0_span_rows3", "linear_q2_0_span", &spanDefines(3)),
+    spanVariant("linear_q2_0_span_rows4", "linear_q2_0_span", &spanDefines(4)),
+    spanVariant("linear_q2_0_span_rows5", "linear_q2_0_span", &spanDefines(5)),
+    spanVariant("linear_q2_0_span_rows6", "linear_q2_0_span", &spanDefines(6)),
+    spanVariant("linear_q2_0_span_rows7", "linear_q2_0_span", &spanDefines(7)),
+    spanVariant("linear_q2_0_span_rows8", "linear_q2_0_span", &spanDefines(8)),
     .{ .name = "linear_q2_0_batch", .defines = &q2_batch_defines },
     .variant("linear_q2_0_gemm", "linear_q8_0_gemm", &gemm_q2_defines),
     .{ .name = "linear_f32_reduce", .defines = &reduce_defines },
@@ -192,7 +229,12 @@ const vulkan_shaders = [_]Shader{
     .variant("inkling_prep_f16", "inkling_prep", &inkling_prep_f16_defines),
     .{ .name = "inkling_conv_res" },
     .{ .name = "moe_sum_conv" },
-};
+    .{ .name = "moe_topk", .defines = &moe_topk_defines },
+    .{ .name = "moe_groups", .defines = &moe_groups_defines },
+} ++ groupFamily("linear_q2_0_group", "linear_q2_0_span", &.{"GROUPED"}) ++
+    groupFamily("linear_iq4_nl_group", "linear_iq4_nl_group", &.{}) ++
+    groupFamily("linear_iq2_xxs_group", "linear_iq2_xxs_group", &.{}) ++
+    groupFamily("linear_iq2_xxs_situ", "linear_iq2_xxs_group", &.{"SITU"});
 
 // -- constants: integration tests -------------------------------------------
 
@@ -228,6 +270,7 @@ const vulkan_integration_tests = [_][]const u8{
     "tests/vulkan_vec_add_test.zig",
     "tests/vulkan_kv_commit_f16_test.zig",
     "tests/vulkan_linear_q8_0_test.zig",
+    "tests/vulkan_moe_test.zig",
     "tests/vulkan_hadamard_rotate_test.zig",
     "tests/vulkan_gdn_head_order_test.zig",
     "tests/vulkan_attention_test.zig",

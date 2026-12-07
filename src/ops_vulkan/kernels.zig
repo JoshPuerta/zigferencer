@@ -28,6 +28,9 @@ const attention = @import("kernels/attention.zig");
 const linear = @import("kernels/linear.zig");
 const gdn = @import("kernels/gdn.zig");
 const inkling = @import("kernels/inkling.zig");
+const moe = @import("kernels/moe.zig");
+const planes = @import("kernels/planes.zig");
+const linear_group = @import("kernels/linear_group.zig");
 const memory_roof = @import("kernels/memory_roof.zig");
 const pipeline_stats_mod = @import("kernels/pipeline_stats.zig");
 
@@ -120,6 +123,15 @@ pub const LinearQ80Subgroup = linear.LinearQ80Subgroup;
 pub const LinearBatch = linear.LinearBatch;
 pub const LinearGemm = linear.LinearGemm;
 
+// The MoE kernels: the router top k, the expert groups, and the grouped expert linears over
+// their plane weights.
+pub const MoeTopK = moe.MoeTopK;
+pub const MoeGroups = moe.MoeGroups;
+pub const LinearGroup = linear_group.LinearGroup;
+pub const checkGroupArrays = linear_group.checkGroupArrays;
+pub const PlaneWeight = planes.PlaneWeight;
+pub const PlaneForm = planes.PlaneForm;
+
 // The Gated DeltaNet kernels.
 pub const GdnHeadOrder = gdn.GdnHeadOrder;
 pub const GdnDecode = gdn.GdnDecode;
@@ -150,6 +162,9 @@ test {
     _ = submit;
     _ = weights;
     _ = elementwise;
+    _ = moe;
+    _ = planes;
+    _ = linear_group;
     _ = rope;
     _ = attention;
     _ = linear;

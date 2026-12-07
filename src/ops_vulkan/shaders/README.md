@@ -29,6 +29,11 @@ that kernels include.
 | `linear_q4_0_reduce.comp` | The Q4_0 matvec with one workgroup per output. |
 | `linear_q4_0_batch.comp` | The Q4_0 batched matmul. |
 | `linear_q2_0_span.comp` | The Q2_0 matvec of 1 to 8 rows in one dispatch: each wave owns 4 outputs over a span of code words. |
+| `span_body.glsl` | The include file with the shared main of the span kernels: the lane map, the k segments, the rows, and the tree. With `GROUPED`, the group slots of a step. |
+| `linear_iq2_xxs_group.comp` | The IQ2_XXS expert gate-up over the pairs of a step, grouped by expert. With `SITU`, SiTU in the store. |
+| `linear_iq4_nl_group.comp` | The IQ4_NL expert down over the pairs of a step, grouped by expert. The Q2_0 form compiles `linear_q2_0_span.comp` with `GROUPED`. |
+| `moe_topk.comp` | The router top k of each row and the route weights of its picks. |
+| `moe_groups.comp` | The pairs of a step sorted by expert, and the list of the used experts. |
 | `linear_q2_0_batch.comp` | The Q2_0 batched matmul. The Q2_0 GEMM compiles `linear_q8_0_gemm.comp` with `W_Q2_0`. |
 | `linear_f32_reduce.comp` | The F32 matvec of small matrices, with the rows of a step on the grid z axis. |
 | `attention.comp` | Decode attention for a row that fits the split length. |
