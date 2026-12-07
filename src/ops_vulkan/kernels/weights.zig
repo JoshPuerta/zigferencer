@@ -6,8 +6,10 @@
 //! Every quant kernel reads the same scales-plus-quants layout. The repack turns each GGUF
 //! block (a 2-byte f16 scale and the packed values of 32 or 64 weights) into two flat arrays:
 //! scales by `(j, blk)` and quants by `(j, p)`. The copy keeps every bit pattern, which the
-//! bit-exact match against the CPU kernel needs, so never reorder bytes. An F32 weight holds its
-//! values in the scales view and needs no repack.
+//! bit-exact match against the CPU kernel needs, so never reorder bytes. The Q2_0 codes are the
+//! one exception: `repackQ20ToScalesQuants` interleaves the code words of each output, and every
+//! Q2_0 kernel reads that layout. An F32 weight holds its values in the scales view and needs no
+//! repack.
 
 const std = @import("std");
 const vk = @import("vulkan");
@@ -41,7 +43,18 @@ const q2_0_packed_bytes: usize = 16; // 64 weights at 2 bits = 16 bytes
 
 pub const q2_0_block_bytes: usize = 2 + q2_0_packed_bytes; // f16 scale + 16 code bytes
 
+/// The code words of one interleave group of a Q2_0 output. The span matvec reads one group with
+/// the 32 lanes of a wave, and the Q2_0 shaders hold the same value.
+const q2_0_group_words: usize = 32;
+
+/// The file blocks of one full interleave group: 32 words of 16 codes over 64-code blocks.
+const q2_0_group_blocks: usize = q2_0_group_words * 16 / q2_0_block_elems;
+
 // -- types ------------------------------------------------------------------
+
+/// The code word of a Q2_0 output that holds the codes of one input vec4, and the shift 2s of
+/// its slot.
+const Q20Place = struct { word: usize, shift: u5 };
 
 /// A GPU-resident Q8_0 weight matrix: the f16 scales, the packed quants, and the dimensions. A
 /// caller builds it once from a CPU-side weight blob, and the matmul kernels read it many times.
@@ -102,8 +115,8 @@ pub const Q80Weight = struct {
         return initOwned(ctx, .q4_0, weight_bytes, in_features, out_features);
     }
 
-    /// The Q2_0 form of `init`. The quants buffer holds the 16 code bytes of each 64-weight block,
-    /// which the Q2_0 kernels read as 4 code words.
+    /// The Q2_0 form of `init`. The quants buffer holds the code words of each output in the
+    /// layout of `repackQ20ToScalesQuants`.
     pub fn initQ20(
         ctx: *const vulkan_ctx.Context,
         weight_bytes: []const u8,
@@ -181,7 +194,8 @@ pub const Q80Weight = struct {
         return initArenas(ctx, stage, arenas, .q4_0, weight_bytes, in_features, out_features);
     }
 
-    /// The Q2_0 form of `initInArenas`. The quants buffer holds the 16 code bytes of each block.
+    /// The Q2_0 form of `initInArenas`. The quants buffer holds the code words of each output in
+    /// the layout of `repackQ20ToScalesQuants`.
     pub fn initInArenasQ20(
         ctx: *const vulkan_ctx.Context,
         stage: *UploadStage,
@@ -521,9 +535,9 @@ fn repackQ40ToScalesQuants(
     }
 }
 
-/// The Q2_0 form of `repackQ40ToScalesQuants`. An output holds `in/64` blocks of a 2-byte f16 scale
-/// plus 16 code bytes. A kernel reads the code bytes of a block as 4 little-endian words, so code
-/// 16w + c of the block sits at bits 2c and 2c + 1 of word w.
+/// The Q2_0 form of `repackQ40ToScalesQuants`. A file block holds an f16 scale and 16 code bytes.
+/// The scales keep the file order. Word w of an output gets the 4 codes of input vec4
+/// `q20Vec4(words, w, s)` at bits 8b + 2s, for slot s and element b of the vec4.
 fn repackQ20ToScalesQuants(
     weight_data: []const u8,
     in_features: usize,
@@ -534,55 +548,188 @@ fn repackQ20ToScalesQuants(
     std.debug.assert(in_features % q2_0_block_elems == 0);
     const blocks_per_output = in_features / q2_0_block_elems;
     const output_bytes = blocks_per_output * q2_0_block_bytes;
-    const quant_bytes = blocks_per_output * q2_0_packed_bytes;
+    const words = in_features / 16;
     std.debug.assert(scales_out.len >= out_features * blocks_per_output * 2);
-    std.debug.assert(quants_out.len >= out_features * quant_bytes);
+    std.debug.assert(quants_out.len >= out_features * words * 4);
     for (0..out_features) |j| {
-        const output_off = j * output_bytes;
+        const output = weight_data[j * output_bytes ..][0..output_bytes];
         for (0..blocks_per_output) |blk| {
-            const blk_off = output_off + blk * q2_0_block_bytes;
             const scales_idx = (j * blocks_per_output + blk) * 2;
-            scales_out[scales_idx + 0] = weight_data[blk_off + 0];
-            scales_out[scales_idx + 1] = weight_data[blk_off + 1];
-            const quants_idx = j * quant_bytes + blk * q2_0_packed_bytes;
-            @memcpy(
-                quants_out[quants_idx..][0..q2_0_packed_bytes],
-                weight_data[blk_off + 2 ..][0..q2_0_packed_bytes],
-            );
+            scales_out[scales_idx..][0..2].* = output[blk * q2_0_block_bytes ..][0..2].*;
+        }
+
+        const words_out = quants_out[j * words * 4 ..][0 .. words * 4];
+        var group_word: usize = 0;
+        while (group_word < words) : (group_word += q2_0_group_words) {
+            if (words - group_word >= q2_0_group_words) {
+                const group_bytes = q2_0_group_blocks * q2_0_block_bytes;
+                const first_byte = group_word / 4 * q2_0_block_bytes;
+                spreadQ20Group(
+                    output[first_byte..][0..group_bytes],
+                    words_out[group_word * 4 ..][0 .. q2_0_group_words * 4],
+                );
+                continue;
+            }
+
+            for (group_word..words) |w| {
+                var word: u32 = 0;
+                for (0..4) |s| {
+                    // The 4 codes of one input vec4 are one file byte, because a vec4 never
+                    // crosses a block.
+                    const v = q20Vec4(words, w, s);
+                    const byte = output[v / 16 * q2_0_block_bytes + 2 + v % 16];
+                    word |= spreadQ20Codes(byte) << @intCast(2 * s);
+                }
+
+                std.mem.writeInt(u32, words_out[w * 4 ..][0..4], word, .little);
+            }
         }
     }
 }
 
+/// The 32 code words of one full group from its 8 file blocks. Slot s of word p holds the
+/// codes of file byte p of blocks 2s and 2s + 1, which is `q20Vec4` at m = 32. The vector form
+/// keeps the repack of a large model as fast as a plain copy of the codes.
+fn spreadQ20Group(blocks: []const u8, words_out: []u8) void {
+    std.debug.assert(blocks.len == q2_0_group_blocks * q2_0_block_bytes);
+    std.debug.assert(words_out.len == q2_0_group_words * 4);
+    const Bytes = @Vector(q2_0_group_words, u8);
+    const Words = @Vector(q2_0_group_words, u32);
+
+    var slots: [4]Bytes = undefined;
+    for (0..4) |s| {
+        var bytes: [q2_0_group_words]u8 = undefined;
+        for (0..2) |half| {
+            const block = blocks[(2 * s + half) * q2_0_block_bytes ..][0..q2_0_block_bytes];
+            bytes[half * q2_0_packed_bytes ..][0..q2_0_packed_bytes].* = block[2..].*;
+        }
+        slots[s] = bytes;
+    }
+
+    var words: Words = @splat(0);
+    inline for (0..4) |b| {
+        var lane: Bytes = @splat(0);
+        inline for (0..4) |s| {
+            const code = (slots[s] >> @splat(2 * b)) & @as(Bytes, @splat(0x3));
+            lane |= code << @splat(2 * s);
+        }
+        words |= @as(Words, lane) << @splat(8 * b);
+    }
+
+    const array: [q2_0_group_words]u32 = words;
+    for (array, 0..) |word, p| {
+        std.mem.writeInt(u32, words_out[p * 4 ..][0..4], word, .little);
+    }
+}
+
+/// The input vec4 of slot `s` of code word `w`, in an output of `words` code words. Group g holds
+/// the words 32g to 32g + m - 1, with m = min(32, words - 32g), and covers the vec4s 128g to
+/// 128g + 4m - 1. The 32 words of a full group take 32 adjacent vec4s at each slot.
+fn q20Vec4(words: usize, w: usize, s: usize) usize {
+    std.debug.assert(words % 4 == 0);
+    std.debug.assert(w < words);
+    std.debug.assert(s < 4);
+    const group_word = w / q2_0_group_words * q2_0_group_words;
+    const m = @min(q2_0_group_words, words - group_word);
+    const v = 4 * group_word + m * s + (w - group_word);
+    std.debug.assert(v < 4 * words);
+    return v;
+}
+
+/// The code word and the slot shift of input vec4 `v`: the inverse of `q20Vec4`.
+fn q20Place(words: usize, v: usize) Q20Place {
+    std.debug.assert(words % 4 == 0);
+    std.debug.assert(v < 4 * words);
+    const group_word = v / (4 * q2_0_group_words) * q2_0_group_words;
+    const m = @min(q2_0_group_words, words - group_word);
+    const q = v % (4 * q2_0_group_words);
+    const s = q / m;
+    std.debug.assert(s < 4);
+    return .{ .word = group_word + q % m, .shift = @intCast(2 * s) };
+}
+
+/// The 4 codes of a file byte, code b at bits 2b, moved to bits 8b: one code per byte lane.
+fn spreadQ20Codes(byte: u8) u32 {
+    var lanes: u32 = 0;
+    for (0..4) |b| {
+        lanes |= @as(u32, (byte >> @intCast(2 * b)) & 0x3) << @intCast(8 * b);
+    }
+
+    std.debug.assert(@popCount(lanes) == @popCount(byte));
+    return lanes;
+}
+
 // -- tests ------------------------------------------------------------------
 
-test "repackQ20ToScalesQuants: each code word holds the codes of the file bytes in order" {
-    // The GDN gate shape of Bonsai-27B is too wide for a quick test, so 3 outputs of 5 blocks
-    // keep an odd block count and a row stride that is no power of two.
-    const k = 5 * q2_0_block_elems;
-    const n = 3;
-    var file: [n * (k / q2_0_block_elems) * q2_0_block_bytes]u8 = undefined;
-    var prng: std.Random.DefaultPrng = .init(0x9200);
-    prng.random().bytes(&file);
+test "repackQ20ToScalesQuants: each code of the file sits at the word and slot of its vec4" {
+    // k = 5 blocks gives one short group of 20 words. k = 9 blocks gives a full group of 32 and a
+    // short group of 4, and k = 17 blocks two full groups and a short one. The odd block counts
+    // keep a row stride that is no power of two. k = 8 and 16 blocks give full groups with no
+    // short group, so the vector spread runs to the last word of a row.
+    inline for (.{ 5, 8, 9, 16, 17 }) |blocks| {
+        const k = blocks * q2_0_block_elems;
+        const n = 3;
+        var file: [n * blocks * q2_0_block_bytes]u8 = undefined;
+        var prng: std.Random.DefaultPrng = .init(0x9200 + blocks);
+        prng.random().bytes(&file);
 
-    var scales: [n * (k / q2_0_block_elems) * 2]u8 = undefined;
-    var quants: [n * k / 4]u8 = undefined;
-    repackQ20ToScalesQuants(&file, k, n, &scales, &quants);
+        var scales: [n * blocks * 2]u8 = undefined;
+        var quants: [n * k / 4]u8 = undefined;
+        repackQ20ToScalesQuants(&file, k, n, &scales, &quants);
 
-    const words: [*]align(1) const u32 = @ptrCast(&quants);
-    for (0..n) |j| {
-        for (0..k / q2_0_block_elems) |blk| {
-            const block = file[(j * (k / q2_0_block_elems) + blk) * q2_0_block_bytes ..];
-            const at = (j * (k / q2_0_block_elems) + blk) * 2;
-            try std.testing.expectEqualSlices(u8, block[0..2], scales[at..][0..2]);
+        for (0..n) |j| {
+            for (0..blocks) |blk| {
+                const block = file[(j * blocks + blk) * q2_0_block_bytes ..];
+                const scale = scales[(j * blocks + blk) * 2 ..][0..2];
+                try std.testing.expectEqualSlices(u8, block[0..2], scale);
 
-            // Code i of the block, as the CPU reads it from the file and as a shader reads it
-            // from the plane.
-            for (0..q2_0_block_elems) |i| {
-                const file_code: u2 = @truncate(block[2 + i / 4] >> @intCast(2 * (i % 4)));
-                const w = std.mem.littleToNative(u32, words[(j * k + blk * 64 + i) / 16]);
-                const plane_code: u2 = @truncate(w >> @intCast(2 * (i % 16)));
-                try std.testing.expectEqual(file_code, plane_code);
+                // Code i of the block, as the CPU reads it from the file and as a kernel reads it
+                // from the interleaved words.
+                for (0..q2_0_block_elems) |i| {
+                    const file_code: u2 = @truncate(block[2 + i / 4] >> @intCast(2 * (i % 4)));
+                    const e = blk * q2_0_block_elems + i;
+                    const place = q20Place(k / 16, e / 4);
+                    const word_at = (j * k / 16 + place.word) * 4;
+                    const word = std.mem.readInt(u32, quants[word_at..][0..4], .little);
+                    const shift: u5 = @intCast(place.shift + 8 * (e % 4));
+                    try std.testing.expectEqual(file_code, @as(u2, @truncate(word >> shift)));
+                }
             }
+        }
+    }
+}
+
+test "q20Place: a bijection onto the word slots, the inverse of q20Vec4, adjacent in a group" {
+    // Word counts of one short group, one full group, a full group and a short one, and the
+    // Bonsai-27B widths 5120 and 17408 and the test width 4224.
+    for ([_]usize{ 4, 12, 20, 32, 36, 64, 68, 264, 320, 1088 }) |words| {
+        var seen: [4 * 1088]bool = @splat(false);
+        for (0..4 * words) |v| {
+            const place = q20Place(words, v);
+            const s = place.shift / 2;
+            const slot = place.word * 4 + s;
+            try std.testing.expect(!seen[slot]);
+            seen[slot] = true;
+            try std.testing.expectEqual(v, q20Vec4(words, place.word, s));
+        }
+
+        // The lanes of a wave own adjacent words, and adjacent words of one group read adjacent
+        // input vec4s at each slot. That is the coalescing invariant of the span matvec.
+        for (0..words - 1) |w| {
+            if ((w + 1) % q2_0_group_words == 0) continue;
+            for (0..4) |s| {
+                try std.testing.expectEqual(q20Vec4(words, w, s) + 1, q20Vec4(words, w + 1, s));
+            }
+        }
+    }
+}
+
+test "spreadQ20Codes: code b of a byte lands in byte lane b" {
+    for (0..256) |byte| {
+        const lanes = spreadQ20Codes(@intCast(byte));
+        for (0..4) |b| {
+            const want = (byte >> @intCast(2 * b)) & 0x3;
+            try std.testing.expectEqual(want, (lanes >> @intCast(8 * b)) & 0xff);
         }
     }
 }

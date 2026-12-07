@@ -16,6 +16,10 @@
 //! decode kernels. One batch step whose last row alone wants logits drives the head of a logits
 //! suffix, which compacts through the rotated rows. One slot holds the logits of one row.
 //!
+//! Same-slot runs. A step of 2 to 8 rows of one slot takes one dispatch of the Q2_0 span matvec
+//! for each Q2_0 matrix. The oracle is the fused runner itself: the logits of each row must equal
+//! those of a single step from the same slot state, bit for bit.
+//!
 //! Device. `vulkan_device.zig` opens the context, on the software device when the environment
 //! asks for it, and it skips the test when Vulkan cannot start.
 
@@ -43,6 +47,12 @@ const logits_bound: f32 = 1e-2;
 const prompt = [_]u32{ 2, 5, 3, 7, 4 };
 const decode_tokens = [_]u32{ 6, 1 };
 const batch_tokens = [_]u32{ 3, 2, 5 };
+
+/// The tokens of a same-slot run, one for each row up to `limits.max_batch`.
+const run_tokens = [_]u32{ 6, 1, 3, 2, 5, 7, 4, 6 };
+
+/// The plan holds one slot for each row of a step, and the runs use the slots 0, 1, and 2.
+const run_slots: u32 = limits.max_batch;
 
 /// The logits of each step of one runner, in step order.
 const Logits = struct {
@@ -189,6 +199,76 @@ fn checkTwin(dtypes: Dtypes) !void {
     }
 }
 
+/// The plan of the same-slot runs: slot 0 for the single steps, slot 1 for the runs, and slot 2
+/// for the base state, with a step of up to `max_batch` rows. The other slots stay empty.
+fn runPlan(loaded: *const loader.Loaded) !zigferencer.kv_budget.KvPlan {
+    const ceiling = limits.contextCeiling(loaded.card.context_length, null);
+    return zigferencer.kv_budget.kvPlan(
+        QwenFused.kvCaps(loaded, ceiling, 0, .other, run_slots, .f32),
+        QwenFused.kvCostModel(loaded.card, .f32),
+        .{ .window = window, .slots = run_slots, .batch = limits.max_batch },
+    );
+}
+
+/// Run each row count from 2 to the per-row bound as one step of one slot on the twin of
+/// `dtypes`, with logits on every row. Each row must give the logits bytes of a single step.
+fn checkSameSlotRuns(dtypes: Dtypes) !void {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const ctxp = try arena.create(zigferencer.vulkan_ctx.Context);
+    ctxp.* = try vulkan_device.openContext(arena);
+    defer ctxp.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var loaded = try loadTwin(arena, &tmp, dtypes);
+    defer loaded.close();
+
+    const fused = try QwenFused.init(gpa, ctxp, &loaded, try runPlan(&loaded), .f32);
+    defer fused.deinit();
+
+    // The base state: the prompt on slot 0, with a copy on slot 2.
+    try fused.resetSlotState(0);
+    _ = try fused.prefillBatch(&prompt, 0);
+    const base_pos: u32 = prompt.len;
+    try fused.cloneSlotState(0, 2, base_pos);
+
+    // The reference: one `step` for each token on slot 0.
+    var single: [run_tokens.len][vocab]f32 = undefined;
+    for (run_tokens, &single, 0..) |token, *logits, i| {
+        @memcpy(logits, (try fused.step(token, base_pos + @as(u32, @intCast(i))))[0..vocab]);
+    }
+
+    const bound = limits.rowMatvecMax(ctxp.driver);
+    try std.testing.expect(bound <= run_tokens.len);
+    var n: u32 = 2;
+    while (n <= bound) : (n += 1) {
+        try fused.cloneSlotState(2, 1, base_pos);
+        var rows: [run_tokens.len]StepRow = undefined;
+        for (rows[0..n], run_tokens[0..n], 0..) |*row, token, i| {
+            row.* = .{
+                .slot = 1,
+                .token = token,
+                .pos = base_pos + @as(u32, @intCast(i)),
+                .want_logits = true,
+            };
+        }
+
+        try fused.stepBatch(rows[0..n]);
+        for (single[0..n], 0..) |*want, i| {
+            const got = fused.logits[i * vocab ..][0..vocab];
+            if (std.mem.eql(u8, std.mem.sliceAsBytes(got), std.mem.sliceAsBytes(want))) continue;
+
+            std.debug.print("run of {d} rows: row {d} differs from its single step\n", .{ n, i });
+            return error.RunRowDiffersFromSingleStep;
+        }
+    }
+}
+
 // -- tests ------------------------------------------------------------------
 
 test "qwen fused rotation: the logits of a folded Q8_0 file equal those of the CPU runner" {
@@ -197,4 +277,8 @@ test "qwen fused rotation: the logits of a folded Q8_0 file equal those of the C
 
 test "qwen fused rotation: the logits of a folded Q2_0 file with F32 gates equal the CPU runner" {
     try checkTwin(.{ .folded = .q2_0, .ssm_gates = .f32 });
+}
+
+test "qwen fused same-slot run: each row of a folded Q2_0 file equals a single step" {
+    try checkSameSlotRuns(.{ .folded = .q2_0, .ssm_gates = .f32 });
 }

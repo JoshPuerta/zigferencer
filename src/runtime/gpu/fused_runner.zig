@@ -549,8 +549,10 @@ pub fn FusedRunner(comptime Family: type) type {
                 .gemm = Family.fused_gemm,
                 .row_matvec_max = self.row_matvec_max,
             };
+            const t_pipelines = core_log.now();
             self.pipelines = try .init(ctx, kv_dtype, linear);
             errdefer self.pipelines.deinit();
+            logPipelines(&self.pipelines, time.rawMsBetween(t_pipelines, core_log.now()));
 
             const rows_max = self.prefill_batch_max;
             self.op_resources = try .init(Family, ctx, &self.card, rows_max, self.range_plan);
@@ -568,7 +570,11 @@ pub fn FusedRunner(comptime Family: type) type {
 
             // Upload the weights of each layer and of the head, then zero the recurrent slabs.
             errdefer if (kernels.drainStaging(ctx)) self.freeSlabs();
+            const t_upload = core_log.now();
             try self.uploadWeights(refs);
+            log.info("weights uploaded in {d:.0} ms", .{
+                time.rawMsBetween(t_upload, core_log.now()),
+            });
             try self.uploadSigns();
             try self.allocSlabs();
 
@@ -1780,6 +1786,31 @@ pub fn FusedRunner(comptime Family: type) type {
         fn freeSlabs(self: *Self) void {
             for (self.layers) |*store| {
                 store.deinit();
+            }
+        }
+
+        /// The boot cost of the kernels. The driver compiles each pipeline at boot, and the span
+        /// matvec holds one pipeline for each row count.
+        fn logPipelines(pipelines: *const Pipelines, ms: f64) void {
+            log.info("pipelines built in {d:.0} ms", .{ms});
+            for (std.enums.values(WeightQuant)) |quant| {
+                const m = pipelines.linear.get(quant) orelse continue;
+                const kernel = m.span orelse continue;
+                // Each entry takes at most 8 bytes for a build under 10^6 ms.
+                var text: [8 * kernels.LinearSpan.rows_max]u8 = undefined;
+                var len: usize = 0;
+                var total: f64 = 0;
+                for (kernel.build_ns) |ns| {
+                    total += time.nsToMs(ns);
+                    const entry = std.fmt.bufPrint(text[len..], " {d:.0}", .{time.nsToMs(ns)});
+                    len += (entry catch break).len;
+                }
+                log.info("span pipelines {t}: rows 1..{d} built in {d:.0} ms, each{s} ms", .{
+                    quant,
+                    kernel.build_ns.len,
+                    total,
+                    text[0..len],
+                });
             }
         }
 

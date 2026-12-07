@@ -35,6 +35,7 @@ module holds no path back, so the release binary cannot hold a file of this dire
 | `gpu_selftest/gpu_selftest_matmul.zig` | The matmul check. |
 | `gpu_selftest/gpu_selftest_gdn.zig` | The Gated DeltaNet checks. |
 | `gpu_selftest/gpu_selftest_roof.zig` | The memory roof: the copy, read, and Q8_0 matvec rates of device memory, and its memory types. |
+| `gpu_selftest/gpu_selftest_span.zig` | The span check: the Q2_0 span matvec of 1 to 8 rows against the f64 sum and a one-row dispatch, and its rates. |
 | `gpu_selftest/gpu_selftest_rate.zig` | The rate harness: the median, best, and hot rates of one kernel over rotated weight copies, and the bit compare of its output. |
 | `gpu_selftest/gpu_selftest_common.zig` | The fill and compare helpers of the checks. |
 
@@ -89,9 +90,9 @@ A model command boots like this:
                                            +--> generate
 ```
 
-`gpu-selftest` follows the same shape. `gpu_selftest_cmd` picks one of the three check files, and
-they share `gpu_selftest_common`. Each check runs one `ops_vulkan` kernel against its CPU
-reference. `tokens` and `serve-demo` skip the boot: `tokens` calls `bpe` on a `Vocab`, and
+`gpu-selftest` follows the same shape. `gpu_selftest_cmd` picks one of the check files, and the
+three numeric checks share `gpu_selftest_common`. Each check runs one `ops_vulkan` kernel against
+its CPU reference. `tokens` and `serve-demo` skip the boot: `tokens` calls `bpe` on a `Vocab`, and
 `serve-demo` drives `serve_client` over the binary wire.
 
 ## Rules

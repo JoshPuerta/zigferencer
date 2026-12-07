@@ -778,7 +778,7 @@ fn benchQ20GpuOn(gpa: std.mem.Allocator, io: std.Io, r: *zigferencer.vulkan_runn
         .{ .label = "5120 -> 248320", .in = 5120, .out = 248320 },
     };
 
-    var kernel = try ops_vulkan.LinearReduce.init(&r.ctx, .q2_0);
+    var kernel = try ops_vulkan.LinearSpan.init(&r.ctx, .q2_0);
     defer kernel.deinit();
 
     for (cases) |c| {
@@ -815,7 +815,7 @@ fn benchQ20GpuOn(gpa: std.mem.Allocator, io: std.Io, r: *zigferencer.vulkan_runn
         defer gpa.free(gpu_out);
 
         const GpuQ2 = struct {
-            k: *ops_vulkan.LinearReduce,
+            k: *ops_vulkan.LinearSpan,
             w: *const ops_vulkan.Q80Weight,
             input: []const f32,
             out: []f32,
@@ -828,9 +828,9 @@ fn benchQ20GpuOn(gpa: std.mem.Allocator, io: std.Io, r: *zigferencer.vulkan_runn
             io,
             c.in * c.out,
             c.label,
-            "vk_q2_0_re",
+            "vk_q2_0_span",
             @floatFromInt(c.in * c.out * f32_flops_per_mac),
-            ops_vulkan.LinearReduce.Quant.q2_0.tolerance,
+            ops_vulkan.LinearSpan.Quant.q2_0.tolerance,
             ref_out,
             ref_hash,
             gpu_out,

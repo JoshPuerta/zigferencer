@@ -100,6 +100,19 @@ const reduce_defines = [_][]const u8{
     print("GRID_X={d}u", .{limits.reduce_grid_x}),
 };
 
+/// The defines of the Q2_0 span matvec at `rows` rows, form A (f32 input). The shader sizes its
+/// arrays by OUTPUTS and ROWS, so those values take no `u` suffix.
+fn spanDefines(comptime rows: u32) [4][]const u8 {
+    std.debug.assert(rows >= 1);
+    std.debug.assert(rows <= limits.span_rows_max);
+    return .{
+        print("GRID_X={d}u", .{limits.reduce_grid_x}),
+        print("OUTPUTS={d}", .{limits.span_outputs}),
+        print("ROWS={d}", .{rows}),
+        "INPUT_F32",
+    };
+}
+
 /// The GDN kernels of a file that folds `ssm_out` in the grouped head order.
 const grouped_heads_define = "GROUPED_HEADS";
 const gdn_grouped_defines = [_][]const u8{grouped_heads_define};
@@ -132,7 +145,14 @@ const vulkan_shaders = [_]Shader{
     .{ .name = "linear_q8_0_batch", .defines = &q8_batch_defines },
     .{ .name = "linear_q8_0_gemm", .defines = &gemm_defines },
     .{ .name = "linear_q4_0_batch", .defines = &q4_batch_defines },
-    .{ .name = "linear_q2_0_reduce", .defines = &reduce_defines },
+    .variant("linear_q2_0_span_rows1", "linear_q2_0_span", &spanDefines(1)),
+    .variant("linear_q2_0_span_rows2", "linear_q2_0_span", &spanDefines(2)),
+    .variant("linear_q2_0_span_rows3", "linear_q2_0_span", &spanDefines(3)),
+    .variant("linear_q2_0_span_rows4", "linear_q2_0_span", &spanDefines(4)),
+    .variant("linear_q2_0_span_rows5", "linear_q2_0_span", &spanDefines(5)),
+    .variant("linear_q2_0_span_rows6", "linear_q2_0_span", &spanDefines(6)),
+    .variant("linear_q2_0_span_rows7", "linear_q2_0_span", &spanDefines(7)),
+    .variant("linear_q2_0_span_rows8", "linear_q2_0_span", &spanDefines(8)),
     .{ .name = "linear_q2_0_batch", .defines = &q2_batch_defines },
     .variant("linear_q2_0_gemm", "linear_q8_0_gemm", &gemm_q2_defines),
     .{ .name = "linear_f32_reduce", .defines = &reduce_defines },

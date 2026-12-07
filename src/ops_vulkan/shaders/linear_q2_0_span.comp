@@ -1,0 +1,276 @@
+// linear_q2_0_span: the Q2_0 matvec of a step of 1 to 8 rows, (R, K) f32 input times (N, K)
+// weight to (R, N) f32, in one dispatch.
+//
+// What
+//   This is the decode matvec of the Q2_0 weights. Lane L of a wave owns the code words L, L + 32,
+//   L + 64, ... of one k segment, for each output of its output group: the span map. The load
+//   interleaves the codes, so the lanes of a wave read adjacent input vec4s and adjacent code
+//   words, and each input load serves every output of the group. A lane decodes each code word
+//   once for all the rows of the step, so the weights cross the bus once for the step.
+//
+// Math
+//   An output row of k elements has W = k / 16 code words in groups of 32. Group g holds the
+//   words 32g to 32g + m - 1, with m = min(32, W - 32g). Then m is a multiple of 4, because
+//   k is a multiple of 64. Word w = 32g + p holds 4 slots s of 4 codes b each:
+//
+//     v(w, s)          = 128g + m * s + p                     the input vec4 of slot s
+//     bits 8b + 2s     = the code of element 4 * v(w, s) + b
+//     d(j, w, s)       = scale[j][v(w, s) / 16]               the block scale of slot s
+//
+//   The inverse, for element e: v = e / 4, b = e % 4, g = v / 128, q = v % 128, s = q / m,
+//   p = q % m. The 4 elements of a slot lie in one 64-element block, so each slot has one scale.
+//   Row r of the input is x[r], with x4[r][v] the vec4 v of the row:
+//
+//     dot(r, j, w, s)  = sum_b (code_b - 1) * x4[r][v(w, s)].b, b ascending
+//     partial(r, j, L) = sum of d(j, w, s) * dot(r, j, w, s) over the words w of lane L, w
+//                        ascending, and s ascending in each word
+//     out[r][j]        = the fixed tree sum of pass 2 over the partials of the 32 * segments
+//                        lanes of j
+//
+//   The product (code - 1) * x is exact, because the factor is -1, 0, 1, or 2.
+//
+// Schedule
+//   grid       (min(G, GRID_X), ceil(G / GRID_X), 1), with G = ceil(n / (4 / segments * OUTPUTS))
+//   workgroup  128 lanes as 4 waves of 32. Wave v owns output group v / segments and k segment
+//              v % segments. A workgroup owns 4 / segments groups of OUTPUTS outputs.
+//   lane       Lane L of a wave owns the words L, L + 32, ... of the words of its k segment.
+//
+//     pass 1  sum     each lane adds its terms for each row and output, then stores the partials
+//     pass 2  reduce  a tree over each line of 32 * segments partials: at level h, entry i < h
+//                     takes entry i + h, for h = 16 * segments down to 1, one barrier per level.
+//                     The 128 threads share the pairs of all lines of a level.
+//
+//   The push constant `segments` is 1, 2, or 4. `limits.spanSegments` gives it from k and n alone.
+//   The tree depends on segments alone, so every ROWS blob adds a line in the same order.
+//
+//   Dependent LDS steps of pass 2 (an LDS read and an add that waits for the one before):
+//     serial chain  32 * segments: 32, 64, 128 for segments 1, 2, 4
+//     tree          5 + log2(segments) levels: 5, 6, 7. A level gives a thread at most
+//                   ceil(lines * h / 128) <= OUTPUTS * ROWS / 2 pairs, and the pairs of a thread
+//                   do not wait for each other.
+//
+// Memory
+//   LDS: one line of 32 * segments + 1 floats for each group, row, and output. The lines of a
+//   workgroup take OUTPUTS * ROWS * (128 + 4 / segments) floats, at most OUTPUTS * ROWS * 132.
+//   At OUTPUTS = 4 and ROWS = 8 that is 16.5 KiB. The driver limit is 32 KiB.
+//
+//     lds_partials  [OUTPUTS * ROWS * 132] f32  one line per group, row, and output
+//
+// Hardware
+//   Pass 1: the 32 lanes of a wave own 32 adjacent words. Slot s of a word of group g reads vec4
+//   128g + m * s + p, so the lanes of one group read adjacent vec4s at each slot. A wave step that
+//   stays in one group reads 512 adjacent input bytes of a row per load. A step that crosses a
+//   group boundary reads two runs of adjacent vec4s, 512 bytes in all. The code load reads 128
+//   adjacent code bytes of an output. The scale load of a slot reads at most 3 adjacent f16
+//   values for the wave.
+//   Pass 2: a level reads adjacent floats of a line, so adjacent threads read different banks.
+//   Waves: the map takes groups of 32 lanes, and the only sync is the workgroup barrier. A driver
+//   that runs 64-lane waves gives the same bits.
+//   Tails: an output past n reads the codes of output n - 1 and writes nothing.
+//
+// Numerics
+//   Tolerance: `LinearSpan.Quant.q2_0` declares `.relative = 1e-5` against the CPU sum.
+//   Every multiply and add is `precise`. No `fma` and no unroll hint: `glslc -O` (shaderc v2023.8,
+//   spirv-tools v2025.2) gives neither a NoContraction mark (`spirv-dis`). With the segments from
+//   k and n alone, no blob fuses or reorders an operation, and row r gets the one-row bits.
+//   Error: the products of a slot are exact, so only the adds and the scale multiply round. To
+//   first order, |out - exact| <= c * 2^-24 * sum_e |weight_e * x_e|, with c = 4 * (words of a
+//   lane) + log2(32 * segments) + 3. A common input offset grows that sum faster than the output.
+//
+// Bindings
+//   0     readonly   vec4  input[ROWS * k / 4]
+//   1     readonly   f16   scales[(k / 64) * n]
+//   2     readonly   uint  codes[(k / 16) * n], interleaved at load
+//   3     writeonly  f32   out[ROWS * n]
+//   push  uint k, uint n, uint segments
+//
+// Defines
+//   GRID_X     workgroups on the x axis, from `limits.reduce_grid_x`
+//   OUTPUTS    outputs of one output group, from `limits.span_outputs`
+//   ROWS       rows of one dispatch, 1 to `limits.span_rows_max`, one blob for each count
+//   INPUT_F32  the f32 input form, the only input form of the build
+
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// -- configuration ----------------------------------------------------------
+// The shader table gives the same values to the host dispatch that sizes the grid.
+#if !defined(GRID_X) || !defined(OUTPUTS) || !defined(ROWS)
+#error "GRID_X, OUTPUTS, and ROWS must come from the build (the vulkan_shaders table)"
+#endif
+
+#ifndef INPUT_F32
+#error "INPUT_F32 must come from the build: it is the only input form"
+#endif
+
+// Pass 2 gives one thread to each output of each row of each group, and the widest case has 4
+// groups at one segment.
+#if 4 * OUTPUTS * ROWS > 128
+#error "4 * OUTPUTS * ROWS must fit the 128 lanes of pass 2"
+#endif
+
+#define WAVES 4u
+#define LANES 32u
+// The code words of one interleave group. `repackQ20ToScalesQuants` in `weights.zig` writes
+// that layout, and the batch and GEMM kernels read it.
+#define GROUP_WORDS 32u
+#define LINE_MAX (WAVES * LANES + WAVES)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    vec4 data[];
+} input_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer ScalesBuf {
+    float16_t data[];
+} scales_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer QuantsBuf {
+    uint data[];
+} quants_buf;
+
+layout(std430, set = 0, binding = 3) writeonly buffer OutBuf {
+    float data[];
+} out_buf;
+
+layout(push_constant) uniform Params {
+    uint k;
+    uint n;
+    uint segments;
+} params;
+
+shared float lds_partials[OUTPUTS * ROWS * LINE_MAX];
+
+// -- helpers ----------------------------------------------------------------
+
+// The levels code - 1 of the 4 codes of slot s of an interleaved word, for shift = 2s.
+vec4 levels_at(uint word, int shift) {
+    precise vec4 levels = vec4(
+        bitfieldExtract(word, shift, 2),
+        bitfieldExtract(word, shift + 8, 2),
+        bitfieldExtract(word, shift + 16, 2),
+        bitfieldExtract(word, shift + 24, 2)) - vec4(1.0);
+    return levels;
+}
+
+// The sum of 4 levels times 4 inputs, in element order.
+float level_dot4(vec4 c, vec4 a) {
+    precise float sum = c.x * a.x;
+    sum += c.y * a.y;
+    sum += c.z * a.z;
+    sum += c.w * a.w;
+    return sum;
+}
+
+// The partial after the term of one slot: `scale` times its dot.
+float add_term(float partial, float scale, float dot) {
+    precise float sum = partial;
+    sum += scale * dot;
+    return sum;
+}
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint local = gl_LocalInvocationID.x;
+    uint wave = local / LANES;
+    uint lane = local % LANES;
+    uint segments = params.segments;
+    uint groups = WAVES / segments;
+    uint group = wave / segments;
+    uint seg = wave % segments;
+    uint wg = gl_WorkGroupID.y * GRID_X + gl_WorkGroupID.x;
+    uint j0 = (wg * groups + group) * OUTPUTS;
+
+    // The host passes a k of whole blocks, so the segments split the words evenly.
+    uint words = params.k / 16u;
+    uint blocks = params.k / 64u;
+    uint seg_words = words / segments;
+    uint w_begin = seg * seg_words;
+    uint w_end = w_begin + seg_words;
+
+    float partial[ROWS][OUTPUTS];
+    for (uint r = 0u; r < ROWS; ++r) {
+        for (uint o = 0u; o < OUTPUTS; ++o) {
+            partial[r][o] = 0.0;
+        }
+    }
+
+    // Pass 1: add the terms of the words of this lane.
+    for (uint w = w_begin + lane; w < w_end; w += LANES) {
+        uint group_word = w & ~(GROUP_WORDS - 1u);
+        uint m = min(GROUP_WORDS, words - group_word);
+        uint v0 = 4u * group_word + (w - group_word);
+        uint v1 = v0 + m;
+        uint v2 = v1 + m;
+        uint v3 = v2 + m;
+
+        vec4 levels[OUTPUTS][4];
+        vec4 scale[OUTPUTS];
+        for (uint o = 0u; o < OUTPUTS; ++o) {
+            uint j = min(j0 + o, params.n - 1u);
+            uint word = quants_buf.data[j * words + w];
+            uint scale_base = j * blocks;
+            scale[o] = vec4(
+                float(scales_buf.data[scale_base + v0 / 16u]),
+                float(scales_buf.data[scale_base + v1 / 16u]),
+                float(scales_buf.data[scale_base + v2 / 16u]),
+                float(scales_buf.data[scale_base + v3 / 16u]));
+            for (int s = 0; s < 4; ++s) {
+                levels[o][s] = levels_at(word, 2 * s);
+            }
+        }
+
+        for (uint r = 0u; r < ROWS; ++r) {
+            uint base = r * (params.k / 4u);
+            vec4 a0 = input_buf.data[base + v0];
+            vec4 a1 = input_buf.data[base + v1];
+            vec4 a2 = input_buf.data[base + v2];
+            vec4 a3 = input_buf.data[base + v3];
+            for (uint o = 0u; o < OUTPUTS; ++o) {
+                float sum = add_term(partial[r][o], scale[o].x, level_dot4(levels[o][0], a0));
+                sum = add_term(sum, scale[o].y, level_dot4(levels[o][1], a1));
+                sum = add_term(sum, scale[o].z, level_dot4(levels[o][2], a2));
+                partial[r][o] = add_term(sum, scale[o].w, level_dot4(levels[o][3], a3));
+            }
+        }
+    }
+
+    uint line_len = segments * LANES + 1u;
+    for (uint r = 0u; r < ROWS; ++r) {
+        for (uint o = 0u; o < OUTPUTS; ++o) {
+            uint line = (group * ROWS + r) * OUTPUTS + o;
+            lds_partials[line * line_len + seg * LANES + lane] = partial[r][o];
+        }
+    }
+    barrier();
+
+    // Pass 2: a tree over each line. Level h adds entry i + h into entry i for i < h, and h
+    // halves down to 1. The shape depends on segments alone, so every blob adds in one order.
+    uint lines = groups * ROWS * OUTPUTS;
+    uint level_shift = uint(findLSB(segments * LANES));
+    while (level_shift > 0u) {
+        level_shift -= 1u;
+        uint half_len = 1u << level_shift;
+        uint pairs = lines << level_shift;
+        for (uint t = local; t < pairs; t += WAVES * LANES) {
+            uint at = (t >> level_shift) * line_len + (t & (half_len - 1u));
+            precise float sum = lds_partials[at];
+            sum += lds_partials[at + half_len];
+            lds_partials[at] = sum;
+        }
+        barrier();
+    }
+
+    if (local < lines) {
+        uint g = local / (ROWS * OUTPUTS);
+        uint r = (local / OUTPUTS) % ROWS;
+        uint o = local % OUTPUTS;
+        uint j = (wg * groups + g) * OUTPUTS + o;
+        if (j < params.n) {
+            out_buf.data[r * params.n + j] = lds_partials[local * line_len];
+        }
+    }
+}

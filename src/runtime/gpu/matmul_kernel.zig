@@ -7,15 +7,18 @@
 //! only for `ssm_alpha` and `ssm_beta`, because an F32 matmul streams 4 bytes per weight, and only
 //! those small GDN gate matrices are F32 in a quantized file.
 //!
-//! Forms. `quantForms` gives what the kernels of one quant can record: the most rows that take one
-//! reduce dispatch per row, and the GEMM. A Q8_0 matmul of 2 to `row_matvec_max` rows takes the
-//! reduce kernel once per row, so each row gets the bits of a one-row step. Q2_0 takes the forms of
-//! Q8_0. Q4_0 takes the reduce kernel for one row alone and has no GEMM. Its rows 2 to
-//! `row_matvec_max` stay on the batch kernel, so a Q4_0 model keeps the bits of its batch steps.
-//! F32 has the reduce kernel alone, which takes every row of a step in one dispatch.
+//! Forms. `quantForms` gives what the kernels of one quant can record: the most rows that take a
+//! matvec, the span matvec, and the GEMM. A Q8_0 matmul of 2 to `row_matvec_max` rows takes the
+//! reduce kernel once per row, so each row gets the bits of a one-row step. Q2_0 takes the row
+//! counts of Q8_0, and one dispatch of the span matvec takes all the rows of such a matmul, with
+//! the bits of a one-row step for each row. Q4_0 takes the reduce kernel for one row alone and has
+//! no GEMM. Its rows 2 to `row_matvec_max` stay on the batch kernel, so a Q4_0 model keeps the bits
+//! of its batch steps. F32 has the reduce kernel alone, which takes every row of a step in one
+//! dispatch.
 //!
-//! Rule. A matmul of at most `reduce_rows_max` rows takes the reduce kernel once per row. From
-//! `gemm_min_batch` rows a quant with a GEMM takes it, and the batch kernel takes the other counts.
+//! Rule. A matmul of at most `reduce_rows_max` rows takes the span matvec when the quant holds it,
+//! else the reduce kernel once per row. From `gemm_min_batch` rows a quant with a GEMM takes it,
+//! and the batch kernel takes the other counts.
 //!
 //! This file touches no device, so a CPU test proves the rules over every row count.
 
@@ -44,14 +47,17 @@ comptime {
 
 // -- types ------------------------------------------------------------------
 
-/// The kernel of one matmul. `reduce` records one reduce dispatch per row.
-pub const MatmulKernel = enum { reduce, batch, gemm };
+/// The kernel of one matmul. `reduce` records one reduce dispatch per row. `span` records one
+/// dispatch of the span matvec for all the rows.
+pub const MatmulKernel = enum { reduce, span, batch, gemm };
 
 /// What the kernels of one quant record on one device. `matmulKernel` reads it alone.
 pub const Forms = struct {
-    /// The most rows that take the reduce kernel: the smaller of the limit of the quant and the
-    /// limit of the driver, or every row of a step for a quant with no batch kernel.
+    /// The most rows that take a matvec: the smaller of the limit of the quant and the limit of
+    /// the driver, or every row of a step for a quant with no batch kernel.
     reduce_rows_max: u32,
+    /// The quant takes the span matvec, not the reduce kernel, for 1 to `reduce_rows_max` rows.
+    span: bool,
     /// The quant holds a GEMM kernel.
     gemm: bool,
 };
@@ -86,33 +92,41 @@ pub fn quantForms(quant: WeightQuant, row_matvec_max: u32, gemm: bool) Forms {
     assert(row_matvec_max < gemm_min_batch);
 
     const forms: Forms = switch (quant) {
-        .q8_0, .q2_0 => .{ .reduce_rows_max = row_matvec_max, .gemm = gemm },
-        .q4_0 => .{ .reduce_rows_max = 1, .gemm = false },
-        .f32 => .{ .reduce_rows_max = limits.step_rows_max, .gemm = false },
+        .q8_0 => .{ .reduce_rows_max = row_matvec_max, .span = false, .gemm = gemm },
+        .q2_0 => .{ .reduce_rows_max = row_matvec_max, .span = true, .gemm = gemm },
+        .q4_0 => .{ .reduce_rows_max = 1, .span = false, .gemm = false },
+        .f32 => .{ .reduce_rows_max = limits.step_rows_max, .span = false, .gemm = false },
     };
     if (quant != .f32) assert(forms.reduce_rows_max <= row_matvec_max);
+    if (forms.span) assert(forms.reduce_rows_max <= limits.span_rows_max);
     if (forms.gemm) assert(gemm);
     return forms;
 }
 
 /// The kernel of one matmul over `rows` rows with the kernels of `forms`. Up to
-/// `forms.reduce_rows_max` rows, a matmul takes one matvec per row, because the batch kernel reads
-/// the weights slower than that many matvecs.
+/// `forms.reduce_rows_max` rows, a matmul takes a matvec, because the batch kernel reads the
+/// weights slower than that many matvecs. The span matvec takes those rows in one dispatch.
 pub fn matmulKernel(rows: u32, forms: Forms) MatmulKernel {
     assert(rows >= 1);
     assert(rows <= attn_split.max_plan_rows);
     assert(forms.reduce_rows_max >= 1);
     // Only a quant with no batch kernel takes the reduce kernel at a GEMM row count.
     if (forms.gemm) assert(forms.reduce_rows_max < gemm_min_batch);
+    // The span matvec has one blob for each row count that it takes.
+    if (forms.span) assert(forms.reduce_rows_max <= limits.span_rows_max);
 
+    const matvec: MatmulKernel = if (forms.span) .span else .reduce;
     const choice: MatmulKernel = if (rows <= forms.reduce_rows_max)
-        .reduce
+        matvec
     else if (forms.gemm and rows >= gemm_min_batch)
         .gemm
     else
         .batch;
-    if (rows == 1) assert(choice == .reduce);
-    if (choice != .reduce) assert(rows > forms.reduce_rows_max);
+    if (rows == 1) assert(choice == matvec);
+    if (choice == .reduce or choice == .span) assert(rows <= forms.reduce_rows_max);
+    if (choice == .batch or choice == .gemm) assert(rows > forms.reduce_rows_max);
+    if (choice == .span) assert(forms.span);
+    if (choice == .reduce) assert(!forms.span);
     if (choice == .gemm) assert(forms.gemm);
     return choice;
 }
@@ -123,33 +137,42 @@ const testing = std.testing;
 const llama_layer = @import("../llama_layer.zig");
 const qwen_layer = @import("../qwen_layer.zig");
 
-test "matmulKernel: one row is reduce, a GEMM count is GEMM, monotone over every form" {
-    // The enum order follows the row count: reduce, then batch, then GEMM.
+test "matmulKernel: one row is a matvec, a GEMM count is GEMM, monotone over every form" {
+    // The enum order follows the row count: the two matvecs, then batch, then GEMM.
     comptime assert(@intFromEnum(MatmulKernel.reduce) < @intFromEnum(MatmulKernel.batch));
+    comptime assert(@intFromEnum(MatmulKernel.span) < @intFromEnum(MatmulKernel.batch));
     comptime assert(@intFromEnum(MatmulKernel.batch) < @intFromEnum(MatmulKernel.gemm));
 
-    for ([_]bool{ false, true }) |gemm| {
-        var t: u32 = 1;
-        while (t < gemm_min_batch) : (t += 1) {
-            const forms: Forms = .{ .reduce_rows_max = t, .gemm = gemm };
-            var rows: u32 = 1;
-            while (rows <= attn_split.max_plan_rows) : (rows += 1) {
-                const got = matmulKernel(rows, forms);
-                const reduce = rows <= t;
-                try testing.expectEqual(reduce, got == .reduce);
-                const want_gemm = !reduce and gemm and rows >= gemm_min_batch;
-                try testing.expectEqual(want_gemm, got == .gemm);
+    for ([_]bool{ false, true }) |span| {
+        // The span matvec has a blob for each count up to `span_rows_max` only.
+        const t_end = if (span) limits.span_rows_max + 1 else gemm_min_batch;
+        const matvec: MatmulKernel = if (span) .span else .reduce;
+        for ([_]bool{ false, true }) |gemm| {
+            var t: u32 = 1;
+            while (t < t_end) : (t += 1) {
+                const forms: Forms = .{ .reduce_rows_max = t, .span = span, .gemm = gemm };
+                var rows: u32 = 1;
+                while (rows <= attn_split.max_plan_rows) : (rows += 1) {
+                    const got = matmulKernel(rows, forms);
+                    const in_matvec = rows <= t;
+                    try testing.expectEqual(in_matvec, got == matvec);
+                    try testing.expect(got != (if (span) MatmulKernel.reduce else .span));
+                    const want_gemm = !in_matvec and gemm and rows >= gemm_min_batch;
+                    try testing.expectEqual(want_gemm, got == .gemm);
 
-                // More rows never move the choice back toward the reduce kernel.
-                if (rows > 1) {
-                    const before = matmulKernel(rows - 1, forms);
-                    try testing.expect(@intFromEnum(before) <= @intFromEnum(got));
-                }
+                    // More rows never move the choice back toward the matvec.
+                    if (rows > 1) {
+                        const before = matmulKernel(rows - 1, forms);
+                        try testing.expect(@intFromEnum(before) <= @intFromEnum(got));
+                    }
 
-                // A higher limit never moves the choice away from the reduce kernel.
-                if (t > 1) {
-                    const lower = matmulKernel(rows, .{ .reduce_rows_max = t - 1, .gemm = gemm });
-                    try testing.expect(@intFromEnum(got) <= @intFromEnum(lower));
+                    // A higher limit never moves the choice away from the matvec.
+                    if (t > 1) {
+                        var lower_forms = forms;
+                        lower_forms.reduce_rows_max = t - 1;
+                        const lower = matmulKernel(rows, lower_forms);
+                        try testing.expect(@intFromEnum(got) <= @intFromEnum(lower));
+                    }
                 }
             }
         }
@@ -162,10 +185,12 @@ test "quantForms: Q4_0 takes the reduce kernel for one row only and never the GE
         while (t < gemm_min_batch) : (t += 1) {
             const q8 = quantForms(.q8_0, t, gemm);
             try testing.expectEqual(t, q8.reduce_rows_max);
+            try testing.expect(!q8.span);
             try testing.expectEqual(gemm, q8.gemm);
 
             const q4 = quantForms(.q4_0, t, gemm);
             try testing.expectEqual(@as(u32, 1), q4.reduce_rows_max);
+            try testing.expect(!q4.span);
             try testing.expect(!q4.gemm);
 
             // Rows 2 to `row_matvec_max` of a Q4_0 matmul keep the batch kernel, and every count
@@ -179,15 +204,34 @@ test "quantForms: Q4_0 takes the reduce kernel for one row only and never the GE
     }
 }
 
-test "quantForms: Q2_0 takes the forms of Q8_0, and F32 takes the reduce kernel for every row" {
+test "quantForms: Q2_0 takes the row counts of Q8_0 with the span matvec in place of reduce" {
+    for ([_]bool{ false, true }) |gemm| {
+        for (limits.row_matvec_max_by_driver.values) |t| {
+            const q8 = quantForms(.q8_0, t, gemm);
+            const q2 = quantForms(.q2_0, t, gemm);
+            try testing.expectEqual(q8.reduce_rows_max, q2.reduce_rows_max);
+            try testing.expectEqual(q8.gemm, q2.gemm);
+            try testing.expect(q2.span);
+
+            // The two quants differ only where Q8_0 takes the reduce kernel.
+            var rows: u32 = 1;
+            while (rows <= attn_split.max_plan_rows) : (rows += 1) {
+                const q8_kernel = matmulKernel(rows, q8);
+                const want: MatmulKernel = if (q8_kernel == .reduce) .span else q8_kernel;
+                try testing.expectEqual(want, matmulKernel(rows, q2));
+            }
+        }
+    }
+}
+
+test "quantForms: F32 takes the reduce kernel for every row" {
     for ([_]bool{ false, true }) |gemm| {
         var t: u32 = 1;
         while (t < gemm_min_batch) : (t += 1) {
-            try testing.expectEqual(quantForms(.q8_0, t, gemm), quantForms(.q2_0, t, gemm));
-
             // The F32 kernel takes no driver limit, because it has no batch kernel to fall to.
             const f32_forms = quantForms(.f32, t, gemm);
             try testing.expect(!f32_forms.gemm);
+            try testing.expect(!f32_forms.span);
             var rows: u32 = 1;
             while (rows <= attn_split.max_plan_rows) : (rows += 1) {
                 try testing.expectEqual(MatmulKernel.reduce, matmulKernel(rows, f32_forms));

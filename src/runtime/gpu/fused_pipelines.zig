@@ -9,9 +9,9 @@
 //! `OpResources` of the layer kernel set build the kernels of the ops that a family can lack, and
 //! `Family.fusedGuard` refuses a shape past their shader arrays.
 //!
-//! Matmul. `MatmulKernels` holds the reduce, the batch, and the GEMM kernel of one quant, and the
-//! `Forms` that `matmulKernel` reads. Every linear pipeline binds the same four storage buffers, so
-//! one set serves each kernel of each quant.
+//! Matmul. `MatmulKernels` holds the matvec (the reduce kernel or the span kernel), the batch, and
+//! the GEMM kernel of one quant, and the `Forms` that `matmulKernel` reads. Every linear pipeline
+//! binds the same four storage buffers, so one set serves each kernel of each quant.
 //!
 //! Comptime. A build gate refuses non-Vulkan builds, and the quants are comptime so that a family
 //! without a quant builds no code for it.
@@ -41,7 +41,10 @@ comptime {
 
 /// The matmul kernels of one quant, and what they record on the device of the runner.
 pub const MatmulKernels = struct {
-    reduce: kernels.LinearReduce,
+    /// Null: the quant takes the span matvec.
+    reduce: ?kernels.LinearReduce,
+    /// Null: the quant takes the reduce kernel.
+    span: ?kernels.LinearSpan,
     /// Null: the quant has no batch form, so its reduce kernel takes every row of a step.
     batch: ?kernels.LinearBatch,
     /// Null: the family records no GEMM, or the quant has no GEMM form.
@@ -57,23 +60,40 @@ pub const MatmulKernels = struct {
         forms: Forms,
     ) kernels.LinearReduce.InitError!MatmulKernels {
         const Reduce = kernels.LinearReduce.Quant;
+        const Span = kernels.LinearSpan.Quant;
         const Batch = kernels.LinearBatch.Quant;
         const Gemm = kernels.LinearGemm.Quant;
-        const sources: struct { reduce: Reduce, batch: ?Batch, gemm: ?Gemm } =
-            switch (quant) {
-                .q8_0 => .{ .reduce = .q8_0, .batch = Batch.q8_0, .gemm = Gemm.q8_0 },
-                .q4_0 => .{ .reduce = .q4_0, .batch = Batch.q4_0, .gemm = null },
-                .q2_0 => .{ .reduce = .q2_0, .batch = Batch.q2_0, .gemm = Gemm.q2_0 },
-                .f32 => .{ .reduce = Reduce.f32, .batch = null, .gemm = null },
-            };
-        // A quant with no GEMM form has no GEMM in its forms, and a quant with no batch form takes
-        // the reduce kernel for every row of a step.
+        const Sources = struct {
+            reduce: ?Reduce = null,
+            span: ?Span = null,
+            batch: ?Batch,
+            gemm: ?Gemm,
+        };
+        const sources: Sources = switch (quant) {
+            .q8_0 => .{ .reduce = .q8_0, .batch = Batch.q8_0, .gemm = Gemm.q8_0 },
+            .q4_0 => .{ .reduce = .q4_0, .batch = Batch.q4_0, .gemm = null },
+            .q2_0 => .{ .span = Span.q2_0, .batch = Batch.q2_0, .gemm = Gemm.q2_0 },
+            .f32 => .{ .reduce = Reduce.f32, .batch = null, .gemm = null },
+        };
+        // A quant holds one matvec, and its forms name it. A quant with no GEMM form has no GEMM
+        // in its forms, and a quant with no batch form takes the reduce kernel for every row.
+        assert((sources.reduce == null) != (sources.span == null));
+        assert(forms.span == (sources.span != null));
         if (forms.gemm) assert(sources.gemm != null);
         if (sources.batch == null) assert(forms.reduce_rows_max >= limits.step_rows_max);
-        if (sources.batch == null) assert(sources.reduce.rows_on_z);
+        if (sources.batch == null) assert(sources.reduce.?.rows_on_z);
 
-        var reduce: kernels.LinearReduce = try .init(ctx, sources.reduce);
-        errdefer reduce.deinit();
+        var reduce: ?kernels.LinearReduce = null;
+        if (sources.reduce) |r| {
+            reduce = try kernels.LinearReduce.init(ctx, r);
+        }
+        errdefer if (reduce) |*r| r.deinit();
+
+        var span: ?kernels.LinearSpan = null;
+        if (sources.span) |sp| {
+            span = try kernels.LinearSpan.init(ctx, sp);
+        }
+        errdefer if (span) |*sp| sp.deinit();
 
         var batch: ?kernels.LinearBatch = null;
         if (sources.batch) |b| {
@@ -85,7 +105,19 @@ pub const MatmulKernels = struct {
         if (forms.gemm) {
             gemm = try kernels.LinearGemm.init(ctx, sources.gemm.?);
         }
-        return .{ .reduce = reduce, .batch = batch, .gemm = gemm, .forms = forms };
+        return .{
+            .reduce = reduce,
+            .span = span,
+            .batch = batch,
+            .gemm = gemm,
+            .forms = forms,
+        };
+    }
+
+    /// The set layout of the matvec of the quant, which every linear pipeline shares.
+    fn setLayout(self: *const MatmulKernels) vk.DescriptorSetLayout {
+        if (self.reduce) |*r| return r.pipeline.set_layout;
+        return self.span.?.setLayout();
     }
 
     fn deinit(self: *MatmulKernels) void {
@@ -97,7 +129,13 @@ pub const MatmulKernels = struct {
             k.deinit();
         }
 
-        self.reduce.deinit();
+        if (self.span) |*k| {
+            k.deinit();
+        }
+
+        if (self.reduce) |*k| {
+            k.deinit();
+        }
     }
 };
 
@@ -149,10 +187,10 @@ pub const Pipelines = struct {
         row_matvec_max: u32,
     };
 
-    /// The set layout that every linear pipeline shares: the layout of the first reduce kernel.
+    /// The set layout that every linear pipeline shares: the layout of the first matvec.
     pub fn linearSetLayout(self: *const Pipelines) vk.DescriptorSetLayout {
         for (&self.linear.values) |*entry| {
-            if (entry.*) |*m| return m.reduce.pipeline.set_layout;
+            if (entry.*) |*m| return m.setLayout();
         }
 
         unreachable; // `init` builds the kernels of at least one quant.

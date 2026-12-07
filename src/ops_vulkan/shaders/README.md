@@ -28,7 +28,7 @@ that kernels include.
 | `linear_q8_0_gemm.comp` | The tiled Q8_0 GEMM for prefill. |
 | `linear_q4_0_reduce.comp` | The Q4_0 matvec with one workgroup per output. |
 | `linear_q4_0_batch.comp` | The Q4_0 batched matmul. |
-| `linear_q2_0_reduce.comp` | The Q2_0 matvec with one workgroup per output. |
+| `linear_q2_0_span.comp` | The Q2_0 matvec of 1 to 8 rows in one dispatch: each wave owns 4 outputs over a span of code words. |
 | `linear_q2_0_batch.comp` | The Q2_0 batched matmul. The Q2_0 GEMM compiles `linear_q8_0_gemm.comp` with `W_Q2_0`. |
 | `linear_f32_reduce.comp` | The F32 matvec of small matrices, with the rows of a step on the grid z axis. |
 | `attention.comp` | Decode attention for a row that fits the split length. |
@@ -53,7 +53,7 @@ that a runner swaps by shape.
 
 | Value | File | Holds | Made by | Read by |
 | --- | --- | --- | --- | --- |
-| Matvec family | `linear_q8_0.comp`, `_reduce`, `_subgroup`, `linear_q4_0_reduce.comp`, `linear_q2_0_reduce.comp`, `linear_f32_reduce.comp` | One matmul over one storage-buffer surface | `build.zig` | `LinearQ80`, `LinearReduce`, `LinearQ80Subgroup` |
+| Matvec family | `linear_q8_0.comp`, `_reduce`, `_subgroup`, `linear_q4_0_reduce.comp`, `linear_q2_0_span.comp`, `linear_f32_reduce.comp` | One matmul over one storage-buffer surface | `build.zig` | `LinearQ80`, `LinearReduce`, `LinearSpan`, `LinearQ80Subgroup` |
 | Batch matmul family | `linear_q8_0_batch.comp`, `linear_q8_0_gemm.comp`, `linear_q4_0_batch.comp`, `linear_q2_0_batch.comp` | The same matmul with a row count `b` | `build.zig` | `LinearBatch`, `LinearGemm` |
 | Attention family | `attention*.comp` | A resident pass, or a split pass and a merge | `build.zig` | `Attention`, `AttentionBatch`, `AttentionMultiStream`, `AttentionSplit` |
 | GDN family | `gdn_*.comp` | The decode step, or the three chunked prefill passes | `build.zig` | `GdnDecode`, `GdnChunkParallel` |
@@ -126,16 +126,18 @@ rows share one cache and differ by causal `t_len`. In `attention_multi_stream` t
   the host packs four i8 quants per `uint`, little-endian. The kernels decode with
   `bitfieldExtract(int, off, 8)`, which sign-extends the way `@as(i8, @bitCast(byte))` does on the
   CPU. The Q4_0 kernels unpack a nibble as `(nibble - 8) * scale`. The Q2_0 kernels read the 16
-  code bytes of a block as 4 words and unpack a 2-bit code as `(code - 1) * scale`.
+  code bytes of a block as 4 words and unpack a 2-bit code as `(code - 1) * scale`. The load
+  interleaves the code words of an output in groups of 32. Word `w` holds the codes of 4 input
+  vec4s, one per slot `s`, and code `b` of slot `s` sits at bits `8b + 2s`.
 - **The f16 narrowing pins its rounding rule.** `kv_commit_f16.comp` declares the SPIR-V
   `RoundingModeRTE` execution mode at width 16 through `GL_EXT_spirv_intrinsics`. The device then
   rounds to nearest even by declaration and not by default. `tests/vulkan_kv_commit_f16_test.zig`
   compares raw f16 bit patterns, never widened values.
 - **Every workgroup size is a multiple of RDNA2 wave32.** The matvec and batch matmuls run 32 lanes,
-  one wave. The attention, narrowing, and RoPE kernels run 64 lanes, two waves. The GDN decode,
-  conv, and norm kernels run 128 lanes, one per head-dim index. The GDN scan runs 32 lanes, one per
-  state column of its block. The elementwise kernels, the norms, the GEMM, and the Hadamard rotation
-  run 256 threads, eight waves. In a kernel with a `barrier()`, a tail lane masks its write and
+  one wave. The Q2_0 span matvec runs 128 lanes, four waves. The attention, narrowing, and RoPE
+  kernels run 64 lanes, two waves. The GDN decode, conv, and norm kernels run 128 lanes, one per
+  head-dim index. The GDN scan runs 32 lanes, one per state column of its block. The elementwise
+  kernels, the norms, the GEMM, and the Hadamard rotation run 256 threads, eight waves. In a kernel with a `barrier()`, a tail lane masks its write and
   never returns early. The whole wave must reach every cooperative load and every `barrier()`.
 - **The f32 attention blobs are unchanged by the KV variants.** One source compiles twice. Only the
   storage type of the K and V bindings moves. The loads widen to `float` at the read, the score

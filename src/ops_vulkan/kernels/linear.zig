@@ -1,9 +1,13 @@
 //! The linear kernel wrappers over the resident Q8_0, Q4_0, Q2_0, and F32 weights: the decode
 //! forms of one input row and the batch forms of a prefill chunk.
 //!
-//! Forms. The fused runners record three forms: `LinearReduce`, `LinearBatch`, and `LinearGemm`.
-//! The quants of one form share its bindings and its push constants, so a quant is a `Quant` entry
-//! of the form, with its SPIR-V and its measured tolerance, and not a type of its own.
+//! Forms. The fused runners record four forms: `LinearReduce`, `LinearSpan`, `LinearBatch`, and
+//! `LinearGemm`. The quants of one form share its bindings and its push constants, so a quant is a
+//! `Quant` entry of the form, with its SPIR-V and its measured tolerance, and not a type of its
+//! own.
+//!
+//! Span. `LinearSpan` is the decode matvec of the Q2_0 weights. One dispatch takes the 1 to 8 rows
+//! of a step, and each row gets the bits of a one-row dispatch.
 //!
 //! F32. The F32 reduce reads the small GDN gate matrices that a quantized file keeps in f32. It
 //! records every row of a step in one dispatch, so it has no batch and no GEMM form.
@@ -11,6 +15,8 @@
 const std = @import("std");
 const vk = @import("vulkan");
 const limits = @import("../../core/limits.zig");
+const core_log = @import("../../core/utils/log.zig");
+const time = @import("../../core/utils/time.zig");
 const op_requires = @import("../../core/op_requires.zig");
 const GgmlType = @import("../../core/dtype.zig").GgmlType;
 const blockSize = @import("../../core/dtype.zig").blockSize;
@@ -29,8 +35,6 @@ const weights = @import("weights.zig");
 const Q80Weight = weights.Q80Weight;
 const q80_block_values = weights.q8_0_block_elems;
 const q80_block_bytes = weights.q8_0_block_bytes;
-const q20_block_values = weights.q2_0_block_elems;
-const q20_block_bytes = weights.q2_0_block_bytes;
 const VecAdd = @import("elementwise.zig").VecAdd;
 
 // -- constants --------------------------------------------------------------
@@ -180,8 +184,8 @@ pub const LinearQ80 = struct {
 
 /// Workgroup-cooperative matvec over a resident weight, with the shape and the storage layout of
 /// `LinearQ80`. The caller builds the weight once, and `k` must fill whole blocks of the quant.
-/// One workgroup owns one output. The Q8_0, Q2_0, and F32 forms give the bits of
-/// `laneOrderOutput`, `laneOrderOutputQ20`, and `laneOrderOutputF32`.
+/// One workgroup owns one output. The Q8_0 and F32 forms give the bits of `laneOrderOutput` and
+/// `laneOrderOutputF32`. The Q2_0 weights take `LinearSpan`.
 pub const LinearReduce = struct {
     ctx: *const vulkan_ctx.Context,
     pipeline: Pipeline,
@@ -217,14 +221,6 @@ pub const LinearReduce = struct {
             // The Q4 quantization error belongs to the data. The bench measures against the Q4_0
             // CPU reference, so the cross-lane reduce drift is the only error the kernel adds.
             .tolerance = .{ .relative = 2e-4 },
-        };
-
-        pub const q2_0: Quant = .{
-            .dtype = .q2_0,
-            .spv = &spirv.linear_q2_0_reduce_spv,
-            // The bits equal `laneOrderOutputQ20`. The CPU drift test of that twin at k = 17408,
-            // the widest Bonsai-27B shape, holds the bound.
-            .tolerance = .{ .relative = 1e-5 },
         };
 
         pub const @"f32": Quant = .{
@@ -318,36 +314,6 @@ pub const LinearReduce = struct {
         return sum;
     }
 
-    /// Output `j` of a GGUF Q2_0 image over `input`, in the f32 order of `linear_q2_0_reduce`:
-    /// lane L sums the blocks L, L + 32, ... with i ascending, then the lane partials add in lane
-    /// order. Each term is `x * (d * (code - 1))`, and the weight product is exact.
-    pub fn laneOrderOutputQ20(gguf: []const u8, input: []const f32, j: u32) f32 {
-        std.debug.assert(input.len % q20_block_values == 0);
-        const blocks = input.len / q20_block_values;
-        const output_bytes = blocks * q20_block_bytes;
-        std.debug.assert(gguf.len >= (@as(usize, j) + 1) * output_bytes);
-
-        const weight = gguf[@as(usize, j) * output_bytes ..][0..output_bytes];
-        var sum: f32 = 0.0;
-        for (0..reduce_lanes) |lane| {
-            var partial: f32 = 0.0;
-            var blk = lane;
-            while (blk < blocks) : (blk += reduce_lanes) {
-                const block = weight[blk * q20_block_bytes ..][0..q20_block_bytes];
-                const scale: f32 = @as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little)));
-                const xs = input[blk * q20_block_values ..][0..q20_block_values];
-                for (xs, 0..) |x, i| {
-                    const code: u2 = @truncate(block[2 + i / 4] >> @intCast(2 * (i % 4)));
-                    const level: f32 = @floatFromInt(@as(i32, code) - 1);
-                    partial += x * (scale * level);
-                }
-            }
-            sum += partial;
-        }
-
-        return sum;
-    }
-
     /// Output `j` of a row-major f32 weight over `input`, in the f32 order of
     /// `linear_f32_reduce.comp`: lane L sums the elements L, L + 32, ... ascending, then the 32
     /// lane partials add in lane order.
@@ -409,10 +375,7 @@ pub const LinearReduce = struct {
         std.debug.assert(k >= 1);
         std.debug.assert(k % blockSize(self.quant.dtype) == 0);
         std.debug.assert(n >= 1);
-        // The shader reads a 32-bit index as signed, so the last element of each row must stay
-        // below 2^31.
-        std.debug.assert(@as(u64, rows) * k <= limits.max_kv_index_elems);
-        std.debug.assert(@as(u64, rows) * n <= limits.max_kv_index_elems);
+        assertRowIndexBelow(rows, k, n);
 
         self.ctx.vkd.cmdBindPipeline(cb, .compute, self.pipeline.handle);
         const desc_sets = [_]vk.DescriptorSet{desc_set};
@@ -486,48 +449,177 @@ pub const LinearReduce = struct {
         rows: u32,
         out: []f32,
     ) DispatchError!void {
-        if (rows == 0) return error.InputShapeMismatch;
-        if (input.len != @as(usize, rows) * weight.in_features) return error.InputShapeMismatch;
-        if (out.len < @as(usize, rows) * weight.out_features) return error.OutputShapeMismatch;
+        return dispatchRowsStaged(self, weight, input, rows, out);
+    }
+};
 
-        // Stage the input and the whole output in host-visible memory.
-        const in_bytes: vk.DeviceSize = @intCast(input.len * @sizeOf(f32));
-        const out_bytes: vk.DeviceSize = @intCast(out.len * @sizeOf(f32));
+/// The Q2_0 decode matvec over a resident weight, with the span lane map of
+/// `linear_q2_0_span.comp`. One dispatch takes the 1 to `rows_max` rows of a step, and each row
+/// gets the bits of a one-row dispatch, because the k segments of a shape do not depend on the
+/// rows and every operation is `precise`.
+pub const LinearSpan = struct {
+    ctx: *const vulkan_ctx.Context,
+    /// The pipeline of each row count, one row first. Each one holds the shader at one ROWS.
+    pipelines: [rows_max]Pipeline,
+    /// The build time of each pipeline in nanoseconds, one row first. The runner logs them,
+    /// because the driver compiles each row count apart at boot.
+    build_ns: [rows_max]u64,
+    quant: Quant,
+    oneshot: OneShot,
+    buf_in: HostBuffer,
+    buf_out: HostBuffer,
 
-        try self.buf_in.ensure(in_bytes);
-        try self.buf_out.ensure(out_bytes);
+    pub const rows_max: u32 = limits.span_rows_max;
 
-        @memcpy(self.buf_in.sliceTyped(f32, input.len), input);
-        const written = @as(usize, rows) * weight.out_features;
-        @memcpy(self.buf_out.sliceTyped(f32, out.len)[written..], out[written..]);
+    /// The SPIR-V of one weight quant at each row count, and the bound it keeps against the CPU
+    /// reference of its quant.
+    pub const Quant = struct {
+        /// The weight dtype that the SPIR-V reads.
+        dtype: GgmlType,
+        /// The blob of each row count, one row first.
+        spvs: [rows_max][]align(@alignOf(u32)) const u8,
+        tolerance: op_requires.Tolerance,
 
-        // Bind the input, the weight, and the output.
-        const buf_infos = [_]vk.DescriptorBufferInfo{
-            .{ .buffer = self.buf_in.buffer, .offset = 0, .range = in_bytes },
-            weight.scales,
-            weight.quants,
-            .{ .buffer = self.buf_out.buffer, .offset = 0, .range = out_bytes },
+        pub const q2_0: Quant = .{
+            .dtype = .q2_0,
+            .spvs = .{
+                &spirv.linear_q2_0_span_rows1_spv,
+                &spirv.linear_q2_0_span_rows2_spv,
+                &spirv.linear_q2_0_span_rows3_spv,
+                &spirv.linear_q2_0_span_rows4_spv,
+                &spirv.linear_q2_0_span_rows5_spv,
+                &spirv.linear_q2_0_span_rows6_spv,
+                &spirv.linear_q2_0_span_rows7_spv,
+                &spirv.linear_q2_0_span_rows8_spv,
+            },
+            // The kernel adds in its own order, which differs from the CPU sum. The tests hold
+            // each output within this share of the largest output of the f64 sum, at k = 17408,
+            // on the tails, and on inputs with a common offset and an outlier channel.
+            .tolerance = .{ .relative = 1e-5 },
         };
-        updateStorageBindings(self.ctx, self.oneshot.desc_set, &buf_infos);
+    };
 
-        // Record the dispatches.
-        try self.ctx.vkd.resetCommandBuffer(self.oneshot.cmd_buffer, .{});
-        const begin: vk.CommandBufferBeginInfo = .{ .flags = .{ .one_time_submit_bit = true } };
-        try self.ctx.vkd.beginCommandBuffer(self.oneshot.cmd_buffer, &begin);
-        const k = weight.in_features;
-        const n = weight.out_features;
-        self.recordRows(self.oneshot.cmd_buffer, self.oneshot.desc_set, k, n, rows);
-        try self.ctx.vkd.endCommandBuffer(self.oneshot.cmd_buffer);
+    /// Must match the `Params` block of `linear_q2_0_span.comp`.
+    const PushConsts = extern struct { k: u32, n: u32, segments: u32 };
 
-        // Submit, wait, and read the result back.
-        const cmds = [_]vk.CommandBuffer{self.oneshot.cmd_buffer};
-        const submits = [_]vk.SubmitInfo{
-            .{ .command_buffer_count = 1, .p_command_buffers = &cmds },
+    pub const InitError = LinearQ80.InitError;
+
+    /// The target needs of the form at `quant`.
+    pub fn requires(quant: Quant) op_requires.OpRequires {
+        return .{ .arch = .any, .runtime = .vulkan, .tolerance = quant.tolerance };
+    }
+
+    pub fn init(ctx: *const vulkan_ctx.Context, quant: Quant) InitError!LinearSpan {
+        var pipelines: [rows_max]Pipeline = undefined; // each entry written by the loop below
+        var build_ns: [rows_max]u64 = undefined; // each entry written by the loop below
+        var built: u32 = 0;
+        errdefer for (pipelines[0..built]) |*p| {
+            p.deinit(ctx);
         };
-        try self.ctx.vkd.queueSubmit(self.ctx.queue, &submits, .null_handle);
-        try self.ctx.vkd.queueWaitIdle(self.ctx.queue);
+        while (built < rows_max) : (built += 1) {
+            const t0 = core_log.now();
+            pipelines[built] = try Pipeline.init(ctx, quant.spvs[built], 4, @sizeOf(PushConsts));
+            build_ns[built] = time.rawElapsedNs(t0, core_log.now());
+        }
 
-        @memcpy(out, self.buf_out.sliceTyped(f32, out.len));
+        // Every pipeline declares the same four bindings, so one set serves each row count.
+        const oneshot = try OneShot.init(ctx, pipelines[0].set_layout, 4);
+
+        return .{
+            .ctx = ctx,
+            .pipelines = pipelines,
+            .build_ns = build_ns,
+            .quant = quant,
+            .oneshot = oneshot,
+            .buf_in = .{ .ctx = ctx },
+            .buf_out = .{ .ctx = ctx },
+        };
+    }
+
+    pub fn deinit(self: *LinearSpan) void {
+        self.buf_in.deinit();
+        self.buf_out.deinit();
+        self.oneshot.deinit(self.ctx);
+        for (&self.pipelines) |*p| {
+            p.deinit(self.ctx);
+        }
+    }
+
+    /// The set layout that each pipeline of the kernel shares.
+    pub fn setLayout(self: *const LinearSpan) vk.DescriptorSetLayout {
+        return self.pipelines[0].set_layout;
+    }
+
+    /// Record one dispatch for the `rows` rows of a step. Row i reads input[i * k ..] and writes
+    /// out[i * n ..]. The caller binds the set and inserts the barriers as for `LinearReduce`,
+    /// and the input and the output are different buffers of `rows` rows each.
+    pub fn recordRows(
+        self: *LinearSpan,
+        cb: vk.CommandBuffer,
+        desc_set: vk.DescriptorSet,
+        k: u32,
+        n: u32,
+        rows: u32,
+    ) void {
+        std.debug.assert(rows >= 1);
+        std.debug.assert(rows <= rows_max);
+        std.debug.assert(k >= 1);
+        std.debug.assert(k % blockSize(self.quant.dtype) == 0);
+        std.debug.assert(n >= 1);
+        assertRowIndexBelow(rows, k, n);
+        // The last code word must also stay below 2^31.
+        std.debug.assert(@as(u64, n) * (k / 16) <= limits.max_kv_index_elems);
+
+        const pipeline = &self.pipelines[rows - 1];
+        self.ctx.vkd.cmdBindPipeline(cb, .compute, pipeline.handle);
+        const desc_sets = [_]vk.DescriptorSet{desc_set};
+        self.ctx.vkd.cmdBindDescriptorSets(
+            cb,
+            .compute,
+            pipeline.pipeline_layout,
+            0,
+            &desc_sets,
+            null,
+        );
+
+        const segments = limits.spanSegments(k, n);
+        const pc: PushConsts = .{ .k = k, .n = n, .segments = segments };
+        self.ctx.vkd.cmdPushConstants(
+            cb,
+            pipeline.pipeline_layout,
+            .{ .compute_bit = true },
+            0,
+            @sizeOf(PushConsts),
+            @ptrCast(&pc),
+        );
+        // A workgroup owns outputs of every row, so the grid does not grow with the rows.
+        recordReduceGrid(self.ctx, cb, limits.spanGroups(n, segments), 1);
+    }
+
+    pub const DispatchError = LinearQ80.DispatchError;
+
+    /// Run `recordRows` over `rows` input rows once and wait. `out` holds at least `rows` output
+    /// rows. Only the tail past those rows goes to the stage, so the tail keeps its values.
+    pub fn dispatchRows(
+        self: *LinearSpan,
+        weight: *const Q80Weight,
+        input: []const f32,
+        rows: u32,
+        out: []f32,
+    ) DispatchError!void {
+        if (rows > rows_max) return error.InputShapeMismatch;
+        return dispatchRowsStaged(self, weight, input, rows, out);
+    }
+
+    /// `dispatchRows` over one row, with `out` of exactly one output row.
+    pub fn dispatch(
+        self: *LinearSpan,
+        weight: *const Q80Weight,
+        input: []const f32,
+        out: []f32,
+    ) DispatchError!void {
+        if (out.len != weight.out_features) return error.OutputShapeMismatch;
+        try self.dispatchRows(weight, input, 1, out);
     }
 };
 
@@ -893,6 +985,13 @@ pub const LinearGemm = struct {
 
 // -- helpers ----------------------------------------------------------------
 
+/// The shader reads a 32-bit index as signed, so the last element of each of `rows` rows of the
+/// input (width `k`) and of the output (width `n`) must stay below 2^31.
+fn assertRowIndexBelow(rows: u32, k: u32, n: u32) void {
+    std.debug.assert(@as(u64, rows) * k <= limits.max_kv_index_elems);
+    std.debug.assert(@as(u64, rows) * n <= limits.max_kv_index_elems);
+}
+
 /// Record the grid of a reduce matvec over `groups` workgroups for each of `rows` rows on z. The
 /// shaders read the same width through their GRID_X define.
 fn recordReduceGrid(
@@ -909,6 +1008,60 @@ fn recordReduceGrid(
     std.debug.assert(rows >= 1);
     std.debug.assert(rows <= max_workgroups_x);
     ctx.vkd.cmdDispatch(cb, grid.x, grid.y, rows);
+}
+
+/// The shared `dispatchRows` of `LinearReduce` and `LinearSpan`, for tests and the bench.
+/// `kernel` points at a kernel that exposes `.ctx`, `.oneshot`, `.buf_in`, `.buf_out`, and
+/// `recordRows(cb, set, k, n, rows)`.
+fn dispatchRowsStaged(
+    kernel: anytype,
+    weight: *const Q80Weight,
+    input: []const f32,
+    rows: u32,
+    out: []f32,
+) LinearQ80.DispatchError!void {
+    if (rows == 0) return error.InputShapeMismatch;
+    if (input.len != @as(usize, rows) * weight.in_features) return error.InputShapeMismatch;
+    if (out.len < @as(usize, rows) * weight.out_features) return error.OutputShapeMismatch;
+
+    // Stage the input and the whole output in host-visible memory.
+    const in_bytes: vk.DeviceSize = @intCast(input.len * @sizeOf(f32));
+    const out_bytes: vk.DeviceSize = @intCast(out.len * @sizeOf(f32));
+
+    try kernel.buf_in.ensure(in_bytes);
+    try kernel.buf_out.ensure(out_bytes);
+
+    @memcpy(kernel.buf_in.sliceTyped(f32, input.len), input);
+    const written = @as(usize, rows) * weight.out_features;
+    @memcpy(kernel.buf_out.sliceTyped(f32, out.len)[written..], out[written..]);
+
+    // Bind the input, the weight, and the output.
+    const buf_infos = [_]vk.DescriptorBufferInfo{
+        .{ .buffer = kernel.buf_in.buffer, .offset = 0, .range = in_bytes },
+        weight.scales,
+        weight.quants,
+        .{ .buffer = kernel.buf_out.buffer, .offset = 0, .range = out_bytes },
+    };
+    updateStorageBindings(kernel.ctx, kernel.oneshot.desc_set, &buf_infos);
+
+    // Record the dispatches.
+    try kernel.ctx.vkd.resetCommandBuffer(kernel.oneshot.cmd_buffer, .{});
+    const begin: vk.CommandBufferBeginInfo = .{ .flags = .{ .one_time_submit_bit = true } };
+    try kernel.ctx.vkd.beginCommandBuffer(kernel.oneshot.cmd_buffer, &begin);
+    const k = weight.in_features;
+    const n = weight.out_features;
+    kernel.recordRows(kernel.oneshot.cmd_buffer, kernel.oneshot.desc_set, k, n, rows);
+    try kernel.ctx.vkd.endCommandBuffer(kernel.oneshot.cmd_buffer);
+
+    // Submit, wait, and read the result back.
+    const cmds = [_]vk.CommandBuffer{kernel.oneshot.cmd_buffer};
+    const submits = [_]vk.SubmitInfo{
+        .{ .command_buffer_count = 1, .p_command_buffers = &cmds },
+    };
+    try kernel.ctx.vkd.queueSubmit(kernel.ctx.queue, &submits, .null_handle);
+    try kernel.ctx.vkd.queueWaitIdle(kernel.ctx.queue);
+
+    @memcpy(out, kernel.buf_out.sliceTyped(f32, out.len));
 }
 
 /// The shared one-shot driver of `LinearBatch` and `LinearGemm`, for tests and the bench.

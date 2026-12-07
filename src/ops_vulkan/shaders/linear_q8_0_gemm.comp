@@ -14,7 +14,12 @@
 //   W is Q8_0: one f16 scale per 32-element block, and i8 quants packed 4 per uint, row-major
 //   [N][K]. K is a multiple of 32. The kernel steps K in BK = 32, one Q8_0 block, so one k-tile
 //   holds exactly one scale per output column. Under W_Q2_0 a k-tile is half a Q2_0 block, the
-//   weight is scale[n][k / 64] * (code - 1), and code k is 2 bits of the code word k / 16.
+//   weight is scale[n][k / 64] * (code - 1), and the load interleaves the code words of an output
+//   in groups of 32 (`repackQ20ToScalesQuants` in `weights.zig`). The 4 codes of input vec4
+//   v = k / 4 sit at bits 8b + 2s of word 32g + q % m, s = q / m, with W = K / 16, g = v / 128,
+//   m = min(32, W - 32g), and q = v % 128. In a full group (m = 32), k-tile 16g + 4s + c reads
+//   slot s of the words 32g + 8c to 32g + 8c + 7. Visit kt = 16g + 4c + s takes that k-tile, so 4
+//   visits in a row read the same 8 words. A short last group (K % 512 != 0) keeps the order.
 //
 // Schedule
 //   grid       (ceil(N / BN), ceil(B / BM), 1)
@@ -64,6 +69,7 @@
 //   Waves and tid: the kernel expects wave w to hold tid 32 * w to 32 * w + 31.
 //   Pass 1: such a wave loads 32 adjacent words of one A row, so the loads coalesce.
 //   Pass 2: such a wave loads 8 adjacent quant words for each of 4 outputs, and 4 scales.
+//   Under W_Q2_0 it loads 8 adjacent code words of 8 outputs at the first of 4 visits.
 //   Banks: LDS has 32 banks of 4 bytes, so a word at index i sits in bank i % 32. The
 //   stride 65 puts the staging stores of one wave in 32 banks. At stride 64 the stores of pass 1
 //   all hit one bank.
@@ -77,15 +83,14 @@
 //   `precise` marks it, so the device compiler can fuse a multiply and an add into an FMA.
 //   Order: each output has one accumulator, k ascends, and each term adds as `acc + a * b`. The
 //   LDS layout and the lane map move values between words and lanes, and change no term.
+//   Under W_Q2_0 the k-tiles add in the visit order, and k ascends inside a k-tile.
 //
 // Bindings
 //   0     readonly   f32   input[B * k]
-//   1     readonly   f16   scales[(k / 32) * n]
-//   2     readonly   uint  quants_packed[(k / 4) * n]
+//   1     readonly   f16   scales[(k / 32) * n], under W_Q2_0 scales[(k / 64) * n]
+//   2     readonly   uint  quants_packed[(k / 4) * n], under W_Q2_0 codes[(k / 16) * n]
 //   3     writeonly  f32   out[B * n]
 //   push  uint b, uint k, uint n
-//
-//   Under W_Q2_0 the scales hold (k / 64) * n values and the codes (k / 16) * n words.
 //
 // Defines
 //   BM       batch rows of one tile, from `limits.gemm_m_tile`
@@ -137,6 +142,29 @@ layout(push_constant) uniform Params {
 shared float As[BK][BM + LDS_PAD];  // As[kk][row], pad words after each kk
 shared float Bs[BK][BN + LDS_PAD];  // Bs[kk][col], pad words after each kk
 
+#ifdef W_Q2_0
+// -- helpers ----------------------------------------------------------------
+
+// The word and the slot shift 2s of input vec4 v in an output of `words` interleaved code words.
+uvec2 code_place(uint v, uint words) {
+    uint group_word = (v / 128u) * 32u;
+    uint m = min(32u, words - group_word);
+    uint q = v % 128u;
+    uint s = q / m;
+    return uvec2(group_word + (q - s * m), 2u * s);
+}
+
+// The k-tile of visit kt. The visits of the full groups come first, `full` of them.
+uint tile_at(uint kt, uint full) {
+    if (kt >= full) {
+        return kt;
+    }
+
+    uint j = kt % 16u;
+    return (kt - j) + 4u * (j % 4u) + j / 4u;
+}
+#endif
+
 // -- main -------------------------------------------------------------------
 void main() {
     uint tx = gl_LocalInvocationID.x;  // 0..15, the column group
@@ -160,8 +188,18 @@ void main() {
     }
 
     uint num_k_tiles = K / BK;
+#ifdef W_Q2_0
+    // A full group of 32 code words is 16 k-tiles.
+    uint full = (K / 512u) * 16u;
+    // The 2 code words of this lane for the current c of a full group.
+    uint held[2] = uint[2](0u, 0u);
+#endif
     for (uint kt = 0u; kt < num_k_tiles; kt++) {
+#ifdef W_Q2_0
+        uint k_base = tile_at(kt, full) * BK;
+#else
         uint k_base = kt * BK;
+#endif
 
         // Pass 1: stage the A tile into As, 2048 elements over 256 lanes, 8 each.
         for (uint s = 0u; s < (BM * BK) / 256u; s++) {
@@ -185,15 +223,34 @@ void main() {
             uint part = tid & 3u; // 0..3, the 8 codes of the k-tile
             uint col = bn_base + c;
             float scale = 0.0;
-            uint word = 0u;
+            uvec2 place[2] = uvec2[2](uvec2(0u), uvec2(0u));
+            uint word[2] = uint[2](0u, 0u);
             if (col < N) {
                 scale = float(scales_buf.data[col * (K / 64u) + (k_base >> 6)]);
-                word = quants_buf.data[col * (K / 16u) + (k_base >> 4) + (part >> 1)];
             }
 
-            uint shift = (part & 1u) * 16u;
+            if (kt < full) {
+                uint tile = k_base / BK;
+                if (col < N && kt % 4u == 0u) {
+                    uint first = col * (K / 16u) + (tile / 16u) * 32u + (tile % 4u) * 8u;
+                    held[0] = quants_buf.data[first + part * 2u];
+                    held[1] = quants_buf.data[first + part * 2u + 1u];
+                }
+
+                word = held;
+                place[0].y = 2u * (kt % 4u);
+                place[1].y = place[0].y;
+            } else if (col < N) {
+                for (uint h = 0u; h < 2u; h++) {
+                    place[h] = code_place((k_base >> 2) + part * 2u + h, K / 16u);
+                    word[h] = quants_buf.data[col * (K / 16u) + place[h].x];
+                }
+            }
+
+            // The 8 codes of this lane are the codes of two input vec4s.
             for (uint e = 0u; e < 8u; e++) {
-                int code = int(bitfieldExtract(word, int(shift + 2u * e), 2));
+                uint h = e >> 2;
+                int code = int(bitfieldExtract(word[h], int(place[h].y + 8u * (e & 3u)), 2));
                 Bs[part * 8u + e][c] = scale * float(code - 1);
             }
         }

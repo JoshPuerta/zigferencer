@@ -154,6 +154,23 @@ pub const reduce_grid_x: u32 = 32768;
 /// shader from it, and the host kernel sizes its grid by the same count.
 pub const reduce_workgroup_outputs: u32 = 1;
 
+/// Outputs of one output group of the Q2_0 span matvec, the outputs that one wave owns. A wave
+/// reads each input value once for all of them, so the input reads per weight byte fall by this
+/// factor. The build feeds OUTPUTS of `linear_q2_0_span.comp` from it.
+pub const span_outputs: u32 = 4;
+
+/// Waves of 32 lanes in one workgroup of the span matvec. The shader text holds the same 4.
+pub const span_waves: u32 = 4;
+
+/// The most rows of one span dispatch. The build compiles one blob of `linear_q2_0_span.comp` for
+/// each count from 1 to this value, and it feeds the count as ROWS.
+pub const span_rows_max: u32 = 8;
+
+/// The fewest waves of one span dispatch that `spanSegments` aims for. An RX 6800 XT holds 2304
+/// resident waves (72 CUs, 2 SIMDs each, 16 waves each), so the last round of a dispatch of this
+/// many waves holds at most about a third of the work.
+pub const span_waves_min: u32 = 8192;
+
 /// Largest decoder stack the engine allocates scratch for. SmolLM2-135M has 30, Llama-3.1-8B has
 /// 32, Ternary-Bonsai-2.5-27B has 64, and Llama-3.1-70B has 80. The loader checks the trunk count,
 /// so a next-token block past the trunk does not count.
@@ -433,10 +450,10 @@ pub const vram_shares: std.EnumArray(Driver, VramShare) = .init(.{
     .other = vram_share_default,
 });
 
-/// The most rows of a fused step that take one Q8_0 matvec per row. A wider step keeps the batch
-/// kernel. Both kernels stay within their declared tolerance of the CPU reference, and a row under
-/// the bound gets the bits of a one-row step. Every driver except `vulkan_on_d3d12` takes `other`,
-/// which a reading on the native AMD driver alone set.
+/// The most rows of a fused step that take one Q8_0 matvec per row, or one dispatch of the Q2_0
+/// span matvec. A wider step keeps the batch kernel. All stay within their declared tolerance of
+/// the CPU reference, and a row under the bound gets the bits of a one-row step. Every driver
+/// except `vulkan_on_d3d12` takes `other`, which a reading on the native AMD driver alone set.
 pub const row_matvec_max_by_driver: std.EnumArray(Driver, u32) = .init(.{
     .vulkan_on_d3d12 = max_batch,
     .other = max_batch,
@@ -559,6 +576,50 @@ pub fn vramUsable(driver: Driver, available_bytes: u64) u64 {
 /// The most rows of a fused step on `driver` that take one Q8_0 matvec per row.
 pub fn rowMatvecMax(driver: Driver) u32 {
     return row_matvec_max_by_driver.get(driver);
+}
+
+/// The k segments of one output group of a span matvec over a weight of `n` outputs of `k` values:
+/// the smallest of 1, 2, and 4 that gives at least `span_waves_min` waves, else 4. The count
+/// depends on the shape alone, so a row gets the same partial sums at each row count of a step.
+pub fn spanSegments(k: u32, n: u32) u32 {
+    std.debug.assert(k >= 64);
+    std.debug.assert(k % 64 == 0);
+    std.debug.assert(n >= 1);
+
+    const groups = std.math.divCeil(u32, n, span_outputs) catch unreachable;
+    var segments: u32 = 1;
+    while (segments < span_waves) : (segments *= 2) {
+        if (@as(u64, groups) * segments >= span_waves_min) break;
+    }
+    std.debug.assert(segments >= 1);
+    std.debug.assert(span_waves % segments == 0);
+    // The 4 code words of a block split evenly over the segments, so no segment holds a tail.
+    std.debug.assert((k / 16) % segments == 0);
+    return segments;
+}
+
+/// The workgroups of a span matvec over `n` outputs at `segments` k segments. A workgroup holds
+/// `span_waves / segments` output groups.
+pub fn spanGroups(n: u32, segments: u32) u32 {
+    std.debug.assert(n >= 1);
+    std.debug.assert(segments >= 1);
+    std.debug.assert(span_waves % segments == 0);
+
+    const outputs = span_waves / segments * span_outputs;
+    const groups = std.math.divCeil(u32, n, outputs) catch unreachable;
+    std.debug.assert(@as(u64, groups) * outputs >= n);
+    std.debug.assert(@as(u64, groups - 1) * outputs < n);
+    return groups;
+}
+
+/// Shared memory of one span workgroup at `rows` rows, in bytes. It mirrors `lds_partials` of
+/// `linear_q2_0_span.comp`: one line of 32 * segments + 1 floats for each output of each row of
+/// each group, sized for the widest case.
+pub fn spanLdsBytes(rows: u32) u32 {
+    std.debug.assert(rows >= 1);
+    std.debug.assert(rows <= span_rows_max);
+    const line_max = span_waves * 32 + span_waves;
+    return span_outputs * rows * line_max * @sizeOf(f32);
 }
 
 /// The grid of a reduce matvec over `groups` workgroups (one for each output of the Q4_0 and
@@ -782,6 +843,16 @@ comptime {
         std.debug.assert(rows <= 8);
     }
 
+    // The span matvec has a blob for each row count under the per-row bound.
+    for (row_matvec_max_by_driver.values) |rows| {
+        std.debug.assert(rows <= span_rows_max);
+    }
+    // Pass 2 of the span matvec gives one of its 128 lanes to each output of each row of each
+    // group, and its lines fit the 32 KiB of workgroup shared memory.
+    std.debug.assert(span_waves == 4);
+    std.debug.assert(span_waves * span_outputs * span_rows_max <= span_waves * 32);
+    std.debug.assert(spanLdsBytes(span_rows_max) <= 32 * 1024);
+
     // A verify run is one step of one slot, so it obeys the per-row bound of every step.
     std.debug.assert(1 + max_draft_rows <= max_batch);
     std.debug.assert(draft_rows_default >= 1);
@@ -885,6 +956,63 @@ test "reduceGrid: the grid covers every output once" {
         try std.testing.expect(grid.x <= max_workgroups);
         try std.testing.expect(grid.y <= max_workgroups);
     }
+}
+
+test "spanSegments: the Bonsai-27B shapes and the edges of each step" {
+    // Shapes as {k, n, segments}: the projections of the model, then the edges of the rule. The
+    // gate and up projections reach the wave floor at 2 segments, and the lm_head at 1.
+    const cases = [_][3]u32{
+        .{ 5120, 17408, 2 }, // ffn_gate, ffn_up
+        .{ 17408, 5120, 4 }, // ffn_down
+        .{ 5120, 10240, 4 }, // the GDN qkv projection
+        .{ 5120, 6144, 4 }, // the GDN z projection
+        .{ 6144, 5120, 4 }, // ssm_out, attn_output
+        .{ 5120, 12288, 4 }, // attn_q with its gate
+        .{ 5120, 1024, 4 }, // attn_k, attn_v
+        .{ 5120, 248320, 1 }, // lm_head
+        .{ 64, 1, 4 },
+        .{ 64, 32768, 1 }, // 8192 groups
+        .{ 64, 32765, 1 }, // 8192 groups, the last one short
+        .{ 64, 32764, 2 }, // 8191 groups
+        .{ 64, 16384, 2 }, // 4096 groups
+        .{ 64, 16380, 4 }, // 4095 groups
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c[2], spanSegments(c[0], c[1]));
+    }
+}
+
+test "spanSegments: the count is the smallest that reaches the wave floor, never past 4" {
+    var prng: std.Random.DefaultPrng = .init(0x5e9);
+    const random = prng.random();
+    for (0..4096) |_| {
+        const k = 64 * random.intRangeAtMost(u32, 1, 512);
+        const n = random.intRangeAtMost(u32, 1, max_vocab);
+        const segments = spanSegments(k, n);
+        const groups: u64 = std.math.divCeil(u32, n, span_outputs) catch unreachable;
+        try std.testing.expect(segments == 1 or segments == 2 or segments == 4);
+        if (segments < span_waves) {
+            try std.testing.expect(groups * segments >= span_waves_min);
+        }
+        if (segments > 1) {
+            try std.testing.expect(groups * (segments / 2) < span_waves_min);
+        }
+        // The count reads the outputs alone.
+        try std.testing.expectEqual(segments, spanSegments(64, n));
+    }
+}
+
+test "spanGroups: the workgroups cover every output once at each segment count" {
+    for ([_]u32{ 1, 2, 4 }) |segments| {
+        const outputs = span_waves / segments * span_outputs;
+        for ([_]u32{ 1, outputs - 1, outputs, outputs + 1, 248320 }) |n| {
+            const groups = spanGroups(n, segments);
+            try std.testing.expect(groups * outputs >= n);
+            try std.testing.expect((groups - 1) * outputs < n);
+        }
+    }
+
+    try std.testing.expectEqual(@as(u32, 16_896), spanLdsBytes(span_rows_max));
 }
 
 test "vramPlanFits: leaves a reserve below the available budget" {

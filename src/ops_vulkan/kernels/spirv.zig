@@ -120,11 +120,53 @@ pub const linear_q4_0_batch_spv: [
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("linear_q4_0_batch.spv").*;
 
-pub const linear_q2_0_reduce_spv: [
+pub const linear_q2_0_span_rows1_spv: [
     @embedFile(
-        "linear_q2_0_reduce.spv",
+        "linear_q2_0_span_rows1.spv",
     ).len
-]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_reduce.spv").*;
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_span_rows1.spv").*;
+
+pub const linear_q2_0_span_rows2_spv: [
+    @embedFile(
+        "linear_q2_0_span_rows2.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_span_rows2.spv").*;
+
+pub const linear_q2_0_span_rows3_spv: [
+    @embedFile(
+        "linear_q2_0_span_rows3.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_span_rows3.spv").*;
+
+pub const linear_q2_0_span_rows4_spv: [
+    @embedFile(
+        "linear_q2_0_span_rows4.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_span_rows4.spv").*;
+
+pub const linear_q2_0_span_rows5_spv: [
+    @embedFile(
+        "linear_q2_0_span_rows5.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_span_rows5.spv").*;
+
+pub const linear_q2_0_span_rows6_spv: [
+    @embedFile(
+        "linear_q2_0_span_rows6.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_span_rows6.spv").*;
+
+pub const linear_q2_0_span_rows7_spv: [
+    @embedFile(
+        "linear_q2_0_span_rows7.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_span_rows7.spv").*;
+
+pub const linear_q2_0_span_rows8_spv: [
+    @embedFile(
+        "linear_q2_0_span_rows8.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q2_0_span_rows8.spv").*;
 
 pub const linear_q2_0_batch_spv: [
     @embedFile(
@@ -268,7 +310,14 @@ pub const spv_names: []const SpvName = if (core_log.hot) &.{
     .{ .code = &linear_q8_0_batch_spv, .name = "linear_q8_0_batch" },
     .{ .code = &linear_q8_0_gemm_spv, .name = "linear_q8_0_gemm" },
     .{ .code = &linear_q4_0_batch_spv, .name = "linear_q4_0_batch" },
-    .{ .code = &linear_q2_0_reduce_spv, .name = "linear_q2_0_reduce" },
+    .{ .code = &linear_q2_0_span_rows1_spv, .name = "linear_q2_0_span_rows1" },
+    .{ .code = &linear_q2_0_span_rows2_spv, .name = "linear_q2_0_span_rows2" },
+    .{ .code = &linear_q2_0_span_rows3_spv, .name = "linear_q2_0_span_rows3" },
+    .{ .code = &linear_q2_0_span_rows4_spv, .name = "linear_q2_0_span_rows4" },
+    .{ .code = &linear_q2_0_span_rows5_spv, .name = "linear_q2_0_span_rows5" },
+    .{ .code = &linear_q2_0_span_rows6_spv, .name = "linear_q2_0_span_rows6" },
+    .{ .code = &linear_q2_0_span_rows7_spv, .name = "linear_q2_0_span_rows7" },
+    .{ .code = &linear_q2_0_span_rows8_spv, .name = "linear_q2_0_span_rows8" },
     .{ .code = &linear_q2_0_batch_spv, .name = "linear_q2_0_batch" },
     .{ .code = &linear_q2_0_gemm_spv, .name = "linear_q2_0_gemm" },
     .{ .code = &linear_f32_reduce_spv, .name = "linear_f32_reduce" },

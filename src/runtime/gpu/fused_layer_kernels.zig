@@ -832,7 +832,8 @@ pub fn recordMatmul(
     }
 
     switch (choice) {
-        .reduce => m.reduce.recordRows(cb, set, shape.k, shape.n, shape.rows),
+        .reduce => m.reduce.?.recordRows(cb, set, shape.k, shape.n, shape.rows),
+        .span => m.span.?.recordRows(cb, set, shape.k, shape.n, shape.rows),
         .batch => m.batch.?.recordInto(cb, set, shape.rows, shape.k, shape.n),
         .gemm => m.gemm.?.recordInto(cb, set, shape.rows, shape.k, shape.n),
     }

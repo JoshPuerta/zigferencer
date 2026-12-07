@@ -16,10 +16,15 @@
 //! Q4_0 rows. The Q4_0 form of `LinearReduce` fuses no `precise` chain, so its oracle is
 //! `linearF32Q40` within the declared relative tolerance. Its row offsets must place each row.
 //!
-//! Q2_0 and F32. The Q2_0 and F32 forms of `LinearReduce` give the bits of their lane-order twins,
-//! `laneOrderOutputQ20` and `laneOrderOutputF32`. Each twin stays within the declared tolerance of
-//! the naive op, so a twin and a kernel cannot share one mistake. The Q2_0 batch and GEMM kernels
-//! reorder the reduction, so their oracle is `linearF32Q20` within the declared tolerance.
+//! F32. The F32 form of `LinearReduce` gives the bits of its lane-order twin, `laneOrderOutputF32`.
+//! The twin stays within the declared tolerance of the naive op, so a twin and a kernel cannot
+//! share one mistake.
+//!
+//! Q2_0. The span matvec `LinearSpan` keeps two invariants. Each output stays within the declared
+//! tolerance of the f64 sum of the file weights, and each row of a dispatch of R rows has the bits
+//! of a one-row dispatch of that row. The load repacks the codes, and the f64 sum reads the file,
+//! so a repack fault shows. The Q2_0 batch and GEMM kernels reorder the reduction, so their oracle
+//! is `linearF32Q20` within the declared tolerance.
 //!
 //! Faults. A divergence names one of three faults. The reduction order does not match, the f16 to
 //! f32 decode of the scale differs, or the i8 byte decode differs. A tolerance absorbs all three.
@@ -115,6 +120,20 @@ fn buildQ20Weight(weight_data: []u8, in_features: usize, out_features: usize, se
         const scale: f16 = @floatCast(0.005 + 0.02 * r.float(f32));
         std.mem.writeInt(u16, block[0..2], @bitCast(scale), .little);
         r.bytes(block[2..]);
+    }
+}
+
+/// Replace each code 3 of a Q2_0 image by code 1, so the levels are -1, 0, and 1 and their mean is
+/// 0. A real Q2_0 file holds no code 3.
+fn dropQ20Code3(weight_data: []u8) void {
+    const block_bytes = kernels.q2_0_block_bytes;
+    std.debug.assert(weight_data.len % block_bytes == 0);
+    for (0..weight_data.len / block_bytes) |b| {
+        for (weight_data[b * block_bytes + 2 ..][0 .. block_bytes - 2]) |*byte| {
+            // A pair of 11 becomes 01: clear the high bit where both bits are set.
+            const both = byte.* & (byte.* >> 1) & 0x55;
+            byte.* &= ~(both << 1);
+        }
     }
 }
 
@@ -412,58 +431,119 @@ fn runQ40RowsCheck(
     }
 }
 
-/// Run the Q2_0 form of `LinearReduce.recordRows` over `rows` distinct input rows. Each output row
-/// must hold the bits of `laneOrderOutputQ20` on its own input row, and the guard outputs after
-/// the last row must stay NaN.
-fn runQ20RowsCheck(
+/// The f64 sum of output `j` of a GGUF Q2_0 image over `input`, from the file bytes.
+fn q20ExactOutput(gguf: []const u8, input: []const f32, j: usize) f64 {
+    const blocks = input.len / kernels.q2_0_block_elems;
+    const output_bytes = blocks * kernels.q2_0_block_bytes;
+    const weight = gguf[j * output_bytes ..][0..output_bytes];
+    var sum: f64 = 0;
+    for (0..blocks) |blk| {
+        const block = weight[blk * kernels.q2_0_block_bytes ..][0..kernels.q2_0_block_bytes];
+        const scale: f16 = @bitCast(std.mem.readInt(u16, block[0..2], .little));
+        const xs = input[blk * kernels.q2_0_block_elems ..][0..kernels.q2_0_block_elems];
+        for (xs, 0..) |x, i| {
+            const code: u2 = @truncate(block[2 + i / 4] >> @intCast(2 * (i % 4)));
+            const level: f64 = @floatFromInt(@as(i32, code) - 1);
+            sum += @as(f64, x) * @as(f64, scale) * level;
+        }
+    }
+
+    return sum;
+}
+
+/// The input rows and codes of a span check.
+const SpanInput = enum {
+    /// Zero-mean inputs over 12 binades and random codes. A change of the add order shows in the
+    /// bits.
+    spread,
+    /// Inputs with a common offset of 8 and one outlier channel of 512, and codes 0 to 2 only, as
+    /// in a real Q2_0 file. The offset then cancels in each output, so the outputs are small
+    /// against the sum of |weight * input| that bounds the rounding error.
+    offset_outlier,
+};
+
+/// Run `LinearSpan` over `rows` distinct input rows in one dispatch. Each output must stay within
+/// the declared tolerance of the f64 sum, relative to the largest output of its row. Each row must
+/// hold the bits of a one-row dispatch of that row, and the guard outputs after the last row must
+/// stay NaN. Returns the largest relative error.
+fn runQ20SpanCheck(
     allocator: std.mem.Allocator,
     in_features: usize,
     out_features: usize,
     rows: u32,
-) !void {
+    form: SpanInput,
+) !f64 {
     const runner = try openRunner(allocator);
     defer runner.deinit();
 
     const blocks = in_features / kernels.q2_0_block_elems;
     const weight_bytes = try allocator.alloc(u8, out_features * blocks * kernels.q2_0_block_bytes);
     defer allocator.free(weight_bytes);
-    buildQ20Weight(weight_bytes, in_features, out_features, 0x9201 + rows);
+    buildQ20Weight(weight_bytes, in_features, out_features, 0x9207 + rows);
+    if (form == .offset_outlier) {
+        dropQ20Code3(weight_bytes);
+    }
 
     const input = try allocator.alloc(f32, rows * in_features);
     defer allocator.free(input);
     for (input, 0..) |*v, i| {
-        v.* = @sin(@as(f32, @floatFromInt(i)));
+        const wave = @sin(@as(f32, @floatFromInt(i)));
+        v.* = switch (form) {
+            .spread => wave * std.math.scalbn(@as(f32, 1.0), @as(i32, @intCast(i % 13)) - 6),
+            .offset_outlier => if (i % in_features == 37) 512.0 else 8.0 + wave,
+        };
     }
 
     // One guard block of `out_features` outputs follows the last row.
     const out = try allocator.alloc(f32, (rows + 1) * out_features);
     defer allocator.free(out);
     @memset(out, std.math.nan(f32));
+    const one_row = try allocator.alloc(f32, out_features);
+    defer allocator.free(one_row);
 
     const ctx = &runner.ctx;
     var weight = try kernels.Q80Weight.initQ20(ctx, weight_bytes, in_features, out_features);
     defer weight.deinit();
 
-    var kernel = try kernels.LinearReduce.init(ctx, .q2_0);
+    var kernel = try kernels.LinearSpan.init(ctx, .q2_0);
     defer kernel.deinit();
 
     try kernel.dispatchRows(&weight, input, rows, out);
-    const Reduce = kernels.LinearReduce;
+    const exact = try allocator.alloc(f64, out_features);
+    defer allocator.free(exact);
+    const tolerance = kernels.LinearSpan.Quant.q2_0.tolerance.relative;
+    var err_max: f64 = 0;
     for (0..rows) |r| {
         const row_in = input[r * in_features ..][0..in_features];
-        for (out[r * out_features ..][0..out_features], 0..) |got, j| {
-            const want = Reduce.laneOrderOutputQ20(weight_bytes, row_in, @intCast(j));
-            if (@as(u32, @bitCast(got)) != @as(u32, @bitCast(want))) {
-                const args = .{ rows, r, j, @as(u32, @bitCast(got)), @as(u32, @bitCast(want)) };
-                std.debug.print("rows={d} row={d} j={d} gpu={x:0>8} lane_order={x:0>8}\n", args);
-                return error.Q20RowDivergesFromLaneOrder;
-            }
+        const got = out[r * out_features ..][0..out_features];
+        try kernel.dispatch(&weight, row_in, one_row);
+
+        var scale_max: f64 = 0;
+        for (exact, 0..) |*e, j| {
+            e.* = q20ExactOutput(weight_bytes, row_in, j);
+            scale_max = @max(scale_max, @abs(e.*));
+        }
+
+        for (got, one_row, exact, 0..) |g, single, e, j| {
+            const err = @abs(@as(f64, g) - e) / scale_max;
+            err_max = @max(err_max, err);
+            const same = @as(u32, @bitCast(g)) == @as(u32, @bitCast(single));
+            if (same and err <= tolerance) continue;
+
+            const args = .{ in_features, out_features, rows, r, j, g, single, e, err };
+            std.debug.print(
+                "k={d} n={d} rows={d} row={d} j={d} span={e} one_row={e} exact={e} rel={e}\n",
+                args,
+            );
+            return if (same) error.Q20SpanPastTolerance else error.Q20SpanRowDiffersFromOneRow;
         }
     }
 
     for (out[rows * out_features ..]) |guard| {
         try std.testing.expect(std.math.isNan(guard));
     }
+
+    return err_max;
 }
 
 /// Run the F32 form of `LinearReduce.recordRows`, which takes the rows on the z axis of one grid.
@@ -597,35 +677,6 @@ test "LinearReduce Q4_0: each row of `recordRows` stays within the tolerance, no
     try runQ40RowsCheck(std.testing.allocator, 32, 65537, 2);
 }
 
-test "laneOrderOutputQ20: the twin stays within the Q2_0 reduce tolerance at the Bonsai widths" {
-    // This check needs no device: the kernel gives the bits of the twin, so the drift of the twin
-    // against the naive op is the drift of the kernel.
-    const allocator = std.testing.allocator;
-    const n = 16;
-    const tolerance = kernels.LinearReduce.Quant.q2_0.tolerance.relative;
-    for ([_]usize{ 5120, 6144, 17408 }) |k| {
-        const blocks = k / kernels.q2_0_block_elems;
-        const weight_bytes = try allocator.alloc(u8, n * blocks * kernels.q2_0_block_bytes);
-        defer allocator.free(weight_bytes);
-        buildQ20Weight(weight_bytes, k, n, 0x9203 + k);
-
-        const input = try allocator.alloc(f32, k);
-        defer allocator.free(input);
-        for (input, 0..) |*v, i| {
-            v.* = @sin(@as(f32, @floatFromInt(i)));
-        }
-
-        var want: [n]f32 = undefined;
-        cpu_ops.linearF32Q20(input, q20Tensor(weight_bytes, k, n), &want);
-        var twin: [n]f32 = undefined;
-        for (&twin, 0..) |*v, j| {
-            v.* = kernels.LinearReduce.laneOrderOutputQ20(weight_bytes, input, @intCast(j));
-        }
-
-        try std.testing.expect(relativeError(&twin, &want) <= tolerance);
-    }
-}
-
 test "laneOrderOutputF32: the twin stays within the F32 reduce tolerance at the gate width" {
     const allocator = std.testing.allocator;
     const k = 5120;
@@ -660,14 +711,62 @@ test "laneOrderOutputF32: the twin stays within the F32 reduce tolerance at the 
     try std.testing.expect(relativeError(&twin, &want) <= tolerance);
 }
 
-test "LinearReduce Q2_0: each row of `recordRows` gives the lane-order bits, none past the last" {
-    // k=4224 is 66 blocks, so lanes 0 and 1 own 3 blocks and the other lanes 2.
-    for ([_]u32{ 1, 2, 7 }) |rows| {
-        try runQ20RowsCheck(std.testing.allocator, 4224, 49, rows);
+test "LinearSpan Q2_0: each row keeps the one-row bits and the tolerance of the f64 sum" {
+    const allocator = std.testing.allocator;
+    const limits = zigferencer.limits;
+    // Shapes as {k, n}: two Bonsai-27B widths and a tail of 66 blocks with n one past a group.
+    // All three take 4 segments.
+    const shapes = [_][2]usize{ .{ 5120, 2048 }, .{ 17408, 512 }, .{ 4224, 1025 } };
+    for (shapes) |shape| {
+        try std.testing.expectEqual(@as(u32, 4), limits.spanSegments(
+            @intCast(shape[0]),
+            @intCast(shape[1]),
+        ));
+        for ([_]u32{ 1, 3, kernels.LinearSpan.rows_max }) |rows| {
+            _ = try runQ20SpanCheck(allocator, shape[0], shape[1], rows, .spread);
+        }
     }
+}
 
-    // Row 1 writes at the offset 65537 through a grid whose last line holds groups past n.
-    try runQ20RowsCheck(std.testing.allocator, 64, 65537, 2);
+test "LinearSpan Q2_0: a common input offset and one outlier channel stay within the tolerance" {
+    const allocator = std.testing.allocator;
+    // Shapes as {k, n}: the Bonsai-27B widths of 4 and 2 segments.
+    const shapes = [_][2]usize{ .{ 5120, 2048 }, .{ 17408, 512 }, .{ 5120, 17408 } };
+    for (shapes) |shape| {
+        for ([_]u32{ 1, kernels.LinearSpan.rows_max }) |rows| {
+            _ = try runQ20SpanCheck(allocator, shape[0], shape[1], rows, .offset_outlier);
+        }
+    }
+}
+
+test "LinearSpan Q2_0: one and two segments with many words for each lane" {
+    const allocator = std.testing.allocator;
+    const limits = zigferencer.limits;
+    // Shapes as {k, n, segments}. At k = 5120 a lane of two segments takes 5 words, and a lane of
+    // one segment takes 10. n = 17408 is the Bonsai-27B gate width, and n = 32765 ends in a short
+    // group.
+    const shapes = [_][3]u32{ .{ 5120, 17408, 2 }, .{ 5120, 32765, 1 } };
+    for (shapes) |shape| {
+        try std.testing.expectEqual(shape[2], limits.spanSegments(shape[0], shape[1]));
+        for ([_]u32{ 1, 3, kernels.LinearSpan.rows_max }) |rows| {
+            _ = try runQ20SpanCheck(allocator, shape[0], shape[1], rows, .spread);
+        }
+    }
+}
+
+test "LinearSpan Q2_0: every row count of one and two segments, with tail groups" {
+    const allocator = std.testing.allocator;
+    const limits = zigferencer.limits;
+    // Shapes as {k, n, segments}. n = 32765 ends in a short group at one segment, and n = 16390
+    // ends in a short workgroup at two. k = 128 gives each lane of a segment no word or one.
+    const shapes = [_][3]u32{ .{ 64, 32765, 1 }, .{ 128, 16390, 2 }, .{ 64, 5, 4 } };
+    for (shapes) |shape| {
+        try std.testing.expectEqual(shape[2], limits.spanSegments(shape[0], shape[1]));
+        var rows: u32 = 1;
+        while (rows <= kernels.LinearSpan.rows_max) : (rows += 1) {
+            _ = try runQ20SpanCheck(allocator, shape[0], shape[1], rows, .spread);
+        }
+    }
 }
 
 test "LinearReduce F32: the rows on z give the lane-order bits, none past the last row" {
@@ -691,11 +790,15 @@ test "LinearBatch and LinearGemm Q2_0: each stays within its tolerance of linear
     var gemm = try kernels.LinearGemm.init(&runner.ctx, .q2_0);
     defer gemm.deinit();
 
-    // Shapes as {b, k, n}: tails of both tiles, one GEMM tile, and two Bonsai-27B widths.
+    // Shapes as {b, k, n}: tails of both tiles, one GEMM tile, and two Bonsai-27B widths. At
+    // k = 1216 two full code groups come before a short group of 12 words, so a k-tile of the
+    // short group reads two slots.
     const shapes = [_][3]usize{
         .{ 5, 64, 40 },
         .{ 70, 192, 200 },
         .{ 64, 128, 64 },
+        .{ 70, 1216, 72 },
+        .{ 9, 1216, 40 },
         .{ 9, 5120, 96 },
         .{ 67, 17408, 64 },
     };

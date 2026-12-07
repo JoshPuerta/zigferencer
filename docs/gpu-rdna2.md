@@ -246,8 +246,14 @@ How the kernels use this:
   workgroups on each grid axis, and an lm_head of a registered model has up to 248320
   outputs. The loader takes up to `limits.max_vocab` (262144). So the groups past
   `limits.reduce_grid_x` (32768) fold onto the y axis of the grid.
-- `linear_q2_0_reduce` keeps the map of the Q8_0 kernel. Lane `L` reads the 16 code
-  bytes of block `L` in one 16-byte load, so a wave reads 512 adjacent bytes.
+- `linear_q2_0_span` gives lane `L` of a wave the code words `L`, `L + 32`, and so on, of
+  each of the 4 outputs of the wave. So a wave reads 512 adjacent input bytes of a row and
+  128 adjacent code bytes of an output at each step, and each input load serves the 4
+  outputs. The load interleaves the code words of an output in groups of 32: slot `s` of
+  word `L` holds the 4 codes of input vec4 `32s + L` of a full group. So each of the 4
+  input loads of a wave reads 32 adjacent vec4s, and the 4 codes of one vec4 come out with
+  one shift and one mask. Each slot has its own block scale. One dispatch takes the 1 to 8
+  rows of a step, and a lane decodes each word once for all the rows.
   `linear_f32_reduce` gives lane `L` the elements `L`, `L + 32`, and so on, so a wave
   reads 128 adjacent bytes of the weight and of the input at each step.
 - The Hadamard rotation gives lane `t` the values `4t` to `4t + 3` of a block and their
@@ -285,8 +291,11 @@ A tile helps only when the same bytes feed more than one output.
 - The quant of each weight picks its kernels (`quantForms`), so one model can hold
   matrices of more than one quant. Q2_0 follows the rule of Q8_0. Its batch kernel
   steps K in tiles of 32, half a block, and its GEMM is the Q8_0 GEMM source compiled
-  with `W_Q2_0`. Q4_0 takes the matrix-vector kernel for one row only and has no GEMM.
-  The F32 matrix-vector kernel serves the small GDN gate matrices. It puts the rows of
+  with `W_Q2_0`. In a full group of interleaved code words, 4 tiles read the 4 slots of
+  the same 8 words. Both kernels visit these 4 tiles in sequence and keep the words in
+  registers. So they read 2 code words and one scale for 32 weights. Q4_0 takes the
+  matrix-vector kernel for one row only and has no GEMM. The F32 matrix-vector kernel
+  serves the small GDN gate matrices. It puts the rows of
   a step on the z axis of the grid, so one dispatch serves every row, and it has no
   batch or GEMM form.
 

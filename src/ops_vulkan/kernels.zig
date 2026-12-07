@@ -114,6 +114,7 @@ pub const kvCommitF16OneShot = attention.kvCommitF16OneShot;
 // The linear kernels.
 pub const LinearQ80 = linear.LinearQ80;
 pub const LinearReduce = linear.LinearReduce;
+pub const LinearSpan = linear.LinearSpan;
 pub const LinearQ80Subgroup = linear.LinearQ80Subgroup;
 pub const LinearBatch = linear.LinearBatch;
 pub const LinearGemm = linear.LinearGemm;
