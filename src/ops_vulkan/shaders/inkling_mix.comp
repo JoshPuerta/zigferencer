@@ -1,0 +1,274 @@
+// inkling_mix: the depth mix of `inkling.depthMix` on each row, with an optional RMS-norm
+// epilogue per output, one workgroup per row.
+//
+// What
+//   A visit mixes its depth states into the attention inputs, the messages, or the FFN input,
+//   and the head mixes the output blocks. One dispatch serves every row of a step. Output o of a
+//   row is the mix of query o, or the last state alone when the call has no query.
+//
+// Math
+//   State k of row i is a depth row `blocks[k]` for k < n_blocks, then the last state. With
+//   n = n_blocks + 1 states, `S_k = s_k * r_k` and `r_k = 1 / sqrt(sum_j s_kj^2 / d + mix_eps)`:
+//
+//     score_k = (sum_j S_kj * q_mj) * score_scale       score_scale = 1 / sqrt(d) from the host
+//     w_k     = exp(score_k - max_k score_k)             sum = w_0 + w_1 + ... in k order
+//     x_j     = (sum_k w_k * (s_kj * r_k)) * (1 / sum)   k ascending from zero
+//     y_j     = (x_j * r') * norm_w[o][j]                 when `norm` is 1, r' as r with norm_eps
+//
+//   Every sum over j runs the rmsnorm_batch order: lane l adds the j = l + 256 t ascending, then
+//   a tree folds the 256 partials at stride 128, 64, ..., 1. The sums over k run as the naive op.
+//   With no query, x is the last state itself, as a visit without a mix copies `cur`.
+//
+// Schedule
+//   grid       (rows, 1, 1)
+//   workgroup  256 lanes. Workgroup i owns row i and every output of it.
+//   lane       Lane l owns the elements j = l, l + 256, ... below d.
+//
+//     pass 1  squares   each lane sums the squares of each state, one LDS column per state
+//     pass 2  tree      8 levels fold the columns, then lanes k < n write r_k
+//     pass 3  scores    per output: each lane sums the score terms of each state, one column each
+//     pass 4  tree      8 levels fold the score columns
+//     pass 5  softmax   lane 0 forms the weights and 1 / sum in k order
+//     pass 6  squares   each lane sums the squares of its x_j
+//     pass 7  tree      8 levels fold that one column
+//     pass 8  write     each lane forms x_j again, in the same order, and writes x_j or y_j
+//
+//   No count of the schedule depends on the rows, so row i gets the bits of a dispatch of row i
+//   alone.
+//
+// Memory
+//   LDS: one column of 256 partials per state, the 16 norm factors, and the 16 weights with
+//   1 / sum. The driver limit is 32 KiB.
+//
+//     lds_sum  [STATES_MAX * 256] f32  16 KiB
+//     lds_r    [STATES_MAX] f32
+//     lds_w    [STATES_MAX + 1] f32
+//
+// Hardware
+//   Waves: 256 lanes are 8 wave32 waves. The rows are independent, so the workgroups need no sync.
+//   Loads: the lanes of a wave read adjacent floats of a state row, the query, and the weight.
+//   Pass 8 reads every state again in place of an LDS copy of the output row, because a row of
+//   2304 floats per output passes the LDS budget at 4 outputs.
+//   Tails: a lane with l >= d sums nothing, and it still reaches every barrier.
+//
+// Numerics
+//   Tolerance: `InklingMix` declares `.relative = 1e-4`. Every add and multiply is `precise`.
+//   With u = 2^-24, m = ceil(d / 256), and the Vulkan limits (exp 3 + 2|x| ulp, division 2.5 ulp,
+//   sqrt 4.5 ulp), r_k errs by rho = (m / 2 + 22) u, a score by delta = (1.5 m + 32) u A with
+//   A = max_k sum_j |S_kj q_mj| / sqrt(d), and x_j by
+//   (2 delta + (rho / u + 2 n + 18 + 10 ln(n + 1)) u) max|S|. The norm adds rho to y, and an error
+//   E of x moves y_j by at most |norm_w_j| r' E (1 + |x_j| r').
+//
+// Bindings
+//   0     readonly   f32  depth[rows * depth_rstride]     state k < n_blocks of row i at
+//                                                          i * depth_rstride + blocks[k] * d
+//   1     readonly   f32  last[]                          the last state of row i at
+//                                                          last_off + i * last_rstride
+//   2     readonly   f32  query[n_queries * d]
+//   3     readonly   f32  norm_w[]                        output o at o * norm_ostride
+//   4     writeonly  f32  out[]                           output o of row i at
+//                                                          o * out_ostride + i * out_rstride
+//   push  uvec4 blocks (16 byte indices), uint d, n_blocks, n_queries, depth_rstride, last_off,
+//         last_rstride, out_rstride, out_ostride, norm, norm_ostride, float mix_eps, norm_eps,
+//         score_scale
+
+#version 450
+
+// -- configuration ----------------------------------------------------------
+// `InklingMix.states_max` and `InklingMix.lanes` hold the same values on the host.
+#define LANES 256u
+#define STATES_MAX 16u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer DepthBuf {
+    float data[];
+} depth_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer LastBuf {
+    float data[];
+} last_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer QueryBuf {
+    float data[];
+} query_buf;
+
+layout(std430, set = 0, binding = 3) readonly buffer NormBuf {
+    float data[];
+} norm_buf;
+
+layout(std430, set = 0, binding = 4) writeonly buffer OutBuf {
+    float data[];
+} out_buf;
+
+layout(push_constant) uniform Params {
+    uvec4 blocks;
+    uint d;
+    uint n_blocks;
+    uint n_queries;
+    uint depth_rstride;
+    uint last_off;
+    uint last_rstride;
+    uint out_rstride;
+    uint out_ostride;
+    uint norm;
+    uint norm_ostride;
+    float mix_eps;
+    float norm_eps;
+    float score_scale;
+} params;
+
+shared float lds_sum[STATES_MAX * LANES];
+shared float lds_r[STATES_MAX];
+shared float lds_w[STATES_MAX + 1u];
+
+// -- helpers ----------------------------------------------------------------
+uint blockIndex(uint k) {
+    return (params.blocks[k / 4u] >> (8u * (k % 4u))) & 255u;
+}
+
+float stateAt(uint row, uint k, uint j) {
+    if (k < params.n_blocks) {
+        return depth_buf.data[row * params.depth_rstride + blockIndex(k) * params.d + j];
+    }
+
+    return last_buf.data[params.last_off + row * params.last_rstride + j];
+}
+
+// The mix value x_j of query weights in `lds_w`, or the last state when the call has no query.
+float mixAt(uint row, uint n_states, uint j) {
+    if (params.n_queries == 0u) {
+        return stateAt(row, params.n_blocks, j);
+    }
+
+    precise float acc = 0.0;
+    for (uint k = 0u; k < n_states; k++) {
+        precise float s = stateAt(row, k, j) * lds_r[k];
+        acc += lds_w[k] * s;
+    }
+
+    precise float x = acc * lds_w[STATES_MAX];
+    return x;
+}
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint local = gl_LocalInvocationID.x;
+    uint d = params.d;
+    uint n_states = params.n_blocks + 1u;
+    uint n_mix = params.n_queries > 0u ? n_states : 0u;
+    uint n_out = max(params.n_queries, 1u);
+
+    // Pass 1: the sum of squares of each state.
+    for (uint k = 0u; k < n_mix; k++) {
+        precise float acc = 0.0;
+        for (uint j = local; j < d; j += LANES) {
+            precise float v = stateAt(row, k, j);
+            acc += v * v;
+        }
+
+        lds_sum[k * LANES + local] = acc;
+    }
+
+    barrier();
+
+    // Pass 2: entry i of each column takes entry i + h at level h.
+    for (uint h = LANES / 2u; h > 0u; h >>= 1) {
+        for (uint e = local; e < n_mix * h; e += LANES) {
+            uint c = e / h;
+            uint i = e - c * h;
+            lds_sum[c * LANES + i] += lds_sum[c * LANES + i + h];
+        }
+
+        barrier();
+    }
+
+    if (local < n_mix) {
+        precise float mean = lds_sum[local * LANES] / float(d) + params.mix_eps;
+        lds_r[local] = 1.0 / sqrt(mean);
+    }
+
+    barrier();
+
+    for (uint o = 0u; o < n_out; o++) {
+        // Pass 3: the score terms of query o.
+        for (uint k = 0u; k < n_mix; k++) {
+            precise float acc = 0.0;
+            for (uint j = local; j < d; j += LANES) {
+                precise float s = stateAt(row, k, j) * lds_r[k];
+                acc += s * query_buf.data[o * d + j];
+            }
+
+            lds_sum[k * LANES + local] = acc;
+        }
+
+        barrier();
+
+        // Pass 4: the same tree over the score columns.
+        for (uint h = LANES / 2u; h > 0u; h >>= 1) {
+            for (uint e = local; e < n_mix * h; e += LANES) {
+                uint c = e / h;
+                uint i = e - c * h;
+                lds_sum[c * LANES + i] += lds_sum[c * LANES + i + h];
+            }
+
+            barrier();
+        }
+
+        // Pass 5: the softmax in the order of the naive op.
+        if (local == 0u && n_mix > 0u) {
+            precise float top = lds_sum[0] * params.score_scale;
+            for (uint k = 0u; k < n_mix; k++) {
+                precise float score = lds_sum[k * LANES] * params.score_scale;
+                lds_w[k] = score;
+                top = max(top, score);
+            }
+
+            precise float sum = 0.0;
+            for (uint k = 0u; k < n_mix; k++) {
+                precise float w = exp(lds_w[k] - top);
+                lds_w[k] = w;
+                sum += w;
+            }
+
+            lds_w[STATES_MAX] = 1.0 / sum;
+        }
+
+        barrier();
+
+        // Pass 6: the sum of squares of the output row.
+        precise float sq = 0.0;
+        for (uint j = local; j < d; j += LANES) {
+            precise float x = mixAt(row, n_states, j);
+            sq += x * x;
+        }
+
+        lds_sum[local] = sq;
+        barrier();
+
+        // Pass 7: the tree over that one column.
+        for (uint h = LANES / 2u; h > 0u; h >>= 1) {
+            if (local < h) lds_sum[local] += lds_sum[local + h];
+            barrier();
+        }
+
+        precise float mean = lds_sum[0] / float(d) + params.norm_eps;
+        precise float r_out = 1.0 / sqrt(mean);
+        uint dst = o * params.out_ostride + row * params.out_rstride;
+
+        // Pass 8: the output, x_j or its norm.
+        for (uint j = local; j < d; j += LANES) {
+            precise float x = mixAt(row, n_states, j);
+            if (params.norm != 0u) {
+                precise float y = x * r_out;
+                x = y * norm_buf.data[o * params.norm_ostride + j];
+            }
+
+            out_buf.data[dst + j] = x;
+        }
+
+        barrier();
+    }
+}

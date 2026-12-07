@@ -288,6 +288,48 @@ pub const gdn_chunk_norm_grouped_spv: [
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("gdn_chunk_norm_grouped.spv").*;
 
+pub const inkling_mix_spv: [
+    @embedFile(
+        "inkling_mix.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("inkling_mix.spv").*;
+
+pub const inkling_gate_spv: [
+    @embedFile(
+        "inkling_gate.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("inkling_gate.spv").*;
+
+pub const inkling_control_spv: [
+    @embedFile(
+        "inkling_control.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("inkling_control.spv").*;
+
+pub const inkling_prep_spv: [
+    @embedFile(
+        "inkling_prep.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("inkling_prep.spv").*;
+
+pub const inkling_prep_f16_spv: [
+    @embedFile(
+        "inkling_prep_f16.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("inkling_prep_f16.spv").*;
+
+pub const inkling_conv_res_spv: [
+    @embedFile(
+        "inkling_conv_res.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("inkling_conv_res.spv").*;
+
+pub const moe_sum_conv_spv: [
+    @embedFile(
+        "moe_sum_conv.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("moe_sum_conv.spv").*;
+
 /// The name of each SPIR-V blob, keyed by its address. A trace build reads it to name the shader
 /// of a recorded dispatch, and a build without trace holds an empty table.
 pub const spv_names: []const SpvName = if (core_log.hot) &.{
@@ -338,6 +380,13 @@ pub const spv_names: []const SpvName = if (core_log.hot) &.{
     .{ .code = &gdn_decode_grouped_spv, .name = "gdn_decode_grouped" },
     .{ .code = &gdn_chunk_scan_grouped_spv, .name = "gdn_chunk_scan_grouped" },
     .{ .code = &gdn_chunk_norm_grouped_spv, .name = "gdn_chunk_norm_grouped" },
+    .{ .code = &inkling_mix_spv, .name = "inkling_mix" },
+    .{ .code = &inkling_gate_spv, .name = "inkling_gate" },
+    .{ .code = &inkling_control_spv, .name = "inkling_control" },
+    .{ .code = &inkling_prep_spv, .name = "inkling_prep" },
+    .{ .code = &inkling_prep_f16_spv, .name = "inkling_prep_f16" },
+    .{ .code = &inkling_conv_res_spv, .name = "inkling_conv_res" },
+    .{ .code = &moe_sum_conv_spv, .name = "moe_sum_conv" },
 } else &.{};
 
 // -- types ------------------------------------------------------------------

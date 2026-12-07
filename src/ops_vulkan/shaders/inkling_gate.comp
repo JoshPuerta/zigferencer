@@ -1,0 +1,130 @@
+// inkling_gate: the loop gate of `inkling.loopGate` for each row and controller, the input of
+// the controller down projection.
+//
+// What
+//   A visit with messages runs up to three controllers on the attention inputs and one on the
+//   FFN mix. One dispatch writes the gate rows of every row and controller of one call.
+//
+// Math
+//   Controller c of row i reads x = x_c[i] and the message g = msg_c[i], both of width d:
+//
+//     r_x    = 1 / sqrt(sum_j x_j^2 / d + eps)        r_g the same over g
+//     gate   = concat(x * r_x, g * r_g)               2 d values
+//
+//   Each sum over j runs the rmsnorm_batch order: lane l adds the j = l + 256 t ascending, then
+//   a tree folds the 256 partials at stride 128, 64, ..., 1.
+//
+// Schedule
+//   grid       (rows, controllers, 1)
+//   workgroup  256 lanes. Workgroup (i, c) owns row i of controller c.
+//   lane       Lane l owns the elements j = l, l + 256, ... below d.
+//
+//     pass 1  squares  each lane sums the squares of x and of g, one LDS column each
+//     pass 2  tree     8 levels fold both columns
+//     pass 3  write    each lane writes its scaled elements of both halves
+//
+// Memory
+//   LDS: one column of 256 partials for x and one for g. The driver limit is 32 KiB.
+//
+//     lds_sum  [2 * 256] f32  2 KiB
+//
+// Hardware
+//   Waves: 256 lanes are 8 wave32 waves. The workgroups are independent.
+//   Loads: the lanes of a wave read adjacent floats of x and g, and write adjacent floats.
+//   Tails: a lane with l >= d sums nothing, and it still reaches every barrier.
+//
+// Numerics
+//   Tolerance: `InklingGate` declares `.relative = 1e-5`. Every add and multiply is `precise`.
+//   With u = 2^-24, m = ceil(d / 256), and the Vulkan limits (division 2.5 ulp, sqrt 4.5 ulp),
+//   r errs by rho = (m / 2 + 22) u, so each gate value errs by (rho / u + 1) u of its magnitude.
+//   The naive op adds (d / 2 + 4) u of its own. No count depends on the rows, so row i gets the
+//   bits of a dispatch of row i alone.
+//
+// Bindings
+//   0     readonly   f32  x[]      controller c of row i at x_off + c * x_cstride + i * x_rstride
+//   1     readonly   f32  msg[]    at msg_off + c * msg_cstride + i * msg_rstride
+//   2     writeonly  f32  gate[]   at c * out_cstride + i * out_rstride, 2 d values
+//   push  uint d, x_off, x_rstride, x_cstride, msg_off, msg_rstride, msg_cstride, out_rstride,
+//         out_cstride, float eps
+
+#version 450
+
+// -- configuration ----------------------------------------------------------
+// `InklingGate.lanes` holds the same value on the host.
+#define LANES 256u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer XBuf {
+    float data[];
+} x_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer MsgBuf {
+    float data[];
+} msg_buf;
+
+layout(std430, set = 0, binding = 2) writeonly buffer GateBuf {
+    float data[];
+} gate_buf;
+
+layout(push_constant) uniform Params {
+    uint d;
+    uint x_off;
+    uint x_rstride;
+    uint x_cstride;
+    uint msg_off;
+    uint msg_rstride;
+    uint msg_cstride;
+    uint out_rstride;
+    uint out_cstride;
+    float eps;
+} params;
+
+shared float lds_sum[2u * LANES];
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint ctrl = gl_WorkGroupID.y;
+    uint local = gl_LocalInvocationID.x;
+    uint d = params.d;
+    uint x_at = params.x_off + ctrl * params.x_cstride + row * params.x_rstride;
+    uint g_at = params.msg_off + ctrl * params.msg_cstride + row * params.msg_rstride;
+    uint dst = ctrl * params.out_cstride + row * params.out_rstride;
+
+    // Pass 1: the sums of squares of x and g.
+    precise float sx = 0.0;
+    precise float sg = 0.0;
+    for (uint j = local; j < d; j += LANES) {
+        precise float xv = x_buf.data[x_at + j];
+        precise float gv = msg_buf.data[g_at + j];
+        sx += xv * xv;
+        sg += gv * gv;
+    }
+
+    lds_sum[local] = sx;
+    lds_sum[LANES + local] = sg;
+    barrier();
+
+    // Pass 2: entry i of each column takes entry i + h at level h.
+    for (uint h = LANES / 2u; h > 0u; h >>= 1) {
+        if (local < h) {
+            lds_sum[local] += lds_sum[local + h];
+            lds_sum[LANES + local] += lds_sum[LANES + local + h];
+        }
+
+        barrier();
+    }
+
+    precise float mean_x = lds_sum[0] / float(d) + params.eps;
+    precise float mean_g = lds_sum[LANES] / float(d) + params.eps;
+    precise float r_x = 1.0 / sqrt(mean_x);
+    precise float r_g = 1.0 / sqrt(mean_g);
+
+    // Pass 3: both halves of the gate row.
+    for (uint j = local; j < d; j += LANES) {
+        gate_buf.data[dst + j] = x_buf.data[x_at + j] * r_x;
+        gate_buf.data[dst + d + j] = msg_buf.data[g_at + j] * r_g;
+    }
+}

@@ -64,6 +64,7 @@ const attention_split_defines = [_][]const u8{
     attn_queries_define,
 };
 const attention_split_f16_defines = [_][]const u8{kv_f16_define} ++ attention_split_defines;
+const inkling_prep_f16_defines = [_][]const u8{kv_f16_define};
 
 const q8_batch_defines = [_][]const u8{
     print("B_TILE={d}u", .{limits.q8_batch_b_tile}),
@@ -184,6 +185,13 @@ const vulkan_shaders = [_]Shader{
     .variant("gdn_decode_grouped", "gdn_decode", &gdn_grouped_defines),
     .variant("gdn_chunk_scan_grouped", "gdn_chunk_scan", &gdn_scan_grouped_defines),
     .variant("gdn_chunk_norm_grouped", "gdn_chunk_norm", &gdn_grouped_defines),
+    .{ .name = "inkling_mix" },
+    .{ .name = "inkling_gate" },
+    .{ .name = "inkling_control" },
+    .{ .name = "inkling_prep" },
+    .variant("inkling_prep_f16", "inkling_prep", &inkling_prep_f16_defines),
+    .{ .name = "inkling_conv_res" },
+    .{ .name = "moe_sum_conv" },
 };
 
 // -- constants: integration tests -------------------------------------------
@@ -224,6 +232,7 @@ const vulkan_integration_tests = [_][]const u8{
     "tests/vulkan_gdn_head_order_test.zig",
     "tests/vulkan_attention_test.zig",
     "tests/vulkan_prefill_kernels_test.zig",
+    "tests/vulkan_inkling_kernels_test.zig",
 };
 
 /// The tests that reach a fused or a hybrid runner. `src/main.zig` re-exports those runners under

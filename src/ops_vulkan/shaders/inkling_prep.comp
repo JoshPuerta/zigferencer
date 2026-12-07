@@ -1,0 +1,360 @@
+// inkling_prep: the K and V short convs, the clips of Q, K, and R, the norm of V, the log scale,
+// and the KV write of every row of one visit.
+//
+// What
+//   This kernel sits between the projections and the attention of a visit, in place of a KV
+//   commit. It runs the steps of the naive runner in its order: the convs, the clips, the V norm,
+//   the scale of a global visit, and the store of each K and V row at its region row.
+//
+// Math
+//   KV head g, lane l < hd, channel c = g * hd + l: the conv of `inkling.shortConv`, with dynamic
+//   taps a = taps[i][g * 4 ..] when `dynamic` is 1 (n = 9 terms, else 5):
+//
+//     acc = x_t + w0 h0 + w1 h1 + w2 h2 + w3 x_t [+ a0 x_t + a1 h2 + a2 h1 + a3 h0]
+//     y_t = acc * conv_scale                           conv_scale = 1 / sqrt(n) from the host
+//     clip(v, s, t) = v * f with f = t / |v| when |v| > t, else f = 1   (`inkling.normClip`)
+//     k = clip(y_k, 1, qk_clip)    v = y_v / sqrt(sum v^2 / hd + eps)
+//     q_h = clip(q_h * q_scale_h, qk_clip) * tau      r_h = clip(r_h * r_scale_h, rel_clip) * tau
+//
+//   tau is the log scale of the row on a global visit, else 1. The KV row of position p is
+//   p mod slot_rows on a ring (`wrap` 1), else p. The state and the history walk follow
+//   `inkling_conv_res.comp`. Each sum of squares runs one partial per lane, then a tree at
+//   stride 64, 32, ..., 1.
+//
+// Schedule
+//   grid       (n_kv_heads + n_heads, n_rows, 1)
+//   workgroup  128 lanes. Workgroup (g, 0) with g < n_kv_heads walks every row of KV head g in
+//              order. Workgroup (n_kv_heads + h, i) owns query head h and rank head h of row i.
+//              Workgroup (g, i > 0) leaves at once.
+//   lane       Lane l owns element l of a head.
+//
+//     pass 1  conv     each KV lane convolves K and V of its channel for row t
+//     pass 2  tree     7 levels fold the K and V squares of the head
+//     pass 3  write    each KV lane clips K, norms V, and stores both KV rows
+//     pass 4  tree     7 levels fold the Q and R squares of a query workgroup
+//
+//   The KV passes repeat per row with a barrier between rows. No count depends on the rows, so
+//   row i gets the bits of a dispatch of row i alone.
+//
+// Memory
+//   LDS: two columns of 128 partials. The driver limit is 32 KiB.
+//
+//     lds_sum  [2 * 128] f32  1 KiB  K and V squares, or Q and R squares
+//
+// Hardware
+//   Waves: 128 lanes are 4 wave32 waves. The lanes of a wave read adjacent channels of each
+//   projection row and state row, and write adjacent elements of a KV row.
+//   The KV walk is serial in the rows of the step: one workgroup per KV head carries the history
+//   of its channels in registers, so no LDS and no second dispatch carry the conv.
+//   Tails: a lane past the head width adds 0 to each tree, and it still reaches every barrier.
+//
+// Numerics
+//   Tolerance: `InklingPrep` declares `.relative = 1e-4`. The convs, the state, and tau equal the
+//   naive op bit for bit on the software device, where the test proves it. With u = 2^-24 and the
+//   Vulkan limits (division 2.5 ulp, sqrt 4.5 ulp),
+//   a clip factor errs by 18 u and the V norm factor by 21 u. A clip below the threshold keeps the
+//   bits. An f16 KV store rounds to nearest even (`RoundingModeRTE`), as the CPU narrowing does.
+//
+// Bindings
+//   0     readonly   uvec4  rows[n_rows]   slot, position, tau bits, 0
+//   1     readwrite  f32    q[]            row i at q_off + i * q_rstride
+//   2     readwrite  f32    r[]            row i at r_off + i * r_rstride
+//   3     readonly   f32    proj[]         K at k_off + i * k_rstride, V at v_off + i * v_rstride,
+//                                          taps at kt_off, vt_off + i * taps_rstride
+//   4     readonly   f32    q_scale[n_heads * hd]
+//   5     readonly   f32    r_scale[n_heads * rank]
+//   6     readonly   f32    k_conv[kv * 4]
+//   7     readonly   f32    v_conv[kv * 4]
+//   8     readwrite  f32    state[]        slot s at s * state_stride, K and V at their offsets
+//   9     writeonly  KV     k_region[]     slot s, row j at (s * slot_rows + j) * kv
+//   10    writeonly  KV     v_region[]     the same rows
+//   push  27 words, the `Params` block below
+//
+// Defines
+//   KV_F16  the f16 KV element type, else f32
+
+#version 450
+#ifdef KV_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_spirv_intrinsics : require
+#endif
+
+// -- configuration ----------------------------------------------------------
+// The KV store declares RoundingModeRTE at width 16, as `kv_commit_f16.comp` does.
+#ifdef KV_F16
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 16);
+#define KV_T float16_t
+#else
+#define KV_T float
+#endif
+
+// `InklingPrep.lanes` holds the same value on the host.
+#define LANES 128u
+#define NO_SLOT 0xffffffffu
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer RowsBuf {
+    uvec4 data[];
+} rows_buf;
+
+layout(std430, set = 0, binding = 1) buffer QBuf {
+    float data[];
+} q_buf;
+
+layout(std430, set = 0, binding = 2) buffer RBuf {
+    float data[];
+} r_buf;
+
+layout(std430, set = 0, binding = 3) readonly buffer ProjBuf {
+    float data[];
+} proj_buf;
+
+layout(std430, set = 0, binding = 4) readonly buffer QScaleBuf {
+    float data[];
+} q_scale_buf;
+
+layout(std430, set = 0, binding = 5) readonly buffer RScaleBuf {
+    float data[];
+} r_scale_buf;
+
+layout(std430, set = 0, binding = 6) readonly buffer KConvBuf {
+    float data[];
+} k_conv_buf;
+
+layout(std430, set = 0, binding = 7) readonly buffer VConvBuf {
+    float data[];
+} v_conv_buf;
+
+layout(std430, set = 0, binding = 8) buffer StateBuf {
+    float data[];
+} state_buf;
+
+layout(std430, set = 0, binding = 9) writeonly buffer KRegionBuf {
+    KV_T data[];
+} k_region_buf;
+
+layout(std430, set = 0, binding = 10) writeonly buffer VRegionBuf {
+    KV_T data[];
+} v_region_buf;
+
+layout(push_constant) uniform Params {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint rank;
+    uint n_rows;
+    uint q_off;
+    uint q_rstride;
+    uint r_off;
+    uint r_rstride;
+    uint k_off;
+    uint k_rstride;
+    uint v_off;
+    uint v_rstride;
+    uint kt_off;
+    uint vt_off;
+    uint taps_rstride;
+    uint dynamic;
+    uint state_stride;
+    uint k_state_off;
+    uint v_state_off;
+    uint slot_rows;
+    uint wrap;
+    uint global;
+    float qk_clip;
+    float rel_clip;
+    float eps;
+    float conv_scale;
+} params;
+
+shared float lds_sum[2u * LANES];
+
+// -- helpers ----------------------------------------------------------------
+// The clip factor of `inkling.normClip`. A norm at or below the threshold gives exactly 1.
+float clipFactor(float sum_sq, float threshold) {
+    precise float norm = sqrt(sum_sq);
+    precise float f = threshold / norm;
+    return norm > threshold ? f : 1.0;
+}
+
+// One conv step of channel c over the history h and the input x, in the order of the naive op.
+float convStep(float x, vec3 h, vec4 w, vec4 a, bool dynamic) {
+    precise float acc = x;
+    acc += w.x * h.x;
+    acc += w.y * h.y;
+    acc += w.z * h.z;
+    acc += w.w * x;
+    if (dynamic) {
+        acc += a.x * x;
+        acc += a.y * h.z;
+        acc += a.z * h.y;
+        acc += a.w * h.x;
+    }
+
+    precise float y = acc * params.conv_scale;
+    return y;
+}
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint local = gl_LocalInvocationID.x;
+    uint hd = params.head_dim;
+    uint kv = params.n_kv_heads * hd;
+    if (wg < params.n_kv_heads && row > 0u) return;
+
+    bool kv_group = wg < params.n_kv_heads;
+    uint walk = kv_group ? params.n_rows : 0u;
+    bool lane_on = local < hd;
+    uint c = wg * hd + local;
+    bool dynamic = params.dynamic != 0u;
+    vec4 wk = vec4(0.0);
+    vec4 wv = vec4(0.0);
+    if (kv_group && lane_on) {
+        wk = vec4(k_conv_buf.data[c * 4u], k_conv_buf.data[c * 4u + 1u],
+                  k_conv_buf.data[c * 4u + 2u], k_conv_buf.data[c * 4u + 3u]);
+        wv = vec4(v_conv_buf.data[c * 4u], v_conv_buf.data[c * 4u + 1u],
+                  v_conv_buf.data[c * 4u + 2u], v_conv_buf.data[c * 4u + 3u]);
+    }
+
+    vec3 hk = vec3(0.0);
+    vec3 hv = vec3(0.0);
+    uint slot = NO_SLOT;
+    uint k_at = 0u;
+    uint v_at = 0u;
+    for (uint t = 0u; t < walk; t++) {
+        uvec4 rec = rows_buf.data[t];
+
+        // Pass 1: the K and V convs of channel c, with a history swap at a new slot.
+        precise float yk = 0.0;
+        precise float yv = 0.0;
+        if (lane_on) {
+            if (rec.x != slot) {
+                if (slot != NO_SLOT) {
+                    state_buf.data[k_at] = hk.x;
+                    state_buf.data[k_at + kv] = hk.y;
+                    state_buf.data[k_at + 2u * kv] = hk.z;
+                    state_buf.data[v_at] = hv.x;
+                    state_buf.data[v_at + kv] = hv.y;
+                    state_buf.data[v_at + 2u * kv] = hv.z;
+                }
+
+                slot = rec.x;
+                k_at = slot * params.state_stride + params.k_state_off + c;
+                v_at = slot * params.state_stride + params.v_state_off + c;
+                hk = vec3(state_buf.data[k_at], state_buf.data[k_at + kv],
+                          state_buf.data[k_at + 2u * kv]);
+                hv = vec3(state_buf.data[v_at], state_buf.data[v_at + kv],
+                          state_buf.data[v_at + 2u * kv]);
+            }
+
+            vec4 ak = vec4(0.0);
+            vec4 av = vec4(0.0);
+            if (dynamic) {
+                uint kt = params.kt_off + t * params.taps_rstride + wg * 4u;
+                uint vt = params.vt_off + t * params.taps_rstride + wg * 4u;
+                ak = vec4(proj_buf.data[kt], proj_buf.data[kt + 1u], proj_buf.data[kt + 2u],
+                          proj_buf.data[kt + 3u]);
+                av = vec4(proj_buf.data[vt], proj_buf.data[vt + 1u], proj_buf.data[vt + 2u],
+                          proj_buf.data[vt + 3u]);
+            }
+
+            float xk = proj_buf.data[params.k_off + t * params.k_rstride + c];
+            float xv = proj_buf.data[params.v_off + t * params.v_rstride + c];
+            yk = convStep(xk, hk, wk, ak, dynamic);
+            yv = convStep(xv, hv, wv, av, dynamic);
+            hk = vec3(hk.y, hk.z, xk);
+            hv = vec3(hv.y, hv.z, xv);
+        }
+
+        lds_sum[local] = yk * yk;
+        lds_sum[LANES + local] = yv * yv;
+        barrier();
+
+        // Pass 2: entry i of each column takes entry i + h at level h.
+        for (uint h = LANES / 2u; h > 0u; h >>= 1) {
+            if (local < h) {
+                lds_sum[local] += lds_sum[local + h];
+                lds_sum[LANES + local] += lds_sum[LANES + local + h];
+            }
+
+            barrier();
+        }
+
+        // Pass 3: the K clip, the V norm, and the store at the region row.
+        precise float fk = clipFactor(lds_sum[0], params.qk_clip);
+        precise float mean = lds_sum[LANES] / float(hd) + params.eps;
+        precise float rv = 1.0 / sqrt(mean);
+        uint kv_row = params.wrap != 0u ? rec.y % params.slot_rows : rec.y;
+        uint dst = (rec.x * params.slot_rows + kv_row) * kv + c;
+        if (lane_on) {
+            precise float k_out = yk * fk;
+            precise float v_out = yv * rv;
+            k_region_buf.data[dst] = KV_T(k_out);
+            v_region_buf.data[dst] = KV_T(v_out);
+        }
+
+        barrier();
+    }
+
+    if (kv_group && lane_on && slot != NO_SLOT) {
+        state_buf.data[k_at] = hk.x;
+        state_buf.data[k_at + kv] = hk.y;
+        state_buf.data[k_at + 2u * kv] = hk.z;
+        state_buf.data[v_at] = hv.x;
+        state_buf.data[v_at + kv] = hv.y;
+        state_buf.data[v_at + 2u * kv] = hv.z;
+    }
+
+    // The query part: head h of row i, Q and R side by side.
+    uint n_q = kv_group ? 0u : 1u;
+    uint head = wg - params.n_kv_heads;
+    uint q_at = params.q_off + row * params.q_rstride + head * hd + local;
+    uint r_at = params.r_off + row * params.r_rstride + head * params.rank + local;
+    bool q_on = n_q > 0u && lane_on;
+    bool r_on = n_q > 0u && local < params.rank;
+    precise float qs = 0.0;
+    precise float rs = 0.0;
+    if (q_on) {
+        qs = q_buf.data[q_at] * q_scale_buf.data[head * hd + local];
+    }
+
+    if (r_on) {
+        rs = r_buf.data[r_at] * r_scale_buf.data[head * params.rank + local];
+    }
+
+    for (uint e = 0u; e < n_q; e++) {
+        lds_sum[local] = qs * qs;
+        lds_sum[LANES + local] = rs * rs;
+        barrier();
+
+        // Pass 4: the same tree over the Q and R columns.
+        for (uint h = LANES / 2u; h > 0u; h >>= 1) {
+            if (local < h) {
+                lds_sum[local] += lds_sum[local + h];
+                lds_sum[LANES + local] += lds_sum[LANES + local + h];
+            }
+
+            barrier();
+        }
+    }
+
+    if (n_q == 0u) return;
+
+    precise float tau = params.global != 0u ? uintBitsToFloat(rows_buf.data[row].z) : 1.0;
+    precise float fq = clipFactor(lds_sum[0], params.qk_clip);
+    precise float fr = clipFactor(lds_sum[LANES], params.rel_clip);
+    precise float q_out = qs * fq;
+    precise float r_out = rs * fr;
+    if (q_on) {
+        q_buf.data[q_at] = params.global != 0u ? q_out * tau : q_out;
+    }
+
+    if (r_on) {
+        r_buf.data[r_at] = params.global != 0u ? r_out * tau : r_out;
+    }
+}

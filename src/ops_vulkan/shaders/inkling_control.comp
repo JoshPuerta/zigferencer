@@ -1,0 +1,161 @@
+// inkling_control: the loop control of `inkling.loopControl` for each row and controller, with
+// the RMS norm of the result.
+//
+// What
+//   The controller of a visit with messages ends here. The gain and forget logits come from the
+//   controller projections, and the normed result is the input of the next projection or of the
+//   router. One dispatch serves every row and controller of one call.
+//
+// Math
+//   Controller c of row i reads x = x_c[i], the message g = msg_c[i], the gain logits a, and the
+//   forget logits f:
+//
+//     z_j  = (x_j - tanh(f_j) * x_j) + tanh(a_j) * g_j
+//     r    = 1 / sqrt(sum_j z_j^2 / d + eps)
+//     y_j  = (z_j * r) * norm_w[c][j]
+//
+//   `tanh(v) = sign(v) * (1 - e) / (1 + e)` with `e = exp(-2 |v|)`, a form with no overflow. The
+//   sum over j runs the rmsnorm_batch order: lane l adds the j = l + 256 t ascending, then a tree
+//   folds the 256 partials at stride 128, 64, ..., 1.
+//
+// Schedule
+//   grid       (rows, controllers, 1)
+//   workgroup  256 lanes. Workgroup (i, c) owns row i of controller c.
+//   lane       Lane l owns the elements j = l, l + 256, ... below d.
+//
+//     pass 1  squares  each lane forms its z_j and sums their squares
+//     pass 2  tree     8 levels fold the column
+//     pass 3  write    each lane forms its z_j again, in the same order, and writes y_j
+//
+// Memory
+//   LDS: one column of 256 partials. The driver limit is 32 KiB.
+//
+//     lds_sum  [256] f32  1 KiB
+//
+// Hardware
+//   Waves: 256 lanes are 8 wave32 waves. The workgroups are independent.
+//   Pass 3 reads the inputs again in place of an LDS copy of z, because the reads are adjacent
+//   floats of each wave and the row is 9 KiB at d = 2304.
+//   Tails: a lane with l >= d sums nothing, and it still reaches every barrier.
+//
+// Numerics
+//   Tolerance: `InklingControl` declares `.relative = 1e-4`. Every add and multiply is `precise`.
+//   With u = 2^-24, m = ceil(d / 256), and the Vulkan limits (exp 3 + 2|v| ulp, division 2.5 ulp,
+//   sqrt 4.5 ulp), the tanh form errs by at most 19 u absolute. Its relative error is larger near
+//   zero: about 3e-5 at |v| = 1e-3, because `1 - e` cancels. So z_j errs by
+//   E_j = 19 u (|x_j| + |g_j|) + 4 u s_j with s_j = |x_j| + |tanh(f_j) x_j| + |tanh(a_j) g_j|.
+//   r errs by rho = (m / 2 + 22) u. The rows share no count, so a row keeps the bits of the row
+//   alone.
+//
+// Bindings
+//   0     readonly   f32  x[]       at x_off + c * x_cstride + i * x_rstride
+//   1     readonly   f32  msg[]     at msg_off + c * msg_cstride + i * msg_rstride
+//   2     readonly   f32  logits[]  gain at gf_off + c * gf_cstride + i * gf_rstride, forget at
+//                                   forget_off past it
+//   3     readonly   f32  norm_w[]  controller c at c * norm_cstride
+//   4     writeonly  f32  out[]     at c * out_cstride + i * out_rstride
+//   push  uint d, x_off, x_rstride, x_cstride, msg_off, msg_rstride, msg_cstride, gf_off,
+//         gf_rstride, gf_cstride, forget_off, norm_cstride, out_rstride, out_cstride, float eps
+
+#version 450
+
+// -- configuration ----------------------------------------------------------
+// `InklingControl.lanes` holds the same value on the host.
+#define LANES 256u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer XBuf {
+    float data[];
+} x_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer MsgBuf {
+    float data[];
+} msg_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer LogitsBuf {
+    float data[];
+} logits_buf;
+
+layout(std430, set = 0, binding = 3) readonly buffer NormBuf {
+    float data[];
+} norm_buf;
+
+layout(std430, set = 0, binding = 4) writeonly buffer OutBuf {
+    float data[];
+} out_buf;
+
+layout(push_constant) uniform Params {
+    uint d;
+    uint x_off;
+    uint x_rstride;
+    uint x_cstride;
+    uint msg_off;
+    uint msg_rstride;
+    uint msg_cstride;
+    uint gf_off;
+    uint gf_rstride;
+    uint gf_cstride;
+    uint forget_off;
+    uint norm_cstride;
+    uint out_rstride;
+    uint out_cstride;
+    float eps;
+} params;
+
+shared float lds_sum[LANES];
+
+// -- helpers ----------------------------------------------------------------
+float tanhStable(float v) {
+    precise float e = exp(-2.0 * abs(v));
+    precise float t = (1.0 - e) / (1.0 + e);
+    return v < 0.0 ? -t : t;
+}
+
+float controlAt(uint x_at, uint g_at, uint gf_at, uint j) {
+    precise float x = x_buf.data[x_at + j];
+    precise float tf = tanhStable(logits_buf.data[gf_at + params.forget_off + j]);
+    precise float ta = tanhStable(logits_buf.data[gf_at + j]);
+    precise float kept = x - tf * x;
+    precise float z = kept + ta * msg_buf.data[g_at + j];
+    return z;
+}
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint ctrl = gl_WorkGroupID.y;
+    uint local = gl_LocalInvocationID.x;
+    uint d = params.d;
+    uint x_at = params.x_off + ctrl * params.x_cstride + row * params.x_rstride;
+    uint g_at = params.msg_off + ctrl * params.msg_cstride + row * params.msg_rstride;
+    uint gf_at = params.gf_off + ctrl * params.gf_cstride + row * params.gf_rstride;
+    uint w_at = ctrl * params.norm_cstride;
+    uint dst = ctrl * params.out_cstride + row * params.out_rstride;
+
+    // Pass 1: the sum of squares of z.
+    precise float sq = 0.0;
+    for (uint j = local; j < d; j += LANES) {
+        precise float z = controlAt(x_at, g_at, gf_at, j);
+        sq += z * z;
+    }
+
+    lds_sum[local] = sq;
+    barrier();
+
+    // Pass 2: entry i takes entry i + h at level h.
+    for (uint h = LANES / 2u; h > 0u; h >>= 1) {
+        if (local < h) lds_sum[local] += lds_sum[local + h];
+        barrier();
+    }
+
+    precise float mean = lds_sum[0] / float(d) + params.eps;
+    precise float r = 1.0 / sqrt(mean);
+
+    // Pass 3: the normed result.
+    for (uint j = local; j < d; j += LANES) {
+        precise float y = controlAt(x_at, g_at, gf_at, j) * r;
+        out_buf.data[dst + j] = y * norm_buf.data[w_at + j];
+    }
+}

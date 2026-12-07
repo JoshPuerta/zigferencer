@@ -1,0 +1,166 @@
+// moe_sum_conv: the expert sum of `moe.sumExperts`, the post conv of `inkling.shortConv` with
+// static taps, the residual into `cur`, and the keep into a depth buffer.
+//
+// What
+//   This kernel ends a visit. It sums the expert outputs of each row in rank order, convolves the
+//   sum with the history of its slot, adds the FFN input, and writes `cur`. A visit whose output a
+//   later mix reads also writes `cur` into its depth buffer.
+//
+// Math
+//   Row t holds `used` pairs p = t * used + k. With the route weights v_p and the expert outputs
+//   downs[p], channel c of row t:
+//
+//     m_t  = ((0 + v_p0 * downs[p0][c]) + v_p1 * downs[p1][c]) + ...   k ascending
+//     acc  = m_t + w0 * h0 + w1 * h1 + w2 * h2 + w3 * m_t               added left to right
+//     y_t  = acc * scale                                              scale = 1 / sqrt(5)
+//     h0, h1, h2 = h1, h2, m_t
+//     cur[t][c] = ffn_in[t][c] + y_t, and depth[keep_off + t * keep_rstride + c] too on a keep
+//
+//   The state holds the 3 inputs before the current token, lag-major and oldest first. Lane c
+//   walks the rows in order, and a row of another slot writes the history back and loads its own,
+//   so a run of one slot reads `[state | xs]` as one history, as the naive op does.
+//
+// Schedule
+//   grid       (ceil(d / 64), 1, 1)
+//   workgroup  64 lanes, one channel each.
+//   lane       Lane c owns channel c of every row and of the state of every slot.
+//
+// Hardware
+//   Waves: 64 lanes are 2 wave32 waves. No lane reads a channel of another lane, so the kernel
+//   holds no barrier and no LDS.
+//   Loads: the lanes of a wave read adjacent floats of each expert output and state row. The
+//   route weights of a row are one broadcast load for the wave.
+//   Tails: a lane past d leaves at once.
+//
+// Numerics
+//   Bit-exact: every multiply and add is `precise` and runs in the order of the naive ops, and the
+//   host computes `scale` with the f32 expression of the conv op. So `cur`, the kept row, and the
+//   state equal the naive ops bit for bit, at any row count and in any split of a run. The test
+//   proves the bits on the software device. A hardware compiler can fuse a multiply and an add
+//   despite `precise`, so bit parity with the CPU there needs a run on that device. Row
+//   invariance holds on any device, because each row runs the same code.
+//
+// Bindings
+//   0     readonly   uvec4  rows[n_rows]               slot, position, tau bits, 0
+//   1     readonly   f32    downs[n_rows * used * d]   pair p at p * d
+//   2     readonly   f32    route_w[n_rows * used]
+//   3     readonly   f32    weight[d * 4]
+//   4     readwrite  f32    state[]                    slot s at s * state_stride + state_off
+//   5     readonly   f32    ffn_in[n_rows * d]
+//   6     writeonly  f32    cur[n_rows * d]
+//   7     writeonly  f32    depth[]                    written only when keep is 1
+//   push  uint d, n_rows, used, state_stride, state_off, keep, keep_off, keep_rstride,
+//         float scale
+
+#version 450
+
+// -- configuration ----------------------------------------------------------
+// The marker of a lane that holds no history yet.
+#define NO_SLOT 0xffffffffu
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer RowsBuf {
+    uvec4 data[];
+} rows_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer DownsBuf {
+    float data[];
+} downs_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer RouteBuf {
+    float data[];
+} route_buf;
+
+layout(std430, set = 0, binding = 3) readonly buffer WeightBuf {
+    float data[];
+} weight_buf;
+
+layout(std430, set = 0, binding = 4) buffer StateBuf {
+    float data[];
+} state_buf;
+
+layout(std430, set = 0, binding = 5) readonly buffer FfnInBuf {
+    float data[];
+} ffn_in_buf;
+
+layout(std430, set = 0, binding = 6) writeonly buffer CurBuf {
+    float data[];
+} cur_buf;
+
+layout(std430, set = 0, binding = 7) writeonly buffer DepthBuf {
+    float data[];
+} depth_buf;
+
+layout(push_constant) uniform Params {
+    uint d;
+    uint n_rows;
+    uint used;
+    uint state_stride;
+    uint state_off;
+    uint keep;
+    uint keep_off;
+    uint keep_rstride;
+    float scale;
+} params;
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    uint d = params.d;
+    if (c >= d) return;
+
+    precise float w0 = weight_buf.data[c * 4u];
+    precise float w1 = weight_buf.data[c * 4u + 1u];
+    precise float w2 = weight_buf.data[c * 4u + 2u];
+    precise float w3 = weight_buf.data[c * 4u + 3u];
+    precise float h0 = 0.0;
+    precise float h1 = 0.0;
+    precise float h2 = 0.0;
+    uint slot = NO_SLOT;
+    uint at = 0u;
+    for (uint t = 0u; t < params.n_rows; t++) {
+        uint s = rows_buf.data[t].x;
+        if (s != slot) {
+            if (slot != NO_SLOT) {
+                state_buf.data[at] = h0;
+                state_buf.data[at + d] = h1;
+                state_buf.data[at + 2u * d] = h2;
+            }
+
+            slot = s;
+            at = s * params.state_stride + params.state_off + c;
+            h0 = state_buf.data[at];
+            h1 = state_buf.data[at + d];
+            h2 = state_buf.data[at + 2u * d];
+        }
+
+        precise float m = 0.0;
+        for (uint k = 0u; k < params.used; k++) {
+            uint p = t * params.used + k;
+            m += route_buf.data[p] * downs_buf.data[p * d + c];
+        }
+
+        precise float acc = m;
+        acc += w0 * h0;
+        acc += w1 * h1;
+        acc += w2 * h2;
+        acc += w3 * m;
+        precise float y = acc * params.scale;
+        h0 = h1;
+        h1 = h2;
+        h2 = m;
+        precise float out_c = ffn_in_buf.data[t * d + c] + y;
+        cur_buf.data[t * d + c] = out_c;
+        if (params.keep != 0u) {
+            depth_buf.data[params.keep_off + t * params.keep_rstride + c] = out_c;
+        }
+    }
+
+    if (slot != NO_SLOT) {
+        state_buf.data[at] = h0;
+        state_buf.data[at + d] = h1;
+        state_buf.data[at + 2u * d] = h2;
+    }
+}

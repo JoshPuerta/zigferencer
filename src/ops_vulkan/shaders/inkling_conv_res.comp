@@ -1,0 +1,150 @@
+// inkling_conv_res: the post conv of the attention output, `inkling.shortConv` with static taps,
+// and the block rule into the FFN input.
+//
+// What
+//   This kernel ends the attention part of a visit. It convolves the output projection of every
+//   row with the history of its slot, keeps the last 3 inputs of each slot, and starts the FFN
+//   input: the conv output on a block start, else `cur` plus the conv output.
+//
+// Math
+//   A stream of width d keeps the 3 inputs before the current token, lag-major and oldest first:
+//   `state[j * d + c]` holds `x[t - 3 + j][c]`, so h0, h1, h2 = state rows 0, 1, 2. For token t
+//   of channel c with taps w = weight[c * 4 ..]:
+//
+//     acc  = x_t + w0 * h0 + w1 * h1 + w2 * h2 + w3 * x_t       added left to right
+//     y_t  = acc * scale                                         scale = 1 / sqrt(5) from the host
+//     h0, h1, h2 = h1, h2, x_t
+//     ffn_in[t][c] = block_start ? y_t : cur[t][c] + y_t
+//
+//   Lane c walks the rows in order. A row of another slot than the row before writes the history
+//   back and loads the history of its own slot, so a run of rows of one slot reads `[state | xs]`
+//   as one history, as the naive op does.
+//
+// Schedule
+//   grid       (ceil(d / 64), 1, 1)
+//   workgroup  64 lanes, one channel each.
+//   lane       Lane c owns channel c of every row and of the state of every slot.
+//
+// Hardware
+//   Waves: 64 lanes are 2 wave32 waves. No lane reads a channel of another lane, so the kernel
+//   holds no barrier and no LDS.
+//   Loads: the lanes of a wave read adjacent floats of each row and of each state row.
+//   Tails: a lane past d leaves at once.
+//
+// Numerics
+//   Bit-exact: every multiply and add is `precise` and runs in the order of the naive op, and the
+//   host computes `scale` with the f32 expression of that op. So each output, the FFN input, and
+//   the state equal the naive op bit for bit, at any row count and in any split of a run. The
+//   test proves the bits on the software device. A hardware compiler can fuse a multiply and an
+//   add despite `precise`, so bit parity with the CPU there needs a run on that device. Row
+//   invariance holds on any device, because each row runs the same code.
+//
+// Bindings
+//   0     readonly   uvec4  rows[n_rows]          slot, position, tau bits, 0
+//   1     readonly   f32    x[n_rows * x_rstride]
+//   2     readonly   f32    weight[d * 4]
+//   3     readwrite  f32    state[]               slot s at s * state_stride + state_off
+//   4     readonly   f32    cur[n_rows * d]
+//   5     writeonly  f32    post[n_rows * d]
+//   6     writeonly  f32    ffn_in[n_rows * d]
+//   push  uint d, n_rows, x_rstride, state_stride, state_off, block_start, float scale
+
+#version 450
+
+// -- configuration ----------------------------------------------------------
+// The marker of a lane that holds no history yet.
+#define NO_SLOT 0xffffffffu
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer RowsBuf {
+    uvec4 data[];
+} rows_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer XBuf {
+    float data[];
+} x_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer WeightBuf {
+    float data[];
+} weight_buf;
+
+layout(std430, set = 0, binding = 3) buffer StateBuf {
+    float data[];
+} state_buf;
+
+layout(std430, set = 0, binding = 4) readonly buffer CurBuf {
+    float data[];
+} cur_buf;
+
+layout(std430, set = 0, binding = 5) writeonly buffer PostBuf {
+    float data[];
+} post_buf;
+
+layout(std430, set = 0, binding = 6) writeonly buffer FfnInBuf {
+    float data[];
+} ffn_in_buf;
+
+layout(push_constant) uniform Params {
+    uint d;
+    uint n_rows;
+    uint x_rstride;
+    uint state_stride;
+    uint state_off;
+    uint block_start;
+    float scale;
+} params;
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    uint d = params.d;
+    if (c >= d) return;
+
+    precise float w0 = weight_buf.data[c * 4u];
+    precise float w1 = weight_buf.data[c * 4u + 1u];
+    precise float w2 = weight_buf.data[c * 4u + 2u];
+    precise float w3 = weight_buf.data[c * 4u + 3u];
+    precise float h0 = 0.0;
+    precise float h1 = 0.0;
+    precise float h2 = 0.0;
+    uint slot = NO_SLOT;
+    uint at = 0u;
+    for (uint t = 0u; t < params.n_rows; t++) {
+        uint s = rows_buf.data[t].x;
+        if (s != slot) {
+            if (slot != NO_SLOT) {
+                state_buf.data[at] = h0;
+                state_buf.data[at + d] = h1;
+                state_buf.data[at + 2u * d] = h2;
+            }
+
+            slot = s;
+            at = s * params.state_stride + params.state_off + c;
+            h0 = state_buf.data[at];
+            h1 = state_buf.data[at + d];
+            h2 = state_buf.data[at + 2u * d];
+        }
+
+        precise float x = x_buf.data[t * params.x_rstride + c];
+        precise float acc = x;
+        acc += w0 * h0;
+        acc += w1 * h1;
+        acc += w2 * h2;
+        acc += w3 * x;
+        precise float y = acc * params.scale;
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+        post_buf.data[t * d + c] = y;
+        precise float res = cur_buf.data[t * d + c] + y;
+        ffn_in_buf.data[t * d + c] = params.block_start != 0u ? y : res;
+    }
+
+    if (slot != NO_SLOT) {
+        state_buf.data[at] = h0;
+        state_buf.data[at + d] = h1;
+        state_buf.data[at + 2u * d] = h2;
+    }
+}
