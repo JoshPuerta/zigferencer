@@ -402,10 +402,11 @@ test "llama hybrid provenance: the tag names the split, the quant, and the dtype
     try std.testing.expect(!std.mem.eql(u8, at_15, at_15_q4));
     try std.testing.expect(!std.mem.eql(u8, at_15, at_15_f16));
 
-    // The f32 tag stays the shipped literal byte for byte, so the dtype fold
-    // invalidates no cached blob.
-    try std.testing.expectEqualStrings("vulkan_hybrid:k=15:q8_0", at_15);
-    try std.testing.expectEqualStrings("vulkan_hybrid:k=15:q8_0:kv=f16", at_15_f16);
+    // The f32 tag of the default CPU backend stays the shipped literal byte for byte, so the
+    // dtype fold invalidates no cached blob.
+    const prefix = "vulkan_hybrid" ++ zigferencer.family.cpu_tag_suffix;
+    try std.testing.expectEqualStrings(prefix ++ ":k=15:q8_0", at_15);
+    try std.testing.expectEqualStrings(prefix ++ ":k=15:q8_0:kv=f16", at_15_f16);
 
     // The provenance of a snapshot is per tag. Every distinct tag must fold to a
     // distinct namespace, and none can land on the namespace of a single-tier family.

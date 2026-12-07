@@ -22,6 +22,7 @@ const kv_budget = @import("../core/kv_budget.zig");
 const loader = @import("../io/gguf/loader.zig");
 const runner_surface = @import("../runtime/runner_surface.zig");
 const CpuRunner = @import("../runtime/cpu_runner.zig").CpuRunner;
+const cpu_ops = @import("../runtime/cpu_ops.zig");
 const cpu_profile = @import("../runtime/cpu_profile.zig");
 const InklingRunner = @import("../runtime/inkling/runner.zig").InklingRunner;
 const inkling_weights = @import("../runtime/inkling/weights.zig");
@@ -41,6 +42,10 @@ const log = std.log.scoped(.family);
 
 /// The test runner fails a test that logs an error, and a refusal test expects the line.
 const refusal_level: std.log.Level = if (builtin.is_test) .debug else .err;
+
+/// The CPU op backend of the build in a hybrid tag, because the host layers of each backend give
+/// other bits.
+pub const cpu_tag_suffix = cpu_ops.tag_suffix;
 
 // -- types ------------------------------------------------------------------
 
@@ -139,7 +144,7 @@ const Llama = struct {
     pub const run_logs_every_placement = true;
 
     /// The literal frame of a hybrid tag. The bound and the format share it.
-    const hybrid_tag_prefix = "vulkan_hybrid:k=";
+    const hybrid_tag_prefix = "vulkan_hybrid" ++ cpu_tag_suffix ++ ":k=";
 
     pub const hybrid_tag_buf_len: usize = hybridTagBufLen(hybrid_tag_prefix);
 
@@ -204,7 +209,7 @@ const Qwen = struct {
 
     /// The literal frame of a hybrid tag. The family name in it keeps the blobs of the two
     /// families apart.
-    const hybrid_tag_prefix = "vulkan_hybrid_qwen:k=";
+    const hybrid_tag_prefix = "vulkan_hybrid_qwen" ++ cpu_tag_suffix ++ ":k=";
 
     pub const hybrid_tag_buf_len: usize = hybridTagBufLen(hybrid_tag_prefix);
 
@@ -309,32 +314,34 @@ test "runner surface: every family entry holds the session surface" {
 test "hybrid tag: the texts on disk stay the shipped literals of both families" {
     const LlamaEntry = Of(.llama);
     const QwenEntry = Of(.qwen35);
+    const llama_tag = "vulkan_hybrid" ++ cpu_tag_suffix;
+    const qwen_tag = "vulkan_hybrid_qwen" ++ cpu_tag_suffix;
     var buf_a: [LlamaEntry.hybrid_tag_buf_len]u8 = undefined;
     var buf_b: [LlamaEntry.hybrid_tag_buf_len]u8 = undefined;
     var buf_c: [QwenEntry.hybrid_tag_buf_len]u8 = undefined;
     var buf_d: [QwenEntry.hybrid_tag_buf_len]u8 = undefined;
     var buf_e: [QwenEntry.hybrid_tag_buf_len]u8 = undefined;
 
-    // The tags stay the shipped literals byte for byte, so no cached blob moves. A Qwen runner
-    // holds Q8_0 weights only.
+    // The tags stay the shipped literals byte for byte, so no cached blob moves. A build of a
+    // CPU backend other than the default adds its suffix. A Qwen runner holds Q8_0 weights only.
     const llama_15 = LlamaEntry.hybridBackendTag(&buf_a, 15, .q8_0, .f32);
     const llama_15_f16 = LlamaEntry.hybridBackendTag(&buf_b, 15, .q8_0, .f16);
-    try std.testing.expectEqualStrings("vulkan_hybrid:k=15:q8_0", llama_15);
-    try std.testing.expectEqualStrings("vulkan_hybrid:k=15:q8_0:kv=f16", llama_15_f16);
+    try std.testing.expectEqualStrings(llama_tag ++ ":k=15:q8_0", llama_15);
+    try std.testing.expectEqualStrings(llama_tag ++ ":k=15:q8_0:kv=f16", llama_15_f16);
     const qwen_6 = QwenEntry.hybridBackendTag(&buf_c, 6, .q8_0, .f32);
     const qwen_12 = QwenEntry.hybridBackendTag(&buf_d, 12, .q8_0, .f32);
     const qwen_6_f16 = QwenEntry.hybridBackendTag(&buf_e, 6, .q8_0, .f16);
-    try std.testing.expectEqualStrings("vulkan_hybrid_qwen:k=6:q8_0", qwen_6);
-    try std.testing.expectEqualStrings("vulkan_hybrid_qwen:k=12:q8_0", qwen_12);
-    try std.testing.expectEqualStrings("vulkan_hybrid_qwen:k=6:q8_0:kv=f16", qwen_6_f16);
+    try std.testing.expectEqualStrings(qwen_tag ++ ":k=6:q8_0", qwen_6);
+    try std.testing.expectEqualStrings(qwen_tag ++ ":k=12:q8_0", qwen_12);
+    try std.testing.expectEqualStrings(qwen_tag ++ ":k=6:q8_0:kv=f16", qwen_6_f16);
     try std.testing.expectEqualStrings(
-        "vulkan_hybrid:k=15:q4_0",
+        llama_tag ++ ":k=15:q4_0",
         LlamaEntry.hybridBackendTag(&buf_a, 15, .q4_0, .f32),
     );
 
     // The family name leads, so a blob of one family never restores into the other.
-    try std.testing.expect(!std.mem.startsWith(u8, qwen_6, "vulkan_hybrid:"));
-    try std.testing.expect(!std.mem.startsWith(u8, llama_15, "vulkan_hybrid_qwen:"));
+    try std.testing.expect(!std.mem.startsWith(u8, qwen_6, llama_tag ++ ":"));
+    try std.testing.expect(!std.mem.startsWith(u8, llama_15, qwen_tag ++ ":"));
 
     // The widest tag of each family fits its bound exactly.
     const llama_widest = LlamaEntry.hybridBackendTag(&buf_a, std.math.maxInt(u32), .q8_0, .f16);

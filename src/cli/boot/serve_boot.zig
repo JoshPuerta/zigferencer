@@ -33,6 +33,7 @@ const registry = @import("../../core/registry.zig");
 const time = @import("../../core/utils/time.zig");
 const vocab_mod = @import("../../core/tokenizer/vocab.zig");
 const loader = @import("../../io/gguf/loader.zig");
+const cpu_ops = @import("../../runtime/cpu_ops.zig");
 const thread_policy = @import("../../runtime/thread_policy.zig");
 const Pool = @import("../../runtime/pool.zig").Pool;
 const prompt_cache_mod = @import("../../runtime/prompt_cache.zig");
@@ -62,7 +63,8 @@ const kib = 1024;
 const mib = 1024 * 1024;
 
 /// Bytes of the widest family tag: the longest family name and the widest KV dtype suffix.
-const family_tag_buf_len: usize = "vulkan_fused".len + dtype.kv_tag_suffix_max;
+const cpu_tag = "cpu" ++ cpu_ops.tag_suffix;
+const family_tag_buf_len: usize = @max("vulkan_fused".len, cpu_tag.len) + dtype.kv_tag_suffix_max;
 
 /// The refusal of a thinking budget that no turn can use. It takes the budget and the window.
 const thinking_budget_past_window_fmt = "--thinking-budget {d} is at " ++
@@ -218,7 +220,7 @@ fn schedulerConfig(
 
     // A fused boot starts in the fused namespace, and each placement names its own tag.
     var tag_buffer: [family_tag_buf_len]u8 = undefined;
-    const boot_family = if (fused_build) "vulkan_fused" else "cpu";
+    const boot_family = if (fused_build) "vulkan_fused" else cpu_tag;
     const boot_tag = familyTag(&tag_buffer, boot_family, b.kvDtype());
 
     var cfg: scheduler_mod.Config = .{
@@ -478,7 +480,7 @@ fn serveCpu(
     var cfg = cfg_in;
     if (comptime fused_build) {
         var tag_buffer: [family_tag_buf_len]u8 = undefined;
-        cfg.cache.model_fp = b.fingerprint(familyTag(&tag_buffer, "cpu", kv_dtype));
+        cfg.cache.model_fp = b.fingerprint(familyTag(&tag_buffer, cpu_tag, kv_dtype));
     }
 
     // Build the runner.

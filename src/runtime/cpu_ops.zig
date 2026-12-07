@@ -16,3 +16,12 @@ else if (build_options.cpu_ops_simd)
     @import("../ops/simd.zig")
 else
     @import("../ops/naive.zig");
+
+/// The suffix that names `ops` in the provenance tag of a cache blob, because the backends differ
+/// in their bits. The default `simd_pf` adds nothing, so its tag keeps the shipped literal.
+pub const tag_suffix: []const u8 = if (build_options.cpu_ops_simd_pf)
+    ""
+else if (build_options.cpu_ops_simd)
+    "-simd"
+else
+    "-naive";
