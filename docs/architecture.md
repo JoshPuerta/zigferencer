@@ -361,9 +361,9 @@ Recording every command of a step on the CPU still leaves the GPU idle if record
 
 | Execution Path | Families | Supported Weight Quantizations | KV Cache Dtypes |
 | --- | --- | --- | --- |
-| CPU (`naive`, `simd`, `simd_pf`) | Llama 3, Qwen3.5 | `Q8_0`, `Q4_0`, `Q4_1`, `Q6_K`, `Q2_0` *(note: `simd`/`simd_pf` accelerate `Q8_0`, `Q4_0`, `Q2_0`, and `f32`. `Q4_1` and `Q6_K` fall back to `naive` kernels parallelized across outputs)*. A file with a Hadamard rotation (`prism.hadamard.*` keys) runs here and on the fused GPU path | `f32`, `f16` |
+| CPU (`naive`, `simd`, `simd_pf`) | Llama 3, Qwen3.5 | `Q8_0`, `Q4_0`, `Q4_1`, `Q6_K`, `Q2_0` *(note: `simd`/`simd_pf` accelerate `Q8_0`, `Q4_0`, `Q2_0`, `Q6_K`, and `f32`. `Q4_1` falls back to the `naive` kernel parallelized across outputs)*. A file with a Hadamard rotation (`prism.hadamard.*` keys) runs here and on the fused GPU path | `f32`, `f16` |
 | Fused GPU & Hybrid (`vulkan_fused`) | Llama 3, Qwen3.5 | Llama: `Q8_0`, `Q4_0`. Qwen3.5: `Q8_0`, `Q2_0`, and `f32` for `ssm_alpha` and `ssm_beta` only. The runner detects the quant of each matrix, so one model can mix the quants of its family. A Qwen3.5 file with a Hadamard rotation runs on the fused runner. A hybrid split of such a file refuses, and `--gpu-layers auto` runs it on the CPU when the whole model does not fit the VRAM | `f32`, `f16` |
-| CPU (`naive`, `simd`, `simd_pf`) | Inkling-2 | `F32`, `Q8_0`, `Q6_K`, `Q2_0`, `IQ2_XXS`, `IQ4_NL`, and `Q4_K` for the token table only *(note: `ops/quant_decode.zig` holds the IQ2_XXS, IQ4_NL, and Q4_K decodes. `ops/linear_simd.zig` holds the vector IQ2_XXS and IQ4_NL linears. The Q4_K token table and the Q6_K head take the scalar decode in every CPU build)* | `f32`, `f16` |
+| CPU (`naive`, `simd`, `simd_pf`) | Inkling-2 | `F32`, `Q8_0`, `Q6_K`, `Q2_0`, `IQ2_XXS`, `IQ4_NL`, and `Q4_K` for the token table only *(note: `ops/quant_decode.zig` holds the IQ2_XXS, IQ4_NL, and Q4_K decodes. `ops/linear_simd.zig` holds the vector IQ2_XXS, IQ4_NL, and Q6_K linears. The Q4_K token table takes the scalar decode in every CPU build)* | `f32`, `f16` |
 
 Activations are `f32` across all paths, and GDN recurrent states and Inkling-2 conv states remain `f32` regardless of `--kv-dtype`.
 

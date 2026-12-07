@@ -1,5 +1,5 @@
-//! The backend that prefetches. It takes the Q8_0, Q4_0, Q2_0, IQ2_XXS, and IQ4_NL linears from
-//! `linear_simd.prefetched`, the f32 linears from `linear_simd`, the attention kernels from
+//! The backend that prefetches. It takes the Q8_0, Q4_0, Q2_0, IQ2_XXS, IQ4_NL, and Q6_K linears
+//! from `linear_simd.prefetched`, the f32 linears from `linear_simd`, the attention kernels from
 //! `attention_simd.prefetched`, `residualAdd`, `rmsnorm`, `swiglu`, and `sigmoidGate` from
 //! `elementwise_simd`, the GDN key-head unit from `gdn_simd`, the Hadamard rotation from
 //! `hadamard_simd`, and every other op from `naive`. The f32 linears are the ones of `simd`, with
@@ -8,10 +8,10 @@
 //! Requirements. Every AVX2 target also carries F16C. Without F16C the f16 widening stays
 //! correct and runs scalar, so `requires` does not list it.
 //!
-//! Q4_1 and Q6_K. No vector kernel exists for these weight types, so they run the scalar
-//! dequant-and-dot of naive. The runner still parallelizes it across outputs. Q4_0, Q2_0, IQ2_XXS,
-//! and IQ4_NL have a vector kernel in `linear_simd` under the bit rule of the Q8_0 kernel. A Q4_K
-//! embedding table takes the naive row decode.
+//! Q4_1. No vector kernel exists for this weight type, so it runs the scalar dequant-and-dot of
+//! naive. The runner still parallelizes it across outputs. Q4_0, Q2_0, IQ2_XXS, IQ4_NL, and Q6_K
+//! have a vector kernel in `linear_simd` under the bit rule of the Q8_0 kernel. A Q4_K embedding
+//! table takes the naive row decode.
 
 const std = @import("std");
 const attention_simd = @import("attention_simd.zig");
@@ -61,8 +61,8 @@ pub const linearF32Q40 = linear_simd.prefetched.linearF32Q40;
 pub const linearF32Q40Batch = linear_simd.prefetched.linearF32Q40Batch;
 pub const linearF32Q41 = naive.linearF32Q41;
 pub const linearF32Q41Batch = naive.linearF32Q41Batch;
-pub const linearF32Q6K = naive.linearF32Q6K;
-pub const linearF32Q6KBatch = naive.linearF32Q6KBatch;
+pub const linearF32Q6K = linear_simd.prefetched.linearF32Q6K;
+pub const linearF32Q6KBatch = linear_simd.prefetched.linearF32Q6KBatch;
 pub const linearF32Q20 = linear_simd.prefetched.linearF32Q20;
 pub const linearF32Q20Batch = linear_simd.prefetched.linearF32Q20Batch;
 pub const linearF32Iq2Xxs = linear_simd.prefetched.linearF32Iq2Xxs;

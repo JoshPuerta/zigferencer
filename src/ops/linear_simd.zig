@@ -1,9 +1,9 @@
 //! The linear kernels of both SIMD backends. The quantized kernels of Q8_0, Q4_0, Q2_0, IQ2_XXS,
-//! and IQ4_NL weights, `linearF32Q80`, `linearF32Q40`, `linearF32Q20`, `linearF32Iq2Xxs`,
-//! `linearF32Iq4Nl`, and their batch forms, come in two sets, `plain` and `prefetched`. `simd`
-//! exports the first and `simd_pf` the second. The matmul of f32 inputs and quantized weights is
-//! memory-bound, so the layout of the loop decides the speed. The f32 kernels, `linearF32` and
-//! `linearF32Batch`, are one set that both backends export.
+//! IQ4_NL, and Q6_K weights, `linearF32Q80`, `linearF32Q40`, `linearF32Q20`, `linearF32Iq2Xxs`,
+//! `linearF32Iq4Nl`, `linearF32Q6K`, and their batch forms, come in two sets, `plain` and
+//! `prefetched`. `simd` exports the first and `simd_pf` the second. The matmul of f32 inputs and
+//! quantized weights is memory-bound, so the layout of the loop decides the speed. The f32
+//! kernels, `linearF32` and `linearF32Batch`, are one set that both backends export.
 //!
 //! Comptime. `Options` fixes the prefetch choice and the weight type, so the plain and the
 //! prefetching kernels of every type are builds of one source. `linearTilesForCpu` picks the tile
@@ -20,11 +20,15 @@
 //! `w = (+-magnitude) * (scale * ((2 * s + 1) / 8))`. The odd factor `2 * s + 1` holds at most 5
 //! bits, and a division by 8 is exact. So the scale product holds at most 16 bits. The magnitude
 //! holds at most 6 bits, so each product is exact, and `w` is the `d * level / 8` of
-//! `quant_decode`.
-//! The weights of IQ2_XXS and IQ4_NL follow the index maps of `quant_decode`. `lane_tree_simd`
-//! adds the 8 lanes into the output in the lane tree order. A lane gets the same bits in a sum of
-//! one accumulator or of up to 8. Every path below follows this rule. So each output value has
-//! the same bits at every batch size, with or without prefetch.
+//! `quant_decode`. A Q6_K weight is `w = (d * s) * (q - 32)`, with the f16 scale d, the i8
+//! sub-scale s, and the 6-bit code q. The sub-scale holds at most 7 bits, so `d * s` holds at most
+//! 18 bits. `q - 32` holds at most 5 bits, so `w` holds at most 23 bits and is the exact
+//! `d * s * (q - 32)` of `naive`.
+//! The weights of IQ2_XXS and IQ4_NL follow the index maps of `quant_decode`, and the weights of
+//! Q6_K the index map of `naive`. `lane_tree_simd` adds the 8 lanes into the output in the lane
+//! tree order. A lane gets the same bits in a sum of one accumulator or of up to 8. Every path
+//! below follows this rule. So each output value has the same bits at every batch size, with or
+//! without prefetch.
 //!
 //! B = 1. `groupPass` takes groups of `mr = 4` outputs, one block at a time. The four
 //! accumulators sit in registers and each input vector loads once for the four outputs.
@@ -48,8 +52,9 @@
 //! the lines are warm when the outer loop arrives, and they do not pollute L1. Shapes that stream
 //! past the last-level cache gain from it. Prefetch changes no bit. A Q4_0, Q2_0, or IQ4_NL block
 //! of 18 bytes is smaller than a cache line, so only the first block that starts in a line
-//! prefetches it. An IQ2_XXS block of 66 bytes prefetches the lines of its bytes 0 and 64. The
-//! line of its last byte then holds byte 64 or the first byte of the next block.
+//! prefetches it. A block over one line prefetches the lines of its bytes 0, 64, and each further
+//! step of 64: an IQ2_XXS block of 66 bytes 2 lines, and a Q6_K block of 210 bytes 4 lines. The
+//! line of its last byte then holds the last step or the first byte of the next block.
 //!
 //! Tail. The outputs after the last group of `mr` take `outputPass`: one output, no prefetch, the
 //! same vector walk, and the same lane tree.
@@ -58,7 +63,8 @@
 //! `linearTilesForCpu` holds one entry, measured on a core with 16 vector registers of 256 bits and
 //! a 32 KiB L1 data cache. Comptime asserts tie the tiles to those two figures and to
 //! `limits.cpu_prefill_chunk`. A class of CPU gets its own entry only with a measurement on it.
-//! A K tile holds the whole blocks that fit in `k_tile`, so an IQ2_XXS tile holds one block.
+//! A K tile holds the whole blocks that fit in `k_tile`, so an IQ2_XXS or Q6_K tile holds one
+//! block.
 //!
 //! F32. `linearF32` takes the bit rule with `w` read from the weight. The last `in_features % 8`
 //! dims add with one vector whose other lanes are zero in `w` and in `x`. The f32 kernel takes
@@ -122,15 +128,34 @@ const iq4nl_levels_f32: [16]f32 = blk: {
     break :blk table;
 };
 
+/// The byte offsets of the `qh` bytes, the i8 sub-scales, and the f16 scale in a Q6_K block. The
+/// `ql` bytes lead the block.
+const q6k_qh = 128;
+const q6k_scales = 192;
+const q6k_d = 208;
+
+/// The place of the first weight of each run of 16 weights of a Q6_K block. By the index map,
+/// weight `16 * run + i` sits `i` bytes after it in `ql` and in `qh`, with the same shift and
+/// sub-scale.
+const q6k_run_places = blk: {
+    var table: [16]@TypeOf(naive.q6kPlaceOf(0)) = undefined;
+    for (&table, 0..) |*slot, run| {
+        slot.* = naive.q6kPlaceOf(16 * run);
+    }
+    break :blk table;
+};
+
 comptime {
     // A panel tile holds whole blocks of every weight type.
     std.debug.assert(k_tile % dtype.blockSize(.q8_0) == 0);
     std.debug.assert(k_tile % dtype.blockSize(.q4_0) == 0);
     std.debug.assert(k_tile % dtype.blockSize(.q2_0) == 0);
     std.debug.assert(k_tile % dtype.blockSize(.iq4_nl) == 0);
-    // `tileWeights` gives IQ2_XXS one block per tile.
+    // `tileWeights` gives IQ2_XXS and Q6_K one block per tile.
     std.debug.assert(k_tile >= dtype.blockSize(.iq2_xxs));
     std.debug.assert(k_tile < 2 * dtype.blockSize(.iq2_xxs));
+    std.debug.assert(dtype.blockSize(.q6_k) == dtype.blockSize(.iq2_xxs));
+    std.debug.assert(dtype.bytesPerBlock(.q6_k) == q6k_d + 2);
     // The register and L1 asserts below check the wide group. This relation covers the group of
     // `mr` too.
     std.debug.assert(panel_outputs >= mr);
@@ -213,6 +238,7 @@ fn Kernels(comptime opts: Options) type {
     const q20: Options = .{ .prefetch = opts.prefetch, .dtype = .q2_0 };
     const iq2xxs: Options = .{ .prefetch = opts.prefetch, .dtype = .iq2_xxs };
     const iq4nl: Options = .{ .prefetch = opts.prefetch, .dtype = .iq4_nl };
+    const q6k: Options = .{ .prefetch = opts.prefetch, .dtype = .q6_k };
     return struct {
         pub fn linearF32Q80(input: []const f32, weight: Tensor, out: []f32) void {
             linearF32Q80Batch(input, weight, out, 1, @intCast(weight.shape[1]));
@@ -289,6 +315,21 @@ fn Kernels(comptime opts: Options) type {
         ) void {
             linearBatch(iq4nl, inputs, weight, outs, batch, out_stride);
         }
+
+        pub fn linearF32Q6K(input: []const f32, weight: Tensor, out: []f32) void {
+            linearF32Q6KBatch(input, weight, out, 1, @intCast(weight.shape[1]));
+        }
+
+        /// Batched linear with Q6_K weights, the row rule of `linearF32Q80Batch`.
+        pub fn linearF32Q6KBatch(
+            inputs: []const f32,
+            weight: Tensor,
+            outs: []f32,
+            batch: usize,
+            out_stride: usize,
+        ) void {
+            linearBatch(q6k, inputs, weight, outs, batch, out_stride);
+        }
     };
 }
 
@@ -362,7 +403,7 @@ fn tileWeights(comptime opts: Options) usize {
 /// The weight types with a kernel in this file.
 fn isVectorType(t: dtype.GgmlType) bool {
     return switch (t) {
-        .q8_0, .q4_0, .q2_0, .iq2_xxs, .iq4_nl => true,
+        .q8_0, .q4_0, .q2_0, .iq2_xxs, .iq4_nl, .q6_k => true,
         else => false,
     };
 }
@@ -564,6 +605,10 @@ inline fn panelGroups(
                 (if (opts.prefetch) widePanelPrefetchedIq4Nl else widePanelPlainIq4Nl)
             else
                 (if (opts.prefetch) narrowPanelPrefetchedIq4Nl else narrowPanelPlainIq4Nl),
+            .q6_k => if (wide)
+                (if (opts.prefetch) widePanelPrefetchedQ6K else widePanelPlainQ6K)
+            else
+                (if (opts.prefetch) narrowPanelPrefetchedQ6K else narrowPanelPlainQ6K),
             else => comptime unreachable,
         };
         panelFn(inputs, weight.data, outs, shape, j, output_offs, pf_offs, has_next);
@@ -960,6 +1005,66 @@ noinline fn narrowPanelPrefetchedIq4Nl(
     panelGroup(opts, mr, inputs, data, outs, shape, j, output_offs, pf_offs, has_next);
 }
 
+/// `widePanelPlain` of Q6_K weights.
+noinline fn widePanelPlainQ6K(
+    inputs: []const f32,
+    data: []const u8,
+    outs: []f32,
+    shape: BatchShape,
+    j: usize,
+    output_offs: [panel_outputs]usize,
+    pf_offs: [panel_outputs]usize,
+    has_next: bool,
+) void {
+    const opts: Options = .{ .prefetch = false, .dtype = .q6_k };
+    panelGroup(opts, panel_outputs, inputs, data, outs, shape, j, output_offs, pf_offs, has_next);
+}
+
+/// `widePanelPrefetched` of Q6_K weights.
+noinline fn widePanelPrefetchedQ6K(
+    inputs: []const f32,
+    data: []const u8,
+    outs: []f32,
+    shape: BatchShape,
+    j: usize,
+    output_offs: [panel_outputs]usize,
+    pf_offs: [panel_outputs]usize,
+    has_next: bool,
+) void {
+    const opts: Options = .{ .prefetch = true, .dtype = .q6_k };
+    panelGroup(opts, panel_outputs, inputs, data, outs, shape, j, output_offs, pf_offs, has_next);
+}
+
+/// `narrowPanelPlain` of Q6_K weights.
+noinline fn narrowPanelPlainQ6K(
+    inputs: []const f32,
+    data: []const u8,
+    outs: []f32,
+    shape: BatchShape,
+    j: usize,
+    output_offs: [mr]usize,
+    pf_offs: [mr]usize,
+    has_next: bool,
+) void {
+    const opts: Options = .{ .prefetch = false, .dtype = .q6_k };
+    panelGroup(opts, mr, inputs, data, outs, shape, j, output_offs, pf_offs, has_next);
+}
+
+/// `narrowPanelPrefetched` of Q6_K weights.
+noinline fn narrowPanelPrefetchedQ6K(
+    inputs: []const f32,
+    data: []const u8,
+    outs: []f32,
+    shape: BatchShape,
+    j: usize,
+    output_offs: [mr]usize,
+    pf_offs: [mr]usize,
+    has_next: bool,
+) void {
+    const opts: Options = .{ .prefetch = true, .dtype = .q6_k };
+    panelGroup(opts, mr, inputs, data, outs, shape, j, output_offs, pf_offs, has_next);
+}
+
 /// Widen `n_blk` blocks of the `n` outputs into `panel` with the `w` of `blockAdd`.
 inline fn dequantTile(
     comptime opts: Options,
@@ -988,10 +1093,11 @@ inline fn dequantTile(
             }
 
             const at = output_offs[r] + blk_off;
-            const scale_v = blockScale(data, at);
+            const scale_v = blockScale(data, at + scaleOffset(opts));
             const dst = panel[r][t * bw ..][0..bw];
             switch (opts.dtype) {
                 .iq2_xxs => iq2xxsBlockWeights(data, at, scale_v, dst),
+                .q6_k => q6kBlockWeights(data, at, scale_v, dst),
                 else => inline for (0..bw / lanes) |v| {
                     dst[v * lanes ..][0..lanes].* = switch (opts.dtype) {
                         .q8_0, .q4_0, .iq4_nl => quarterWeights(opts, data, at, scale_v, v),
@@ -1090,6 +1196,12 @@ inline fn groupPass(
             continue;
         }
 
+        if (opts.dtype == .q6_k) {
+            const x = input[blk * bw ..][0..bw];
+            acc = q6kBlockAdd(mr, x, data, output_offs, blk_off_in_output, acc);
+            continue;
+        }
+
         var x: [bw / lanes]Vec = undefined;
         inline for (0..bw / lanes) |v| {
             x[v] = input[blk * bw + v * lanes ..][0..lanes].*;
@@ -1173,25 +1285,29 @@ inline fn blockAdd(
             const xs: [256]f32 = @bitCast(x);
             return iq2xxsBlockAdd(1, &xs, data, .{0}, blk_off, .{acc})[0];
         },
+        .q6_k => {
+            const xs: [256]f32 = @bitCast(x);
+            return q6kBlockAdd(1, &xs, data, .{0}, blk_off, .{acc})[0];
+        },
         else => comptime unreachable,
     };
 }
 
-/// Prefetch the line of the block at `at`. A Q8_0 block prefetches every time. A Q4_0, Q2_0, or
-/// IQ4_NL block prefetches only when it is the first block that starts in its line, so each line
-/// of an output takes one prefetch. An IQ2_XXS block also prefetches the line of its byte 64.
+/// Prefetch the lines of the block at `at`. A Q4_0, Q2_0, or IQ4_NL block prefetches only when it
+/// is the first block that starts in its line, so each line of an output takes one prefetch. A
+/// block over one line also prefetches the line of each further step of 64 bytes.
 inline fn prefetchBlock(comptime opts: Options, data: []const u8, at: usize) void {
     const addr = &data[at];
     const once_per_line = switch (opts.dtype) {
-        .q8_0, .iq2_xxs => false,
+        .q8_0, .iq2_xxs, .q6_k => false,
         .q4_0, .q2_0, .iq4_nl => true,
         else => comptime unreachable,
     };
-    if (opts.dtype == .iq2_xxs) {
-        comptime std.debug.assert(blockBytes(opts) > prefetch_line_bytes);
-        comptime std.debug.assert(blockBytes(opts) <= 2 * prefetch_line_bytes);
-        const second = &data[at + prefetch_line_bytes];
-        @prefetch(second, .{ .rw = .read, .locality = 0, .cache = .data });
+    const steps = comptime (blockBytes(opts) - 1) / prefetch_line_bytes;
+    comptime std.debug.assert((steps > 0) == (opts.dtype == .iq2_xxs or opts.dtype == .q6_k));
+    inline for (1..steps + 1) |step| {
+        const next = &data[at + step * prefetch_line_bytes];
+        @prefetch(next, .{ .rw = .read, .locality = 0, .cache = .data });
     }
     if (once_per_line) {
         comptime std.debug.assert(blockBytes(opts) < prefetch_line_bytes);
@@ -1232,13 +1348,19 @@ inline fn blockStepQ20(data: []const u8, blk_off: usize, x: [8]Vec, acc: Vec) Ve
     return a;
 }
 
-/// The f32 scale of the block at `blk_off`, in every lane. The five types that call it lead a
-/// block with it. A scalar f16 bitcast lowers to an insert into a live register, a false
-/// dependency on an accumulator, so a broadcast of the u16 writes the whole register.
+/// The f32 scale at `blk_off`, in every lane. A scalar f16 bitcast lowers to an insert into a
+/// live register, a false dependency on an accumulator, so a broadcast of the u16 writes the
+/// whole register.
 inline fn blockScale(data: []const u8, blk_off: usize) Vec {
     const bits: @Vector(lanes, u16) = @splat(std.mem.readInt(u16, data[blk_off..][0..2], .little));
     const halves: @Vector(lanes, f16) = @bitCast(bits);
     return @floatCast(halves);
+}
+
+/// The byte offset of the f16 scale in a block of `opts.dtype` weights. Every type but Q6_K leads
+/// its block with the scale.
+fn scaleOffset(comptime opts: Options) usize {
+    return if (opts.dtype == .q6_k) q6k_d else 0;
 }
 
 /// The 8 weights `w` of quarter `q` of the block at `blk_off`. The panel and the B = 1 path take
@@ -1379,6 +1501,75 @@ inline fn iq2xxsBlockAdd(
     return a;
 }
 
+/// `d * s` of run `run` of the Q6_K block at `blk_off` in every lane, with the scale `d_v`.
+inline fn q6kRunScale(data: []const u8, blk_off: usize, d_v: Vec, comptime run: usize) Vec {
+    const s: i8 = @bitCast(data[blk_off + q6k_scales + q6k_run_places[run].scale]);
+    return d_v * @as(Vec, @splat(@as(f32, @floatFromInt(s))));
+}
+
+/// The 8 weights `w` of vector `v` of the Q6_K block at `blk_off`, weights `8 * v` to `8 * v + 7`.
+/// `run_scale` is the `q6kRunScale` of run `v / 2`. The panel and the B = 1 path take this one
+/// expression.
+inline fn q6kVector(data: []const u8, blk_off: usize, run_scale: Vec, comptime v: usize) Vec {
+    const place = q6k_run_places[v / 2];
+    const at = blk_off + (v % 2) * lanes;
+    const ql: @Vector(lanes, u8) = data[at + place.ql_byte ..][0..lanes].*;
+    const qh: @Vector(lanes, u8) = data[at + q6k_qh + place.qh_byte ..][0..lanes].*;
+    const ql_shift: @Vector(lanes, u3) = @splat(4 * @as(u3, place.ql_nibble));
+    const qh_shift: @Vector(lanes, u3) = @splat(place.qh_shift);
+    const low = (ql >> ql_shift) & @as(@Vector(lanes, u8), @splat(0x0f));
+    const high = (qh >> qh_shift) & @as(@Vector(lanes, u8), @splat(3));
+    const code: @Vector(lanes, i32) = low | (high << @as(@Vector(lanes, u3), @splat(4)));
+    // The signed conversion is one instruction on AVX2. The unsigned one is not.
+    const level: Vec = @floatFromInt(code - @as(@Vector(lanes, i32), @splat(32)));
+    return run_scale * level;
+}
+
+/// Write the 256 weights `w` of the Q6_K block at `blk_off` into `dst`, with the scale `d_v`.
+inline fn q6kBlockWeights(data: []const u8, blk_off: usize, d_v: Vec, dst: *[256]f32) void {
+    std.debug.assert(blk_off + q6k_d + 2 <= data.len);
+    inline for (0..16) |run| {
+        const run_scale = q6kRunScale(data, blk_off, d_v, run);
+        inline for (2 * run..2 * run + 2) |v| {
+            dst[v * lanes ..][0..lanes].* = q6kVector(data, blk_off, run_scale, v);
+        }
+    }
+}
+
+/// Add one Q6_K block of each of `m` outputs into its accumulator, vector by vector in ascending
+/// order. Each input vector loads once for the `m` outputs.
+inline fn q6kBlockAdd(
+    comptime m: usize,
+    x: *const [256]f32,
+    data: []const u8,
+    output_offs: [m]usize,
+    blk_off: usize,
+    acc: [m]Vec,
+) [m]Vec {
+    std.debug.assert(output_offs[m - 1] + blk_off + q6k_d + 2 <= data.len);
+    var d_v: [m]Vec = undefined;
+    inline for (0..m) |r| {
+        d_v[r] = blockScale(data, output_offs[r] + blk_off + q6k_d);
+    }
+
+    var a = acc;
+    inline for (0..16) |run| {
+        var run_scale: [m]Vec = undefined;
+        inline for (0..m) |r| {
+            run_scale[r] = q6kRunScale(data, output_offs[r] + blk_off, d_v[r], run);
+        }
+
+        inline for (2 * run..2 * run + 2) |v| {
+            const xv: Vec = x[v * lanes ..][0..lanes].*;
+            inline for (0..m) |r| {
+                const w = q6kVector(data, output_offs[r] + blk_off, run_scale[r], v);
+                a[r] = @mulAdd(Vec, w, xv, a[r]);
+            }
+        }
+    }
+    return a;
+}
+
 // -- tests ------------------------------------------------------------------
 
 /// Fill `w_data` with scale 1.0 and a repeating i8 pattern. The `simd` and `simd_pf` tests share
@@ -1414,7 +1605,7 @@ pub fn fillTestWeightQ20(
     out_features: usize,
 ) void {
     std.debug.assert(in_features % 64 == 0);
-    fillRandomBlocks(r, w_data, out_features * (in_features / 64), 18);
+    fillRandomBlocks(r, w_data, out_features * (in_features / 64), 18, 0);
 }
 
 /// Fill `w_data` with Q4_0 blocks in the way of `fillTestWeightQ20`, so that every nibble and both
@@ -1427,7 +1618,7 @@ pub fn fillTestWeightQ40(
 ) void {
     std.debug.assert(in_features % 32 == 0);
     const n_blocks = out_features * (in_features / 32);
-    fillRandomBlocks(r, w_data, n_blocks, 18);
+    fillRandomBlocks(r, w_data, n_blocks, 18, 0);
 
     // Blocks 2 and 3 take the largest f16 scale of each sign, so the top of the scale range
     // reaches the exact form `@mulAdd(c, scale, -8 * scale)`.
@@ -1437,24 +1628,32 @@ pub fn fillTestWeightQ40(
     }
 }
 
-/// Fill `n_blocks` blocks of `block_bytes` bytes, an f16 scale and random bytes. Every block type
-/// of this file except Q8_0 leads with the scale and takes any byte after it.
-fn fillRandomBlocks(r: std.Random, w_data: []u8, n_blocks: usize, block_bytes: usize) void {
+/// Fill `n_blocks` blocks of `block_bytes` bytes, an f16 scale at byte `scale_at` and random
+/// bytes. Every block type of this file except Q8_0 takes any byte outside the scale.
+fn fillRandomBlocks(
+    r: std.Random,
+    w_data: []u8,
+    n_blocks: usize,
+    block_bytes: usize,
+    scale_at: usize,
+) void {
     std.debug.assert(n_blocks > 0);
     std.debug.assert(block_bytes > 2);
+    std.debug.assert(scale_at + 2 <= block_bytes);
     std.debug.assert(w_data.len >= n_blocks * block_bytes);
 
     r.bytes(w_data[0 .. n_blocks * block_bytes]);
     for (0..n_blocks) |blk| {
         const scale: f16 = @floatCast((r.float(f32) * 2 - 1) * 0.02);
-        std.mem.writeInt(u16, w_data[blk * block_bytes ..][0..2], @bitCast(scale), .little);
+        const at = blk * block_bytes + scale_at;
+        std.mem.writeInt(u16, w_data[at..][0..2], @bitCast(scale), .little);
     }
 
     // Block 0 takes the scale 0 and block 1 the smallest subnormal f16, so the edges of the scale
     // widening reach every test.
-    std.mem.writeInt(u16, w_data[0..2], 0x0000, .little);
+    std.mem.writeInt(u16, w_data[scale_at..][0..2], 0x0000, .little);
     if (n_blocks > 1) {
-        std.mem.writeInt(u16, w_data[block_bytes..][0..2], 0x0001, .little);
+        std.mem.writeInt(u16, w_data[block_bytes + scale_at ..][0..2], 0x0001, .little);
     }
 }
 
@@ -1512,9 +1711,10 @@ fn fillVariedWeight(
         .q8_0 => fillScaledWeight(w_data, in_features, out_features, outputBytesOf(t, in_features)),
         .q4_0 => fillTestWeightQ40(r, w_data, in_features, out_features),
         .q2_0 => fillTestWeightQ20(r, w_data, in_features, out_features),
-        .iq2_xxs, .iq4_nl => {
+        .iq2_xxs, .iq4_nl, .q6_k => {
             const n_blocks = out_features * (in_features / dtype.blockSize(t));
-            fillRandomBlocks(r, w_data, n_blocks, dtype.bytesPerBlock(t));
+            const scale_at = scaleOffset(.{ .dtype = t });
+            fillRandomBlocks(r, w_data, n_blocks, dtype.bytesPerBlock(t), scale_at);
         },
         else => comptime unreachable,
     }
@@ -1528,6 +1728,7 @@ fn linearOf(comptime K: type, comptime t: dtype.GgmlType) fn ([]const f32, Tenso
         .q2_0 => K.linearF32Q20,
         .iq2_xxs => K.linearF32Iq2Xxs,
         .iq4_nl => K.linearF32Iq4Nl,
+        .q6_k => K.linearF32Q6K,
         else => comptime unreachable,
     };
 }
@@ -1543,6 +1744,7 @@ fn linearBatchOf(
         .q2_0 => K.linearF32Q20Batch,
         .iq2_xxs => K.linearF32Iq2XxsBatch,
         .iq4_nl => K.linearF32Iq4NlBatch,
+        .q6_k => K.linearF32Q6KBatch,
         else => comptime unreachable,
     };
 }
@@ -1641,11 +1843,12 @@ test "linear_simd panel path on every small out size" {
     }
 }
 
-test "linear_simd panel path of the IQ types leaves the stride gap untouched" {
-    // The K of IQ2_XXS is a multiple of 256. The K of IQ4_NL ends in a tile of 32 weights.
+test "linear_simd panel path of the IQ and Q6_K types leaves the stride gap untouched" {
+    // The K of IQ2_XXS and Q6_K is a multiple of 256. The K of IQ4_NL ends in a tile of 32 weights.
     const cases = [_]struct { t: dtype.GgmlType, in_features: usize }{
         .{ .t = .iq2_xxs, .in_features = 2304 },
         .{ .t = .iq4_nl, .in_features = 1184 },
+        .{ .t = .q6_k, .in_features = 2304 },
     };
     inline for (cases) |c| {
         inline for (.{ plain, prefetched }) |K| {
@@ -2117,10 +2320,25 @@ fn indexMapWeights(
             v.* = switch (t) {
                 .iq2_xxs => quant_decode.iq2XxsValue(block, i),
                 .iq4_nl => quant_decode.iq4NlValue(block, i),
+                .q6_k => q6kValue(block, i, 0),
                 else => comptime unreachable,
             };
         }
     }
+}
+
+/// Weight `i` of a Q6_K block, one element through the index map of `naive`, in the product order
+/// of `naive.dequantQ6K`. A nonzero `scale_flip` reads a wrong sub-scale, the mutant of a test.
+fn q6kValue(block: []const u8, i: usize, scale_flip: u4) f32 {
+    std.debug.assert(block.len >= 210);
+    const place = naive.q6kPlaceOf(i);
+    const low: u8 = (block[place.ql_byte] >> (4 * @as(u3, place.ql_nibble))) & 0x0f;
+    const high: u8 = (block[q6k_qh + @as(usize, place.qh_byte)] >> place.qh_shift) & 3;
+    const q: f32 = @floatFromInt(@as(i32, low | (high << 4)) - 32);
+    const s_byte = block[q6k_scales + @as(usize, place.scale ^ scale_flip)];
+    const s: f32 = @floatFromInt(@as(i8, @bitCast(s_byte)));
+    const d = scalarScale(block, q6k_d);
+    return d * s * q;
 }
 
 /// The bit rule in scalar f32 arithmetic over the weights `w_out` of one output.
@@ -2248,6 +2466,99 @@ test "linear_simd IQ2_XXS and IQ4_NL kernels give the bits of the scalar order o
 
     // The random bytes reach every IQ4_NL nibble, every IQ2_XXS scale, and both signs.
     for (nibbles_seen ++ scales_seen ++ signs_seen) |seen| {
+        try std.testing.expect(seen);
+    }
+}
+
+test "linear_simd Q6_K kernel gives the bits of the scalar order of the bit rule" {
+    const gpa = std.testing.allocator;
+    // At B = 1 the out size 39 leaves a 3-output tail. At B > 1 it leaves 5 wide groups, 2 groups
+    // of `mr`, and a 1-output tail. Batches 3, 65 leave batch rows under one register tile.
+    const big_out: usize = 39;
+    const big_batches = [_]usize{ 1, 2, 3, 8, 64, 65 };
+    // Out sizes 1 to 25 cover every remainder of the wide group and of the groups of `mr`.
+    const small_batches = [_]usize{ 1, 2, 3 };
+    // The head inputs of Inkling-2-Mini and of Llama 3.1 8B.
+    const widths = [_]usize{ 2304, 4096 };
+    const max_in = widths[1];
+    const max_batch = big_batches[big_batches.len - 1];
+
+    const w_data = try gpa.alignedAlloc(u8, .@"32", big_out * outputBytesOf(.q6_k, max_in));
+    defer gpa.free(w_data);
+
+    const weights = try gpa.alloc(f32, big_out * max_in);
+    defer gpa.free(weights);
+
+    const inputs = try gpa.alloc(f32, max_batch * max_in);
+    defer gpa.free(inputs);
+
+    const outs = try gpa.alloc(f32, max_batch * big_out);
+    defer gpa.free(outs);
+
+    var prng = std.Random.DefaultPrng.init(0x6b17);
+    const r = prng.random();
+    // Magnitudes from 2^-6 to 2^6 make a regrouped sum round differently.
+    fillSpread(r, inputs);
+
+    var codes_seen = [_]bool{false} ** 64;
+    var signs_seen = [_]bool{false} ** 2;
+    for (widths) |in_features| {
+        const output_bytes = outputBytesOf(.q6_k, in_features);
+        const n_blocks = big_out * (in_features / 256);
+        // The slice ends at the last block, so a Debug build traps a read past it.
+        const data = w_data[0 .. big_out * output_bytes];
+        fillVariedWeight(.q6_k, r, data, in_features, big_out);
+        // Block 2 takes the largest f16 scale, so the top of the weight range reaches the kernels.
+        std.mem.writeInt(u16, data[2 * 210 + q6k_d ..][0..2], 0x7bff, .little);
+        indexMapWeights(.q6_k, data, in_features, big_out, weights);
+
+        // Each oracle weight has the bits of `naive.dequantQ6K` and is the exact real product.
+        for (0..n_blocks) |blk| {
+            const block = data[blk * 210 ..][0..210];
+            var decoded: [256]f32 = undefined;
+            naive.dequantQ6K(block, &decoded);
+            const d: f64 = scalarScale(block, q6k_d);
+            for (weights[blk * 256 ..][0..256], decoded, 0..) |w, want, i| {
+                try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(w)));
+                const place = naive.q6kPlaceOf(i);
+                const s: i8 = @bitCast(block[q6k_scales + @as(usize, place.scale)]);
+                const low = (block[place.ql_byte] >> (4 * @as(u3, place.ql_nibble))) & 0x0f;
+                const high = (block[q6k_qh + @as(usize, place.qh_byte)] >> place.qh_shift) & 3;
+                const code = low | (high << 4);
+                codes_seen[code] = true;
+                signs_seen[@intFromBool(s < 0)] = true;
+                const level: f64 = @floatFromInt(@as(i32, code) - 32);
+                try std.testing.expectEqual(d * @as(f64, @floatFromInt(s)) * level, @as(f64, w));
+            }
+        }
+
+        inline for (.{ plain, prefetched }) |K| {
+            const check = IqOracleCheck{ .data = data, .weights = weights, .inputs = inputs };
+            try check.run(K, .q6_k, in_features, big_out, outs, &big_batches);
+            for (1..26) |out_features| {
+                try check.run(K, .q6_k, in_features, out_features, outs, &small_batches);
+            }
+        }
+
+        // The oracle with the sub-scale of the neighbor run differs from the kernel, so the test
+        // catches a wrong sub-scale index.
+        for (0..n_blocks) |blk| {
+            for (weights[blk * 256 ..][0..256], 0..) |*w, i| {
+                w.* = q6kValue(data[blk * 210 ..][0..210], i, 1);
+            }
+        }
+        const x = inputs[0..in_features];
+        linearOf(plain, .q6_k)(x, quantTensor(.q6_k, data, in_features, big_out), outs);
+        var mutant_hits: usize = 0;
+        for (0..big_out) |j| {
+            const mutant = bitRuleScalarOf(weights[j * in_features ..][0..in_features], x);
+            mutant_hits += @intFromBool(@as(u32, @bitCast(mutant)) != @as(u32, @bitCast(outs[j])));
+        }
+        try std.testing.expect(mutant_hits > 0);
+    }
+
+    // The random bytes reach every 6-bit code and both signs of the sub-scale.
+    for (codes_seen ++ signs_seen) |seen| {
         try std.testing.expect(seen);
     }
 }

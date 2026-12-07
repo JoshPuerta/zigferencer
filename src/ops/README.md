@@ -138,7 +138,7 @@ serial reference. `ops_vulkan/shaders/gdn_chunk_scan.comp` follows the
    - An attention head width off the lane grid or over 256: the naive kernel.
    - The GDN conv, `gdn.convStep`: 4 scalar taps per channel, shared with the reference.
    - The GDN per-head scalars (`sigmoid(b)`, `softplus`, the decay): scalar `@exp` and `@log`.
-   - The Q4_1 and Q6_K linears, `dequantQ80`, and `embedLookup`: naive.
+   - The Q4_1 linear, `dequantQ80`, and `embedLookup`: naive.
    - The Hadamard rotation under a block of 8 values: `hadamard.zig`.
 6. **Build mirror.** `resolveOpsBackend` in `build.zig` does not read `requires`.
    `simdBackendSupportedBy` mirrors what the two SIMD backends declare, and the two must agree.

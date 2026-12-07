@@ -468,6 +468,9 @@ pub fn linearF32Q6K(input: []const f32, weight: Tensor, out: []f32) void {
     }
 }
 
+/// The Q6_K index map. The vector kernel of `linear_simd` places each weight by it.
+pub const q6kPlaceOf = q6kPlace;
+
 /// Batched Q6_K linear via the per-row fallback.
 pub fn linearF32Q6KBatch(
     inputs: []const f32,

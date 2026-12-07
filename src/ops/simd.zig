@@ -1,10 +1,10 @@
 //! The `@Vector(8, f32)` variant of `ops/naive.zig`. The public signatures match naive exactly,
 //! so the runner selects this backend by swapping one import. It takes the f32 linears from
-//! `linear_simd` and the Q8_0, Q4_0, Q2_0, IQ2_XXS, and IQ4_NL linears from `linear_simd.plain`,
-//! the attention part kernel and the serial row from `attention_simd.zig`, `residualAdd`,
-//! `rmsnorm`, `swiglu`, and `sigmoidGate` from `elementwise_simd.zig`, the GDN key-head unit from
-//! `gdn_simd.zig`, and the Hadamard rotation from `hadamard_simd.zig`. It re-exports every other
-//! op from naive unchanged.
+//! `linear_simd` and the Q8_0, Q4_0, Q2_0, IQ2_XXS, IQ4_NL, and Q6_K linears from
+//! `linear_simd.plain`, the attention part kernel and the serial row from `attention_simd.zig`,
+//! `residualAdd`, `rmsnorm`, `swiglu`, and `sigmoidGate` from `elementwise_simd.zig`, the GDN
+//! key-head unit from `gdn_simd.zig`, and the Hadamard rotation from `hadamard_simd.zig`. It
+//! re-exports every other op from naive unchanged.
 //!
 //! Width. Width 8 matches the 256-bit AVX2 ymm register, and Zig lowers it to a NEON 4+4 pair.
 //!
@@ -19,10 +19,10 @@
 //! Requirements. Every AVX2 target also carries F16C. Without F16C the f16 widening stays
 //! correct and runs scalar, so `requires` does not list it.
 //!
-//! Q4_1 and Q6_K. No vector kernel exists for these weight types, so they run the scalar
-//! dequant-and-dot of naive. The runner still parallelizes it across outputs. Q4_0, Q2_0, IQ2_XXS,
-//! and IQ4_NL have a vector kernel in `linear_simd` under the bit rule of the Q8_0 kernel. A Q4_K
-//! embedding table takes the naive row decode.
+//! Q4_1. No vector kernel exists for this weight type, so it runs the scalar dequant-and-dot of
+//! naive. The runner still parallelizes it across outputs. Q4_0, Q2_0, IQ2_XXS, IQ4_NL, and Q6_K
+//! have a vector kernel in `linear_simd` under the bit rule of the Q8_0 kernel. A Q4_K embedding
+//! table takes the naive row decode.
 //!
 //! Batch. The batch forms of the quantized vector linears are the panel path of `linear_simd`,
 //! bit-identical to per-row calls. The f32 batch form runs one B = 1 call per row, so it matches
@@ -77,8 +77,8 @@ pub const linearF32Q40 = linear_simd.plain.linearF32Q40;
 pub const linearF32Q40Batch = linear_simd.plain.linearF32Q40Batch;
 pub const linearF32Q41 = naive.linearF32Q41;
 pub const linearF32Q41Batch = naive.linearF32Q41Batch;
-pub const linearF32Q6K = naive.linearF32Q6K;
-pub const linearF32Q6KBatch = naive.linearF32Q6KBatch;
+pub const linearF32Q6K = linear_simd.plain.linearF32Q6K;
+pub const linearF32Q6KBatch = linear_simd.plain.linearF32Q6KBatch;
 pub const linearF32Q20 = linear_simd.plain.linearF32Q20;
 pub const linearF32Q20Batch = linear_simd.plain.linearF32Q20Batch;
 pub const linearF32Iq2Xxs = linear_simd.plain.linearF32Iq2Xxs;

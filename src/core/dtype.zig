@@ -6,8 +6,8 @@
 //! lists the other types so the parser can recognize a mixed GGUF.
 //! `blockSize` and `bytesPerBlock` panic on a type no kernel handles, because a loud failure beats
 //! a silently wrong one. The k-quant sizes exist so the loader can map a mixed GGUF. Of the
-//! k-quants, q6_k has a CPU dequant-and-dot linear for the Q6_K logit head of a Q4_0 file, and a
-//! load-time requantize to q4_0 for the GPU path. q4_k has a CPU dequant for an embedding table.
+//! k-quants, q6_k has a CPU linear for the Q6_K logit head of a Q4_0 file, and a load-time
+//! requantize to q4_0 for the GPU path. q4_k has a CPU dequant for an embedding table.
 //!
 //! Block geometry. It is the unit every kernel iterates over. The N elements of one run of the
 //! first axis are N/32 contiguous blocks, or N/64 for Q2_0. An f16 scale `d` leads each block:
