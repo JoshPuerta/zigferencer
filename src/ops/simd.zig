@@ -1,29 +1,32 @@
 //! The `@Vector(8, f32)` variant of `ops/naive.zig`. The public signatures match naive exactly,
 //! so the runner selects this backend by swapping one import. It takes the f32 linears from
-//! `linear_simd` and the Q8_0, Q4_0, and Q2_0 linears from `linear_simd.plain`, the attention part
-//! kernel and the serial row from `attention_simd.zig`, `residualAdd`, `rmsnorm`, `swiglu`, and
-//! `sigmoidGate` from `elementwise_simd.zig`, the GDN key-head unit from `gdn_simd.zig`, and the
-//! Hadamard rotation from `hadamard_simd.zig`. It re-exports every other op from naive unchanged.
+//! `linear_simd` and the Q8_0, Q4_0, Q2_0, IQ2_XXS, and IQ4_NL linears from `linear_simd.plain`,
+//! the attention part kernel and the serial row from `attention_simd.zig`, `residualAdd`,
+//! `rmsnorm`, `swiglu`, and `sigmoidGate` from `elementwise_simd.zig`, the GDN key-head unit from
+//! `gdn_simd.zig`, and the Hadamard rotation from `hadamard_simd.zig`. It re-exports every other
+//! op from naive unchanged.
 //!
 //! Width. Width 8 matches the 256-bit AVX2 ymm register, and Zig lowers it to a NEON 4+4 pair.
 //!
 //! Reduction order. A vector reduction sums in a different order than a scalar loop, and the
-//! elementwise ops take the vector sigmoid. The f32, Q8_0, Q4_0, and Q2_0 linears add each product
-//! with one fused multiply-add and add the lanes in the lane tree order of `lane_tree_simd`. The
-//! GDN step takes the readout form and the lane arithmetic of `gdn_simd`. So the output differs bit
-//! for bit from naive but stays inside the declared tolerance. naive stays the reference. The
-//! Hadamard rotation keeps the order of the scalar form, so it gives the bits of naive.
+//! elementwise ops take the vector sigmoid. The f32 and the quantized vector linears add each
+//! product with one fused multiply-add and add the lanes in the lane tree order of
+//! `lane_tree_simd`. The GDN step takes the readout form and the lane arithmetic of `gdn_simd`. So
+//! the output differs bit for bit from naive but stays inside the declared tolerance. naive stays
+//! the reference. The Hadamard rotation keeps the order of the scalar form, so it gives the bits of
+//! naive.
 //!
 //! Requirements. Every AVX2 target also carries F16C. Without F16C the f16 widening stays
 //! correct and runs scalar, so `requires` does not list it.
 //!
 //! Q4_1 and Q6_K. No vector kernel exists for these weight types, so they run the scalar
-//! dequant-and-dot of naive. The runner still parallelizes it across outputs. Q4_0 and Q2_0 have
-//! a vector kernel in `linear_simd` under the bit rule of the Q8_0 kernel.
+//! dequant-and-dot of naive. The runner still parallelizes it across outputs. Q4_0, Q2_0, IQ2_XXS,
+//! and IQ4_NL have a vector kernel in `linear_simd` under the bit rule of the Q8_0 kernel. A Q4_K
+//! embedding table takes the naive row decode.
 //!
-//! Batch. The Q8_0, Q4_0, and Q2_0 batch forms are the panel path of `linear_simd`, bit-identical
-//! to per-row calls. The f32 batch form runs one B = 1 call per row, so it matches the single-row
-//! call bit for bit.
+//! Batch. The batch forms of the quantized vector linears are the panel path of `linear_simd`,
+//! bit-identical to per-row calls. The f32 batch form runs one B = 1 call per row, so it matches
+//! the single-row call bit for bit.
 
 const std = @import("std");
 const attention_simd = @import("attention_simd.zig");
@@ -53,6 +56,8 @@ pub const hadamard_flops_per_element = hadamard_simd.flops_per_element;
 
 pub const dequantQ80 = naive.dequantQ80;
 pub const embedLookup = naive.embedLookup;
+/// The Q4_K lookup decodes one row of the table for each token, so the naive decode serves it.
+pub const dequantQ4K = naive.dequantQ4K;
 
 pub const residualAdd = elementwise_simd.residualAdd;
 pub const rmsnorm = elementwise_simd.rmsnorm;
@@ -76,12 +81,44 @@ pub const linearF32Q6K = naive.linearF32Q6K;
 pub const linearF32Q6KBatch = naive.linearF32Q6KBatch;
 pub const linearF32Q20 = linear_simd.plain.linearF32Q20;
 pub const linearF32Q20Batch = linear_simd.plain.linearF32Q20Batch;
+pub const linearF32Iq2Xxs = linear_simd.plain.linearF32Iq2Xxs;
+pub const linearF32Iq2XxsBatch = linear_simd.plain.linearF32Iq2XxsBatch;
+pub const linearF32Iq4Nl = linear_simd.plain.linearF32Iq4Nl;
+pub const linearF32Iq4NlBatch = linear_simd.plain.linearF32Iq4NlBatch;
 pub const linearF32Q80 = linear_simd.plain.linearF32Q80;
 pub const linearF32Q80Batch = linear_simd.plain.linearF32Q80Batch;
 pub const linearF32 = linear_simd.linearF32;
 pub const linearF32Batch = linear_simd.linearF32Batch;
 
 // -- tests ------------------------------------------------------------------
+
+test "simd embedLookup decodes a Q4_K row as naive does" {
+    const row_bytes = 144;
+    var data: [2 * row_bytes]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x4b);
+    prng.random().bytes(&data);
+    // Each block leads with two f16 scales. Fixed scales keep every decoded value finite.
+    for (0..2) |blk| {
+        std.mem.writeInt(u16, data[blk * row_bytes ..][0..2], 0x3c00, .little);
+        std.mem.writeInt(u16, data[blk * row_bytes ..][2..4], 0x3800, .little);
+    }
+    const table: Tensor = .{
+        .dtype = .q4_k,
+        .n_dims = 2,
+        .shape = .{ 256, 2, 0, 0 },
+        .byte_stride = .{ row_bytes, 0, 0, 0 },
+        .data = &data,
+    };
+
+    var got: [256]f32 = undefined;
+    var want: [256]f32 = undefined;
+    embedLookup(table, 1, 256, &got);
+    naive.dequantQ4K(data[row_bytes..], &want);
+    try std.testing.expectEqualSlices(f32, &want, &got);
+    var direct: [256]f32 = undefined;
+    dequantQ4K(data[row_bytes..], &direct);
+    try std.testing.expectEqualSlices(f32, &want, &direct);
+}
 
 test "simd linearF32Q80Batch is bit-identical to per-row simd linearF32Q80" {
     const gpa = std.testing.allocator;

@@ -1226,8 +1226,9 @@ const chunks = [_]u32{ 3, 1, 8, 5, 8, 2, 1, 4, 4 };
 
 const test_rows: u32 = 8;
 
-/// The naive backend reads every type of the file. Another build refuses it at init.
-const naive_build = linear_dispatch.linearHasKernel(.iq2_xxs) and
+/// This build reads every type of the file. A build without the kernels of the expert types or of
+/// the Q4_K table refuses the file at init.
+const reads_file = linear_dispatch.linearHasKernel(.iq2_xxs) and
     linear_dispatch.embedHasKernel(.q4_k);
 
 const test_vocab = test_gguf.tokens.len;
@@ -1465,7 +1466,7 @@ test "InklingRunner: the visit plan of the tiny file" {
 }
 
 test "InklingRunner: a chunked prefill gives the logits of the decode of each token, bit for bit" {
-    if (!naive_build) return error.SkipZigTest;
+    if (!reads_file) return error.SkipZigTest;
 
     for ([_]dtype.KvDtype{ .f32, .f16 }) |kv_dtype| {
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1512,7 +1513,7 @@ test "InklingRunner: a chunked prefill gives the logits of the decode of each to
 }
 
 test "InklingRunner: a ring of window - 1 + B rows gives the bits of a ring that never wraps" {
-    if (!naive_build) return error.SkipZigTest;
+    if (!reads_file) return error.SkipZigTest;
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1535,7 +1536,7 @@ test "InklingRunner: a ring of window - 1 + B rows gives the bits of a ring that
 }
 
 test "InklingRunner: 1 thread and 8 threads give the same bits" {
-    if (!naive_build) return error.SkipZigTest;
+    if (!reads_file) return error.SkipZigTest;
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1554,7 +1555,7 @@ test "InklingRunner: 1 thread and 8 threads give the same bits" {
 }
 
 test "InklingRunner: a clone continues as its source, and a reset slot runs as a fresh one" {
-    if (!naive_build) return error.SkipZigTest;
+    if (!reads_file) return error.SkipZigTest;
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1617,7 +1618,7 @@ test "InklingRunner: a clone continues as its source, and a reset slot runs as a
 }
 
 test "InklingRunner: a slot steps only at its next position, and a refused step changes nothing" {
-    if (!naive_build) return error.SkipZigTest;
+    if (!reads_file) return error.SkipZigTest;
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1683,7 +1684,7 @@ test "InklingRunner: a slot steps only at its next position, and a refused step 
 }
 
 test "Sessions over the tiny file: a turn, a clone, a reused slot, and a refused position" {
-    if (!naive_build) return error.SkipZigTest;
+    if (!reads_file) return error.SkipZigTest;
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1860,18 +1861,18 @@ test "InklingRunner: init refuses each weight that the card does not describe" {
         .{ .edit = edits.embedRank3, .want = error.BadTensorShape },
         .{ .edit = edits.otherArch, .want = error.UnsupportedArchitecture },
     };
-    // A SIMD build refuses the expert dtype of layer 0 before any edit, so the edits need naive.
-    if (naive_build) {
+    // A build that cannot read the expert dtype refuses layer 0 before any edit.
+    if (reads_file) {
         for (cases) |case| {
             try testing.expectError(case.want, initEdited(arena, case.edit));
         }
     }
 
-    // The file itself: the naive backend reads it, and another build refuses its types.
+    // The file itself: a build with its kernels reads it, and another build refuses its types.
     const plain = struct {
         fn edit(_: *loader.Loaded, _: []loader.TensorRef) void {}
     }.edit;
-    if (naive_build) {
+    if (reads_file) {
         try initEdited(arena, plain);
     } else {
         try testing.expectError(error.UnsupportedWeightDtype, initEdited(arena, plain));

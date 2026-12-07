@@ -447,8 +447,6 @@ fn checkTensor(
 
     if (rule == .f32) {
         refuse("tensor {s} has dtype {t}, and the engine reads it as f32", .{ name, t.dtype });
-    } else if (linear_dispatch.naiveReads(t.dtype, if (rule == .embed) .embed else .linear)) {
-        refuse(linear_dispatch.refusal_naive_fmt, .{ name, t.dtype });
     } else {
         refuse(linear_dispatch.refusal_fmt, .{ name, t.dtype });
     }

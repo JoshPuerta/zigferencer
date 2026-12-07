@@ -26,7 +26,6 @@ const cpu_ops = @import("../runtime/cpu_ops.zig");
 const cpu_profile = @import("../runtime/cpu_profile.zig");
 const InklingRunner = @import("../runtime/inkling/runner.zig").InklingRunner;
 const inkling_weights = @import("../runtime/inkling/weights.zig");
-const linear_dispatch = @import("../runtime/linear_dispatch.zig");
 const weight_check = @import("../runtime/weight_check.zig");
 const layer_kernels = @import("../runtime/layer_kernels.zig");
 const llama_layer = @import("../runtime/llama_layer.zig");
@@ -66,40 +65,25 @@ pub fn hasGpuRunner(comptime Family: type) bool {
 }
 
 /// Refuse a device placement of `arch`, with one line and a typed error. The line names the
-/// naive backend when the CPU backend of this build cannot read a dtype of `refs`.
-pub fn refuseNoGpuRunner(
-    arch: loader.Arch,
-    refs: []const loader.TensorRef,
-) error{UnsupportedArchitecture} {
-    const fmt = "the architecture {t} has no GPU runner. {s}";
-    const hint = noGpuRunnerHint(refs);
+/// way to run the file on the CPU backend of this build.
+pub fn refuseNoGpuRunner(arch: loader.Arch) error{UnsupportedArchitecture} {
+    const fmt = "the architecture {t} has no GPU runner. " ++
+        "--gpu-layers 0 runs it on the CPU backend of this build";
     switch (refusal_level) {
-        .err => log.err(fmt, .{ arch, hint }),
-        else => log.debug(fmt, .{ arch, hint }),
+        .err => log.err(fmt, .{arch}),
+        else => log.debug(fmt, .{arch}),
     }
 
     return error.UnsupportedArchitecture;
 }
 
 /// Refuse `arch` when its entry has no GPU runner. A GPU build calls it before it opens a device.
-pub fn checkGpuRunner(
-    arch: loader.Arch,
-    refs: []const loader.TensorRef,
-) error{UnsupportedArchitecture}!void {
+pub fn checkGpuRunner(arch: loader.Arch) error{UnsupportedArchitecture}!void {
     std.debug.assert(fused_build);
 
     switch (arch) {
-        inline else => |a| if (comptime !hasGpuRunner(Of(a))) return refuseNoGpuRunner(a, refs),
+        inline else => |a| if (comptime !hasGpuRunner(Of(a))) return refuseNoGpuRunner(a),
     }
-}
-
-/// The second sentence of the refusal of `refuseNoGpuRunner`: the build that runs the file.
-pub fn noGpuRunnerHint(refs: []const loader.TensorRef) []const u8 {
-    if (linear_dispatch.naiveOnlyDtype(refs)) {
-        return "A build with -Dops-backend=naive runs it on the CPU";
-    }
-
-    return "--gpu-layers 0 runs it on the CPU backend of this build";
 }
 
 const Llama = struct {
@@ -365,31 +349,11 @@ test "hybrid surface: the marker follows the CPU runner, and the slot reset exis
 test "gpu runner: a GPU build refuses a device placement of a family without one" {
     if (comptime !fused_build) return error.SkipZigTest;
 
-    try checkGpuRunner(.llama, &.{});
-    try checkGpuRunner(.qwen35, &.{});
+    try checkGpuRunner(.llama);
+    try checkGpuRunner(.qwen35);
     try std.testing.expect(!hasGpuRunner(Of(.inkling2_loop)));
-    const refused = checkGpuRunner(.inkling2_loop, &.{});
+    const refused = checkGpuRunner(.inkling2_loop);
     try std.testing.expectError(error.UnsupportedArchitecture, refused);
-}
-
-test "gpu runner: the refusal names the naive backend when this build cannot read the file" {
-    var tensor: @import("../core/tensor.zig").Tensor = undefined;
-    tensor.dtype = .q8_0;
-    const plain = [_]loader.TensorRef{.{ .name = "blk.0.attn_q.weight", .tensor = tensor }};
-    try std.testing.expectEqualStrings(
-        "--gpu-layers 0 runs it on the CPU backend of this build",
-        noGpuRunnerHint(&plain),
-    );
-
-    // The experts of the real file: the naive backend reads IQ2_XXS, and a SIMD backend does not.
-    tensor.dtype = .iq2_xxs;
-    const name = "blk.0.ffn_gate_up_exps.weight";
-    const experts = [_]loader.TensorRef{.{ .name = name, .tensor = tensor }};
-    const want = if (linear_dispatch.linearHasKernel(.iq2_xxs))
-        "--gpu-layers 0 runs it on the CPU backend of this build"
-    else
-        "A build with -Dops-backend=naive runs it on the CPU";
-    try std.testing.expectEqualStrings(want, noGpuRunnerHint(&experts));
 }
 
 test "gpu runner: a CPU build holds no GPU runner in any family" {

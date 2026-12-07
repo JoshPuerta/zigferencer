@@ -256,7 +256,7 @@ The GGUF header identifies the model architecture at load time, so one binary ha
    - **GDN layers** maintain a **fixed-size recurrent state** (`D x D` matrix per value head plus a short depthwise convolution ring of `conv_kernel - 1` inputs) that never grows with sequence length.
    - **Full-attention layers** add per-head Q/K RMSNorm, half-split (`neox`-style) RoPE, and a learned sigmoid output gate applied before `attn_o`.
    - **Next-token blocks:** a file can hold full-attention blocks after the trunk (`ModelCard.nextn_layers`). The CPU runner runs the first block to propose drafts (see [Draft Rounds](#draft-rounds)).
-3. **Inkling-2 looped family (`runtime/inkling/`)**: Runs Inkling-2-Mini (`inkling2_loop`) on the `naive` backend alone. A token runs the prelude layers once, the core layers for `LoopParams.laps` laps, and the coda layers once. Each run of one layer is a **visit**, and Inkling-2-Mini runs its 24 layers as 48 visits.
+3. **Inkling-2 looped family (`runtime/inkling/`)**: Runs Inkling-2-Mini (`inkling2_loop`) on the CPU backends `naive`, `simd`, and `simd_pf`. A token runs the prelude layers once, the core layers for `LoopParams.laps` laps, and the coda layers once. Each run of one layer is a **visit**, and Inkling-2-Mini runs its 24 layers as 48 visits.
    - **Attention:** no RoPE. A relative bias table with a sink logit (`ops/inkling.zig`, `biasTable` and `relBiasAttention`). K and V pass a short convolution of 4 taps. A window layer attends to the last `sliding_window` positions, and a global layer attends to all of them.
    - **Depth mix:** the inputs of the attention, of the FFN, and of the head mix earlier visit outputs with learned queries (`depthMix`). A lap past the first also reads messages from the lap before (`loopGate`, `loopControl`).
    - **Mixture of experts:** a sigmoid router with a selection bias picks the top `experts_used` of `experts` experts (`ops/moe.zig`, `routeTopK`). Each expert runs a fused gate-up matrix, the SiTU activation, and a down matrix.
@@ -363,7 +363,7 @@ Recording every command of a step on the CPU still leaves the GPU idle if record
 | --- | --- | --- | --- |
 | CPU (`naive`, `simd`, `simd_pf`) | Llama 3, Qwen3.5 | `Q8_0`, `Q4_0`, `Q4_1`, `Q6_K`, `Q2_0` *(note: `simd`/`simd_pf` accelerate `Q8_0`, `Q4_0`, `Q2_0`, and `f32`. `Q4_1` and `Q6_K` fall back to `naive` kernels parallelized across outputs)*. A file with a Hadamard rotation (`prism.hadamard.*` keys) runs here and on the fused GPU path | `f32`, `f16` |
 | Fused GPU & Hybrid (`vulkan_fused`) | Llama 3, Qwen3.5 | Llama: `Q8_0`, `Q4_0`. Qwen3.5: `Q8_0`, `Q2_0`, and `f32` for `ssm_alpha` and `ssm_beta` only. The runner detects the quant of each matrix, so one model can mix the quants of its family. A Qwen3.5 file with a Hadamard rotation runs on the fused runner. A hybrid split of such a file refuses, and `--gpu-layers auto` runs it on the CPU when the whole model does not fit the VRAM | `f32`, `f16` |
-| CPU (`naive` for the IQ and Q4_K types) | Inkling-2 | `F32`, `Q8_0`, `Q6_K`, `Q2_0`, `IQ2_XXS`, `IQ4_NL`, and `Q4_K` for the token table only *(note: `ops/quant_decode.zig` holds the IQ2_XXS, IQ4_NL, and Q4_K decodes. A `simd` or `simd_pf` build refuses these types with a hint that names the `naive` backend, `linear_dispatch.refusal_naive_fmt`)* | `f32`, `f16` |
+| CPU (`naive`, `simd`, `simd_pf`) | Inkling-2 | `F32`, `Q8_0`, `Q6_K`, `Q2_0`, `IQ2_XXS`, `IQ4_NL`, and `Q4_K` for the token table only *(note: `ops/quant_decode.zig` holds the IQ2_XXS, IQ4_NL, and Q4_K decodes. `ops/linear_simd.zig` holds the vector IQ2_XXS and IQ4_NL linears. The Q4_K token table and the Q6_K head take the scalar decode in every CPU build)* | `f32`, `f16` |
 
 Activations are `f32` across all paths, and GDN recurrent states and Inkling-2 conv states remain `f32` regardless of `--kv-dtype`.
 
@@ -654,7 +654,7 @@ The build option `-Dops-backend` and the flag `--gpu-layers` select the runner.
 | Build and flag | Runner | One step |
 | --- | --- | --- |
 | `naive`, `simd`, `simd_pf` | `CpuRunner` | The CPU runs each op of each layer. A thread pool splits each large matmul by output (section 5). The KV cache is in RAM. |
-| `naive` and an Inkling-2 file | `InklingRunner` | The CPU runs each op of each visit over all rows of the step. The experts of the step run once each over the rows that select them. The KV rings and the conv states are in RAM. |
+| `naive`, `simd`, `simd_pf` and an Inkling-2 file | `InklingRunner` | The CPU runs each op of each visit over all rows of the step. The experts of the step run once each over the rows that select them. The KV rings and the conv states are in RAM. |
 | `vulkan_fused` | `FusedRunner` | The runner records all the layers of the step into one Vulkan command buffer and submits it once. The weights and the KV cache stay in VRAM. The token ids go in, and the logits come back. |
 | `vulkan_fused` and `--gpu-layers N` | `HybridRunner` | The CPU runs the first layers, and the GPU runs the last `N`. The hidden values of each row cross to the GPU once in each step. |
 

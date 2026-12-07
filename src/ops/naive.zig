@@ -549,8 +549,8 @@ pub fn linearF32Q20Batch(
     }
 }
 
-/// The IQ2_XXS and IQ4_NL linears exist in this backend only. A SIMD build refuses a weight of
-/// these types at runner init.
+/// The scalar IQ2_XXS and IQ4_NL linears of `quant_decode`. The SIMD backends take the vector
+/// kernels of `linear_simd`.
 pub const linearF32Iq2Xxs = quant_decode.linearF32Iq2Xxs;
 pub const linearF32Iq2XxsBatch = quant_decode.linearF32Iq2XxsBatch;
 pub const linearF32Iq4Nl = quant_decode.linearF32Iq4Nl;
@@ -558,7 +558,6 @@ pub const linearF32Iq4NlBatch = quant_decode.linearF32Iq4NlBatch;
 
 // -- api: dequant and quant ---------------------------------------------------
 
-/// The Q4_K dequant exists in this backend only, and its name is the Q4_K embedding gate.
 pub const dequantQ4K = quant_decode.dequantQ4K;
 pub const dequantIq2Xxs = quant_decode.dequantIq2Xxs;
 pub const dequantIq4Nl = quant_decode.dequantIq4Nl;

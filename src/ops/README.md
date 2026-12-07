@@ -32,9 +32,10 @@ on no backend.
 
 `naive.zig` defines the op surface, and the two SIMD files repeat it. Each SIMD file re-exports
 what it does not override. So every backend offers the same names, and a missing override is a
-fallback, never a gap. The one exception is the decodes of `quant_decode.zig`: its dequants and
-its IQ2_XXS and IQ4_NL linears. Only `naive` re-exports them, so `runtime/linear_dispatch` refuses
-those weight types in a SIMD build.
+fallback, never a gap. The decodes of `quant_decode.zig` follow the same rule: `naive` re-exports
+its dequants and its scalar IQ2_XXS and IQ4_NL linears. The SIMD files take the vector IQ2_XXS and
+IQ4_NL linears of `linear_simd.zig` and the naive Q4_K decode. `runtime/linear_dispatch` reads
+these names, so a backend without them refuses those weight types.
 
 | Value | File | Holds | Made by | Read by |
 | --- | --- | --- | --- | --- |

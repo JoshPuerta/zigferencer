@@ -181,9 +181,8 @@ const models = [_]Model{
             },
         },
     },
-    // A looped mixture of experts with IQ2_XXS, IQ4_NL, and Q4_K weights. The naive CPU backend
-    // runs it, and every other build refuses it at boot. The URL pins one repo commit. The default
-    // KV dtype is f32.
+    // A looped mixture of experts with IQ2_XXS, IQ4_NL, and Q4_K weights. The CPU runner of
+    // every build runs it. The URL pins one repo commit. The default KV dtype is f32.
     .{
         .pub_name = "Inkling-2-Mini-Uncensored-AD-IQ2_M",
         .local_path = "AtomicChat_Inkling-2-Mini-Uncensored-GGUF",

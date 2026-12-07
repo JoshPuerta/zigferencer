@@ -175,7 +175,7 @@ fn runFused(ctx: context.Context, opt_in: Opt) !void {
     const path = try registry.resolveLoadPath(ctx.arena, ctx.io, ctx.models_root, model.*);
     var loaded = try loader.load(ctx.io, ctx.arena, path);
     defer loaded.close();
-    try family.checkGpuRunner(loaded.card.arch, loaded.tensors);
+    try family.checkGpuRunner(loaded.card.arch);
 
     // The KV dtype resolves ahead of every size, plan, and device call, so a
     // refusal costs a GGUF map and nothing more.
@@ -199,7 +199,7 @@ fn runFused(ctx: context.Context, opt_in: Opt) !void {
         inline else => |arch| {
             const Family = family.Of(arch);
             if (comptime !family.hasGpuRunner(Family)) {
-                return family.refuseNoGpuRunner(arch, loaded.tensors);
+                return family.refuseNoGpuRunner(arch);
             }
             return benchOne(Family, &bench);
         },

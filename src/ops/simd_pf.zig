@@ -1,4 +1,4 @@
-//! The backend that prefetches. It takes the Q8_0, Q4_0, and Q2_0 linears from
+//! The backend that prefetches. It takes the Q8_0, Q4_0, Q2_0, IQ2_XXS, and IQ4_NL linears from
 //! `linear_simd.prefetched`, the f32 linears from `linear_simd`, the attention kernels from
 //! `attention_simd.prefetched`, `residualAdd`, `rmsnorm`, `swiglu`, and `sigmoidGate` from
 //! `elementwise_simd`, the GDN key-head unit from `gdn_simd`, the Hadamard rotation from
@@ -9,8 +9,9 @@
 //! correct and runs scalar, so `requires` does not list it.
 //!
 //! Q4_1 and Q6_K. No vector kernel exists for these weight types, so they run the scalar
-//! dequant-and-dot of naive. The runner still parallelizes it across outputs. Q4_0 and Q2_0 have
-//! a vector kernel in `linear_simd` under the bit rule of the Q8_0 kernel.
+//! dequant-and-dot of naive. The runner still parallelizes it across outputs. Q4_0, Q2_0, IQ2_XXS,
+//! and IQ4_NL have a vector kernel in `linear_simd` under the bit rule of the Q8_0 kernel. A Q4_K
+//! embedding table takes the naive row decode.
 
 const std = @import("std");
 const attention_simd = @import("attention_simd.zig");
@@ -39,6 +40,8 @@ pub const hadamard_flops_per_element = hadamard_simd.flops_per_element;
 
 pub const dequantQ80 = naive.dequantQ80;
 pub const embedLookup = naive.embedLookup;
+/// The Q4_K lookup decodes one row of the table for each token, so the naive decode serves it.
+pub const dequantQ4K = naive.dequantQ4K;
 
 pub const residualAdd = elementwise_simd.residualAdd;
 pub const rmsnorm = elementwise_simd.rmsnorm;
@@ -62,6 +65,10 @@ pub const linearF32Q6K = naive.linearF32Q6K;
 pub const linearF32Q6KBatch = naive.linearF32Q6KBatch;
 pub const linearF32Q20 = linear_simd.prefetched.linearF32Q20;
 pub const linearF32Q20Batch = linear_simd.prefetched.linearF32Q20Batch;
+pub const linearF32Iq2Xxs = linear_simd.prefetched.linearF32Iq2Xxs;
+pub const linearF32Iq2XxsBatch = linear_simd.prefetched.linearF32Iq2XxsBatch;
+pub const linearF32Iq4Nl = linear_simd.prefetched.linearF32Iq4Nl;
+pub const linearF32Iq4NlBatch = linear_simd.prefetched.linearF32Iq4NlBatch;
 pub const linearF32Q80 = linear_simd.prefetched.linearF32Q80;
 pub const linearF32Q80Batch = linear_simd.prefetched.linearF32Q80Batch;
 pub const linearF32 = linear_simd.linearF32;
@@ -104,6 +111,34 @@ fn roundtripCheck(in_features: usize, out_features: usize) !void {
     for (out_naive, out_pf) |n, s| {
         try std.testing.expectApproxEqRel(n, s, 1e-3);
     }
+}
+
+test "simd_pf embedLookup decodes a Q4_K row as naive does" {
+    const row_bytes = 144;
+    var data: [2 * row_bytes]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x4b);
+    prng.random().bytes(&data);
+    // Each block leads with two f16 scales. Fixed scales keep every decoded value finite.
+    for (0..2) |blk| {
+        std.mem.writeInt(u16, data[blk * row_bytes ..][0..2], 0x3c00, .little);
+        std.mem.writeInt(u16, data[blk * row_bytes ..][2..4], 0x3800, .little);
+    }
+    const table: Tensor = .{
+        .dtype = .q4_k,
+        .n_dims = 2,
+        .shape = .{ 256, 2, 0, 0 },
+        .byte_stride = .{ row_bytes, 0, 0, 0 },
+        .data = &data,
+    };
+
+    var got: [256]f32 = undefined;
+    var want: [256]f32 = undefined;
+    embedLookup(table, 1, 256, &got);
+    naive.dequantQ4K(data[row_bytes..], &want);
+    try std.testing.expectEqualSlices(f32, &want, &got);
+    var direct: [256]f32 = undefined;
+    dequantQ4K(data[row_bytes..], &direct);
+    try std.testing.expectEqualSlices(f32, &want, &direct);
 }
 
 test "simd_pf linearF32Q80 matches naive (out%4 == 0)" {

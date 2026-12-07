@@ -18,7 +18,6 @@
 
 const std = @import("std");
 const zigferencer = @import("zigferencer");
-const build_options = @import("build_options");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
@@ -568,27 +567,20 @@ fn tinyLoaded(arena: Allocator) !loader.Loaded {
     return .{ .map = undefined, .parsed = parsed, .card = card, .tensors = refs };
 }
 
-/// Dump `turn` on the tiny file and return its record. Only the naive backend reads every weight
-/// type of the file, so another build skips the test. The naive build runs it: the gate
-/// `zig build test-unit -Dops-backend=naive -Dtest-filter=inkling` must fail on a skip.
+/// Dump `turn` on the tiny file and return its record. Every CPU backend reads every weight type
+/// of the file, so a refusal here fails the test.
 fn recordOf(arena: Allocator, loaded: *const loader.Loaded, turn: Turn, fed: []u32) ![]const u8 {
     const total: u32 = @intCast(turn.prompt.len + turn.fed);
     var pool: Pool = undefined;
     try pool.init(testing.io, 2, 0);
     defer pool.deinit();
-    var runner = Runner.init(arena, loaded, .{
+    var runner = try Runner.init(arena, loaded, .{
         .plan = kv_budget.pinned(1, total),
         .max_rows = turn.ub,
         .pool = &pool,
         .policy = .{ .n_threads = 2, .min_parallel_flops = 0 },
         .kv_dtype = .f32,
-    }) catch |err| switch (err) {
-        error.UnsupportedWeightDtype => {
-            if (comptime std.mem.eql(u8, build_options.ops_backend, "naive")) return err;
-            return error.SkipZigTest;
-        },
-        else => return err,
-    };
+    });
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

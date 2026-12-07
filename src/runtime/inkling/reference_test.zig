@@ -9,13 +9,13 @@
 //! start)`. It reads each weight by its name in the file, decodes it once to f64, and computes
 //! every sum in f64. It shares only the block decoders of the quant formats with the runner.
 //!
-//! Bound. The naive backend multiplies f32 inputs by the decoded weights, so each f32 sum of n
-//! terms adds at most n u of relative error, with u = 2^-24. The norms, the clips, and the mixes
-//! rescale their inputs, so the relative errors of a path add. The bound sums the dot lengths of
-//! the longest path through the visits and the head, and takes four times that sum in u of the
-//! largest logit. The selection of the experts is discrete. A near tie of two expert scores can
-//! give the runner another expert set, and then the logits leave the bound. So a near tie can
-//! fail the test, and it cannot pass a wrong runner.
+//! Bound. A CPU backend multiplies f32 inputs by the decoded weights. Each f32 sum of n terms, in
+//! any order of the adds, adds at most n u of relative error, with u = 2^-24. The norms, the
+//! clips, and the mixes rescale their inputs, so the relative errors of a path add. The bound sums
+//! the dot lengths of the longest path through the visits and the head, and takes four times that
+//! sum in u of the largest logit. The selection of the experts is discrete. A near tie of two
+//! expert scores can give the runner another expert set, and then the logits leave the bound. So a
+//! near tie can fail the test, and it cannot pass a wrong runner.
 
 const std = @import("std");
 const dtype = @import("../../core/dtype.zig");
@@ -686,9 +686,9 @@ fn pathLength(card: *const loader.ModelCard, n_visits: u32, positions: u32) u64 
 // -- tests ------------------------------------------------------------------
 
 test "InklingRunner: the logits of each position stay inside a stated bound of the f64 forward" {
-    const naive_build = linear_dispatch.linearHasKernel(.iq2_xxs) and
+    const reads_file = linear_dispatch.linearHasKernel(.iq2_xxs) and
         linear_dispatch.embedHasKernel(.q4_k);
-    if (!naive_build) return error.SkipZigTest;
+    if (!reads_file) return error.SkipZigTest;
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

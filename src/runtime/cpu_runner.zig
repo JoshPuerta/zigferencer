@@ -314,7 +314,7 @@ pub fn CpuRunner(comptime Family: type) type {
             const block = layer_kernels.hasNextTokenBlock(Family, &c);
             const n_blocks: u32 = @intFromBool(draft_rows_max > 0 and block);
 
-            try linear_dispatch.requireWeights(loaded.tensors, n_layers + n_blocks, .cpu);
+            try linear_dispatch.requireWeights(loaded.tensors, n_layers + n_blocks);
             try weight_check.checkWeights(Family, &c, loaded.tensors);
             assert(c.rope_dim_count >= 2);
             assert(c.rope_dim_count % 2 == 0);

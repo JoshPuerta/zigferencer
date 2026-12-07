@@ -118,7 +118,7 @@ pub fn resolveLoaded(
 ) !LoadedBoot {
     if (comptime fused_build) {
         if (wantsDevice(input)) {
-            try family.checkGpuRunner(loaded.card.arch, loaded.tensors);
+            try family.checkGpuRunner(loaded.card.arch);
         }
     }
 
