@@ -2,9 +2,10 @@
 //! so the runner selects this backend by swapping one import. It takes the f32 linears from
 //! `linear_simd` and the Q8_0, Q4_0, Q2_0, IQ2_XXS, IQ4_NL, and Q6_K linears from
 //! `linear_simd.plain`, the attention part kernel and the serial row from `attention_simd.zig`,
-//! `residualAdd`, `rmsnorm`, `swiglu`, and `sigmoidGate` from `elementwise_simd.zig`, the GDN
-//! key-head unit from `gdn_simd.zig`, and the Hadamard rotation from `hadamard_simd.zig`. It
-//! re-exports every other op from naive unchanged.
+//! the vector form of the relative-bias attention from `inkling.zig`, `residualAdd`, `rmsnorm`,
+//! `swiglu`, and `sigmoidGate` from `elementwise_simd.zig`, the GDN key-head unit from
+//! `gdn_simd.zig`, and the Hadamard rotation from `hadamard_simd.zig`. It re-exports every other
+//! op from naive unchanged.
 //!
 //! Width. Width 8 matches the 256-bit AVX2 ymm register, and Zig lowers it to a NEON 4+4 pair.
 //!
@@ -33,6 +34,7 @@ const attention_simd = @import("attention_simd.zig");
 const elementwise_simd = @import("elementwise_simd.zig");
 const gdn_simd = @import("gdn_simd.zig");
 const hadamard_simd = @import("hadamard_simd.zig");
+const inkling = @import("inkling.zig");
 const linear_simd = @import("linear_simd.zig");
 const naive = @import("naive.zig");
 const op_requires = @import("../core/op_requires.zig");
@@ -69,6 +71,9 @@ pub const RopeTable = naive.RopeTable;
 pub const attentionPartTyped = attention_simd.plain.attentionPartTyped;
 pub const attentionMerge = attention_simd.plain.attentionMerge;
 pub const attentionRowTyped = attention_simd.plain.attentionRowTyped;
+/// The vector form serves both SIMD backends. A row of it reads the KV rows of a KV head once per
+/// query head and prefetches nothing.
+pub const relBiasAttention = inkling.relBiasAttentionVec;
 pub const gdnStepKeyHead = gdn_simd.kernels.stepKeyHead;
 pub const hadamardRotateBlocks = hadamard_simd.rotateBlocks;
 pub const hadamardUnrotateEmbedding = hadamard_simd.unrotateEmbedding;

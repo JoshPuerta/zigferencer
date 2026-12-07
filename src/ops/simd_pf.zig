@@ -1,8 +1,9 @@
 //! The backend that prefetches. It takes the Q8_0, Q4_0, Q2_0, IQ2_XXS, IQ4_NL, and Q6_K linears
 //! from `linear_simd.prefetched`, the f32 linears from `linear_simd`, the attention kernels from
-//! `attention_simd.prefetched`, `residualAdd`, `rmsnorm`, `swiglu`, and `sigmoidGate` from
-//! `elementwise_simd`, the GDN key-head unit from `gdn_simd`, the Hadamard rotation from
-//! `hadamard_simd`, and every other op from `naive`. The f32 linears are the ones of `simd`, with
+//! `attention_simd.prefetched`, the vector form of the relative-bias attention from `inkling.zig`,
+//! `residualAdd`, `rmsnorm`, `swiglu`, and `sigmoidGate` from `elementwise_simd`, the GDN key-head
+//! unit from `gdn_simd`, the Hadamard rotation from `hadamard_simd`, and every other op from
+//! `naive`. The f32 linears are the ones of `simd`, with
 //! no prefetch. This is the auto default on x86_64 with AVX2 and FMA and on aarch64 with NEON.
 //!
 //! Requirements. Every AVX2 target also carries F16C. Without F16C the f16 widening stays
@@ -18,6 +19,7 @@ const attention_simd = @import("attention_simd.zig");
 const elementwise_simd = @import("elementwise_simd.zig");
 const gdn_simd = @import("gdn_simd.zig");
 const hadamard_simd = @import("hadamard_simd.zig");
+const inkling = @import("inkling.zig");
 const linear_simd = @import("linear_simd.zig");
 const naive = @import("naive.zig");
 const op_requires = @import("../core/op_requires.zig");
@@ -53,6 +55,9 @@ pub const RopeTable = naive.RopeTable;
 pub const attentionPartTyped = attention_simd.prefetched.attentionPartTyped;
 pub const attentionMerge = attention_simd.prefetched.attentionMerge;
 pub const attentionRowTyped = attention_simd.prefetched.attentionRowTyped;
+/// The vector form serves both SIMD backends. A row of it reads the KV rows of a KV head once per
+/// query head and prefetches nothing.
+pub const relBiasAttention = inkling.relBiasAttentionVec;
 pub const gdnStepKeyHead = gdn_simd.kernels.stepKeyHead;
 pub const hadamardRotateBlocks = hadamard_simd.rotateBlocks;
 pub const hadamardUnrotateEmbedding = hadamard_simd.unrotateEmbedding;

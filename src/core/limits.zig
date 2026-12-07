@@ -69,8 +69,9 @@ pub const attn_max_group: u32 = 8;
 pub const attn_max_head_dim: u32 = 256;
 
 /// Positions one tile of the CPU attention row holds. The kernel keeps the scores of one tile in a
-/// stack row of `[attn_max_group][attn_cpu_tile]f32`, 64 KiB at 2048. So the tile bounds the kernel
-/// stack, and no score buffer grows with the window.
+/// stack row of `[attn_max_group][attn_cpu_tile]f32`, 64 KiB at 2048. The Inkling
+/// fold keeps one stack row of the tile, 8 KiB. So the tile bounds both stacks, and no score buffer
+/// grows with the window.
 pub const attn_cpu_tile: u32 = 2048;
 
 /// The part ceiling of one CPU attention row. A row splits into `min(attn_cpu_parts, tiles)` parts

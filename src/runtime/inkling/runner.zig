@@ -96,19 +96,16 @@ const Widths = struct {
     ffn: u32,
     gate_rank: u32,
     depth: u32,
-    /// The attention scores of one row: one per position of the window.
-    scores: u32,
     /// The conv state of one visit of one slot.
     conv: u32,
 
-    fn of(card: *const loader.ModelCard, plan: *const visits.VisitPlan, max_seq: u32) Widths {
+    fn of(card: *const loader.ModelCard, plan: *const visits.VisitPlan) Widths {
         const k = card.inkling.?;
         const extent = @max(k.rel_extent, k.sliding_window);
         const d = card.embedding_length;
         const kv = card.n_kv_heads * card.head_dim;
         // The loader refuses a bias table past 32 bits.
         assert(@as(u64, card.n_heads) * (@as(u64, extent) + 1) <= std.math.maxInt(u32));
-        assert(max_seq >= 1);
         return .{
             .d = d,
             .q = card.n_heads * card.head_dim,
@@ -124,7 +121,6 @@ const Widths = struct {
             .ffn = k.moe.expert_ffn,
             .gate_rank = k.loop.gate_rank,
             .depth = plan.depth_count,
-            .scores = max_seq,
             .conv = @as(u32, inkling.conv_taps - 1) * (2 * kv + 2 * d),
         };
     }
@@ -164,7 +160,6 @@ const Scratch = struct {
     k_taps: []f32,
     v_taps: []f32,
     table: []f32,
-    scores: []f32,
     attn: []f32,
     attn_gate: []f32,
     proj: []f32,
@@ -217,7 +212,6 @@ const Scratch = struct {
             .k_taps = try arena.alloc(f32, r * w.taps),
             .v_taps = try arena.alloc(f32, r * w.taps),
             .table = try arena.alloc(f32, r * w.table),
-            .scores = try arena.alloc(f32, r * w.scores),
             .attn = try arena.alloc(f32, r * w.q),
             .attn_gate = try arena.alloc(f32, r * w.q),
             .proj = try arena.alloc(f32, r * w.d),
@@ -345,7 +339,7 @@ pub const InklingRunner = struct {
         assert(ring_rows >= @min(max_seq, k.sliding_window - 1 + rows_cap));
         assert(ring_rows <= limits.max_model_ctx);
 
-        const widths: Widths = .of(&c, &plan, max_seq);
+        const widths: Widths = .of(&c, &plan);
         const n_visits: usize = plan.visits.len;
         const conv_state = try arena.alloc(f32, n_slots * n_visits * widths.conv);
         @memset(conv_state, 0);
@@ -606,13 +600,15 @@ pub const InklingRunner = struct {
     }
 
     /// The Q, K, and V inputs of each row: the attention mix of the blocks and the input, or the
-    /// input alone on a layer without a query. A window layer mixes one query for all three.
+    /// input alone on a layer without a query. A window layer mixes one query for all three. A
+    /// visit with one input writes `inputs[0]` alone.
     fn attentionInputs(self: *Self, n: usize, visit: *const Visit) void {
         const s = &self.scratch;
         const d = self.widths.d;
         const global = visit.region.kind == .global;
+        const n_inputs: usize = if (oneInput(visit)) 1 else 3;
         if (!visit.attn_mix) {
-            for (s.inputs) |in| {
+            for (s.inputs[0..n_inputs]) |in| {
                 @memcpy(in[0 .. n * d], s.cur[0 .. n * d]);
             }
 
@@ -627,7 +623,7 @@ pub const InklingRunner = struct {
             const list = self.gatherStates(&states, i, visit.attn_blocks, s.cur[i * d ..][0..d]);
             const mixed = s.mixed[i * 3 * d ..][0 .. n_queries * d];
             inkling.depthMix(list, query, mixed);
-            for (s.inputs, 0..) |in, j| {
+            for (s.inputs[0..n_inputs], 0..) |in, j| {
                 const from = if (global) j else 0;
                 @memcpy(in[i * d ..][0..d], mixed[from * d ..][0..d]);
             }
@@ -691,23 +687,26 @@ pub const InklingRunner = struct {
         const global = visit.region.kind == .global;
         const eps = self.card.rms_norm_eps;
 
-        // Norm the three inputs. A window layer holds one norm weight for all three.
+        // Norm the inputs. A window layer holds one norm weight for all three, so a visit with one
+        // input norms it once for Q, K, and V.
         const norm_roles: [3]weights_mod.Role = if (global)
             .{ .attn_q_inp_norm, .attn_k_inp_norm, .attn_v_inp_norm }
         else
             .{ .attn_norm, .attn_norm, .attn_norm };
-        for (s.inputs, s.normed, norm_roles) |in, out, role| {
+        const one_input = oneInput(visit);
+        const n_inputs: usize = if (one_input) 1 else 3;
+        for (s.inputs[0..n_inputs], s.normed[0..n_inputs], norm_roles[0..n_inputs]) |x, out, role| {
             const weight = self.weights.vector(layer, role);
             for (0..n) |i| {
-                ops.rmsnorm(in[i * d ..][0..d], weight, eps, out[i * d ..][0..d]);
+                ops.rmsnorm(x[i * d ..][0..d], weight, eps, out[i * d ..][0..d]);
             }
         }
 
         // Project.
         const sp_proj = span.begin(.ofOps(.initOne(.attn_proj)));
         const xq = s.normed[0][0 .. n * d];
-        const xk = s.normed[1][0 .. n * d];
-        const xv = s.normed[2][0 .. n * d];
+        const xk = (if (one_input) s.normed[0] else s.normed[1])[0 .. n * d];
+        const xv = (if (one_input) s.normed[0] else s.normed[2])[0 .. n * d];
         const wt = &self.weights;
         self.linear(wt.matrix(layer, .attn_q), xq, s.q, n);
         self.linear(wt.matrix(layer, .attn_k), xk, s.k_proj, n);
@@ -840,8 +839,9 @@ pub const InklingRunner = struct {
         }
     }
 
-    /// The attention of every row, one row per pool unit. Each row owns its scores and its output,
-    /// so the thread count moves no bit.
+    /// The attention of every row. A pool unit holds the query heads of one KV head of one row,
+    /// so a decode step of one row still spreads over the pool. Each head folds alone and writes
+    /// its own output, so the unit split and the thread count move no bit.
     fn attendRows(
         self: *Self,
         comptime E: type,
@@ -856,7 +856,7 @@ pub const InklingRunner = struct {
         const ctx: Units = .{ .runner = self, .rows = rows, .visit = visit, .extent = extent };
         const w = self.widths;
         const flops: u64 = 4 * @as(u64, w.q) * self.max_seq * rows.len;
-        const n_units: u32 = @intCast(rows.len);
+        const n_units: u32 = @intCast(rows.len * w.kv_heads);
         const parts = self.policy.parts(self.pool.threads(), n_units, flops);
         self.pool.run(Units, &ctx, Units.unit, n_units, parts);
     }
@@ -872,7 +872,9 @@ pub const InklingRunner = struct {
                 const r = self.runner;
                 const s = &r.scratch;
                 const w = r.widths;
-                const row = self.rows[u];
+                const i = u / w.kv_heads;
+                const g = u % w.kv_heads;
+                const row = self.rows[i];
                 const window = self.visit.region.kind == .window;
                 const caches = if (window) r.window_kv else r.global_kv;
                 const cache = &caches[row.slot];
@@ -880,27 +882,25 @@ pub const InklingRunner = struct {
                 const ring = cache.max_seq;
                 const seen = row.pos + 1;
                 const span_rows = if (window) @min(seen, r.params.sliding_window) else seen;
-                const first = row.pos + 1 - span_rows;
                 const shape: inkling.RelBiasShape = .{
                     .n_heads = w.heads,
                     .n_kv_heads = w.kv_heads,
                     .head_dim = w.head_dim,
                     .extent = self.extent,
                 };
-                inkling.relBiasAttention(
-                    E,
-                    s.q[u * w.q ..][0..w.q],
-                    cache.kSliceAs(E, index, ring - 1),
-                    cache.vSliceAs(E, index, ring - 1),
-                    ring,
-                    first,
-                    row.pos,
-                    s.table[u * w.table ..][0..shape.tableLen()],
-                    s.zero_sinks,
-                    shape,
-                    s.scores[u * w.scores ..][0..w.scores],
-                    s.attn[u * w.q ..][0..w.q],
-                );
+                const group = w.heads / w.kv_heads;
+                const heads: inkling.HeadRange = .{ .lo = g * group, .hi = (g + 1) * group };
+                ops.relBiasAttention(E, .{
+                    .q = s.q[i * w.q ..][0..w.q],
+                    .k_rows = cache.kSliceAs(E, index, ring - 1),
+                    .v_rows = cache.vSliceAs(E, index, ring - 1),
+                    .ring_rows = ring,
+                    .first = row.pos + 1 - span_rows,
+                    .pos = row.pos,
+                    .table = s.table[i * w.table ..][0..shape.tableLen()],
+                    .sink = s.zero_sinks,
+                    .shape = shape,
+                }, heads, s.attn[i * w.q ..][0..w.q]);
             }
         };
     }
@@ -1173,6 +1173,12 @@ fn allocKv(
     }
 
     return caches;
+}
+
+/// True when Q, K, and V of `visit` read one input. A window layer mixes one query and holds one
+/// norm weight, and only a message controller makes the three inputs differ.
+fn oneInput(visit: *const Visit) bool {
+    return visit.region.kind == .window and visit.messages.len == 0;
 }
 
 /// Narrow a finished f32 row into a KV row of element type `E`.

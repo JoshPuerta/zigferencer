@@ -46,13 +46,15 @@
 //! `pos * base^(-2i/D) / freq_factors[i]`. Null is classic RoPE.
 //!
 //! Attention. The part kernel, the merge, and the serial row live in
-//! `attention_naive.zig`, and this file re-exports their names.
+//! `attention_naive.zig`, and this file re-exports their names. The relative-bias attention of
+//! Inkling-2 is the scalar form of `inkling.zig`.
 
 const std = @import("std");
 const attention_naive = @import("attention_naive.zig");
 const dtype = @import("../core/dtype.zig");
 const gdn = @import("gdn.zig");
 const hadamard = @import("hadamard.zig");
+const inkling = @import("inkling.zig");
 const limits = @import("../core/limits.zig");
 const op_requires = @import("../core/op_requires.zig");
 const quant_decode = @import("quant_decode.zig");
@@ -1016,6 +1018,7 @@ pub const attentionPartTyped = attention_naive.attentionPartTyped;
 pub const attentionMerge = attention_naive.attentionMerge;
 pub const attentionRowTyped = attention_naive.attentionRowTyped;
 pub const attentionRowWith = attention_naive.attentionRowWith;
+pub const relBiasAttention = inkling.relBiasAttention;
 
 // -- helpers ----------------------------------------------------------------
 

@@ -37,13 +37,38 @@
 //! `idx = min(pos - j, extent)`. The sink logit `t_h` joins the softmax and carries no value:
 //! `o_h = sum_j exp(s_j) v_g,j / (exp(t_h) + sum_j exp(s_j))`. A table with `-t_h` folded in and
 //! a zero sink gives the same result in exact arithmetic. The KV row of position j is row
-//! `j mod ring_rows`, so a global visit and a window ring share the kernel. The kernel takes the
-//! maximum first, then the exponentials, positions ascending. So the ring length moves no bit.
+//! `j mod ring_rows`, so a global visit and a window ring share the kernel.
+//!
+//! Tiles. The kernel folds the positions in tiles of `limits.attn_cpu_tile`, ascending, with the
+//! online softmax. The fold starts from the sink: running maximum `m = t_h`, running sum `l = 1`.
+//! A tile takes its maximum `m_t`. If `m_t > m`, the factor `c = exp(m - m_t)` scales `l` and the
+//! value sums, and `m` becomes `m_t`. Each position then adds `e_j = exp(s_j - m)` to `l` and
+//! `e_j * v_j` to the value sums. The output is the value sums times `1 / l`. A row of one tile
+//! takes the maximum over the sink and all scores, then the exponentials, as the softmax of the
+//! formula does. A row of more tiles adds one rounded factor per rise of the maximum. The ring
+//! length moves no bit, because the tiles start at `first` and the positions keep their order.
+//! Each head folds alone, so a call over a head range gives the bits of a call over all heads.
+//!
+//! Vector form. `relBiasAttentionVec` runs the same fold in `@Vector(8, f32)` lanes for the SIMD
+//! backends. Its bits differ from the scalar form, and these rules fix them:
+//! 1. A score dot adds the products in the order of `lane_tree_simd.dot`, one fused
+//!    multiply-add per vector, then the lane tree.
+//! 2. The exponentials take `exp_simd.expNeg`. The sum of a tile adds its chunks lane by lane in
+//!    order, then the lane tree adds the lanes. A pad lane of the last chunk adds exactly 0.
+//! 3. Lane d of a value sum adds the weighted V rows in ascending position order, one fused
+//!    multiply-add each.
+//! So the bits of a head depend on its query, its KV rows, and its table alone.
+//!
+//! Comptime. `RelBiasRow(E)` holds the inputs of one row for the KV element type `E`, so the
+//! forms take a short parameter list.
 
 const std = @import("std");
 const limits = @import("../core/limits.zig");
+const exp_simd = @import("exp_simd.zig");
+const lane_tree_simd = @import("lane_tree_simd.zig");
 
 const assert = std.debug.assert;
+const expNeg = exp_simd.expNeg;
 
 // -- constants --------------------------------------------------------------
 
@@ -61,7 +86,19 @@ pub const conv_taps: usize = 4;
 /// The inputs before the current token that the state of a stream keeps.
 const conv_lags: usize = conv_taps - 1;
 
+/// The positions of one attention tile. The tile bounds the score row on the stack, so no buffer
+/// of the attention grows with the window.
+const attn_tile: u32 = limits.attn_cpu_tile;
+
+/// The f32 lanes of the vector form.
+const lanes = exp_simd.lanes;
+
+/// The accumulators of a vector dot, the count of `lane_tree_simd.dot`.
+const dot_accs = 4;
+
 // -- types ------------------------------------------------------------------
+
+const Vec = exp_simd.Vec;
 
 /// The per-token dynamic taps of a global K or V stream: 4 lags per head of `head_dim` channels.
 pub const ConvTaps = struct {
@@ -80,6 +117,56 @@ pub const RelBiasShape = struct {
         return @as(usize, self.n_heads) * (self.extent + 1);
     }
 };
+
+/// The query heads `[lo, hi)` of one attention call.
+pub const HeadRange = struct {
+    lo: u32,
+    hi: u32,
+
+    pub fn all(shape: RelBiasShape) HeadRange {
+        return .{ .lo = 0, .hi = shape.n_heads };
+    }
+};
+
+/// The inputs of one attention row at `pos` over the positions `[first, pos]`. A KV row holds
+/// `n_kv_heads * head_dim` elements, and position j sits at row `j mod ring_rows`.
+pub fn RelBiasRow(comptime E: type) type {
+    comptime assert(E == f32 or E == f16);
+    return struct {
+        q: []const f32,
+        k_rows: []const E,
+        v_rows: []const E,
+        ring_rows: u32,
+        first: u32,
+        pos: u32,
+        /// The bias table of every head, `shape.tableLen()` entries.
+        table: []const f32,
+        /// The sink logit of every head.
+        sink: []const f32,
+        shape: RelBiasShape,
+
+        fn check(self: @This(), heads: HeadRange, out: []const f32) void {
+            const shape = self.shape;
+            assert(shape.n_kv_heads >= 1);
+            assert(shape.n_heads % shape.n_kv_heads == 0);
+            assert(shape.head_dim >= 1);
+            assert(shape.extent >= 1);
+            assert(heads.lo < heads.hi);
+            assert(heads.hi <= shape.n_heads);
+            assert(self.first <= self.pos);
+            assert(self.pos < limits.max_model_ctx);
+            // Distinct positions of one row need distinct KV rows.
+            assert(self.pos - self.first < self.ring_rows);
+            const kv_stride = @as(usize, shape.n_kv_heads) * shape.head_dim;
+            assert(self.k_rows.len >= @as(usize, self.ring_rows) * kv_stride);
+            assert(self.v_rows.len >= @as(usize, self.ring_rows) * kv_stride);
+            assert(self.q.len == @as(usize, shape.n_heads) * shape.head_dim);
+            assert(out.len == self.q.len);
+            assert(self.table.len == shape.tableLen());
+            assert(self.sink.len == shape.n_heads);
+        }
+    };
+}
 
 /// The history `[state | xs]` of a short convolution, one entry per token.
 const History = struct {
@@ -330,86 +417,22 @@ pub fn biasTable(
     assertFinite(table);
 }
 
-/// One attention row at `pos` over the positions `[first, pos]`. The KV rows hold
-/// `n_kv_heads * head_dim` elements, and position j sits at row `j mod ring_rows`. `scores`
-/// holds `pos - first + 1` entries of scratch.
-pub fn relBiasAttention(
+/// The attention of the heads `heads` of one row, in the scalar form. A head writes its own slice
+/// of `out` and reads no state of another head.
+pub fn relBiasAttention(comptime E: type, row: RelBiasRow(E), heads: HeadRange, out: []f32) void {
+    foldScalar(E, attn_tile, row, heads, out);
+}
+
+/// The vector form of `relBiasAttention`, for the SIMD backends. A head width that is not a
+/// multiple of 8 takes the scalar form.
+pub fn relBiasAttentionVec(
     comptime E: type,
-    q: []const f32,
-    k_rows: []const E,
-    v_rows: []const E,
-    ring_rows: u32,
-    first: u32,
-    pos: u32,
-    table: []const f32,
-    sink: []const f32,
-    shape: RelBiasShape,
-    scores: []f32,
+    row: RelBiasRow(E),
+    heads: HeadRange,
     out: []f32,
 ) void {
-    comptime assert(E == f32 or E == f16);
-    assert(shape.n_kv_heads >= 1);
-    assert(shape.n_heads % shape.n_kv_heads == 0);
-    assert(shape.head_dim >= 1);
-    assert(shape.extent >= 1);
-    assert(first <= pos);
-    // Distinct positions of one row need distinct KV rows.
-    assert(pos - first < ring_rows);
-    const kv_stride = @as(usize, shape.n_kv_heads) * shape.head_dim;
-    assert(k_rows.len >= @as(usize, ring_rows) * kv_stride);
-    assert(v_rows.len >= @as(usize, ring_rows) * kv_stride);
-    assert(q.len == @as(usize, shape.n_heads) * shape.head_dim);
-    assert(out.len == q.len);
-    assert(table.len == shape.tableLen());
-    assert(sink.len == shape.n_heads);
-    const n_pos: usize = pos - first + 1;
-    assert(scores.len >= n_pos);
-
-    const head_dim: usize = shape.head_dim;
-    const group = shape.n_heads / shape.n_kv_heads;
-    const score_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
-    for (0..shape.n_heads) |h| {
-        const q_h = q[h * head_dim ..][0..head_dim];
-        const kv_off = (h / group) * head_dim;
-        const bias = table[h * (shape.extent + 1) ..][0 .. shape.extent + 1];
-        var max_score = sink[h];
-        for (scores[0..n_pos], 0..) |*s, i| {
-            const j: u32 = first + @as(u32, @intCast(i));
-            const k_j = k_rows[(j % ring_rows) * kv_stride + kv_off ..][0..head_dim];
-            var dot: f32 = 0;
-            for (q_h, k_j) |qv, kv| {
-                dot += qv * widen(E, kv);
-            }
-
-            s.* = dot * score_scale + bias[@min(pos - j, shape.extent)];
-            max_score = @max(max_score, s.*);
-        }
-
-        // The sink adds its weight to the sum and nothing to the values.
-        var sum: f32 = @exp(sink[h] - max_score);
-        for (scores[0..n_pos]) |*s| {
-            s.* = @exp(s.* - max_score);
-            sum += s.*;
-        }
-
-        assert(sum >= 1);
-        const inv_sum = 1.0 / sum;
-        const dst = out[h * head_dim ..][0..head_dim];
-        @memset(dst, 0);
-        for (scores[0..n_pos], 0..) |e, i| {
-            const j: u32 = first + @as(u32, @intCast(i));
-            const v_j = v_rows[(j % ring_rows) * kv_stride + kv_off ..][0..head_dim];
-            for (dst, v_j) |*d, vv| {
-                d.* += e * widen(E, vv);
-            }
-        }
-
-        for (dst) |*d| {
-            d.* *= inv_sum;
-        }
-    }
-
-    assertFinite(out);
+    if (row.shape.head_dim % lanes != 0) return foldScalar(E, attn_tile, row, heads, out);
+    foldVec(E, attn_tile, row, heads, out);
 }
 
 /// Replace each logit with `cap * tanh(logit / cap)`.
@@ -429,6 +452,229 @@ pub fn softcap(x: []f32, cap: f32) void {
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/// The scalar fold of the heads `heads` in tiles of `tile` positions. The tests run short tiles,
+/// so a short case crosses many tiles.
+fn foldScalar(
+    comptime E: type,
+    comptime tile: u32,
+    row: RelBiasRow(E),
+    heads: HeadRange,
+    out: []f32,
+) void {
+    comptime assert(tile >= 1);
+    comptime assert(tile <= attn_tile);
+    row.check(heads, out);
+
+    const shape = row.shape;
+    const head_dim: usize = shape.head_dim;
+    const kv_stride = @as(usize, shape.n_kv_heads) * head_dim;
+    const group = shape.n_heads / shape.n_kv_heads;
+    const score_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+    var scores: [tile]f32 = undefined;
+    for (heads.lo..heads.hi) |h| {
+        const q_h = row.q[h * head_dim ..][0..head_dim];
+        const kv_off = (h / group) * head_dim;
+        const bias = row.table[h * (shape.extent + 1) ..][0 .. shape.extent + 1];
+        const dst = out[h * head_dim ..][0..head_dim];
+        @memset(dst, 0);
+        // The fold starts from the sink alone: its logit is the maximum, and its weight is 1.
+        var m_run = row.sink[h];
+        var l_run: f32 = 1;
+        // The loop runs `ceil((pos - first + 1) / tile)` times.
+        var lo = row.first;
+        while (lo <= row.pos) {
+            const tile_n: u32 = @min(row.pos - lo + 1, tile);
+            const e_row = scores[0..tile_n];
+            var m_tile = -std.math.inf(f32);
+            for (e_row, lo..) |*s, j| {
+                const k_j = row.k_rows[(j % row.ring_rows) * kv_stride + kv_off ..][0..head_dim];
+                var dot: f32 = 0;
+                for (q_h, k_j) |qv, kv| {
+                    dot += qv * widen(E, kv);
+                }
+
+                s.* = dot * score_scale + bias[@min(row.pos - j, shape.extent)];
+                m_tile = @max(m_tile, s.*);
+            }
+
+            // A higher maximum rescales the sum and the value sums of the earlier tiles.
+            if (m_tile > m_run) {
+                const c = @exp(m_run - m_tile);
+                l_run *= c;
+                for (dst) |*d| {
+                    d.* *= c;
+                }
+
+                m_run = m_tile;
+            }
+
+            for (e_row) |*s| {
+                s.* = @exp(s.* - m_run);
+                l_run += s.*;
+            }
+
+            for (e_row, lo..) |e, j| {
+                const v_j = row.v_rows[(j % row.ring_rows) * kv_stride + kv_off ..][0..head_dim];
+                for (dst, v_j) |*d, vv| {
+                    d.* += e * widen(E, vv);
+                }
+            }
+
+            lo += tile_n;
+        }
+
+        // The term at the maximum adds exp(0) = 1 after the last rescale, and no term is negative.
+        assert(l_run >= 1);
+        const inv_sum = 1.0 / l_run;
+        for (dst) |*d| {
+            d.* *= inv_sum;
+        }
+    }
+
+    assertFinite(out[heads.lo * head_dim .. heads.hi * head_dim]);
+}
+
+/// The vector fold of the heads `heads` in tiles of `tile` positions: the fold of `foldScalar`
+/// with the bit rules of the header. The head width is a multiple of 8.
+fn foldVec(
+    comptime E: type,
+    comptime tile: u32,
+    row: RelBiasRow(E),
+    heads: HeadRange,
+    out: []f32,
+) void {
+    comptime assert(tile >= 1);
+    comptime assert(tile <= attn_tile);
+    row.check(heads, out);
+    assert(row.shape.head_dim % lanes == 0);
+
+    const shape = row.shape;
+    const head_dim: usize = shape.head_dim;
+    const kv_stride = @as(usize, shape.n_kv_heads) * head_dim;
+    const group = shape.n_heads / shape.n_kv_heads;
+    const score_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+    var scores: [tile]f32 = undefined;
+    for (heads.lo..heads.hi) |h| {
+        const q_h = row.q[h * head_dim ..][0..head_dim];
+        const kv_off = (h / group) * head_dim;
+        const bias = row.table[h * (shape.extent + 1) ..][0 .. shape.extent + 1];
+        const dst = out[h * head_dim ..][0..head_dim];
+        @memset(dst, 0);
+        var m_run = row.sink[h];
+        var l_run: f32 = 1;
+        var lo = row.first;
+        while (lo <= row.pos) {
+            const tile_n: u32 = @min(row.pos - lo + 1, tile);
+            const e_row = scores[0..tile_n];
+            var m_tile = -std.math.inf(f32);
+            for (e_row, lo..) |*s, j| {
+                const k_j = row.k_rows[(j % row.ring_rows) * kv_stride + kv_off ..][0..head_dim];
+                s.* = dotVec(E, q_h, k_j) * score_scale + bias[@min(row.pos - j, shape.extent)];
+                m_tile = @max(m_tile, s.*);
+            }
+
+            if (m_tile > m_run) {
+                const c = expNeg(@splat(m_run - m_tile))[0];
+                l_run *= c;
+                scaleVec(dst, c);
+                m_run = m_tile;
+            }
+
+            l_run += expRow(e_row, m_run);
+            for (e_row, lo..) |e, j| {
+                const v_j = row.v_rows[(j % row.ring_rows) * kv_stride + kv_off ..][0..head_dim];
+                addScaled(E, dst, e, v_j);
+            }
+
+            lo += tile_n;
+        }
+
+        assert(l_run >= 1);
+        scaleVec(dst, 1.0 / l_run);
+    }
+
+    assertFinite(out[heads.lo * head_dim .. heads.hi * head_dim]);
+}
+
+/// Load 8 elements of `x` from `i` as f32 lanes. An f16 lane widens exactly.
+inline fn loadVec(comptime E: type, x: []const E, i: usize) Vec {
+    if (E == f32) return x[i..][0..lanes].*;
+    const half: @Vector(lanes, E) = x[i..][0..lanes].*;
+    return @floatCast(half);
+}
+
+/// The dot of `q` and `k` in the order of `lane_tree_simd.dot`.
+inline fn dotVec(comptime E: type, q: []const f32, k: []const E) f32 {
+    assert(k.len == q.len);
+    assert(q.len % lanes == 0);
+    const stride = dot_accs * lanes;
+    var acc = [_]Vec{@splat(0)} ** dot_accs;
+    var i: usize = 0;
+    while (i + stride <= q.len) : (i += stride) {
+        inline for (0..dot_accs) |r| {
+            const qv: Vec = q[i + r * lanes ..][0..lanes].*;
+            acc[r] = @mulAdd(Vec, qv, loadVec(E, k, i + r * lanes), acc[r]);
+        }
+    }
+
+    // The tail holds fewer than `dot_accs` vectors.
+    var r: usize = 0;
+    while (i < q.len) : ({
+        i += lanes;
+        r += 1;
+    }) {
+        const qv: Vec = q[i..][0..lanes].*;
+        acc[r] = @mulAdd(Vec, qv, loadVec(E, k, i), acc[r]);
+    }
+
+    return lane_tree_simd.laneSum((acc[0] + acc[1]) + (acc[2] + acc[3]));
+}
+
+/// Replace each score `s` of `e_row` with `exp(s - m)`, and return the sum of the exponentials.
+/// Lane j adds its chunks in order, then the lane tree adds the lanes.
+inline fn expRow(e_row: []f32, m: f32) f32 {
+    assert(e_row.len >= 1);
+    const m_v: Vec = @splat(m);
+    var acc: Vec = @splat(0);
+    var i: usize = 0;
+    while (i + lanes <= e_row.len) : (i += lanes) {
+        const e = expNeg(@as(Vec, e_row[i..][0..lanes].*) - m_v);
+        e_row[i..][0..lanes].* = e;
+        acc += e;
+    }
+
+    if (i < e_row.len) {
+        // A pad lane holds minus infinity, and its exponential adds exactly 0.
+        const rest = e_row.len - i;
+        var pad: [lanes]f32 = @splat(-std.math.inf(f32));
+        @memcpy(pad[0..rest], e_row[i..]);
+        const e = expNeg(@as(Vec, pad) - m_v);
+        const e_lanes: [lanes]f32 = e;
+        @memcpy(e_row[i..], e_lanes[0..rest]);
+        acc += e;
+    }
+
+    return lane_tree_simd.laneSum(acc);
+}
+
+/// Add `e * v` to `dst`, one fused multiply-add per lane.
+inline fn addScaled(comptime E: type, dst: []f32, e: f32, v: []const E) void {
+    assert(v.len == dst.len);
+    const e_v: Vec = @splat(e);
+    var i: usize = 0;
+    while (i < dst.len) : (i += lanes) {
+        dst[i..][0..lanes].* = @mulAdd(Vec, e_v, loadVec(E, v, i), dst[i..][0..lanes].*);
+    }
+}
+
+inline fn scaleVec(dst: []f32, c: f32) void {
+    const c_v: Vec = @splat(c);
+    var i: usize = 0;
+    while (i < dst.len) : (i += lanes) {
+        dst[i..][0..lanes].* = @as(Vec, dst[i..][0..lanes].*) * c_v;
+    }
+}
 
 /// `1 / sqrt(mean(x^2) + eps)`, summed in ascending order as the naive `rmsnorm` sums it.
 fn invRms(x: []const f32, eps: f32) f32 {
@@ -467,6 +713,20 @@ const prop = @import("../core/utils/prop.zig");
 /// The unit roundoff of f32.
 const unit_roundoff: f64 = std.math.pow(f64, 2, -24);
 
+// The bounds of the attention folds. Two forms read the same f32 scores. Against the exact
+// softmax of these scores, weight j holds a relative error `eps_j <= u (M - s_j) + 2.05 u`: the
+// rounded exponent, and an exponential within 1.02 ulps. With p the softmax, the sum of
+// `p_j (M - s_j)` is at most `ln(n + 1)`, because the shifted exponentials sum to at least 1.
+
+// So the weighted mean errs by at most `(2 ln(n + 1) + 4.1) u max|v|`, and the two sums add
+// `(2 n + 4) u max|v|`. One form takes `(2 ln(n + 1) + 2 n + 8.1) u max|v|`. Two forms are at most
+// the sum apart: `4 ln(n + 1) + 4 n + 16.2`, rounded up to 17, in units of `u max|v|`.
+
+// A rescale factor holds the error of one exponential, 2.05 u, and its product adds u. So each
+// weight of an earlier tile gains at most 3.05 u per rescale, and the weighted mean twice that.
+// The product of the factor with the sum and with the value sums adds u to each. That is `8.1 R`,
+// rounded up to `9 R`. The factor 1.01 of `tiledBound` covers the terms of second order.
+
 /// The model width, the widest mix of a case.
 const test_dim_max = 2304;
 
@@ -480,6 +740,8 @@ const test_positions_max = 48;
 const test_extent_max = 16;
 const test_rank_max = 8;
 const test_tokens_max = 7;
+/// A short tile, so a case of `test_positions_max` positions crosses up to 12 tiles.
+const test_tile = 4;
 
 fn fillUniform(r: std.Random, x: []f32, amp: f32) void {
     for (x) |*v| {
@@ -916,12 +1178,13 @@ const AttnInputs = struct {
 };
 
 /// The f64 sink form of one head: the softmax over the scores plus the sink logit, which takes
-/// no value. The bias comes from the f64 relative bias, without the sink. `bound` gets the
-/// error bound of the f32 kernel: `(2.2 delta + (2 n + 12) u) max|v|`, with delta the score bound.
+/// no value. `bound` gets the error bound of either fold: `(2.2 delta + (2 n + 12 + rescaleTerm(R))
+/// u) max|v|`, with delta the score bound and R the rescales.
 fn refSinkHead(
     in: *const AttnInputs,
     case: AttnCase,
     h: usize,
+    rescales: u32,
     want: []f64,
     bound: *f64,
 ) void {
@@ -987,15 +1250,51 @@ fn refSinkHead(
     }
 
     const n_f: f64 = @floatFromInt(n_pos);
-    bound.* = (2.2 * delta + (2 * n_f + 12) * unit_roundoff) * max_v;
+    bound.* = (2.2 * delta + (2 * n_f + 12 + rescaleTerm(rescales)) * unit_roundoff) * max_v;
 }
 
-/// Run `biasTable` and `relBiasAttention` in both sink forms, and compare each with the f64
-/// sink form: the folded table with a zero sink, and the plain table with the sink logits.
-fn checkAttentionTyped(comptime E: type, seed: u64) anyerror!void {
+/// The rescales of a fold over `n_pos` positions in tiles of `tile`: at most one per tile past
+/// the first.
+fn rescalesOf(n_pos: usize, tile: u32) u32 {
+    return @intCast((n_pos - 1) / tile);
+}
+
+/// The error of R rescales in units of `u max|v|`: `9 R`.
+fn rescaleTerm(rescales: u32) f64 {
+    return 9 * @as(f64, @floatFromInt(rescales));
+}
+
+/// The fold of `relBiasAttention` (scalar) or of `relBiasAttentionVec` (vector) at `tile`.
+fn foldAt(
+    comptime E: type,
+    comptime tile: u32,
+    comptime vector: bool,
+    row: RelBiasRow(E),
+    heads: HeadRange,
+    out: []f32,
+) void {
+    if (vector) {
+        foldVec(E, tile, row, heads, out);
+    } else {
+        foldScalar(E, tile, row, heads, out);
+    }
+}
+
+/// Run `biasTable` and one fold in both sink forms, and compare each with the f64 sink form: the
+/// folded table with a zero sink, and the plain table with the sink logits.
+fn checkAttentionTyped(
+    comptime E: type,
+    comptime tile: u32,
+    comptime vector: bool,
+    seed: u64,
+) anyerror!void {
     var prng = std.Random.DefaultPrng.init(seed);
     const r = prng.random();
-    const case = randomAttnCase(r);
+    var case = randomAttnCase(r);
+    // The vector form reads whole chunks of 8 lanes.
+    if (vector) {
+        case.shape.head_dim = lanes * r.intRangeAtMost(u32, 1, test_head_dim_max / lanes);
+    }
     const shape = case.shape;
     var in: AttnInputs = undefined;
     in.fill(r);
@@ -1016,9 +1315,9 @@ fn checkAttentionTyped(comptime E: type, seed: u64) anyerror!void {
     }
 
     const q_len = n_heads * shape.head_dim;
-    var scores: [test_positions_max]f32 = undefined;
     var out_folded: [attn_q_max]f32 = undefined;
     var out_plain: [attn_q_max]f32 = undefined;
+    var out_split: [attn_q_max]f32 = undefined;
     const kv_len = @as(usize, case.ring_rows) * shape.n_kv_heads * shape.head_dim;
     var k_buf: [attn_kv_max]E = undefined;
     var v_buf: [attn_kv_max]E = undefined;
@@ -1027,43 +1326,37 @@ fn checkAttentionTyped(comptime E: type, seed: u64) anyerror!void {
         ve.* = @floatCast(vv);
     }
 
-    const k = k_buf[0..kv_len];
-    const v = v_buf[0..kv_len];
-    const q = in.q[0..q_len];
-    relBiasAttention(
-        E,
-        q,
-        k,
-        v,
-        case.ring_rows,
-        case.first,
-        case.pos,
-        folded[0..shape.tableLen()],
-        zeros[0..n_heads],
-        shape,
-        &scores,
-        out_folded[0..q_len],
-    );
-    relBiasAttention(
-        E,
-        q,
-        k,
-        v,
-        case.ring_rows,
-        case.first,
-        case.pos,
-        plain[0..shape.tableLen()],
-        sink,
-        shape,
-        &scores,
-        out_plain[0..q_len],
-    );
+    var row: RelBiasRow(E) = .{
+        .q = in.q[0..q_len],
+        .k_rows = k_buf[0..kv_len],
+        .v_rows = v_buf[0..kv_len],
+        .ring_rows = case.ring_rows,
+        .first = case.first,
+        .pos = case.pos,
+        .table = folded[0..shape.tableLen()],
+        .sink = zeros[0..n_heads],
+        .shape = shape,
+    };
+    const all: HeadRange = .all(shape);
+    foldAt(E, tile, vector, row, all, out_folded[0..q_len]);
+    // Two head ranges give the bits of one range over all heads.
+    const cut = r.intRangeAtMost(u32, 1, shape.n_heads);
+    foldAt(E, tile, vector, row, .{ .lo = 0, .hi = cut }, out_split[0..q_len]);
+    if (cut < shape.n_heads) {
+        foldAt(E, tile, vector, row, .{ .lo = cut, .hi = shape.n_heads }, out_split[0..q_len]);
+    }
+
+    try expectBits(out_folded[0..q_len], out_split[0..q_len]);
+    row.table = plain[0..shape.tableLen()];
+    row.sink = sink;
+    foldAt(E, tile, vector, row, all, out_plain[0..q_len]);
 
     var want: [test_head_dim_max]f64 = undefined;
     for (0..n_heads) |h| {
         var bound: f64 = 0;
         const head_dim: usize = shape.head_dim;
-        refSinkHead(&in, case, h, want[0..head_dim], &bound);
+        const rescales = rescalesOf(case.pos - case.first + 1, tile);
+        refSinkHead(&in, case, h, rescales, want[0..head_dim], &bound);
         for (want[0..head_dim], 0..) |w, d| {
             try testing.expect(@abs(out_folded[h * head_dim + d] - w) <= bound);
             try testing.expect(@abs(out_plain[h * head_dim + d] - w) <= bound);
@@ -1072,8 +1365,12 @@ fn checkAttentionTyped(comptime E: type, seed: u64) anyerror!void {
 }
 
 fn checkAttention(_: void, seed: u64) anyerror!void {
-    try checkAttentionTyped(f32, seed);
-    try checkAttentionTyped(f16, seed);
+    inline for (.{ false, true }) |vector| {
+        try checkAttentionTyped(f32, attn_tile, vector, seed);
+        try checkAttentionTyped(f16, attn_tile, vector, seed);
+        try checkAttentionTyped(f32, test_tile, vector, seed);
+        try checkAttentionTyped(f16, test_tile, vector, seed);
+    }
 }
 
 test "property: the sink attention equals the softmax over the scores plus a value-less logit" {
@@ -1104,7 +1401,6 @@ test "relBiasAttention: a ring that wraps gives the bits of a ring that never wr
     var v_large: [ring_large * kv_stride]f32 = undefined;
     fillUniform(r, &table, 2);
     fillUniform(r, &sink, 2);
-    var scores: [window]f32 = undefined;
     var out_small: [32]f32 = undefined;
     var out_large: [32]f32 = undefined;
     for (0..ring_large) |pos_usize| {
@@ -1117,37 +1413,207 @@ test "relBiasAttention: a ring that wraps gives the bits of a ring that never wr
         @memcpy(v_small[(pos % ring_small) * kv_stride ..][0..kv_stride], row_v);
         fillUniform(r, &q, 2);
 
-        const first = (pos + 1) -| window;
-        relBiasAttention(
-            f32,
-            &q,
-            &k_small,
-            &v_small,
-            ring_small,
-            first,
-            pos,
-            &table,
-            &sink,
-            shape,
-            &scores,
-            &out_small,
-        );
-        relBiasAttention(
-            f32,
-            &q,
-            &k_large,
-            &v_large,
-            ring_large,
-            first,
-            pos,
-            &table,
-            &sink,
-            shape,
-            &scores,
-            &out_large,
-        );
-        try expectBits(&out_large, &out_small);
+        var row: RelBiasRow(f32) = .{
+            .q = &q,
+            .k_rows = &k_small,
+            .v_rows = &v_small,
+            .ring_rows = ring_small,
+            .first = (pos + 1) -| window,
+            .pos = pos,
+            .table = &table,
+            .sink = &sink,
+            .shape = shape,
+        };
+        inline for (.{ attn_tile, test_tile }) |tile| {
+            inline for (.{ false, true }) |vector| {
+                row.k_rows = &k_small;
+                row.v_rows = &v_small;
+                row.ring_rows = ring_small;
+                foldAt(f32, tile, vector, row, .all(shape), &out_small);
+                row.k_rows = &k_large;
+                row.v_rows = &v_large;
+                row.ring_rows = ring_large;
+                foldAt(f32, tile, vector, row, .all(shape), &out_large);
+                try expectBits(&out_large, &out_small);
+            }
+        }
     }
+}
+
+/// The attention of one row as one softmax over all its positions: the maximum over the sink and
+/// every score, then the exponentials, then the value sums. The fold equals it in one tile.
+fn relBiasWhole(row: RelBiasRow(f32), scores: []f32, out: []f32) void {
+    const shape = row.shape;
+    const n_pos: usize = row.pos - row.first + 1;
+    const head_dim: usize = shape.head_dim;
+    const kv_stride = @as(usize, shape.n_kv_heads) * head_dim;
+    const group = shape.n_heads / shape.n_kv_heads;
+    const score_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+    assert(scores.len >= n_pos);
+    assert(row.ring_rows > row.pos);
+    for (0..shape.n_heads) |h| {
+        const q_h = row.q[h * head_dim ..][0..head_dim];
+        const kv_off = (h / group) * head_dim;
+        const bias = row.table[h * (shape.extent + 1) ..][0 .. shape.extent + 1];
+        var max_score = row.sink[h];
+        for (scores[0..n_pos], row.first..) |*s, j| {
+            const k_j = row.k_rows[j * kv_stride + kv_off ..][0..head_dim];
+            var dot: f32 = 0;
+            for (q_h, k_j) |qv, kv| {
+                dot += qv * kv;
+            }
+
+            s.* = dot * score_scale + bias[@min(row.pos - j, shape.extent)];
+            max_score = @max(max_score, s.*);
+        }
+
+        var sum: f32 = @exp(row.sink[h] - max_score);
+        for (scores[0..n_pos]) |*s| {
+            s.* = @exp(s.* - max_score);
+            sum += s.*;
+        }
+
+        const inv_sum = 1.0 / sum;
+        const dst = out[h * head_dim ..][0..head_dim];
+        @memset(dst, 0);
+        for (scores[0..n_pos], row.first..) |e, j| {
+            const v_j = row.v_rows[j * kv_stride + kv_off ..][0..head_dim];
+            for (dst, v_j) |*d, vv| {
+                d.* += e * vv;
+            }
+        }
+
+        for (dst) |*d| {
+            d.* *= inv_sum;
+        }
+    }
+}
+
+/// The bound of `|fold - whole|` for one output over n positions and R rescales, in units of
+/// `u max|v|`: `1.01 (4 ln(n + 1) + 4 n + 17 + rescaleTerm(R))`.
+fn tiledBound(n_pos: usize, rescales: u32, max_v: f64) f64 {
+    const n: f64 = @floatFromInt(n_pos);
+    const first_order = 4 * @log(n + 1) + 4 * n + 17 + rescaleTerm(rescales);
+    return 1.01 * first_order * unit_roundoff * max_v;
+}
+
+/// Run the whole form and the scalar fold at `tile` on one case of `n_pos` positions. In one tile
+/// the two give the same bits. Past one tile they agree within `tiledBound`.
+fn expectTiledFold(
+    comptime tile: u32,
+    r: std.Random,
+    shape: RelBiasShape,
+    n_pos: u32,
+    rise: f32,
+    gpa: std.mem.Allocator,
+) !void {
+    const head_dim: usize = shape.head_dim;
+    const kv_stride = @as(usize, shape.n_kv_heads) * head_dim;
+    const q_len = @as(usize, shape.n_heads) * head_dim;
+    const k = try gpa.alloc(f32, n_pos * kv_stride);
+    defer gpa.free(k);
+    const v = try gpa.alloc(f32, n_pos * kv_stride);
+    defer gpa.free(v);
+    const scores = try gpa.alloc(f32, n_pos);
+    defer gpa.free(scores);
+    var q: [attn_q_max]f32 = undefined;
+    var table: [test_heads_max * (test_extent_max + 1)]f32 = undefined;
+    var sink: [test_heads_max]f32 = undefined;
+    fillUniform(r, q[0..q_len], 2);
+    fillUniform(r, v, 2);
+    fillUniform(r, sink[0..shape.n_heads], 3);
+    fillUniform(r, table[0..shape.tableLen()], 1);
+    // A K row that grows with the position raises the scores tile after tile, so the fold
+    // rescales.
+    for (0..n_pos) |j| {
+        const ramp = rise * @as(f32, @floatFromInt(j)) / @as(f32, @floatFromInt(n_pos));
+        for (k[j * kv_stride ..][0..kv_stride], q[0..kv_stride]) |*kv, qv| {
+            kv.* = (r.float(f32) * 2 - 1) + ramp * std.math.sign(qv);
+        }
+    }
+
+    const row: RelBiasRow(f32) = .{
+        .q = q[0..q_len],
+        .k_rows = k,
+        .v_rows = v,
+        .ring_rows = n_pos,
+        .first = 0,
+        .pos = n_pos - 1,
+        .table = table[0..shape.tableLen()],
+        .sink = sink[0..shape.n_heads],
+        .shape = shape,
+    };
+    var whole: [attn_q_max]f32 = undefined;
+    var tiled: [attn_q_max]f32 = undefined;
+    relBiasWhole(row, scores, whole[0..q_len]);
+    foldScalar(f32, tile, row, .all(shape), tiled[0..q_len]);
+    if (n_pos <= tile) return expectBits(whole[0..q_len], tiled[0..q_len]);
+
+    var max_v: f64 = 0;
+    for (v) |x| {
+        max_v = @max(max_v, @abs(@as(f64, x)));
+    }
+
+    const bound = tiledBound(n_pos, rescalesOf(n_pos, tile), max_v);
+    for (whole[0..q_len], tiled[0..q_len]) |a, b| {
+        try testing.expect(@abs(@as(f64, a) - b) <= bound);
+    }
+}
+
+test "relBiasAttention: the fold gives the bits of one softmax in one tile, and the bound past it" {
+    var prng = std.Random.DefaultPrng.init(0x1A7C_0009);
+    const r = prng.random();
+    const gpa = testing.allocator;
+    const shape: RelBiasShape = .{ .n_heads = 4, .n_kv_heads = 2, .head_dim = 8, .extent = 6 };
+    // One tile, and up to 12 short tiles.
+    for (0..48) |case| {
+        const n_pos: u32 = r.intRangeAtMost(u32, 1, test_positions_max);
+        const rise: f32 = if (case % 2 == 0) 0 else 12;
+        try expectTiledFold(attn_tile, r, shape, n_pos, rise, gpa);
+        try expectTiledFold(test_tile, r, shape, n_pos, rise, gpa);
+    }
+
+    try expectTiledFold(attn_tile, r, shape, attn_tile, 12, gpa);
+    // Two and a half tiles of the product length, so the fold rescales at the tile of the kernel.
+    const long: u32 = attn_tile * 5 / 2;
+    try expectTiledFold(attn_tile, r, shape, long, 12, gpa);
+    try expectTiledFold(attn_tile, r, shape, long, 0, gpa);
+}
+
+test "relBiasAttentionVec: a head width that is not a multiple of 8 gives the scalar bits" {
+    var prng = std.Random.DefaultPrng.init(0x1A7C_000A);
+    const r = prng.random();
+    const shape: RelBiasShape = .{ .n_heads = 4, .n_kv_heads = 2, .head_dim = 12, .extent = 6 };
+    const n_pos: u32 = 20;
+    const head_dim: usize = shape.head_dim;
+    const q_len = @as(usize, shape.n_heads) * head_dim;
+    var k: [n_pos * 2 * 12]f32 = undefined;
+    var v: [n_pos * 2 * 12]f32 = undefined;
+    var q: [attn_q_max]f32 = undefined;
+    var table: [test_heads_max * (test_extent_max + 1)]f32 = undefined;
+    var sink: [test_heads_max]f32 = undefined;
+    fillUniform(r, &k, 2);
+    fillUniform(r, &v, 2);
+    fillUniform(r, q[0..q_len], 2);
+    fillUniform(r, sink[0..shape.n_heads], 3);
+    fillUniform(r, table[0..shape.tableLen()], 1);
+
+    const row: RelBiasRow(f32) = .{
+        .q = q[0..q_len],
+        .k_rows = &k,
+        .v_rows = &v,
+        .ring_rows = n_pos,
+        .first = 0,
+        .pos = n_pos - 1,
+        .table = table[0..shape.tableLen()],
+        .sink = sink[0..shape.n_heads],
+        .shape = shape,
+    };
+    var want: [attn_q_max]f32 = undefined;
+    var got: [attn_q_max]f32 = undefined;
+    relBiasAttention(f32, row, .all(shape), want[0..q_len]);
+    relBiasAttentionVec(f32, row, .all(shape), got[0..q_len]);
+    try expectBits(want[0..q_len], got[0..q_len]);
 }
 
 test "biasTable: each entry equals the f64 sum, and the pad entry equals minus the sink" {

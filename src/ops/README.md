@@ -43,9 +43,9 @@ these names, so a backend without them refuses those weight types.
 | `requires` | each backend | An `OpRequires`: the target and the tolerance against `naive` | each backend | `cli/info`, `tools/bench_util` |
 | The Q8_0, Q4_0, and Q2_0 linears | `linear_simd.zig` | `plain` and `prefetched` sets of `linearF32Q80`, `linearF32Q40`, `linearF32Q20`, and their batch forms | the file itself | `simd`, `simd_pf` |
 | The attention kernels | `attention_simd.zig` | `plain` and `prefetched` sets of part, merge, and row | the file itself | `simd`, `simd_pf` |
-| `expNeg` | `exp_simd.zig` | The vector exponential for inputs at or below 0 | the file itself | `attention_simd`, `runtime/sampler` |
+| `expNeg` | `exp_simd.zig` | The vector exponential for inputs at or below 0 | the file itself | `attention_simd`, `inkling.zig`, `runtime/sampler` |
 | `sigmoid` | `exp_simd.zig` | The lane-wise sigmoid on `expNeg` | the file itself | `elementwise_simd`, `gdn_simd`, `tools/simd_probe`, the tests |
-| `transposeAdd`, `laneSum` | `lane_tree_simd.zig` | The sum of the 8 lanes of a vector. Every SIMD kernel of this directory adds the lanes in this one order, the lane tree, so the sum has the same bits in each of them | the file itself | `attention_simd`, `linear_simd`, `dot` |
+| `transposeAdd`, `laneSum` | `lane_tree_simd.zig` | The sum of the 8 lanes of a vector. Every SIMD kernel of this directory adds the lanes in this one order, the lane tree, so the sum has the same bits in each of them | the file itself | `attention_simd`, `linear_simd`, `dot`, `inkling.zig` |
 | `sumSquares` | `lane_tree_simd.zig` | The sum of squares in one fixed order: 4 accumulators, then the lane tree | the file itself | `elementwise_simd.rmsnorm`, `gdn_simd`, `tools/simd_probe`, the tests |
 | `dot` | `lane_tree_simd.zig` | The dot product in the order of `sumSquares`, which calls it | the file itself | `sumSquares`, `gdn_simd` |
 | `RopeStyle` | `naive.zig` | `norm` or `neox` | `llama_layer` and `qwen_layer`, per family | `ropeInplace`, `ropeHeads` |
