@@ -1,0 +1,107 @@
+// nextn_pair: one half of the pair of a next-token block, one workgroup per row.
+//
+// What
+//   A row of a next-token block reads the pair [rmsnorm(e) * enorm | rmsnorm(h) * hnorm], where e
+//   is the embedding of its token and h is the hidden row of the position before it. One dispatch
+//   norms one half of every row: the rows of `x` at the stride d into the rows of `y` at the
+//   stride `out_stride`, from the element `out_off` of each output row. The runner records it
+//   twice, with the offsets 0 and d.
+//
+// Math
+//   The norm of `rmsnorm_batch.comp`, with its lane partition and its fold tree:
+//
+//     lds_sum[l] = sum_{i < d, i % 256 = l} x[b][i]^2
+//     lds_sum[l] = lds_sum[l] + lds_sum[l + k]    for l < k, with k = 128, 64, .. 1
+//     inv_rms    = 1 / sqrt(lds_sum[0] / d + eps)
+//     y[b * out_stride + out_off + i] = x[b * d + i] * inv_rms * w[i]
+//
+//   A positive eps keeps the root above zero on an all-zero row, the hidden row of position 0.
+//
+// Schedule
+//   grid       (B, 1, 1)
+//   workgroup  256 lanes. Workgroup b owns row b.
+//   lane       Lane l owns the elements i = l, l + 256, l + 512, and so on below d.
+//
+//     pass 1  squares  each lane strides across its row and writes its sum of squares to LDS
+//     pass 2  tree     8 rungs of one loop, each with a barrier, fold `lds_sum` into lds_sum[0]
+//     pass 3  write    each lane reads the total, computes inv_rms, and strides to write y
+//
+// Memory
+//   The array holds one partial per lane. The driver limit is 32 KiB.
+//
+//     lds_sum  [256] f32  1 KiB  sum of squares of each lane
+//
+// Hardware
+//   Waves: 256 lanes are 8 wave32 waves, and each workgroup reduces its own row in LDS.
+//   The two dispatches of one pair write disjoint elements of `y`, so no barrier sits between
+//   them.
+//
+// Numerics
+//   Tolerance: `NextnPair` declares `.relative = 5e-5`, the tolerance of `RmsnormBatch`. The
+//   block proposes drafts and the trunk checks each one, so no output bit depends on this kernel.
+//
+// Bindings
+//   0     readonly   f32  x[B * d]
+//   1     readonly   f32  w[d]               one weight, shared by every row
+//   2     writeonly  f32  y[B * out_stride]
+//   push  uint d, float eps, uint out_stride, out_off
+
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer XBuf {
+    float data[];
+} x_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer WBuf {
+    float data[];
+} w_buf;
+
+layout(std430, set = 0, binding = 2) writeonly buffer YBuf {
+    float data[];
+} y_buf;
+
+layout(push_constant) uniform Params {
+    uint d;
+    float eps;
+    uint out_stride;
+    uint out_off;
+} params;
+
+shared float lds_sum[256];
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint batch = gl_WorkGroupID.x;
+    uint local = gl_LocalInvocationID.x;
+    uint d = params.d;
+    uint in_off = batch * d;
+    uint out_off = batch * params.out_stride + params.out_off;
+
+    // Pass 1: sum of squares across the row, strided by 256.
+    // `precise` keeps the lane partial out of an fma.
+    precise float my_sum = 0.0;
+    for (uint i = local; i < d; i += 256u) {
+        precise float v = x_buf.data[in_off + i];
+        my_sum += v * v;
+    }
+
+    lds_sum[local] = my_sum;
+    barrier();
+
+    // Pass 2: fold the partials into lds_sum[0], one rung per power of two.
+    for (uint stride = 128u; stride > 0u; stride >>= 1) {
+        if (local < stride) lds_sum[local] += lds_sum[local + stride];
+        barrier();
+    }
+
+    // Pass 3: every lane reads the total, computes `inv_rms`, and writes its elements of y.
+    float mean_sq = lds_sum[0] / float(d);
+    float inv_rms = 1.0 / sqrt(mean_sq + params.eps);
+
+    for (uint i = local; i < d; i += 256u) {
+        y_buf.data[out_off + i] = x_buf.data[in_off + i] * inv_rms * w_buf.data[i];
+    }
+}

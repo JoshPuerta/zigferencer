@@ -350,9 +350,26 @@ fn runFusedOn(
         logLayerSplit(report);
     }
 
-    _ = boot_lines.logDrafts(b.loaded.card, kv_dtype, b.plan.drafts, .device, f.plan.window);
-
-    const runner = try Family.Fused.init(ctx.gpa, ctxp, b.loaded, f.plan, kv_dtype);
+    // A prompt cache blob holds no draft state, so a run that uses the cache decodes plain.
+    const cached = (comptime Family.prompt_cache) and b.flags.prompt_cache;
+    const drafts = b.plan.drafts;
+    const draft_rows = boot_resources.fusedDraftRows(
+        Family,
+        b.loaded,
+        kv_dtype,
+        drafts,
+        f.plan,
+        ctxp,
+        cached,
+    );
+    const runner = try Family.Fused.initDrafts(
+        ctx.gpa,
+        ctxp,
+        b.loaded,
+        f.plan,
+        kv_dtype,
+        draft_rows,
+    );
     defer runner.deinit();
 
     log.info("{s} gpu runner ready in {d:.0} ms", .{ Family.name, time.msSince(ctx.io, t_init) });

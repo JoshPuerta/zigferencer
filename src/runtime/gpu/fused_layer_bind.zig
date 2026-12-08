@@ -18,6 +18,14 @@
 //! for each rotated buffer. A folded weight that reads `x_norm` binds `x_norm_rotated` as its
 //! input, and an unfolded weight of the same call binds `x_norm`.
 //!
+//! Next-token block. A runner with a next-token block gives the pass one more entry after the
+//! trunk layers. The pass then runs the whole block through `forwardNextToken`, so the block
+//! holds the sets of a full-attention layer and of its two own ops.
+//!
+//! Replay. With drafting on, each recurrent layer holds one more recurrence set after its scan
+//! set. It binds the kept inputs of the draft rows in place of the step scratch, so a commit steps
+//! the matched rows again on the slabs of the slot with the kernel of the step.
+//!
 //! Holds. A `BindInput` points at what the runner owns, and the pass owns nothing but the sets that
 //! it makes from the pool.
 //!
@@ -34,6 +42,7 @@ const kernels = @import("../../ops_vulkan/kernels.zig");
 const fused_layer_kernels = @import("fused_layer_kernels.zig");
 const layer_kernels = @import("../layer_kernels.zig");
 const rotation_plan = @import("rotation_plan.zig");
+const fused_drafts = @import("fused_drafts.zig");
 
 const Activation = layer_kernels.Activation;
 const LayerBinding = layer_kernels.LayerBinding;
@@ -70,21 +79,32 @@ pub const LayerBuffers = struct {
     conv: ?vk.DescriptorBufferInfo,
 };
 
+/// The kept GDN inputs of a runner with drafting on, as the replay sets bind them.
+pub const KeptInputs = struct {
+    buffer: vk.Buffer,
+    layout: fused_drafts.KeptLayout,
+    /// The index of each layer of the range among the recurrent layers. Null: a KV layer.
+    gdn_index: []const ?u32,
+};
+
 /// What the bind pass binds: the buffers and the pipelines of one fused runner, which owns them.
 pub const BindInput = struct {
     card: *const loader.ModelCard,
     ctx: *const vulkan_ctx.Context,
     /// The model index of `layers[0]`.
     first_layer: u32,
-    /// The buffers of each layer of the range.
+    /// The buffers of each layer of the range, then of the next-token block when the runner
+    /// holds one.
     layers: []const LayerBuffers,
-    /// The KV region of each layer of the range. Null: the layer holds no KV.
+    /// The KV region of each entry of `layers`. Null: the layer holds no KV.
     kv_index: []const ?u32,
+    /// Null: drafting off, so a recurrent layer binds no replay set.
+    kept: ?KeptInputs = null,
     /// The elements of each activation in one step row. Zero: no buffer.
     widths: *const std.EnumArray(Activation, u32),
     /// The buffer of each activation. Null: no buffer.
     acts: std.EnumArray(Activation, ?vk.DescriptorBufferInfo),
-    /// The rotations of each layer of the range.
+    /// The rotations of each entry of `layers`.
     layer_rotations: []const LayerRotations,
     /// The rotated norm rows and the sign vectors. Null: the card has no rotation.
     x_norm_rotated: ?vk.DescriptorBufferInfo,
@@ -287,17 +307,52 @@ const BindKernels = struct {
         // the conv ring of the step set, so a chunk leaves both as a step expects.
         const step_layout = resources.gdn.?.pipeline.set_layout;
         const k_chunk = &resources.gdn_chunk.?;
-        self.putRotating(layer, .gdn, &.{
-            self.make(step_layout, &.{
-                qkv, z, alpha, beta, conv1d, a, dt, norm_w, state, conv, mix_o,
-            }),
-            self.make(k_chunk.pipeline_conv.set_layout, &.{
-                qkv, conv1d, conv, chunk[0], chunk[1], chunk[2],
-            }),
-            self.make(k_chunk.pipeline_scan.set_layout, &.{
-                chunk[0], chunk[1], chunk[2], alpha, beta, a, dt, norm_w, z, state, mix_o,
-            }),
-        }, .mix_o);
+        var sets: [4]vk.DescriptorSet = undefined;
+        sets[0] = self.make(step_layout, &.{
+            qkv, z, alpha, beta, conv1d, a, dt, norm_w, state, conv, mix_o,
+        });
+        sets[1] = self.make(k_chunk.pipeline_conv.set_layout, &.{
+            qkv, conv1d, conv, chunk[0], chunk[1], chunk[2],
+        });
+        sets[2] = self.make(k_chunk.pipeline_scan.set_layout, &.{
+            chunk[0], chunk[1], chunk[2], alpha, beta, a, dt, norm_w, z, state, mix_o,
+        });
+        const kept = self.input.kept orelse {
+            self.putRotating(layer, .gdn, sets[0..3], .mix_o);
+            return;
+        };
+
+        // The replay set is the step set over the kept rows of this layer. Its readout rows go to
+        // the first rows of `mix_o`, which no op reads after a commit.
+        const g = kept.gdn_index[r].?;
+        var regions: [fused_drafts.kept_acts.len]vk.DescriptorBufferInfo = undefined;
+        for (&regions, 0..) |*region, kept_act| {
+            region.* = .{
+                .buffer = kept.buffer,
+                .offset = kept.layout.regionOffset(g, kept_act),
+                .range = kept.layout.regionBytes(kept_act),
+            };
+            assert(region.offset % self.input.ctx.buffer_limits.offset_alignment == 0);
+        }
+
+        sets[3] = self.make(step_layout, &.{
+            regions[0], regions[1], regions[2], regions[3],
+            conv1d,     a,          dt,         norm_w,
+            state,      conv,       mix_o,
+        });
+        self.putRotating(layer, .gdn, &sets, .mix_o);
+    }
+
+    pub fn pair(self: *BindKernels, layer: u32) void {
+        // Each set norms one input into `pair`. A push constant picks the half.
+        const layout = self.input.op_resources.pair.?.pipeline.set_layout;
+        const out = self.act(.pair);
+        const enorm = self.vector(layer, .nextn_enorm);
+        const hnorm = self.vector(layer, .nextn_hnorm);
+        self.put(layer, .nextn_pair, &.{
+            self.make(layout, &.{ self.act(.x), enorm, out }),
+            self.make(layout, &.{ self.act(.mix_out), hnorm, out }),
+        });
     }
 
     /// Key `sets` as the sets of `op` in `layer`. When a folded weight reads the output `out` of
@@ -440,11 +495,18 @@ pub fn bindLayers(
     assert(bindings.len == input.layers.len);
 
     // Check the buffers and the KV index of each layer against the rules of the family.
-    for (input.layers, input.kv_index, 0..) |*buffers, index, r| {
+    const n_trunk = trunkLayers(input);
+    for (input.layers[0..n_trunk], input.kv_index[0..n_trunk], 0..) |*buffers, index, r| {
         const layer = input.first_layer + @as(u32, @intCast(r));
         const rule = DecoderLayer.kvIndex(input.card, input.first_layer, layer);
         assert(std.meta.eql(index, rule));
         assertWeights(buffers, DecoderLayer.layerWeights(input.card, layer));
+    }
+
+    // The block is a full-attention layer with its own roles, in the KV region after the trunk.
+    if (input.layers.len > n_trunk) {
+        assert(input.kv_index[n_trunk] != null);
+        assertWeights(&input.layers[n_trunk], DecoderLayer.next_token_weights);
     }
 
     for (bindings) |*binding| {
@@ -465,15 +527,34 @@ pub fn bindLayers(
 
 // -- helpers ----------------------------------------------------------------
 
-/// Run the forward of each layer of the range through `binder`.
+/// Run the forward of each layer of the range through `binder`, then the whole next-token block
+/// when the input holds one.
 fn walk(comptime DecoderLayer: type, binder: *BindKernels) void {
     const input = binder.input;
     assert(input.layers.len == input.kv_index.len);
-    assert(input.first_layer + input.layers.len <= input.card.n_layers);
+    assert(input.layers.len == input.layer_rotations.len);
 
-    for (0..input.layers.len) |r| {
+    const n_trunk = trunkLayers(input);
+    for (0..n_trunk) |r| {
         DecoderLayer.forward(BindKernels, binder, input.first_layer + @as(u32, @intCast(r)));
     }
+
+    if (input.layers.len == n_trunk) return;
+
+    if (comptime DecoderLayer.next_token_weights.len > 0) {
+        DecoderLayer.forwardNextToken(BindKernels, binder, .full);
+    } else {
+        unreachable; // A runner holds a block only for a family that runs one.
+    }
+}
+
+/// The trunk layers of the range. The input holds them alone, or one more entry for the block
+/// of a whole-model runner.
+fn trunkLayers(input: *const BindInput) usize {
+    const n_trunk = input.card.n_layers - input.first_layer;
+    assert(input.layers.len == n_trunk or input.layers.len == n_trunk + 1);
+    if (input.layers.len > n_trunk) assert(input.first_layer == 0);
+    return n_trunk;
 }
 
 /// Check that a layer holds the buffers of the weight roles of its family rule, and of no other.

@@ -3,7 +3,8 @@
 //!
 //! Ops. `LayerOp` holds the ops of a decoder layer, then the two ops of a next-token block before
 //! its attention layer, then the ops of the runner: the embed, the final norm, the lm_head, the two
-//! transfers of a GPU step, and the rotation pass of a GPU step.
+//! transfers of a GPU step, the rotation pass of a GPU step, and the three parts of a GPU draft
+//! round outside its trunk step.
 //! A decoder layer calls each layer op at most once, so a layer op keys the binding of one call.
 //! Each op has one `OpClass`, so a profile table can group its lines.
 //!
@@ -96,6 +97,12 @@ pub const LayerOp = enum(u8) {
     /// The Hadamard rotation of the input of a folded weight in a GPU step. The op that writes
     /// the input records it, so one step holds one pass for each rotating op.
     hadamard_rotate,
+    /// One draft step of a GPU draft round: the whole next-token block and the shared head.
+    draft,
+    /// The next-token block up to its KV commit, at the end of a GPU step with drafting on.
+    nextn_keys,
+    /// The commit of a GPU draft round: the GDN replay of the matched rows, or the slab copy.
+    commit,
 
     pub fn class(self: LayerOp) OpClass {
         return switch (self) {
@@ -107,6 +114,7 @@ pub const LayerOp = enum(u8) {
             .hadamard_rotate => .elementwise,
             .attn_norm, .qk_norm, .ffn_norm, .final_norm, .nextn_pair => .norm,
             .kv_commit, .embed, .stage_in, .readback => .transfer,
+            .draft, .nextn_keys, .commit => .drafts,
         };
     }
 };
@@ -133,8 +141,9 @@ pub const OpPart = enum(u8) {
     }
 };
 
-/// The kind of work of an op: the group of its profile line.
-pub const OpClass = enum(u8) { matmul, attention, recurrent, elementwise, norm, transfer };
+/// The kind of work of an op: the group of its profile line. `drafts` holds the parts of a GPU
+/// draft round that the next-token block and the commit add, each as one line.
+pub const OpClass = enum(u8) { matmul, attention, recurrent, elementwise, norm, transfer, drafts };
 
 /// What one span or one mark times: one op, one pass of an op, or one fused op set. The values
 /// hold one key per op, then one per part, then one per fused set.

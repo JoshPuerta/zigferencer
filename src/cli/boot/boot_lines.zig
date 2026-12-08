@@ -44,21 +44,38 @@ pub const SessionWindow = resolve_mod.Window;
 /// Where a window that no device fit cut came from.
 const WindowSource = enum { flag, ceiling, budget };
 
-/// The runner that decodes a boot. Only the CPU runner of `run` and `bench-model` takes drafts.
-/// `bench_device` is a GPU runner of `bench-model`, which refuses a split that keeps every layer on
-/// the host.
+/// The runner that decodes a boot. The CPU runner of `run` and `bench-model` takes drafts, and
+/// `logFusedDrafts` decides for their fused runner. `device` is the hybrid runner of `run`.
+/// `bench_device` is the hybrid runner of `bench-model`, which refuses a split that keeps every
+/// layer on the host.
 pub const DraftPlace = enum { cpu, device, bench_device, serve };
 
 /// What a boot does with the drafts that the flag or the file asks for.
 pub const DraftChoice = enum {
     /// Nothing asks for drafts.
     off,
-    /// The CPU runner drafts.
+    /// The runner drafts.
     on,
-    /// A GPU runner takes no draft row, so it decodes plain.
+    /// The hybrid runner takes no draft row, so it decodes plain.
     plain_device,
     /// A session blob holds no draft state, so `serve` decodes plain.
     plain_serve,
+    /// A prompt cache blob holds no draft state, so a fused `run` with the cache decodes plain.
+    plain_prompt_cache,
+    /// The draft state does not fit the VRAM beside the plan, so the fused runner decodes plain.
+    plain_vram,
+};
+
+/// What the fused runner of a boot states about its draft state.
+pub const FusedDrafts = struct {
+    /// `run --prompt-cache` on a runner that honors the cache.
+    prompt_cache: bool,
+    /// The device bytes of the draft state at the asked draft count, and the part that the KV
+    /// region of the next-token block holds.
+    vram_bytes: u64,
+    block_kv_bytes: u64,
+    /// True when the plan with the draft state fits the usable share of the free VRAM.
+    fits: bool,
 };
 
 // -- api --------------------------------------------------------------------
@@ -330,8 +347,57 @@ pub fn logRamPlan(q: kv_budget.RamPlan, kv_ram_named: bool) void {
     }
 }
 
-/// The choice of a boot with `drafts` on the runner at `place`. Only the fused runner honors
-/// `--prompt-cache`, and a device place decodes plain, so the prompt cache needs no choice.
+/// The choice of a `run` or `bench-model` boot with `drafts` on its fused runner. The prompt cache
+/// comes first, because its blob cannot hold the draft state at any size.
+pub fn fusedDraftChoice(drafts: resolve_mod.Drafts, fused: FusedDrafts) DraftChoice {
+    assert(drafts.cpu_rows <= drafts.asked);
+
+    if (drafts.asked == 0) return .off;
+    if (fused.prompt_cache) return .plain_prompt_cache;
+    if (!fused.fits) return .plain_vram;
+
+    return .on;
+}
+
+/// Log the one draft line of a `run` or `bench-model` boot on its fused runner, and return the
+/// draft rows of the runner. A boot that drops a `--draft-max` count warns.
+pub fn logFusedDrafts(drafts: resolve_mod.Drafts, fused: FusedDrafts) u32 {
+    const choice = fusedDraftChoice(drafts, fused);
+    const level: std.log.Level = if (drafts.explicit) .warn else .info;
+    switch (choice) {
+        .off, .plain_device, .plain_serve => {},
+        .on => log.info("drafts: {d} for each draft round, {d} MiB of draft state on the " ++
+            "device ({d} MiB of block kv)", .{
+            drafts.asked,
+            fused.vram_bytes / mib,
+            fused.block_kv_bytes / mib,
+        }),
+        .plain_prompt_cache => {
+            const text = "drafts: a prompt cache blob holds no draft state, so this run decodes " ++
+                "plain. A run without --prompt-cache drafts";
+            switch (level) {
+                .warn => log.warn(text, .{}),
+                else => log.info(text, .{}),
+            }
+        },
+        .plain_vram => {
+            const text = "drafts: the draft state needs {d} MiB of VRAM, and the plan leaves " ++
+                "less under the usable share, so this run decodes plain. " ++
+                "A smaller --max-seq leaves room";
+            switch (level) {
+                .warn => log.warn(text, .{fused.vram_bytes / mib}),
+                else => log.info(text, .{fused.vram_bytes / mib}),
+            }
+        },
+    }
+
+    const rows: u32 = if (choice == .on) drafts.asked else 0;
+    assert(rows <= limits.max_draft_rows);
+    return rows;
+}
+
+/// The choice of a boot with `drafts` on the runner at `place`. The CPU runner ignores
+/// `--prompt-cache`, so that flag keeps its drafts. `logFusedDrafts` decides for a fused runner.
 pub fn draftChoice(drafts: resolve_mod.Drafts, place: DraftPlace) DraftChoice {
     assert(drafts.cpu_rows <= drafts.asked);
 
@@ -357,7 +423,7 @@ pub fn logDrafts(
 ) u32 {
     const choice = draftChoice(drafts, place);
     switch (choice) {
-        .off => {},
+        .off, .plain_prompt_cache, .plain_vram => {},
         .on => {
             const cost = kv_cost.draftCost(card, kv_dtype, 1, drafts.cpu_rows);
             log.info("drafts: {d} for each draft round, {d} MiB of draft state " ++
@@ -369,10 +435,10 @@ pub fn logDrafts(
         },
         .plain_device => {
             const cpu_way = if (place == .bench_device)
-                "a CPU build drafts"
+                "A placement of every layer on the device drafts, and so does a CPU build"
             else
-                "--gpu-layers 0 drafts on the CPU runner";
-            const text = "drafts: the GPU runners take no draft row, so this run decodes " ++
+                "A placement of every layer on the device drafts, and so does --gpu-layers 0";
+            const text = "drafts: the hybrid runner takes no draft row, so this run decodes " ++
                 "plain. {s}";
             // A flag that the boot drops gets a warning, so a scripted flag does not look honored.
             if (drafts.explicit) {
@@ -528,7 +594,31 @@ test "windowSource: a flag names its window, a default names the ceiling or the 
     try std.testing.expectEqual(WindowSource.ceiling, windowSource(1, 1, null));
 }
 
-test "draftChoice: only the CPU runner drafts, and every plain boot with asked drafts says why" {
+test "fusedDraftChoice: the fused runner drafts when no cache is on and the draft state fits" {
+    const on: resolve_mod.Drafts = .{ .asked = 2, .cpu_rows = 2 };
+    const off: resolve_mod.Drafts = .{};
+    const fits: FusedDrafts = .{
+        .prompt_cache = false,
+        .vram_bytes = 400 * mib,
+        .block_kv_bytes = 64 * mib,
+        .fits = true,
+    };
+    var cached = fits;
+    cached.prompt_cache = true;
+    var tight = fits;
+    tight.fits = false;
+    var both = cached;
+    both.fits = false;
+    try std.testing.expectEqual(DraftChoice.on, fusedDraftChoice(on, fits));
+    try std.testing.expectEqual(DraftChoice.plain_prompt_cache, fusedDraftChoice(on, cached));
+    try std.testing.expectEqual(DraftChoice.plain_vram, fusedDraftChoice(on, tight));
+    try std.testing.expectEqual(DraftChoice.plain_prompt_cache, fusedDraftChoice(on, both));
+    for ([_]FusedDrafts{ fits, cached, tight, both }) |fused| {
+        try std.testing.expectEqual(DraftChoice.off, fusedDraftChoice(off, fused));
+    }
+}
+
+test "draftChoice: the CPU runner drafts, and every plain boot with asked drafts says why" {
     const on: resolve_mod.Drafts = .{ .asked = 3, .cpu_rows = 3 };
     const served: resolve_mod.Drafts = .{ .asked = 3, .cpu_rows = 0 };
     const off: resolve_mod.Drafts = .{};
@@ -538,8 +628,8 @@ test "draftChoice: only the CPU runner drafts, and every plain boot with asked d
     try std.testing.expectEqual(DraftChoice.plain_device, draftChoice(served, .device));
     try std.testing.expectEqual(DraftChoice.plain_device, draftChoice(on, .bench_device));
 
-    // `run --prompt-cache` keeps the drafts on the CPU runner, which ignores the cache. The fused
-    // runner, which honors the cache, decodes plain.
+    // `run --prompt-cache` keeps the drafts on the CPU runner, which ignores the cache. The
+    // hybrid runner decodes plain with or without the flag.
     const cpu_input: resolve_mod.Input = .{ .prompt_cache = true };
     var card = test_fakes.testCard(.qwen35);
     card.nextn_layers = 1;

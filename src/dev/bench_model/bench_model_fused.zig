@@ -14,6 +14,9 @@ const vocab_mod = zigferencer.vocab;
 const sampler = zigferencer.sampler;
 const generate = zigferencer.generate;
 const vulkan_ctx_mod = zigferencer.vulkan_ctx;
+const draft_round = zigferencer.draft_round;
+const limits = zigferencer.limits;
+const StepRow = zigferencer.step_row.StepRow;
 const device_placement = zigferencer.resolve.device_placement;
 
 comptime {
@@ -39,7 +42,24 @@ pub fn bench(comptime Family: type, b: *const Bench) !void {
     defer ctxp.deinit();
 
     const f = try place(b, ctxp);
-    const runner = try Family.Fused.init(ctx.gpa, ctxp, b.loaded, f.plan, kv_dtype);
+    const drafts = b.plan.drafts;
+    const draft_rows = boot_resources.fusedDraftRows(
+        Family,
+        b.loaded,
+        kv_dtype,
+        drafts,
+        f.plan,
+        ctxp,
+        false,
+    );
+    const runner = try Family.Fused.initDrafts(
+        ctx.gpa,
+        ctxp,
+        b.loaded,
+        f.plan,
+        kv_dtype,
+        draft_rows,
+    );
     defer runner.deinit();
 
     const v = try vocab_mod.buildFromParsed(ctx.arena, b.loaded.parsed);
@@ -59,12 +79,11 @@ pub fn bench(comptime Family: type, b: *const Bench) !void {
     return exec.runSeries(runner, b, turn, plan, false);
 }
 
-/// Resolve the whole-model placement on `ctxp` and log it. The runner takes its plan.
+/// Resolve the whole-model placement on `ctxp` and log it. The runner takes its plan. The caller
+/// logs the draft line of its runner.
 pub fn place(b: *const Bench, ctxp: *vulkan_ctx_mod.Context) !device_placement.Fused {
     const f = try boot_resources.fusedOn(b.ctx.io, b.device_input, ctxp);
     _ = try boot_lines.logFused(b.ctx.io, b.model.pub_name, f, true, false, b.kvDtype());
-    const window = f.plan.window;
-    _ = boot_lines.logDrafts(b.loaded.card, b.kvDtype(), b.plan.drafts, .bench_device, window);
     return f;
 }
 
@@ -122,12 +141,73 @@ fn profileLastChunk(runner: anytype, io: Io, prompt_ids: []const u32) !void {
 }
 
 /// Prefill the prompt, which gives a realistic position and a populated KV and
-/// state. Decode `after` steps untimed, then profile one decode step.
+/// state. Decode `after` steps untimed, then profile one decode step. A runner with drafting on
+/// profiles one draft round in its place.
 fn profileOneStep(runner: anytype, io: Io, prompt_ids: []const u32, after: u32) !void {
     const prefilled = try generate.prefillChunks(runner, prompt_ids);
     const pos = prefilled.pos;
     const token = try decodeUntimed(runner, io, sampler.greedy(prefilled.last_logits), pos, after);
+    if (runner.draft_rows_max > 0) return profileDraftRound(runner, io, token, pos + after);
+
     try runner.profileStep(io, token, pos + after, "profile");
+}
+
+/// Profile one draft round from the pending `token` at `pos`: the draft steps, the verify step,
+/// and the commit of the drafts that the trunk picks match. One table sums their submits, with
+/// the draft steps, the block part of the verify step, and the commit each on one line.
+fn profileDraftRound(runner: anytype, io: Io, token: u32, pos: u32) !void {
+    std.debug.assert(pos < runner.max_seq);
+
+    const count = draft_round.draftCount(.{
+        .draft_max = runner.draft_rows_max,
+        .window_left = runner.max_seq - pos,
+        .emit_left = draft_round.emit_unbounded,
+    });
+    try runner.profileBegin();
+    errdefer runner.profileCancel();
+
+    // Draft with the block, as the draft loop of `generate.decode` does.
+    var drafts: [limits.max_draft_rows]u32 = undefined;
+    var rows: [1 + limits.max_draft_rows]StepRow = undefined;
+    rows[0] = .{ .slot = 0, .token = token, .pos = pos, .want_logits = true };
+    var k: u32 = 0;
+    var fed = token;
+    while (k < count) : (k += 1) {
+        const logits = if (k == 0)
+            try runner.draftStep(0, fed, pos, .last_hidden)
+        else
+            try runner.draftStep(0, fed, pos + k, .chained);
+        sampler.checkLogits(logits) catch break;
+        fed = sampler.greedy(logits);
+        drafts[k] = fed;
+        rows[1 + k] = .{
+            .slot = 0,
+            .token = fed,
+            .pos = pos + 1 + k,
+            .want_logits = true,
+            .draft = true,
+        };
+    }
+
+    // Verify, match each pick against its draft, and commit the matched rows.
+    try runner.stepBatch(rows[0 .. 1 + k]);
+    const vocab = runner.card.vocab_size;
+    var m: draft_round.Match = .{};
+    while (!m.done) {
+        const i = m.taken;
+        const pick = sampler.greedy(runner.logits[i * vocab ..][0..vocab]);
+        const draft = if (i < k) drafts[i] else draft_round.no_draft;
+        m = draft_round.onToken(m, k, draft, pick, true);
+    }
+
+    const matched = m.taken - 1;
+    try runner.commitDrafts(0, matched);
+    try runner.profileEnd(io, "[{t} draft round profile] pos={d} drafts={d} matched={d}", .{
+        runner.card.arch,
+        pos,
+        k,
+        matched,
+    });
 }
 
 /// Decode `after` greedy steps from `token` at `pos`, and return the token of the next step. That

@@ -54,15 +54,43 @@
 //! `logits[j * vocab ..]`. One bulk copy per step moves the host-coherent stage into cached heap
 //! memory, because the CPU reads the stage slowly across the virtualized bus.
 //!
+//! Drafts. A whole-model runner with `draft_rows_max > 0` takes one verify run in a step: the
+//! pending row of one slot, then its draft rows. The GDN of the step puts the draft rows on the
+//! draft slabs, one more region after the slots in the state and conv buffers of each recurrent
+//! layer, and keeps their GDN inputs in `draft_inputs`. So a slot never holds the state of a
+//! draft. `commitDrafts` then moves the slabs of the slot by the matched draft rows in one submit.
+//! For every draft row it copies the draft slabs into the slot. For fewer rows it steps the kept
+//! inputs again with the GDN kernel and the start state of the step. For no row it submits
+//! nothing. `draft_commit` holds the verify run from the step to its commit, and a step or a draft
+//! step between them is a typed error.
+//!
+//! Verify rows. Each row of a verify run must hold the logits bits of its one-row step, so the
+//! output with drafts equals the output with drafting off. A step with a verify run holds at most
+//! `row_matvec_max` rows, so each trunk matmul and the lm_head take a matvec for each row. The
+//! other trunk ops of a batch step give each row the bits of its one-row step at every row count.
+//! With drafting on, `step` records a one-row batch step, so the decode ring stays empty.
+//!
+//! Next-token block. On a file with a block, a runner with drafting on also holds the block: its
+//! weights, its KV region after the trunk regions, and the tables of `block` with the block at the
+//! index `n_layers`. Each slot holds `1 + draft_rows_max` hidden rows on the device, the
+//! final-norm rows of its rows in the last step, and `hidden_index`, the row of position
+//! `pos - 1`. Every step and every prefill chunk ends with the block up to its KV commit: row i
+//! of a slot pairs its token with the hidden row of row i - 1. `draftStep` runs the whole block
+//! for one row in one submit, and the shared head gives the draft logits. No bit of the block
+//! reaches a trunk value, so the block takes the kernels of `fused_block_quants`.
+//!
 //! Blobs. A blob is the state of one slot after `n` rows: the K rows, then the V rows of a KV
 //! layer, or the recurrent slab, then the conv slab of a recurrent layer, in model order. The CPU
 //! runner walks the same regions, so a blob restores through either runner at one KV dtype. A
 //! save reads back through `kv_readback_stage`, and a restore uploads through `kv_swap_stage`.
+//! A blob holds the trunk regions alone, so a runner with drafting on refuses the blob entries
+//! and the fork.
 //!
 //! Tests. Every test here is device-free arithmetic for both families. The equivalence tests in
 //! `tests/` and the hybrid gate run on a device.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const vk = @import("vulkan");
 
@@ -84,6 +112,7 @@ const time = @import("../../core/utils/time.zig");
 const loader = @import("../../io/gguf/loader.zig");
 const attn_record = @import("attn_record.zig");
 const fused_commands = @import("fused_commands.zig");
+const fused_drafts = @import("fused_drafts.zig");
 const fused_weights = @import("fused_weights.zig");
 const fused_layer_kernels = @import("fused_layer_kernels.zig");
 const fused_layer_bind = @import("fused_layer_bind.zig");
@@ -100,6 +129,8 @@ const tensor_lookup = @import("../tensor_lookup.zig");
 
 const Allocator = std.mem.Allocator;
 const Activation = layer_kernels.Activation;
+const DraftCommit = step_row.DraftCommit;
+const DraftVram = fused_drafts.DraftVram;
 const FusedLayerKernels = fused_layer_kernels.FusedLayerKernels;
 const OpResources = fused_layer_kernels.OpResources;
 const StepRow = step_row.StepRow;
@@ -117,6 +148,7 @@ const barrierShader = fused_commands.barrierShader;
 const barrierTransferToTransfer = fused_commands.barrierTransferToTransfer;
 const barrierTransferToShader = fused_commands.barrierTransferToShader;
 const barrierShaderToTransfer = fused_commands.barrierShaderToTransfer;
+const barrierShaderToTransferWrite = fused_commands.barrierShaderToTransferWrite;
 const Pipelines = fused_pipelines.Pipelines;
 const findOptional = tensor_lookup.find;
 const findTensor = tensor_lookup.findRequired;
@@ -143,12 +175,37 @@ const CheckedModel = struct {
     used_quants: std.EnumSet(WeightQuant),
 };
 
-/// The model of `initRange`: the loaded model and the first layer of the range. The range ends at
-/// the last layer, so the runner always owns the head.
+/// The model of `initRange`: the loaded model, the first layer of the range, and the draft rows
+/// of a verify run. The range ends at the last layer, so the runner always owns the head.
 const ModelRange = struct {
     loaded: *const loader.Loaded,
     first: u32,
+    /// Zero: drafting off. Only a whole-model runner drafts.
+    draft_rows: u32 = 0,
 };
+
+/// The tables of the trunk layers of a runner, then of its next-token block at the index
+/// `n_layers`. A runner without a block holds the trunk alone. The runner fields of the same names
+/// are the trunk parts of these tables.
+const BlockTables = struct {
+    layers: []LayerStore,
+    bindings: []layer_kernels.LayerBinding,
+    kv_index: []?u32,
+    quants: []layer_kernels.LayerQuants,
+    rotations: []rotation_plan.LayerRotations,
+
+    const empty: BlockTables = .{
+        .layers = &.{},
+        .bindings = &.{},
+        .kv_index = &.{},
+        .quants = &.{},
+        .rotations = &.{},
+    };
+};
+
+/// The slot and the position that a chained draft step must take. A chained step on another slot
+/// or position reads a hidden row of another sequence.
+const DraftNext = struct { slot: u32, pos: u32 };
 
 /// The device bytes of one slot over a layer range.
 const RangeSlotBytes = struct {
@@ -180,11 +237,19 @@ const Buffers = struct {
     x_norm_rotated: kernels.DeviceBuffer,
     /// The sign vectors of the rotation as f32, back to back in card order. Empty: no rotation.
     signs: kernels.DeviceBuffer,
+    /// The hidden rows of each slot, then the output row of the last draft step. Empty: the
+    /// runner holds no next-token block.
+    hidden: kernels.DeviceBuffer,
+    /// The kept GDN inputs of the draft rows of a verify run. Empty: drafting off, or no
+    /// recurrent layer.
+    draft_inputs: kernels.DeviceBuffer,
 
     fn empty(ctx: *const vulkan_ctx.Context) Buffers {
         return .{
             .x_norm_rotated = .{ .ctx = ctx },
             .signs = .{ .ctx = ctx },
+            .hidden = .{ .ctx = ctx },
+            .draft_inputs = .{ .ctx = ctx },
             .acts = .initFill(.{ .ctx = ctx }),
             .k_narrowed = .{ .ctx = ctx },
             .v_narrowed = .{ .ctx = ctx },
@@ -195,6 +260,8 @@ const Buffers = struct {
     }
 
     fn deinit(self: *Buffers) void {
+        self.draft_inputs.deinit();
+        self.hidden.deinit();
         self.signs.deinit();
         self.x_norm_rotated.deinit();
         self.rope_factors.deinit();
@@ -214,7 +281,8 @@ const LayerStore = struct {
     matrices: std.EnumArray(Weight, ?kernels.Q80Weight),
     /// The arena view of each f32 weight. Null: the layer holds no such vector.
     vectors: std.EnumArray(Weight, ?vk.DescriptorBufferInfo),
-    /// The recurrent slab and the conv slab of every slot. Empty on a KV layer.
+    /// The recurrent slab and the conv slab of every slot, then of the draft rows of a runner
+    /// with drafting on. Empty on a KV layer.
     state: kernels.DeviceBuffer,
     conv: kernels.DeviceBuffer,
 
@@ -340,6 +408,38 @@ pub fn FusedRunner(comptime Family: type) type {
         /// Telemetry only: the DMA and memcpy split of the last evict or restore, for a bench.
         last_swap_split: kernels.SwapSplit,
 
+        /// The most draft rows of a verify run. Zero: drafting off, and every field below is
+        /// empty.
+        draft_rows_max: u32,
+        /// The next-token blocks of the runner: one with drafting on a file with a block.
+        n_blocks: u32,
+        /// The tables of the layers, then of the next-token block at the index `n_layers`.
+        block: BlockTables,
+        /// The verify run that waits for its commit.
+        draft_commit: DraftCommit,
+        /// The index of each layer among the recurrent layers. Null: a KV layer.
+        gdn_index: []?u32,
+        /// The state buffer and the conv buffer of each layer, for the GDN of a verify run.
+        slab_state: []vk.Buffer,
+        slab_conv: []vk.Buffer,
+        /// The row of position `pos - 1` among the hidden rows of each slot.
+        hidden_index: []u32,
+        /// The slot and the position of the next chained draft step. Null: no draft step since
+        /// the last step.
+        draft_next: ?DraftNext,
+        /// The logits row of the last draft step.
+        draft_logits: []f32,
+        /// The set of the head norm of the block. A null handle without a block.
+        set_block_head_norm: vk.DescriptorSet,
+
+        /// The hidden row that a draft step pairs its token with.
+        pub const DraftFrom = enum {
+            /// The kept hidden row of the slot, for the first draft step of a draft round.
+            last_hidden,
+            /// The output row of the draft step before, for each later draft step.
+            chained,
+        };
+
         /// The session surface reads this marker and then needs both slot hooks.
         pub const has_recurrent_state: bool = Family.has_recurrent_state;
 
@@ -357,6 +457,7 @@ pub fn FusedRunner(comptime Family: type) type {
             BindCountMismatch,
             NoKvLayerInRange,
             DeviceFailedAtInit,
+            DraftRowsPastRowBound,
         } || tensor_lookup.Error || GuardError || rotation_plan.Error || OpResources.InitError ||
             vulkan_ctx.InitError ||
             Pipelines.InitError ||
@@ -443,6 +544,20 @@ pub fn FusedRunner(comptime Family: type) type {
             return @as(u64, n_slots) * vocab_size * @sizeOf(f32);
         }
 
+        /// The device bytes of the draft state of a whole-model runner with `draft_rows` draft rows
+        /// at `n_slots` slots and `window` positions. No plan reservation holds them: the
+        /// preflight adds them to the plan, and a caller checks the fit before it asks for drafts.
+        pub fn draftVram(
+            loaded: *const loader.Loaded,
+            kv_dtype: dtype.KvDtype,
+            n_slots: u32,
+            window: u32,
+            draft_rows: u32,
+        ) DraftVram {
+            const rows = prefill_rows_max;
+            return fused_drafts.vram(Family, loaded, kv_dtype, n_slots, window, draft_rows, rows);
+        }
+
         /// The planner inputs of this model at `vram_free`, the measured free device-local bytes,
         /// on `driver`. Zero keeps the planner off the budget. `logit_rows` must cover the rows of
         /// `init`.
@@ -481,6 +596,27 @@ pub fn FusedRunner(comptime Family: type) type {
             kv_dtype: dtype.KvDtype,
         ) InitError!*Self {
             return initRange(gpa, ctx, .{ .loaded = loaded, .first = 0 }, plan, kv_dtype);
+        }
+
+        /// The whole-model runner with `draft_rows_max` draft rows in a verify run, at most
+        /// `limits.max_draft_rows`. Zero is `init`. On a file with a next-token block the runner
+        /// also holds the block, and `draftStep` needs such a file.
+        pub fn initDrafts(
+            gpa: Allocator,
+            ctx: *const vulkan_ctx.Context,
+            loaded: *const loader.Loaded,
+            plan: kv_budget.KvPlan,
+            kv_dtype: dtype.KvDtype,
+            draft_rows_max: u32,
+        ) InitError!*Self {
+            assert(draft_rows_max <= limits.max_draft_rows);
+
+            const range: ModelRange = .{
+                .loaded = loaded,
+                .first = 0,
+                .draft_rows = draft_rows_max,
+            };
+            return initRange(gpa, ctx, range, plan, kv_dtype);
         }
 
         /// The runner of the model layers `[first..L)`: the GPU half of a hybrid. The plan sizes
@@ -523,10 +659,18 @@ pub fn FusedRunner(comptime Family: type) type {
         ) InitError!*Self {
             // Refuse a model that the kernels cannot run, then a plan past the device.
             const refs = range.loaded.tensors;
-            const checked = try checkModel(range.loaded, range.first);
-            var rotations_buf: [limits.max_layers]rotation_plan.LayerRotations = undefined;
-            const layer_rotations = rotations_buf[0 .. range.loaded.card.n_layers - range.first];
-            const range_plan = try planRotations(range.loaded, range.first, layer_rotations);
+            const n_blocks = blockCount(range);
+            const checked = try checkModel(range.loaded, range.first, n_blocks);
+            var rotations_buf: [limits.max_layers + 1]rotation_plan.LayerRotations = undefined;
+            const n_trunk = range.loaded.card.n_layers - range.first;
+            const layer_rotations = rotations_buf[0 .. n_trunk + n_blocks];
+            const trunk_rotations = layer_rotations[0..n_trunk];
+            const range_plan = try planRotations(range.loaded, range.first, trunk_rotations);
+            if (n_blocks > 0) {
+                try requirePlainBlock(range.loaded);
+                layer_rotations[n_trunk] = .{};
+            }
+
             const kv_layout = try checkPlan(ctx, range, plan, kv_dtype);
 
             // Reserve the runner, and fill the fields that need no device allocation.
@@ -545,6 +689,7 @@ pub fn FusedRunner(comptime Family: type) type {
             // of one quant builds the pipelines of that quant alone.
             const linear: Pipelines.Linear = .{
                 .family_quants = Family.fused_quants,
+                .block_quants = Family.fused_block_quants,
                 .used = checked.used_quants,
                 .gemm = Family.fused_gemm,
                 .row_matvec_max = self.row_matvec_max,
@@ -555,7 +700,9 @@ pub fn FusedRunner(comptime Family: type) type {
             logPipelines(&self.pipelines, time.rawMsBetween(t_pipelines, core_log.now()));
 
             const rows_max = self.prefill_batch_max;
-            self.op_resources = try .init(Family, ctx, &self.card, rows_max, self.range_plan);
+            const block = self.n_blocks > 0;
+            const card = &self.card;
+            self.op_resources = try .init(Family, ctx, card, rows_max, self.range_plan, block);
             errdefer self.op_resources.deinit();
 
             errdefer self.buffers.deinit();
@@ -586,6 +733,7 @@ pub fn FusedRunner(comptime Family: type) type {
             try self.commands.initRecording();
             self.sets_fixed = true;
             self.logInit(refs);
+            self.assertDraftVram(range.loaded);
             return self;
         }
 
@@ -633,6 +781,16 @@ pub fn FusedRunner(comptime Family: type) type {
             // The callers guard this too, but a public entry point checks its own precondition.
             if (pos >= self.max_seq) return error.PositionOutOfRange;
 
+            // With drafting on, every step holds the commit state and the epilogue of a batch
+            // step, which the ring does not record. A one-row batch step gives the same bits.
+            if (self.draft_rows_max > 0) {
+                const rows = [_]StepRow{
+                    .{ .slot = 0, .token = token_id, .pos = pos, .want_logits = true },
+                };
+                try self.stepBatch(&rows);
+                return self.logits[0..self.card.vocab_size];
+            }
+
             log.debug("step: token {d} at pos {d}", .{ token_id, pos });
             try self.commands.checkWait();
             self.embedRow(0, token_id);
@@ -643,6 +801,8 @@ pub fn FusedRunner(comptime Family: type) type {
         /// `stage_in`, so this entry records what `step` records.
         pub fn stepHidden(self: *Self, x: []const f32, pos: u32) ![]f32 {
             assert(x.len == self.card.embedding_length);
+            // A hidden entry holds no token, so the next-token block cannot pair its rows.
+            assert(self.draft_rows_max == 0);
 
             if (pos >= self.max_seq) return error.PositionOutOfRange;
 
@@ -726,7 +886,7 @@ pub fn FusedRunner(comptime Family: type) type {
                 self.max_seq,
             );
             assert(n_logits <= self.logit_rows_max);
-            // This runner holds no draft state, so a draft row can only step the slabs of its slot.
+            // The probe submits nothing, so it takes no verify run, which needs a commit.
             _ = try step_row.verifyRun(rows, 0);
 
             try self.commands.checkWait();
@@ -793,8 +953,7 @@ pub fn FusedRunner(comptime Family: type) type {
                 self.prefill_batch_max,
                 self.max_seq,
             );
-            // This runner holds no draft state, so a draft row can only step the slabs of its slot.
-            _ = try step_row.verifyRun(rows, 0);
+            const after = try self.verifyCommit(rows);
             log.debug(
                 "step_batch: {d} rows, slot {d} pos {d}..{d}",
                 .{ rows.len, rows[0].slot, rows[0].pos, rows[rows.len - 1].pos },
@@ -805,7 +964,7 @@ pub fn FusedRunner(comptime Family: type) type {
                 self.embedRow(i, r.token);
             }
 
-            return self.stepBatchStaged(rows, n_logits);
+            return self.stepBatchStaged(rows, n_logits, after);
         }
 
         /// `stepBatch` from one activation row per step row instead of one token per row.
@@ -817,6 +976,8 @@ pub fn FusedRunner(comptime Family: type) type {
                 self.max_seq,
             );
             assert(x.len == rows.len * @as(usize, self.card.embedding_length));
+            // A hidden entry holds no token, so the next-token block cannot pair its rows.
+            assert(self.draft_rows_max == 0);
 
             log.debug(
                 "step_batch hidden: {d} rows, slot {d} pos {d}..{d}",
@@ -824,13 +985,21 @@ pub fn FusedRunner(comptime Family: type) type {
             );
             try self.commands.checkWait();
             @memcpy(self.commands.stage_in.sliceTyped(f32, x.len), x);
-            return self.stepBatchStaged(rows, n_logits);
+            return self.stepBatchStaged(rows, n_logits, .none);
         }
 
-        /// The batch body: `stage_in` already holds one row per step row.
-        fn stepBatchStaged(self: *Self, rows: []const StepRow, n_logits: u32) !void {
+        /// The batch body: `stage_in` already holds one row per step row. `after` becomes the
+        /// commit state only when the step completes.
+        fn stepBatchStaged(
+            self: *Self,
+            rows: []const StepRow,
+            n_logits: u32,
+            after: DraftCommit,
+        ) !void {
             assert(n_logits <= self.logit_rows_max);
             assert(rows.len <= self.prefill_batch_max);
+            assert(self.draft_commit != .verify_run);
+            if (self.draft_rows_max == 0) assert(after == .none);
 
             // Record, submit, and wait. Only a live dispatch log reads the clock.
             const live = (comptime core_log.hot) and core_log.enabled(.dispatch, .debug);
@@ -858,6 +1027,8 @@ pub fn FusedRunner(comptime Family: type) type {
             // The GPU compacted the want_logits suffix to the front.
             const n_floats = @as(usize, n_logits) * self.card.vocab_size;
             @memcpy(self.logits[0..n_floats], self.commands.stage_out.sliceTyped(f32, n_floats));
+            self.draft_commit = after;
+            self.noteHidden(rows);
         }
 
         /// Record one step over `rows`: batched projections, one recurrence per same-slot run,
@@ -868,12 +1039,20 @@ pub fn FusedRunner(comptime Family: type) type {
             const n: u32 = @intCast(rows.len);
             try self.openRecord(cb, prof, n, true);
             self.recordLayers(.decode_batch, cb, prof, .{ .rows = rows });
+            if (self.n_blocks > 0) {
+                self.recordHiddenRows(cb, prof, rows);
+            }
 
-            // A step with no want-logits row ends here, because its KV and state writes are its
-            // whole product. A zero-size `cmdCopyBuffer` is not valid Vulkan.
+            // A step with no want-logits row records no head, because its KV and state writes are
+            // its whole product. A zero-size `cmdCopyBuffer` is not valid Vulkan.
             const first = step_row.wantLogitsFirst(rows);
             if (first < n) {
                 self.recordBatchHead(cb, prof, n, first);
+            }
+
+            // The readback of the head holds the logits, so the block changes no row of them.
+            if (self.n_blocks > 0) {
+                self.recordBlockKeys(.decode_batch, cb, prof, .{ .rows = rows }, n);
             }
 
             prof.end(cb);
@@ -921,6 +1100,7 @@ pub fn FusedRunner(comptime Family: type) type {
 
             // The row rule refuses a chunk past the scratch or past the window in every build mode.
             if (tokens.len > self.prefill_batch_max) return error.TooManyRows;
+            if (self.draft_commit == .verify_run) return error.UncommittedDrafts;
 
             var rows_buf: [prefill_rows_max]StepRow = undefined;
             const rows = step_row.chunkRows(&rows_buf, tokens, start_pos, logits);
@@ -952,6 +1132,8 @@ pub fn FusedRunner(comptime Family: type) type {
             assert(b >= 1);
             assert(b <= self.prefill_batch_max);
             assert(x.len == @as(usize, b) * self.card.embedding_length);
+            // A hidden entry holds no token, so the next-token block cannot pair its rows.
+            assert(self.draft_rows_max == 0);
 
             log.debug("prefill hidden: {d} rows at start_pos {d}", .{ b, start_pos });
             try self.commands.checkWait();
@@ -988,6 +1170,7 @@ pub fn FusedRunner(comptime Family: type) type {
                 );
             }
 
+            self.noteChunk(b, start_pos);
             if (!want_logits) return;
 
             // Copy the logits into heap memory, for the same reason the decode step does.
@@ -1002,11 +1185,23 @@ pub fn FusedRunner(comptime Family: type) type {
             const prof = &self.commands.prof;
             try self.openRecord(cb, prof, b, true);
             self.recordLayers(.prefill_chunk, cb, prof, .{ .b = b, .start_pos = start_pos });
+            if (self.n_blocks > 0) {
+                var rows_buf: [prefill_rows_max]StepRow = undefined;
+                self.recordHiddenRows(cb, prof, chunkStepRows(&rows_buf, b, start_pos));
+            }
 
-            // A chunk that a later chunk follows ends here. The next record writes row 0 of `x`
-            // from `stage_in`, and its first norm writes `x_norm`, before either is read.
+            // A chunk that a later chunk follows records no head. The next record writes row 0 of
+            // `x` from `stage_in`, and its first norm writes `x_norm`, before either is read.
             if (want_logits) {
                 self.recordLastRowHead(cb, prof, b);
+            }
+
+            if (self.n_blocks > 0) {
+                const chunk: FusedLayerKernels(.prefill_chunk).Step = .{
+                    .b = b,
+                    .start_pos = start_pos,
+                };
+                self.recordBlockKeys(.prefill_chunk, cb, prof, chunk, b);
             }
 
             prof.end(cb);
@@ -1051,6 +1246,8 @@ pub fn FusedRunner(comptime Family: type) type {
             assert(tokens.len >= 1);
             assert(tokens.len <= self.prefill_batch_max);
 
+            assert(self.draft_commit != .verify_run);
+
             // Raise the timestamps to `phases` for this call. The pool grows on the first probe,
             // so level off creates none. After the wait check no submit of this buffer is pending.
             try self.commands.checkWait();
@@ -1070,6 +1267,7 @@ pub fn FusedRunner(comptime Family: type) type {
             const t_rec = std.Io.Clock.Timestamp.now(io, .awake);
             try self.commands.submitWaitUntimed();
             const t_wait = std.Io.Clock.Timestamp.now(io, .awake);
+            self.noteChunk(b, start_pos);
 
             // Read the timestamps back and print the breakdown.
             const r = (try self.commands.prof.collectInto(
@@ -1096,6 +1294,10 @@ pub fn FusedRunner(comptime Family: type) type {
             pos: u32,
             tag: []const u8,
         ) !void {
+            // The ring step holds no step epilogue. A runner with drafting on profiles a draft
+            // round through `profileBegin`.
+            assert(self.draft_rows_max == 0);
+
             // Raise the timestamps to `phases` for this call, as `profilePrefill` does.
             try self.commands.invalidateDecode();
             const level = self.commands.prof.level;
@@ -1129,6 +1331,244 @@ pub fn FusedRunner(comptime Family: type) type {
             );
         }
 
+        /// Sum the GPU timestamps of every submit from this call to `profileEnd`, at the `phases`
+        /// level. A draft round holds several submits, and one table then shows all of them.
+        pub fn profileBegin(self: *Self) !void {
+            try self.commands.invalidateDecode();
+            try self.commands.beginProfile();
+        }
+
+        /// End the sum of `profileBegin` with no table, after a failed submit, and restore the
+        /// timestamp level.
+        pub fn profileCancel(self: *Self) void {
+            self.commands.cancelProfile();
+        }
+
+        /// Print the breakdown by op of the submits since `profileBegin`, under the header
+        /// `hdr`, and restore the timestamp level.
+        pub fn profileEnd(
+            self: *Self,
+            io: std.Io,
+            comptime hdr: []const u8,
+            hdr_args: anytype,
+        ) !void {
+            try self.commands.endProfile(io, hdr, hdr_args);
+        }
+
+        // -- draft rounds ---------------------------------------------------
+
+        /// One block step of `token` at `pos` on `slot`, in one submit. The token pairs with the
+        /// kept hidden row of the slot, or with the output row of the draft step before. It writes
+        /// only the block KV row `pos`, and it returns the draft logits row that the runner owns.
+        pub fn draftStep(self: *Self, slot: u32, token: u32, pos: u32, from: DraftFrom) ![]f32 {
+            assert(self.draft_rows_max > 0);
+            assert(slot < self.n_slots);
+            // Until the commit of a verify run, `hidden_index` names the row of its last draft.
+            if (self.draft_commit == .verify_run) return error.UncommittedDrafts;
+
+            try self.requireBlock();
+            if (pos >= self.max_seq) return error.PositionOutOfRange;
+            if (from == .chained) {
+                assert(self.draft_next != null);
+                assert(self.draft_next.?.slot == slot);
+                assert(self.draft_next.?.pos == pos);
+            }
+
+            // A failed draft step leaves no output row for a chained draft step to read.
+            self.draft_next = null;
+            const step_args = .{ token, pos, slot, from };
+            log.debug("draft step: token {d} at pos {d}, slot {d}, {t}", step_args);
+            try self.commands.checkWait();
+            self.embedRow(0, token);
+            const row: StepRow = .{ .slot = slot, .token = token, .pos = pos, .want_logits = true };
+            try self.recordDraftStep(row, from);
+            try self.commands.submitWait(.decode_batch);
+
+            const vocab = self.card.vocab_size;
+            @memcpy(self.draft_logits, self.commands.stage_out.sliceTyped(f32, vocab));
+            self.draft_next = .{ .slot = slot, .pos = pos + 1 };
+            return self.draft_logits;
+        }
+
+        /// Move the state of `slot` by the first `matched` draft rows of its last verify run, and
+        /// drop the other draft rows. A step with no draft row takes a commit of 0 rows, which
+        /// submits nothing. `BadCommit`: no step waits, or `slot` or `matched` is not of it.
+        pub fn commitDrafts(self: *Self, slot: u32, matched: u32) !void {
+            // `matched` sets the rows that the replay reads, so the checks stay in every build.
+            if (slot >= self.n_slots) return error.BadCommit;
+            if (matched > self.draft_rows_max) return error.BadCommit;
+
+            switch (self.draft_commit) {
+                .none => return error.BadCommit,
+                .no_drafts => if (matched != 0) return error.BadCommit,
+                .verify_run => |*run| {
+                    if (run.slot() != slot) return error.BadCommit;
+                    if (matched > run.drafts) return error.BadCommit;
+                    try self.commitRows(run, matched);
+                    // The verify step left the index at its last draft row. A step with no draft
+                    // row left it at its last row, which a commit of 0 rows must keep.
+                    if (self.n_blocks > 0) {
+                        self.hidden_index[slot] = matched;
+                    }
+                },
+            }
+
+            self.draft_commit = .none;
+        }
+
+        /// Move the recurrent slabs of the slot of `run` by its first `matched` draft rows, in
+        /// one submit. The pending row stepped them in the verify step, so 0 rows leave them as
+        /// they are. The KV needs no move: each matched row wrote its rows in the verify step.
+        fn commitRows(self: *Self, run: *const step_row.VerifyRun, matched: u32) !void {
+            assert(matched <= run.drafts);
+
+            if (comptime !has_recurrent_state) return;
+            if (matched == 0) return;
+
+            const commit_args = .{ run.slot(), matched, run.drafts };
+            log.debug("commit: slot {d}, {d} of {d} draft rows", commit_args);
+            try self.commands.checkWait();
+            try self.recordCommit(run.slot(), matched, matched == run.drafts);
+            try self.commands.submitWait(.decode_batch);
+        }
+
+        /// Record the commit of `matched` draft rows on `slot`. `all` copies the draft slabs into
+        /// the slabs of the slot. Else each recurrent layer steps the kept inputs of the matched
+        /// rows on the slabs of the slot, through its replay set and the kernel of the step.
+        fn recordCommit(self: *Self, slot: u32, matched: u32, all: bool) !void {
+            // The replay reads `matched` rows of each kept region, so the bounds stay in every
+            // build mode.
+            if (slot >= self.n_slots) return error.BadCommit;
+            if (matched > self.draft_rows_max) return error.BadCommit;
+            assert(matched >= 1);
+            assert(self.sets_fixed);
+
+            const cb = self.commands.cmd_buffer;
+            const prof = &self.commands.prof;
+            const vkd = self.commands.ctx.vkd;
+            try vkd.resetCommandBuffer(cb, .{});
+            try vkd.beginCommandBuffer(cb, &.{ .flags = .{ .one_time_submit_bit = true } });
+            prof.begin(cb);
+
+            const slab = self.slabBytes();
+            const elems = Family.recurrentElems(&self.card);
+            const draft_slot = self.n_slots;
+            for (self.layers, self.kv_index, self.bindings, 0..) |*store, index, *binding, r| {
+                if (index != null) continue;
+
+                if (all) {
+                    const state = store.state.buffer;
+                    const conv = store.conv.buffer;
+                    const state_to = slot * slab.state;
+                    const conv_to = slot * slab.conv;
+                    const state_from = draft_slot * slab.state;
+                    const conv_from = draft_slot * slab.conv;
+                    copyDeviceToDevice(vkd, cb, state, state_from, state, state_to, slab.state);
+                    copyDeviceToDevice(vkd, cb, conv, conv_from, conv, conv_to, slab.conv);
+                    continue;
+                }
+
+                // The replay set follows the scan set. A null handle after it or after the
+                // rotation set ends the sets of the op.
+                const sets = binding.getPtrConst(.gdn);
+                const layer_rotates = self.layer_rotations[r].of(.gdn) != .none;
+                fused_layer_kernels.assertSets(sets, 4 + @as(usize, @intFromBool(layer_rotates)));
+                const g = self.card.gdn.?;
+                self.op_resources.gdn.?.recordRun(
+                    cb,
+                    sets[3],
+                    g.group_count,
+                    g.time_step_rank,
+                    g.state_size,
+                    g.conv_kernel,
+                    self.card.rms_norm_eps,
+                    matched,
+                    0,
+                    slot * elems.state,
+                    slot * elems.conv,
+                );
+                // Every layer writes its readout into the first rows of `mix_o`.
+                barrierShader(vkd, cb);
+            }
+
+            prof.mark(cb, .initOne(.commit), null);
+            prof.end(cb);
+            try vkd.endCommandBuffer(cb);
+        }
+
+        /// The commit state after a step over `rows`, with its verify run for `commitDrafts`. The
+        /// caller sets it after the step completes, so a failed step leaves the state as it was.
+        /// The typed errors refuse a draft row with drafting off, or a run past the draft state.
+        fn verifyCommit(
+            self: *const Self,
+            rows: []const StepRow,
+        ) error{ UncommittedDrafts, TooManyRows, BadDraftRun }!DraftCommit {
+            // A step before the commit of a verify run overwrites the run.
+            if (self.draft_commit == .verify_run) return error.UncommittedDrafts;
+
+            const run = try step_row.verifyRun(rows, self.draft_rows_max);
+            // Past the per-row bound a matmul takes the batch kernel, which gives a verify row
+            // other bits than its one-row step.
+            if (run != null and rows.len > self.row_matvec_max) return error.TooManyRows;
+
+            if (self.draft_rows_max == 0) {
+                assert(run == null);
+                assert(self.draft_commit == .none);
+                return .none;
+            }
+
+            return if (run) |v| .{ .verify_run = v } else .no_drafts;
+        }
+
+        /// Refuse a draft step on a card without a next-token block that the family runs.
+        fn requireBlock(self: *const Self) error{MissingTensor}!void {
+            if (self.n_blocks > 0) return;
+
+            // The test runner fails a test that logs an error, and a refusal test expects the line.
+            const text = "a draft step needs a next-token block, and the file holds {d}";
+            if (builtin.is_test) {
+                log.debug(text, .{self.card.nextn_layers});
+            } else {
+                log.err(text, .{self.card.nextn_layers});
+            }
+
+            return error.MissingTensor;
+        }
+
+        /// After a step over `rows`: `hidden_index` of each slot names the last hidden row that
+        /// the step kept, and no draft step chains past the step. `keptHiddenRows` gives the rows
+        /// that a run keeps.
+        fn noteHidden(self: *Self, rows: []const StepRow) void {
+            if (self.n_blocks == 0) return;
+
+            var start: usize = 0;
+            while (start < rows.len) {
+                const slot = rows[start].slot;
+                var end = start + 1;
+                while (end < rows.len and rows[end].slot == slot) {
+                    end += 1;
+                }
+
+                const kept = keptHiddenRows(@intCast(end - start), self.draft_rows_max);
+                self.hidden_index[slot] = kept - 1;
+                start = end;
+            }
+
+            assert(start == rows.len);
+            self.draft_next = null;
+        }
+
+        /// After a prefill chunk of `b` rows from `start_pos` on slot 0: a commit of 0 rows can
+        /// follow, and the hidden rows of slot 0 are those of the chunk.
+        fn noteChunk(self: *Self, b: u32, start_pos: u32) void {
+            if (self.draft_rows_max == 0) return;
+
+            assert(self.draft_commit != .verify_run);
+            self.draft_commit = .no_drafts;
+            var rows_buf: [prefill_rows_max]StepRow = undefined;
+            self.noteHidden(chunkStepRows(&rows_buf, b, start_pos));
+        }
+
         // -- slot state -----------------------------------------------------
 
         /// Zero the recurrent slabs of a slot for a fresh conversation. `Sessions.create` calls
@@ -1136,6 +1576,12 @@ pub fn FusedRunner(comptime Family: type) type {
         /// start the session after an error, because the slot then holds the old state.
         pub fn resetSlotState(self: *Self, slot: u32) !void {
             assert(slot < self.n_slots);
+            // A commit moves the slabs of the slot, so a reset needs a committed slot.
+            assert(self.draft_commit != .verify_run);
+
+            if (self.n_blocks > 0) {
+                self.hidden_index[slot] = 0;
+            }
 
             if (comptime !has_recurrent_state) return;
 
@@ -1150,6 +1596,8 @@ pub fn FusedRunner(comptime Family: type) type {
             assert(target_slot < self.n_slots);
             assert(source_slot != target_slot);
             assert(pos <= self.max_seq);
+
+            if (self.draft_rows_max > 0) return error.DraftingOn;
 
             log_kv.debug("clone slot {d} -> {d}, pos {d}", .{ source_slot, target_slot, pos });
             try self.copySlot(source_slot, target_slot);
@@ -1177,6 +1625,8 @@ pub fn FusedRunner(comptime Family: type) type {
             assert(n <= self.max_seq);
             assert(out.len == self.snapshotBytes(n));
 
+            if (self.draft_rows_max > 0) return error.DraftingOn;
+
             _ = try self.stageSlot(0, n, .{ .to_host = out });
         }
 
@@ -1185,6 +1635,8 @@ pub fn FusedRunner(comptime Family: type) type {
         pub fn restoreFromBytes(self: *Self, blob: []const u8, n: u32) !u32 {
             assert(n <= self.max_seq);
             assert(blob.len == self.snapshotBytes(n));
+
+            if (self.draft_rows_max > 0) return error.DraftingOn;
 
             log.debug("restore: {d} positions, slot 0", .{n});
             _ = try self.stageSlot(0, n, .{ .to_device = blob });
@@ -1203,9 +1655,24 @@ pub fn FusedRunner(comptime Family: type) type {
             assert(n_rows <= self.max_seq);
             assert(out.len == self.snapshotBytes(n_rows));
 
+            if (self.draft_rows_max > 0) return error.DraftingOn;
+
             const t0 = core_log.now();
             self.last_swap_split = try self.stageSlot(slot, n_rows, .{ .to_host = out });
             self.logSwap("evict", slot, n_rows, t0);
+        }
+
+        /// Copy the trunk regions of `slot` over its first `n_rows` positions into `out`, in blob
+        /// order, with drafting on too. No session takes these bytes as a blob. The draft round
+        /// tests compare the slot of a runner with drafting on against a twin through this entry.
+        pub fn slotStateInto(self: *Self, slot: u32, n_rows: u32, out: []u8) !void {
+            assert(slot < self.n_slots);
+            assert(n_rows >= 1);
+            assert(n_rows <= self.max_seq);
+            assert(out.len == self.snapshotBytes(n_rows));
+            assert(self.draft_commit != .verify_run);
+
+            _ = try self.stageSlot(slot, n_rows, .{ .to_host = out });
         }
 
         /// Restore a blob of `n_rows` rows that `evictSlot` wrote into `slot`.
@@ -1214,6 +1681,8 @@ pub fn FusedRunner(comptime Family: type) type {
             assert(n_rows >= 1); // a blob must hold rows to restore from
             assert(n_rows <= self.max_seq);
             assert(blob.len == self.snapshotBytes(n_rows));
+
+            if (self.draft_rows_max > 0) return error.DraftingOn;
 
             const t0 = core_log.now();
             self.last_swap_split = try self.stageSlot(slot, n_rows, .{ .to_device = blob });
@@ -1225,7 +1694,11 @@ pub fn FusedRunner(comptime Family: type) type {
         /// Refuse a card of another family, a weight that no kernel reads or that the card does
         /// not describe, and a shape past the shader arrays. Returns the quant of the first matrix
         /// of model layer 0, and the quants that the range and the head hold.
-        fn checkModel(loaded: *const loader.Loaded, first: u32) InitError!CheckedModel {
+        fn checkModel(
+            loaded: *const loader.Loaded,
+            first: u32,
+            n_blocks: u32,
+        ) InitError!CheckedModel {
             const card = &loaded.card;
             try weight_check.requireFamily(Family, card);
             try linear_dispatch.requireWeights(loaded.tensors, card.n_layers);
@@ -1245,8 +1718,63 @@ pub fn FusedRunner(comptime Family: type) type {
                 }
             }
 
+            // The block of a runner with drafting on takes the quants of its own list.
+            if (n_blocks > 0) {
+                const quants = try blockQuants(loaded);
+                for (quants.values) |quant| {
+                    if (quant) |q| {
+                        used.insert(q);
+                    }
+                }
+            }
+
             used.insert(try headQuant(loaded, first));
             return .{ .quant = try modelQuant(loaded), .used_quants = used };
+        }
+
+        /// The next-token blocks that a runner of `range` holds: one with drafting on a file with
+        /// a block, else none. Only a whole-model runner drafts.
+        fn blockCount(range: ModelRange) u32 {
+            assert(range.draft_rows <= limits.max_draft_rows);
+            if (range.draft_rows > 0) assert(range.first == 0);
+
+            const block = layer_kernels.hasNextTokenBlock(Family, &range.loaded.card);
+            return @intFromBool(range.draft_rows > 0 and block);
+        }
+
+        /// The quant of each matrix of the next-token block, or a refusal of a dtype outside
+        /// `fused_block_quants`.
+        fn blockQuants(loaded: *const loader.Loaded) InitError!layer_kernels.LayerQuants {
+            const layer = loaded.card.n_layers;
+            var quants: layer_kernels.LayerQuants = .initFill(null);
+            for (Family.next_token_weights) |role| {
+                if (!role.isMatrix()) continue;
+
+                const ref = try tensor_lookup.findRole(Family, loaded.tensors, role, layer);
+                const d = ref.tensor.dtype;
+                const quant = matmul_kernel.weightQuant(Family.fused_block_quants, role, d) orelse {
+                    refuseDtype(ref.name, d);
+                    return error.UnsupportedWeightDtype;
+                };
+                quants.set(role, quant);
+            }
+
+            return quants;
+        }
+
+        /// Refuse a next-token block with a folded weight. The rotation plan covers the trunk
+        /// layers, and the block of a file with folded weights stays in the plain basis.
+        fn requirePlainBlock(loaded: *const loader.Loaded) InitError!void {
+            const layer = loaded.card.n_layers;
+            for (Family.next_token_weights) |role| {
+                const ref = try tensor_lookup.findRole(Family, loaded.tensors, role, layer);
+                if (ref.tensor.input_rotation == .none) continue;
+
+                log.err("The weight {s} of the next-token block reads a rotated input, and the " ++
+                    "fused runner rotates no input of the block. Use --draft-max 0, or put " ++
+                    "every layer on the CPU: {s}", .{ ref.name, rotation_plan.cpu_advice });
+                return error.HadamardRotationUnsupported;
+            }
         }
 
         /// Plan the rotations of the layers from model layer `first` into `out`, from the marks
@@ -1376,20 +1904,47 @@ pub fn FusedRunner(comptime Family: type) type {
                     "needs one. Run this model on a CPU build", .{ range.first, card.n_layers });
                 return err;
             };
+            // The block of a runner with drafting on holds one more KV layer after the trunk.
+            const n_blocks = blockCount(range);
             const layout = kv_index.Layout.init(
                 plan.n_slots,
                 plan.window,
                 row_elems,
-                n_kv,
+                n_kv + n_blocks,
                 kv_dtype,
             );
             try ctx.guardKvLayout(layout);
 
             // The kernels index the recurrent slabs and the activation rows with 32-bit products.
+            // The draft slabs are one more region after the slots.
+            const slab_regions = plan.n_slots + @intFromBool(range.draft_rows > 0);
             if (comptime has_recurrent_state) {
                 const slot = Family.recurrentElems(card);
-                try ctx.guardStepBuffer("GDN state slab", plan.n_slots, slot.state);
-                try ctx.guardStepBuffer("GDN conv slab", plan.n_slots, slot.conv);
+                try ctx.guardStepBuffer("GDN state slab", slab_regions, slot.state);
+                try ctx.guardStepBuffer("GDN conv slab", slab_regions, slot.conv);
+            }
+
+            if (range.draft_rows > 0) {
+                // A verify run alone stays inside the per-row matmul bound of the driver.
+                const row_bound = limits.rowMatvecMax(ctx.driver);
+                if (1 + range.draft_rows > row_bound) {
+                    log.err("A verify run of {d} draft rows needs {d} rows, and the driver " ++
+                        "takes a per-row matmul for {d}", .{
+                        range.draft_rows,
+                        1 + range.draft_rows,
+                        row_bound,
+                    });
+                    return error.DraftRowsPastRowBound;
+                }
+                // A replay set binds each kept region at a multiple of `region_align`.
+                assert(fused_drafts.region_align % ctx.buffer_limits.offset_alignment == 0);
+            }
+
+            if (n_blocks > 0) {
+                const pair_width = Family.weightDims(card, .nextn_eh_proj)[0];
+                const hidden_rows = fused_drafts.hiddenRows(plan.n_slots, range.draft_rows);
+                try ctx.guardStepBuffer("pair scratch", prefill_rows_max, pair_width);
+                try ctx.guardStepBuffer("hidden rows", hidden_rows, card.embedding_length);
             }
 
             var widest: u32 = 0;
@@ -1428,7 +1983,25 @@ pub fn FusedRunner(comptime Family: type) type {
                 .costs = kv_cost.costVector(card.*, kv_dtype),
             };
             assert(per_slot.total() == kv_budget.slotSpanBytes(kv_struct, first, end));
-            assert(per_slot.kv == layout.slotBytes());
+
+            // The plan holds the trunk regions. The block region counts as draft state.
+            const n_blocks = blockCount(range);
+            const trunk: kv_index.Layout = if (n_blocks == 0) layout else .init(
+                layout.n_slots,
+                layout.window,
+                layout.kv_row_elems,
+                layout.n_layers - n_blocks,
+                kv_dtype,
+            );
+            assert(per_slot.kv == trunk.slotBytes());
+            const drafts = draftVram(
+                range.loaded,
+                kv_dtype,
+                plan.n_slots,
+                plan.window,
+                range.draft_rows,
+            );
+            assert(drafts.block_kv == layout.totalBytes() - trunk.totalBytes());
 
             // Every figure sizes the range, so a suffix reserves what a suffix uploads.
             const whole = weightsVramBytes(range.loaded);
@@ -1439,12 +2012,13 @@ pub fn FusedRunner(comptime Family: type) type {
             const recurrent = @as(u64, plan.n_slots) * per_slot.recurrent;
             return .{
                 .weights = weights,
-                .kv = layout.totalBytes(),
+                .kv = trunk.totalBytes(),
                 .recurrent_state = if (has_recurrent_state) recurrent else null,
                 .logits = logitsVramBytes(card.vocab_size, @min(plan.n_slots, plan.n_streams + 1)),
                 .scratch = scratchVramBytes(card.*, kv_dtype),
+                .drafts = drafts.total(),
                 .cost = .{
-                    .kv_bytes_per_token = layout.tokenBytes(),
+                    .kv_bytes_per_token = trunk.tokenBytes(),
                     .fixed_state_bytes_per_slot = per_slot.recurrent,
                 },
                 .n_slots = plan.n_slots,
@@ -1468,6 +2042,13 @@ pub fn FusedRunner(comptime Family: type) type {
             const embed = try findTensor(range.loaded.tensors, loader.embed_tensor);
             const head = try headTensor(range.loaded.tensors);
             const tag = if (range.first == 0) Family.fused_gpu_runner else Family.hybrid_gpu_runner;
+            // The pair of the block reads the input width of its projection.
+            const n_blocks = blockCount(range);
+            var widths = activationWidths(&card);
+            if (n_blocks > 0) {
+                widths.set(.pair, Family.weightDims(&card, .nextn_eh_proj)[0]);
+            }
+
             return .{
                 .gpa = gpa,
                 .commands = .init(ctx, tag),
@@ -1476,7 +2057,8 @@ pub fn FusedRunner(comptime Family: type) type {
                 .n_layers = card.n_layers - range.first,
                 .max_seq = plan.window,
                 .n_slots = plan.n_slots,
-                .logit_rows_max = @min(plan.n_slots, plan.n_streams + 1),
+                // The draft rows of the one verify run of a step want logits too.
+                .logit_rows_max = @min(plan.n_slots, plan.n_streams + 1) + range.draft_rows,
                 .prefill_batch_max = prefill_rows_max,
                 .kv_dtype = kv_dtype,
                 .embed = embed,
@@ -1503,11 +2085,22 @@ pub fn FusedRunner(comptime Family: type) type {
                 .layer_rotations = &.{},
                 .range_plan = range_plan,
                 .head_rotation = head.input_rotation,
-                .activation_widths = activationWidths(&card),
+                .activation_widths = widths,
                 .sets_fixed = false,
                 .logits = &.{},
                 .token_embedding = &.{},
                 .last_swap_split = .{ .dma_ms = 0, .memcpy_ms = 0 },
+                .draft_rows_max = range.draft_rows,
+                .n_blocks = n_blocks,
+                .block = .empty,
+                .draft_commit = .none,
+                .gdn_index = &.{},
+                .slab_state = &.{},
+                .slab_conv = &.{},
+                .hidden_index = &.{},
+                .draft_next = null,
+                .draft_logits = &.{},
+                .set_block_head_norm = .null_handle,
             };
         }
 
@@ -1544,6 +2137,18 @@ pub fn FusedRunner(comptime Family: type) type {
             try b.attn_records.ensure(self.attn_scratch.totalBytes());
             try b.logits.ensure(@as(u64, self.logit_rows_max) * self.card.vocab_size * f32_size);
 
+            // The hidden rows of a runner with a block, and the kept GDN inputs of a verify run.
+            if (self.n_blocks > 0) {
+                const hidden_rows = fused_drafts.hiddenRows(self.n_slots, self.draft_rows_max);
+                try b.hidden.ensure(hidden_rows * self.hiddenRowBytes());
+            }
+
+            const n_gdn = fused_drafts.recurrentLayers(Family, &self.card);
+            if (self.draft_rows_max > 0 and n_gdn > 0) {
+                assert(self.first_layer == 0);
+                try b.draft_inputs.ensure(self.keptLayout().totalBytes(n_gdn));
+            }
+
             // The divisor of each rotated pair: the factor tensor of the family, or ones.
             const half = self.card.rope_dim_count / 2;
             try b.rope_factors.ensure(@as(u64, half) * f32_size);
@@ -1576,14 +2181,29 @@ pub fn FusedRunner(comptime Family: type) type {
                 self.token_embedding = try self.gpa.alloc(f32, self.card.embedding_length);
             }
 
-            // Allocate the tables of the range.
-            self.layers = try self.gpa.alloc(LayerStore, self.n_layers);
-            @memset(self.layers, .empty(self.commands.ctx));
-            self.bindings = try self.gpa.alloc(layer_kernels.LayerBinding, self.n_layers);
-            self.kv_index = try self.gpa.alloc(?u32, self.n_layers);
-            self.quants = try self.gpa.alloc(layer_kernels.LayerQuants, self.n_layers);
-            assert(layer_rotations.len == self.n_layers);
-            self.layer_rotations = try self.gpa.dupe(rotation_plan.LayerRotations, layer_rotations);
+            if (self.n_blocks > 0) {
+                self.draft_logits = try self.gpa.alloc(f32, self.card.vocab_size);
+                self.hidden_index = try self.gpa.alloc(u32, self.n_slots);
+                @memset(self.hidden_index, 0);
+            }
+
+            // Allocate the tables of the range, with one more entry for a next-token block. The
+            // runner fields are the trunk parts.
+            const n = self.n_layers;
+            const n_tables = n + self.n_blocks;
+            const t = &self.block;
+            t.layers = try self.gpa.alloc(LayerStore, n_tables);
+            @memset(t.layers, .empty(self.commands.ctx));
+            self.layers = t.layers[0..n];
+            t.bindings = try self.gpa.alloc(layer_kernels.LayerBinding, n_tables);
+            self.bindings = t.bindings[0..n];
+            t.kv_index = try self.gpa.alloc(?u32, n_tables);
+            self.kv_index = t.kv_index[0..n];
+            t.quants = try self.gpa.alloc(layer_kernels.LayerQuants, n_tables);
+            self.quants = t.quants[0..n];
+            assert(layer_rotations.len == n_tables);
+            t.rotations = try self.gpa.dupe(rotation_plan.LayerRotations, layer_rotations);
+            self.layer_rotations = t.rotations[0..n];
 
             // Give each layer its KV index. The rule counts what the walk counts, and the walk
             // fills the KV height of the store.
@@ -1597,23 +2217,52 @@ pub fn FusedRunner(comptime Family: type) type {
                 }
             }
 
-            assert(n_kv == self.kv.layout.n_layers);
+            // The block holds the KV region after the trunk regions.
+            assert(n_kv + self.n_blocks == self.kv.layout.n_layers);
+            if (self.n_blocks > 0) {
+                t.kv_index[n] = n_kv;
+            }
 
             // Give each layer the quant of each matrix, which `checkModel` accepted.
             for (self.quants, 0..) |*quants, j| {
                 const layer = self.first_layer + @as(u32, @intCast(j));
                 quants.* = try layerQuants(loaded, layer);
             }
+
+            if (self.n_blocks > 0) {
+                t.quants[n] = try blockQuants(loaded);
+            }
+
+            if (self.draft_rows_max == 0) return;
+
+            // Number the recurrent layers, and keep a place for the slab handles of each.
+            self.gdn_index = try self.gpa.alloc(?u32, n);
+            var n_gdn: u32 = 0;
+            for (self.gdn_index, self.kv_index) |*g, index| {
+                g.* = if (index == null) n_gdn else null;
+                n_gdn += @intFromBool(index == null);
+            }
+
+            assert(n_gdn == fused_drafts.recurrentLayers(Family, &self.card));
+            self.slab_state = try self.gpa.alloc(vk.Buffer, n);
+            @memset(self.slab_state, .null_handle);
+            self.slab_conv = try self.gpa.alloc(vk.Buffer, n);
+            @memset(self.slab_conv, .null_handle);
         }
 
         /// Free the host logits and the tables of `allocHost`. An empty slice frees nothing, and
         /// `commands` frees the stages.
         fn freeHost(self: *Self) void {
-            self.gpa.free(self.layer_rotations);
-            self.gpa.free(self.quants);
-            self.gpa.free(self.kv_index);
-            self.gpa.free(self.bindings);
-            self.gpa.free(self.layers);
+            self.gpa.free(self.slab_conv);
+            self.gpa.free(self.slab_state);
+            self.gpa.free(self.gdn_index);
+            self.gpa.free(self.block.rotations);
+            self.gpa.free(self.block.quants);
+            self.gpa.free(self.block.kv_index);
+            self.gpa.free(self.block.bindings);
+            self.gpa.free(self.block.layers);
+            self.gpa.free(self.hidden_index);
+            self.gpa.free(self.draft_logits);
             self.gpa.free(self.token_embedding);
             self.gpa.free(self.logits);
         }
@@ -1641,18 +2290,22 @@ pub fn FusedRunner(comptime Family: type) type {
 
             const end = self.first_layer + self.n_layers;
             const planned = weightsVramBytesRange(refs, self.card.n_layers, self.first_layer, end);
-            self.memory.assertFull(planned);
+            const block: u64 = if (self.n_blocks > 0)
+                fused_drafts.blockWeightBytes(refs, self.card.n_layers)
+            else
+                0;
+            self.memory.assertFull(planned + block);
         }
 
         /// Every weight of the range in upload order: each layer with its vectors, then its
-        /// matrices, then the final norm and the lm_head. The dry run and the upload both walk this
-        /// list, because the order fixes the arena offset of each weight. The caller frees it.
+        /// matrices, then the final norm and the lm_head, then the next-token block. The dry run
+        /// and the upload both walk this list. The caller frees it.
         fn uploadOrder(self: *const Self, refs: []const loader.TensorRef) InitError![]Upload {
             // A layer uploads each role once at most, and the head adds two weights.
             const roles_max = std.enums.values(Weight).len;
             var list: std.ArrayList(Upload) = try .initCapacity(
                 self.gpa,
-                self.n_layers * roles_max + 2,
+                (self.n_layers + self.n_blocks) * roles_max + 2,
             );
             errdefer list.deinit(self.gpa);
 
@@ -1696,6 +2349,28 @@ pub fn FusedRunner(comptime Family: type) type {
                 .tensor = output orelse self.embed,
                 .quant = self.head_quant,
             });
+            if (self.n_blocks == 0) return list.toOwnedSlice(self.gpa);
+
+            // The order fixes the arena offset of each weight. The block comes last, so the other
+            // weights keep the offsets of a runner with drafting off.
+            const index = self.n_layers;
+            assert(Family.next_token_weights.len <= roles_max);
+            for ([_]bool{ false, true }) |matrices| {
+                for (Family.next_token_weights) |role| {
+                    if (role.isMatrix() != matrices) continue;
+
+                    const ref = try tensor_lookup.findRole(Family, refs, role, self.card.n_layers);
+                    const quant = self.block.quants[index].get(role);
+                    assert((quant != null) == matrices);
+                    list.appendAssumeCapacity(.{
+                        .site = .{ .layer = .{ .index = index, .role = role } },
+                        .name = ref.name,
+                        .tensor = &ref.tensor,
+                        .quant = quant,
+                    });
+                }
+            }
+
             return list.toOwnedSlice(self.gpa);
         }
 
@@ -1707,7 +2382,7 @@ pub fn FusedRunner(comptime Family: type) type {
                 const view = try self.memory.vector(stage, u.name, u.tensor);
                 assert(view.range == bytes.small);
                 switch (u.site) {
-                    .layer => |at| self.layers[at.index].vectors.set(at.role, view),
+                    .layer => |at| self.block.layers[at.index].vectors.set(at.role, view),
                     .output_norm => self.head.norm = view,
                     .lm_head => unreachable, // The lm_head is a matrix.
                 }
@@ -1728,7 +2403,7 @@ pub fn FusedRunner(comptime Family: type) type {
                 assert(weight.quants.range == bytes.quants);
             }
             switch (u.site) {
-                .layer => |at| self.layers[at.index].matrices.set(at.role, weight),
+                .layer => |at| self.block.layers[at.index].matrices.set(at.role, weight),
                 .lm_head => self.head.lm_head = weight,
                 .output_norm => unreachable, // The final norm is a vector.
             }
@@ -1771,14 +2446,21 @@ pub fn FusedRunner(comptime Family: type) type {
         fn allocSlabs(self: *Self) InitError!void {
             const ctx = self.commands.ctx;
             const slab = self.slabBytes();
-            for (self.layers, self.kv_index) |*store, index| {
+            // The draft slabs of a runner with drafting on are the region after the last slot.
+            const drafting = self.draft_rows_max > 0;
+            const regions: vk.DeviceSize = self.n_slots + @intFromBool(drafting);
+            for (self.layers, self.kv_index, 0..) |*store, index, r| {
                 if (index != null) continue;
 
                 // Slot s of a slab starts at `s` times the bytes of one slot.
-                try store.state.ensure(self.n_slots * slab.state);
-                try store.conv.ensure(self.n_slots * slab.conv);
+                try store.state.ensure(regions * slab.state);
+                try store.conv.ensure(regions * slab.conv);
                 try zeroDeviceBuffer(ctx, &store.state);
                 try zeroDeviceBuffer(ctx, &store.conv);
+                if (drafting) {
+                    self.slab_state[r] = store.state.buffer;
+                    self.slab_conv[r] = store.conv.buffer;
+                }
             }
         }
 
@@ -1868,11 +2550,12 @@ pub fn FusedRunner(comptime Family: type) type {
             assert(b.attn_records.capacity == self.attn_scratch.totalBytes());
             assert(b.attn_records.capacity <= ctx.buffer_limits.storage_range);
 
-            // Describe the buffers of each layer and of the runner to the bind pass.
-            const views = try self.gpa.alloc(fused_layer_bind.LayerBuffers, self.n_layers);
+            // Describe the buffers of each layer, of the block, and of the runner to the bind
+            // pass.
+            const views = try self.gpa.alloc(fused_layer_bind.LayerBuffers, self.block.layers.len);
             defer self.gpa.free(views);
 
-            for (views, self.layers) |*view, *store| {
+            for (views, self.block.layers) |*view, *store| {
                 view.* = store.buffers();
             }
 
@@ -1910,10 +2593,12 @@ pub fn FusedRunner(comptime Family: type) type {
             const commits: u32 = @intFromBool(self.pipelines.kv_commit != null);
             const rotates: u32 = @intFromBool(head_rotates);
             const always: u32 = norm_infos.len + lm_head_infos.len + merge_infos.len;
+            // The head norm of a next-token block is the final norm with the weight of the block.
+            const blocks: u32 = self.n_blocks;
             const head: fused_layer_bind.SetCount = .{
-                .sets = 3 + commits + rotates,
+                .sets = 3 + commits + rotates + blocks,
                 .descriptors = always + commits * @as(u32, commit_infos.len) +
-                    rotates * @as(u32, rotate_infos.len),
+                    rotates * @as(u32, rotate_infos.len) + blocks * @as(u32, norm_infos.len),
             };
 
             // Size the pool to the head sets and to the layer sets that the count pass counts.
@@ -1936,10 +2621,18 @@ pub fn FusedRunner(comptime Family: type) type {
                 self.set_head_rotate = try self.mkSet(layout, &rotate_infos);
             }
 
+            if (self.n_blocks > 0) {
+                const store = &self.block.layers[self.n_layers];
+                const head_norm = store.vectors.get(.nextn_head_norm).?;
+                const infos = [_]vk.DescriptorBufferInfo{ x, head_norm, x_norm };
+                self.set_block_head_norm = try self.mkSet(p.rmsnorm.pipeline.set_layout, &infos);
+            }
+
             // The pool holds exactly the counted sets, so a bind pass that makes another count
             // leaves a layer unbound or fails an allocation.
             const pool = self.desc_pool;
-            const bound = try fused_layer_bind.bindLayers(Family, &input, pool, self.bindings);
+            const tables = self.block.bindings;
+            const bound = try fused_layer_bind.bindLayers(Family, &input, pool, tables);
             if (!std.meta.eql(bound, layer_sets)) return error.BindCountMismatch;
         }
 
@@ -1995,7 +2688,7 @@ pub fn FusedRunner(comptime Family: type) type {
             self: *Self,
             views: []const fused_layer_bind.LayerBuffers,
         ) fused_layer_bind.BindInput {
-            assert(views.len == self.n_layers);
+            assert(views.len == self.n_layers + self.n_blocks);
 
             // Name the buffer of each activation that the family holds.
             const b = &self.buffers;
@@ -2016,10 +2709,15 @@ pub fn FusedRunner(comptime Family: type) type {
                 .ctx = self.commands.ctx,
                 .first_layer = self.first_layer,
                 .layers = views,
-                .kv_index = self.kv_index,
+                .kv_index = self.block.kv_index,
+                .kept = if (b.draft_inputs.capacity > 0) .{
+                    .buffer = b.draft_inputs.buffer,
+                    .layout = self.keptLayout(),
+                    .gdn_index = self.gdn_index,
+                } else null,
                 .widths = &self.activation_widths,
                 .acts = acts,
-                .layer_rotations = self.layer_rotations,
+                .layer_rotations = self.block.rotations,
                 .x_norm_rotated = if (b.x_norm_rotated.capacity > 0) bi(b.x_norm_rotated) else null,
                 .signs = if (b.signs.capacity > 0) bi(b.signs) else null,
                 .rope_freqs = bi(b.rope_factors),
@@ -2099,7 +2797,71 @@ pub fn FusedRunner(comptime Family: type) type {
                 .attn_plan = attn_plan,
                 .attn_shape = self.attnShape(stride),
                 .step = input,
+                .drafts = self.draftsOf(switch (kind) {
+                    .decode_batch => draftRowsOf(input.rows),
+                    .decode, .prefill_chunk => null,
+                }),
             };
+        }
+
+        /// The kernel set of the next-token block for one record call of `kind`. Its tables hold
+        /// the block, and every pass marks `mark`, so a profile holds the block as one line.
+        fn blockKernels(
+            self: *Self,
+            comptime kind: layer_kernels.StepKind,
+            cb: vk.CommandBuffer,
+            prof: *gpu_profile.GpuProfile,
+            input: FusedLayerKernels(kind).Step,
+            mark: layer_kernels.LayerOp,
+        ) FusedLayerKernels(kind) {
+            assert(self.n_blocks > 0);
+            assert(self.block.bindings.len == self.n_layers + 1);
+
+            var kernel_set = self.layerKernels(kind, cb, prof, input);
+            kernel_set.bindings = self.block.bindings;
+            kernel_set.kv_index = self.block.kv_index;
+            kernel_set.quants = self.block.quants;
+            kernel_set.layer_rotations = self.block.rotations;
+            // The attention recorder marks its own passes, so the block gives it no profile.
+            kernel_set.attn = self.pipelines.attnKernels(null);
+            kernel_set.mark_as = mark;
+            return kernel_set;
+        }
+
+        /// What the GDN of a step reads beside its sets, with the draft rows `run` of the step.
+        /// Null: the runner holds no kept inputs, so its recurrent layers bind no replay set.
+        fn draftsOf(
+            self: *const Self,
+            run: ?fused_layer_kernels.DraftRows,
+        ) ?fused_layer_kernels.Drafts {
+            const b = &self.buffers;
+            if (b.draft_inputs.capacity == 0) {
+                assert(run == null);
+                return null;
+            }
+
+            var acts: [fused_drafts.kept_acts.len]vk.Buffer = undefined;
+            for (&acts, fused_drafts.kept_acts) |*buffer, act| {
+                buffer.* = b.acts.get(act).buffer;
+            }
+
+            return .{
+                .slab_slot = self.n_slots,
+                .state = self.slab_state,
+                .conv = self.slab_conv,
+                .gdn_index = self.gdn_index,
+                .kept = b.draft_inputs.buffer,
+                .kept_layout = self.keptLayout(),
+                .acts = acts,
+                .run = run,
+            };
+        }
+
+        /// Where the kept GDN inputs of the draft rows sit in `draft_inputs`.
+        fn keptLayout(self: *const Self) fused_drafts.KeptLayout {
+            assert(self.draft_rows_max > 0);
+
+            return .init(&self.activation_widths, self.draft_rows_max);
         }
 
         /// The commit kernel, its set, and the two scratch pairs, for `recordKvCommit`.
@@ -2296,6 +3058,225 @@ pub fn FusedRunner(comptime Family: type) type {
             prof.mark(cb, .initOne(.readback), null);
         }
 
+        // -- helpers: next-token block --------------------------------------
+
+        /// Record the first part of the step epilogue of a runner with a block, before the head
+        /// changes `x` and `x_norm`: the final norm of every row, the hidden row that each row
+        /// pairs with into `mix_out`, and the hidden rows that each slot keeps.
+        fn recordHiddenRows(
+            self: *Self,
+            cb: vk.CommandBuffer,
+            prof: *gpu_profile.GpuProfile,
+            rows: []const StepRow,
+        ) void {
+            assert(self.n_blocks > 0);
+            assert(rows.len >= 1);
+            assert(rows.len <= self.prefill_batch_max);
+
+            const vkd = self.commands.ctx.vkd;
+            const card = &self.card;
+            const n: u32 = @intCast(rows.len);
+            const norm = &self.pipelines.rmsnorm_batch;
+            norm.recordInto(cb, self.set_output_norm, n, card.embedding_length, card.rms_norm_eps);
+            barrierShaderToTransferWrite(vkd, cb);
+
+            // Stage the hidden row of the position before each row, before the kept rows change.
+            // Row i of a slot pairs with the final-norm row of row i - 1. The first row of a slot
+            // pairs with the kept hidden row of the slot, or with zeros at position 0.
+            const row_bytes = self.hiddenRowBytes();
+            const x_norm = self.buffers.acts.get(.x_norm).buffer;
+            const mix_out = self.buffers.acts.get(.mix_out).buffer;
+            const hidden = self.buffers.hidden.buffer;
+            var start: u32 = 0;
+            while (start < n) {
+                const end = slotRunEnd(rows, start);
+                const slot = rows[start].slot;
+                const first = start * row_bytes;
+                if (rows[start].pos == 0) {
+                    vkd.cmdFillBuffer(cb, mix_out, first, row_bytes, 0);
+                } else {
+                    const from = self.hiddenRowOffset(slot, self.hidden_index[slot]);
+                    copyDeviceToDevice(vkd, cb, hidden, from, mix_out, first, row_bytes);
+                }
+
+                if (end - start > 1) {
+                    const bytes = (end - start - 1) * row_bytes;
+                    copyDeviceToDevice(vkd, cb, x_norm, first, mix_out, first + row_bytes, bytes);
+                }
+
+                start = end;
+            }
+
+            // Keep the hidden rows of each slot. The copies above read the rows that these write.
+            barrierTransferToTransfer(vkd, cb);
+            start = 0;
+            while (start < n) {
+                const end = slotRunEnd(rows, start);
+                const kept = keptHiddenRows(end - start, self.draft_rows_max);
+                assert(kept <= 1 + self.draft_rows_max);
+                const to = self.hiddenRowOffset(rows[start].slot, 0);
+                const from = (end - kept) * row_bytes;
+                copyDeviceToDevice(vkd, cb, x_norm, from, hidden, to, kept * row_bytes);
+                start = end;
+            }
+
+            barrierTransferToShader(vkd, cb);
+            prof.mark(cb, .initOne(.nextn_keys), null);
+        }
+
+        /// Record the last part of the step epilogue: the embedding rows of the `rows` step rows
+        /// into `x` again, then the block up to its KV commit. `recordHiddenRows` left the hidden
+        /// row of each row in `mix_out`.
+        fn recordBlockKeys(
+            self: *Self,
+            comptime kind: layer_kernels.StepKind,
+            cb: vk.CommandBuffer,
+            prof: *gpu_profile.GpuProfile,
+            input: FusedLayerKernels(kind).Step,
+            rows: u32,
+        ) void {
+            assert(rows >= 1);
+            assert(rows <= self.prefill_batch_max);
+
+            const vkd = self.commands.ctx.vkd;
+            const stage_in = self.commands.stage_in.buffer;
+            const x = self.buffers.acts.get(.x).buffer;
+            barrierShaderToTransferWrite(vkd, cb);
+            copyHostToDevice(vkd, cb, stage_in, x, rows * self.hiddenRowBytes());
+            barrierTransferToShader(vkd, cb);
+
+            var kernel_set = self.blockKernels(kind, cb, prof, input, .nextn_keys);
+            if (comptime Family.next_token_weights.len > 0) {
+                Family.forwardNextToken(FusedLayerKernels(kind), &kernel_set, .keys);
+            } else {
+                unreachable; // `blockCount` holds a block only for a family that runs one.
+            }
+        }
+
+        /// Record one draft step of `row`: the hidden row of `from` into `mix_out`, the whole
+        /// block, the head norm of the block, and the shared head with its readback. The output
+        /// row of the head norm stays in the hidden buffer. Every pass marks `draft`.
+        fn recordDraftStep(self: *Self, row: StepRow, from: DraftFrom) !void {
+            assert(self.n_blocks > 0);
+            assert(row.slot < self.n_slots);
+            assert(row.pos < self.max_seq);
+
+            const cb = self.commands.cmd_buffer;
+            const prof = &self.commands.prof;
+            const vkd = self.commands.ctx.vkd;
+            try self.openRecord(cb, prof, 1, true);
+
+            // Stage the hidden row that the token pairs with.
+            const row_bytes = self.hiddenRowBytes();
+            const mix_out = self.buffers.acts.get(.mix_out).buffer;
+            const hidden = self.buffers.hidden.buffer;
+            const draft_row = self.draftRowOffset();
+            if (from == .last_hidden and row.pos == 0) {
+                vkd.cmdFillBuffer(cb, mix_out, 0, row_bytes, 0);
+            } else {
+                const kept = switch (from) {
+                    .last_hidden => self.hiddenRowOffset(row.slot, self.hidden_index[row.slot]),
+                    .chained => draft_row,
+                };
+                copyDeviceToDevice(vkd, cb, hidden, kept, mix_out, 0, row_bytes);
+            }
+
+            barrierTransferToShader(vkd, cb);
+
+            const rows = [_]StepRow{row};
+            var kernel_set = self.blockKernels(.decode_batch, cb, prof, .{ .rows = &rows }, .draft);
+            if (comptime Family.next_token_weights.len > 0) {
+                Family.forwardNextToken(FusedLayerKernels(.decode_batch), &kernel_set, .full);
+            } else {
+                unreachable; // `blockCount` holds a block only for a family that runs one.
+            }
+
+            // Norm the output row of the block, and keep it for a chained draft step.
+            const card = &self.card;
+            const hidden_width = card.embedding_length;
+            const norm = &self.pipelines.rmsnorm;
+            norm.recordInto(cb, self.set_block_head_norm, hidden_width, card.rms_norm_eps);
+            barrierShaderToTransferWrite(vkd, cb);
+            const x_norm = self.buffers.acts.get(.x_norm).buffer;
+            copyDeviceToDevice(vkd, cb, x_norm, 0, hidden, draft_row, row_bytes);
+            barrierTransferToShader(vkd, cb);
+
+            // Project the row through the shared head, as `recordRowHead` does.
+            if (self.head_rotation != .none) {
+                const sign_off = card.hadamard_rotation.?.signOffset(hidden_width);
+                assert(sign_off != null);
+                self.op_resources.rotate.?.recordInto(cb, self.set_head_rotate, .{
+                    .rows = 1,
+                    .width = hidden_width,
+                    .src_off = 0,
+                    .sign_off = @intCast(sign_off.?),
+                });
+                barrierShader(vkd, cb);
+            }
+
+            const linear = &self.pipelines.linear;
+            const shape = self.headShape(1);
+            recordMatmul(cb, linear, self.head_quant, self.set_lm_head, "lm_head", shape);
+            barrierShaderToTransfer(vkd, cb);
+            const bytes = @as(vk.DeviceSize, card.vocab_size) * @sizeOf(f32);
+            const logits = self.buffers.logits.buffer;
+            copyDeviceToHost(vkd, cb, logits, self.commands.stage_out.buffer, bytes);
+            prof.mark(cb, .initOne(.draft), null);
+            prof.end(cb);
+            try vkd.endCommandBuffer(cb);
+        }
+
+        /// The byte offset of hidden row `index` of `slot` in the hidden buffer. A slot holds the
+        /// `1 + draft_rows_max` rows that `keptHiddenRows` keeps of its last run, and index 0 is
+        /// the first kept row.
+        fn hiddenRowOffset(self: *const Self, slot: u32, index: u32) vk.DeviceSize {
+            assert(slot < self.n_slots);
+            assert(index <= self.draft_rows_max);
+
+            const row = @as(vk.DeviceSize, slot) * (1 + self.draft_rows_max) + index;
+            return row * self.hiddenRowBytes();
+        }
+
+        /// The byte offset of the output row of the last draft step, after the rows of the slots.
+        fn draftRowOffset(self: *const Self) vk.DeviceSize {
+            const rows = fused_drafts.hiddenRows(self.n_slots, self.draft_rows_max);
+            return @as(vk.DeviceSize, rows - 1) * self.hiddenRowBytes();
+        }
+
+        /// Check the device allocations of the draft state against `draftVram`, the bytes that
+        /// the preflight added to the plan.
+        fn assertDraftVram(self: *const Self, loaded: *const loader.Loaded) void {
+            const want = draftVram(
+                loaded,
+                self.kv_dtype,
+                self.n_slots,
+                self.max_seq,
+                self.draft_rows_max,
+            );
+            const b = &self.buffers;
+            assert(b.hidden.capacity == want.hidden);
+            assert(b.draft_inputs.capacity == want.kept_inputs);
+            assert(b.acts.get(.pair).capacity == want.pair);
+            const base_rows = self.logit_rows_max - self.draft_rows_max;
+            const base_logits = logitsVramBytes(self.card.vocab_size, base_rows);
+            assert(b.logits.capacity == base_logits + want.logits);
+
+            // The draft slabs are one region of each slab buffer.
+            const slab = self.slabBytes();
+            var slabs: u64 = 0;
+            for (self.layers, self.kv_index) |*store, index| {
+                if (index != null) continue;
+
+                const regions: u64 = self.n_slots + @intFromBool(self.draft_rows_max > 0);
+                assert(store.state.capacity == regions * slab.state);
+                assert(store.conv.capacity == regions * slab.conv);
+                slabs += store.state.capacity + store.conv.capacity -
+                    self.n_slots * (slab.state + slab.conv);
+            }
+
+            assert(slabs == want.slabs);
+        }
+
         // -- helpers: slots -------------------------------------------------
 
         /// Fill the slabs of `slot` with zeros in every recurrent layer, in one submit.
@@ -2314,6 +3295,14 @@ pub fn FusedRunner(comptime Family: type) type {
                         const conv = store.conv.buffer;
                         vkd.cmdFillBuffer(cb, state, r.slot * slab.state, slab.state, 0);
                         vkd.cmdFillBuffer(cb, conv, r.slot * slab.conv, slab.conv, 0);
+                    }
+
+                    // A fresh sequence holds no hidden row.
+                    if (r.runner.n_blocks > 0) {
+                        const hidden = r.runner.buffers.hidden.buffer;
+                        const from = r.runner.hiddenRowOffset(r.slot, 0);
+                        const rows: vk.DeviceSize = 1 + r.runner.draft_rows_max;
+                        vkd.cmdFillBuffer(cb, hidden, from, rows * r.runner.hiddenRowBytes(), 0);
                     }
 
                     return .{};
@@ -2439,8 +3428,11 @@ pub fn FusedRunner(comptime Family: type) type {
                 }
             }
 
-            // The KV half is the blob that the layout frames, and the walk fills the whole blob.
-            assert(kv_total == self.kv.layout.blobBytes(n));
+            // The KV half is the blob of the trunk regions, and the walk fills the whole blob. The
+            // region of a next-token block stays outside a blob.
+            const trunk_regions = self.kv.layout.n_layers - self.n_blocks;
+            assert(kv_total == 2 * @as(u64, trunk_regions) * kv_bytes);
+            if (self.n_blocks == 0) assert(kv_total == self.kv.layout.blobBytes(n));
             assert(off == self.snapshotBytes(n));
             return out[0..c];
         }
@@ -2585,6 +3577,62 @@ pub fn FusedRunner(comptime Family: type) type {
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/// The draft rows of the verify run of `rows`, which passed the row rule. Null: no row is a draft.
+fn draftRowsOf(rows: []const StepRow) ?fused_layer_kernels.DraftRows {
+    for (rows, 0..) |r, i| {
+        if (!r.draft) continue;
+
+        // The row rule puts the pending row before the first draft row.
+        assert(i >= 1);
+        var end = i;
+        while (end < rows.len and rows[end].draft) {
+            end += 1;
+        }
+
+        return .{ .pending = @intCast(i - 1), .count = @intCast(end - i) };
+    }
+
+    return null;
+}
+
+/// The index after the last row of the run of one slot that starts at row `start`.
+fn slotRunEnd(rows: []const StepRow, start: u32) u32 {
+    assert(start < rows.len);
+
+    var end = start + 1;
+    while (end < rows.len and rows[end].slot == rows[start].slot) {
+        end += 1;
+    }
+
+    return end;
+}
+
+/// The hidden rows that a slot keeps of a run of `run` rows: every row of a run of at most
+/// `1 + draft_rows_max` rows, and the last row alone of a longer run, a prefill chunk.
+fn keptHiddenRows(run: u32, draft_rows_max: u32) u32 {
+    assert(run >= 1);
+
+    return if (run <= 1 + draft_rows_max) run else 1;
+}
+
+/// The rows of a prefill chunk of `b` rows from `start_pos` on slot 0, for the hidden rows of the
+/// chunk. The hidden rows read no token.
+fn chunkStepRows(buf: []StepRow, b: u32, start_pos: u32) []const StepRow {
+    assert(b >= 1);
+    assert(b <= buf.len);
+
+    for (buf[0..b], 0..) |*r, i| {
+        r.* = .{
+            .slot = 0,
+            .token = 0,
+            .pos = start_pos + @as(u32, @intCast(i)),
+            .want_logits = false,
+        };
+    }
+
+    return buf[0..b];
+}
 
 fn bi(b: anytype) vk.DescriptorBufferInfo {
     return .{ .buffer = b.buffer, .offset = 0, .range = b.capacity };
@@ -2857,6 +3905,51 @@ test "scratch: the split records follow the declared context" {
         @as(u64, 30_949_376 + 67_633_152),
         Qwen.scratchVramBytes(testCard(.qwen35), .f32),
     );
+}
+
+test "draft rows: the verify run of a step, and the hidden rows that each run keeps" {
+    const plain: StepRow = .{ .slot = 2, .token = 1, .pos = 9, .want_logits = true };
+    var rows: [2 + limits.max_draft_rows]StepRow = undefined;
+    for (rows[1..], 0..) |*r, i| {
+        r.* = .{
+            .slot = 0,
+            .token = @intCast(i),
+            .pos = @intCast(4 + i),
+            .want_logits = true,
+            .draft = i > 0,
+        };
+    }
+
+    // The verify run sits after or before the row of another slot, and a step can hold none.
+    rows[0] = plain;
+    var k: u32 = 1;
+    while (k <= limits.max_draft_rows) : (k += 1) {
+        const after = draftRowsOf(rows[0 .. 2 + k]).?;
+        try testing.expectEqual(@as(u32, 1), after.pending);
+        try testing.expectEqual(k, after.count);
+        const alone = draftRowsOf(rows[1 .. 2 + k]).?;
+        try testing.expectEqual(@as(u32, 0), alone.pending);
+        try testing.expectEqual(k, alone.count);
+        try testing.expectEqual(@as(u32, 1), slotRunEnd(rows[0 .. 2 + k], 0));
+        try testing.expectEqual(2 + k, slotRunEnd(rows[0 .. 2 + k], 1));
+    }
+
+    try testing.expectEqual(@as(?fused_layer_kernels.DraftRows, null), draftRowsOf(rows[0..2]));
+
+    // A run inside the hidden rows of a slot keeps every row, and a longer run keeps its last.
+    const draft_rows: u32 = 3;
+    try testing.expectEqual(@as(u32, 1), keptHiddenRows(1, draft_rows));
+    try testing.expectEqual(@as(u32, 4), keptHiddenRows(4, draft_rows));
+    try testing.expectEqual(@as(u32, 1), keptHiddenRows(5, draft_rows));
+    try testing.expectEqual(@as(u32, 1), keptHiddenRows(128, draft_rows));
+
+    // The rows of a chunk sit on slot 0 at ascending positions, as `validateRows` asks.
+    var chunk_buf: [8]StepRow = undefined;
+    const chunk = chunkStepRows(&chunk_buf, 5, 7);
+    try testing.expectEqual(@as(u32, 0), try step_row.validateRows(chunk, 1, 8, 16));
+    try testing.expectEqual(@as(u32, 7), chunk[0].pos);
+    try testing.expectEqual(@as(u32, 11), chunk[4].pos);
+    try testing.expectEqual(@as(u32, 5), slotRunEnd(chunk, 0));
 }
 
 test "init errors: each family names the refusals of its own guard and no other" {

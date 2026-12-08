@@ -223,6 +223,7 @@ const vulkan_shaders = [_]Shader{
     .{ .name = "gdn_chunk_norm" },
     .{ .name = "sigmoid_gate" },
     .{ .name = "qwen_qk_norm" },
+    .{ .name = "nextn_pair" },
     .{ .name = "kv_commit_f16" },
     .variant("attention_f16", "attention", &attention_f16_defines),
     .variant("attention_batch_f16", "attention_batch", &attention_f16_defines),
@@ -323,6 +324,7 @@ const fused_integration_tests = [_][]const u8{
     "tests/llama_vulkan_serve_equivalence_test.zig",
     "tests/qwen_vulkan_serve_equivalence_test.zig",
     "tests/qwen_vulkan_rotation_test.zig",
+    "tests/qwen_vulkan_draft_round_test.zig",
     "tests/llama_hybrid_residency_test.zig",
     "tests/llama_hybrid_serve_test.zig",
 };

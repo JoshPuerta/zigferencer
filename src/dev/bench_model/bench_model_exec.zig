@@ -174,6 +174,9 @@ pub fn runSeries(
 
         result.* = try runOnce(runner, turn, b.ctx);
         result.plan = plan;
+        if (comptime zigferencer.runner_surface.hasDraftEntries(Runner)) {
+            result.draft_max = runner.draft_rows_max;
+        }
     }
 
     return printReport(b, turn.prompt_ids.len, results);

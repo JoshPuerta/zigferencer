@@ -53,6 +53,9 @@ pub const profile_family: cpu_profile.Family = .llama;
 /// converts to Q4_0.
 pub const fused_quants: []const layer_kernels.WeightQuant = &.{ .q8_0, .q4_0 };
 
+/// The family holds no next-token block, so the fused runner reads no block quant.
+pub const fused_block_quants: []const layer_kernels.WeightQuant = &.{};
+
 /// From `gemm_min_batch` rows, the fused runner records the tiled GEMM. The GEMM reads each weight
 /// tile once for a whole chunk, so it wins unless the matrices give fewer tiles than compute units.
 pub const fused_gemm = true;

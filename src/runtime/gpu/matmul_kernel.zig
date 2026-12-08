@@ -316,3 +316,34 @@ test "weightQuant: a layer of Q8_0 and Q4_0 matrices loads only on a family that
     try testing.expect(std.mem.indexOfScalar(WeightQuant, llama_layer.fused_quants, .q4_0) != null);
     try testing.expect(std.mem.indexOfScalar(WeightQuant, qwen_layer.fused_quants, .q4_0) == null);
 }
+
+test "verify run: every trunk matmul of Qwen takes a matvec for each row, on every driver" {
+    // A verify run holds at most `1 + max_draft_rows` rows, and a step with a verify run holds at
+    // most `row_matvec_max` rows. A matvec gives each row the bits of its one-row step, and the
+    // batch kernel and the GEMM do not.
+    for (limits.row_matvec_max_by_driver.values) |row_max| {
+        try testing.expect(1 + limits.max_draft_rows <= row_max);
+        for (qwen_layer.fused_quants) |quant| {
+            const forms = quantForms(quant, row_max, qwen_layer.fused_gemm);
+            var rows: u32 = 1;
+            while (rows <= row_max) : (rows += 1) {
+                const kernel = matmulKernel(rows, forms);
+                try testing.expect(kernel == .reduce or kernel == .span);
+            }
+        }
+    }
+
+    // Q4_0 takes the batch kernel from two rows, so no trunk weight of Qwen holds it. The
+    // next-token block is advisory and takes it.
+    try testing.expectEqual(MatmulKernel.batch, matmulKernel(2, quantForms(.q4_0, 8, false)));
+    for (std.enums.values(Weight)) |role| {
+        if (!role.isMatrix()) continue;
+
+        const trunk = weightQuant(qwen_layer.fused_quants, role, .q4_0);
+        try testing.expectEqual(@as(?WeightQuant, null), trunk);
+        const block = weightQuant(qwen_layer.fused_block_quants, role, .q4_0);
+        try testing.expectEqual(@as(?WeightQuant, .q4_0), block);
+        const llama_block = weightQuant(llama_layer.fused_block_quants, role, .q4_0);
+        try testing.expectEqual(@as(?WeightQuant, null), llama_block);
+    }
+}

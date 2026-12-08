@@ -112,6 +112,7 @@ pub const resolve = @import("resolve/resolve.zig");
 pub const attn_record = @import("runtime/gpu/attn_record.zig");
 pub const cpu_profile = @import("runtime/cpu_profile.zig");
 const cpu_runner = @import("runtime/cpu_runner.zig");
+pub const draft_round = @import("runtime/draft_round.zig");
 pub const generate = @import("runtime/generate.zig");
 pub const inkling_probe = @import("runtime/inkling/probe.zig");
 const kv_cache = @import("runtime/kv_cache.zig");
@@ -420,6 +421,7 @@ test {
     _ = @import("runtime/gpu/dispatch_guard.zig");
     _ = @import("runtime/gpu/rotation_plan.zig");
     _ = @import("runtime/gpu/matmul_kernel.zig");
+    _ = @import("runtime/gpu/fused_drafts.zig");
     _ = parallel;
     _ = pool;
     _ = hwinfo;

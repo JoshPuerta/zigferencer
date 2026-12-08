@@ -823,6 +823,76 @@ pub const RmsnormBatch = struct {
     }
 };
 
+/// One half of the pair of a next-token block: the norm of `RmsnormBatch` on each row, written
+/// into a row of another stride. The fused runner is the only caller.
+pub const NextnPair = struct {
+    ctx: *const vulkan_ctx.Context,
+    pipeline: Pipeline,
+
+    /// The arithmetic of `rmsnorm_batch.comp`, so the kernel takes the tolerance of `RmsnormBatch`.
+    /// The shader lint reads a literal, so the value repeats here and a check keeps the two equal.
+    pub const requires: op_requires.OpRequires = .{
+        .arch = .any,
+        .runtime = .vulkan,
+        .tolerance = .{ .relative = 5e-5 },
+    };
+
+    comptime {
+        std.debug.assert(std.meta.eql(requires.tolerance, RmsnormBatch.requires.tolerance));
+    }
+
+    const Push = extern struct { d: u32, eps: f32, out_stride: u32, out_off: u32 };
+    pub const InitError = Pipeline.InitError;
+
+    pub fn init(ctx: *const vulkan_ctx.Context) InitError!NextnPair {
+        const pipeline = try Pipeline.init(ctx, &spirv.nextn_pair_spv, 3, @sizeOf(Push));
+        return .{ .ctx = ctx, .pipeline = pipeline };
+    }
+
+    pub fn deinit(self: *NextnPair) void {
+        self.pipeline.deinit(self.ctx);
+    }
+
+    /// Norm `rows` rows of `d` values into the elements `[out_off, out_off + d)` of each output
+    /// row of `out_stride` values.
+    pub fn recordInto(
+        self: *const NextnPair,
+        cb: vk.CommandBuffer,
+        desc_set: vk.DescriptorSet,
+        rows: u32,
+        d: u32,
+        eps: f32,
+        out_stride: u32,
+        out_off: u32,
+    ) void {
+        std.debug.assert(rows >= 1);
+        std.debug.assert(d >= 1);
+        std.debug.assert(out_off + d <= out_stride);
+
+        self.ctx.vkd.cmdBindPipeline(cb, .compute, self.pipeline.handle);
+        const sets = [_]vk.DescriptorSet{desc_set};
+        self.ctx.vkd.cmdBindDescriptorSets(
+            cb,
+            .compute,
+            self.pipeline.pipeline_layout,
+            0,
+            &sets,
+            null,
+        );
+
+        const push: Push = .{ .d = d, .eps = eps, .out_stride = out_stride, .out_off = out_off };
+        self.ctx.vkd.cmdPushConstants(
+            cb,
+            self.pipeline.pipeline_layout,
+            .{ .compute_bit = true },
+            0,
+            @sizeOf(Push),
+            @ptrCast(&push),
+        );
+        self.ctx.vkd.cmdDispatch(cb, rows, 1, 1);
+    }
+};
+
 /// Per-head QK norm of Qwen3.5 full attention, with an optional de-interleave of the q and gate
 /// halves. `head_dim` must equal `head_lanes`. It mirrors the CPU `fullMixer`, and
 /// the fused runner is the only caller.

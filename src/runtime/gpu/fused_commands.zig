@@ -23,6 +23,10 @@
 //! stage write and every record, and every submit here calls it first. `deinit` drains the queue
 //! before it frees a buffer. A drain that fails leaves every buffer to the end of the process.
 //!
+//! Profile sum. `beginProfile` raises the timestamps of `cmd_buffer` to `phases`, and each
+//! `submitWait` then adds its readout to one sum. `endProfile` prints the sum as one table. A draft
+//! round holds several submits, and its profile reads them as one unit.
+//!
 //! Comptime. A build gate refuses non-Vulkan builds, and `core_log.hot` removes the trace code from
 //! builds without hot tracing.
 
@@ -38,9 +42,11 @@ const kv_budget = @import("../../core/kv_budget.zig");
 const core_log = @import("../../core/utils/log.zig");
 const span = @import("../../core/span.zig");
 const step_stats = @import("../../core/step_stats.zig");
+const time = @import("../../core/utils/time.zig");
 const gpu_profile = @import("../../ops_vulkan/gpu_profile.zig");
 const decode_ring = @import("decode_ring.zig");
 const record_ring = @import("../../core/record_ring.zig");
+const OpKey = @import("../../core/layer_op.zig").OpKey;
 
 const log = std.log.scoped(.runner);
 const log_dispatch = std.log.scoped(.dispatch);
@@ -52,6 +58,34 @@ comptime {
 }
 
 // -- types ------------------------------------------------------------------
+
+/// The summed timestamps of the submits of one profile.
+pub const ProfileSum = struct {
+    /// The sum of the readouts. Its start is zero, and its end holds the device ticks of every
+    /// submit.
+    readout: gpu_profile.Readout,
+    /// Host time of the submits and their waits.
+    wait_ms: f64 = 0,
+    /// The timestamp level before the profile, and the host time of its start.
+    level: gpu_profile.Level,
+    t_begin: std.Io.Timestamp,
+
+    fn add(self: *ProfileSum, r: gpu_profile.Readout, wait_ms: f64) void {
+        std.debug.assert(r.gpu_end >= r.gpu_start);
+
+        self.readout.gpu_end += r.gpu_end - r.gpu_start;
+        self.readout.marks += r.marks;
+        self.readout.dropped += r.dropped;
+        self.readout.backsteps += r.backsteps;
+        if (r.op_ns) |ops| {
+            for (&self.readout.op_ns.?, ops) |*sum, ns| {
+                sum.* += ns;
+            }
+        }
+
+        self.wait_ms += wait_ms;
+    }
+};
 
 pub const FusedCommands = struct {
     ctx: *const vulkan_ctx.Context,
@@ -81,6 +115,8 @@ pub const FusedCommands = struct {
     probe_recorded: bool,
     /// The error of a failed wait that left `cmd_buffer` pending. Every later entry returns it.
     wait: record_ring.WaitGuard,
+    /// The sum of the submits since `beginProfile`. Null: no profile runs.
+    profile: ?ProfileSum,
 
     /// The value before `initRecording`: empty stages and no command buffer.
     pub fn init(ctx: *const vulkan_ctx.Context, gpu_runner: span.GpuRunner) FusedCommands {
@@ -99,6 +135,7 @@ pub const FusedCommands = struct {
             .host = .{},
             .probe_recorded = false,
             .wait = .{},
+            .profile = null,
         };
     }
 
@@ -223,7 +260,62 @@ pub const FusedCommands = struct {
         const t2 = core_log.now();
         span.record(.gpu_submit, t0, t1);
         span.record(.gpu_wait, t1, t2);
-        _ = try self.prof.collectInto(self.gpu_runner, label, t0, t2);
+        const readout = try self.prof.collectInto(self.gpu_runner, label, t0, t2);
+        if (self.profile) |*sum| {
+            if (readout) |r| {
+                sum.add(r, time.rawMsBetween(t0, t2));
+            }
+        }
+    }
+
+    /// Raise the timestamps of `cmd_buffer` to `phases`, and sum the readout of every
+    /// `submitWait` from now to `endProfile`. The caller ran `invalidateDecode`, so no submit of
+    /// the buffer is pending.
+    pub fn beginProfile(self: *FusedCommands) !void {
+        std.debug.assert(self.profile == null);
+
+        const level = self.prof.level;
+        try self.prof.reserve(.phases);
+        self.prof.setLevel(.phases);
+        self.profile = .{
+            .readout = .{
+                .gpu_start = 0,
+                .gpu_end = 0,
+                .period_ns = self.prof.period_ns,
+                .marks = 0,
+                .dropped = 0,
+                .backsteps = 0,
+                .op_ns = @as([OpKey.count]f64, @splat(0)),
+            },
+            .level = level,
+            .t_begin = core_log.now(),
+        };
+    }
+
+    /// Drop the sum of `beginProfile` with no table, and restore the timestamp level. A failed
+    /// submit between the two ends a profile so, and the next `beginProfile` can start.
+    pub fn cancelProfile(self: *FusedCommands) void {
+        const sum = self.profile orelse return;
+        self.profile = null;
+        self.prof.setLevel(sum.level);
+    }
+
+    /// Print the sum of the submits since `beginProfile` as one breakdown by op under `hdr`, and
+    /// restore the timestamp level. The `host record` figure of the line holds every host step of
+    /// the profile outside the submits and their waits.
+    pub fn endProfile(
+        self: *FusedCommands,
+        io: std.Io,
+        comptime hdr: []const u8,
+        hdr_args: anytype,
+    ) !void {
+        std.debug.assert(self.profile != null);
+
+        const sum = self.profile.?;
+        self.profile = null;
+        self.prof.setLevel(sum.level);
+        const total_ms = time.rawMsBetween(sum.t_begin, core_log.now());
+        try sum.readout.report(io, hdr, hdr_args, total_ms - sum.wait_ms, sum.wait_ms);
     }
 
     /// The stage of the direction of `side`, sized for its blob. `blob_bytes_max` is the blob at
@@ -340,6 +432,8 @@ pub const VramPreflight = struct {
     recurrent_state: ?u64 = null,
     logits: u64,
     scratch: u64,
+    /// The draft state of a runner with drafting on, which no plan reservation holds.
+    drafts: u64 = 0,
     /// The cost of one slot, which names the largest window that fits.
     cost: kv_budget.KvCostModel,
     n_slots: u32,
@@ -443,6 +537,26 @@ pub fn barrierTransferToShader(vkd: vk.DeviceWrapper, cb: vk.CommandBuffer) void
     );
 }
 
+/// Barrier from a shader write or a transfer write to a transfer write of the same buffer: a copy
+/// or a fill into rows that a dispatch or an earlier copy wrote. The barriers between two copies
+/// can hold no transfer-write source, so this barrier orders the second write on its own.
+pub fn barrierShaderToTransferWrite(vkd: vk.DeviceWrapper, cb: vk.CommandBuffer) void {
+    const mem: vk.MemoryBarrier = .{
+        .src_access_mask = .{ .shader_write_bit = true, .transfer_write_bit = true },
+        .dst_access_mask = .{ .transfer_read_bit = true, .transfer_write_bit = true },
+    };
+    const mems = [_]vk.MemoryBarrier{mem};
+    vkd.cmdPipelineBarrier(
+        cb,
+        .{ .compute_shader_bit = true, .transfer_bit = true },
+        .{ .transfer_bit = true },
+        .{},
+        &mems,
+        null,
+        null,
+    );
+}
+
 /// Barrier from a shader write to a transfer read (preparing for readback).
 pub fn barrierShaderToTransfer(vkd: vk.DeviceWrapper, cb: vk.CommandBuffer) void {
     const mem: vk.MemoryBarrier = .{
@@ -508,16 +622,18 @@ pub fn preflightVram(
     std.debug.assert(vram.cost.kv_bytes_per_token * vram.window * vram.n_slots == vram.kv);
 
     const mib = 1024 * 1024;
-    const planned: u64 = vram.weights + vram.kv + recurrent + vram.logits + vram.scratch;
+    const planned: u64 = vram.weights + vram.kv + recurrent + vram.logits + vram.scratch +
+        vram.drafts;
     log.debug(
         "vram preflight: planned {d} MiB (weights {d}, kv {d}, recurrent state {d}, " ++
-            "scratch {d}), available {d} MiB, usable {d} MiB ({t} entry)",
+            "scratch {d}, drafts {d}), available {d} MiB, usable {d} MiB ({t} entry)",
         .{
             planned / mib,
             vram.weights / mib,
             vram.kv / mib,
             recurrent / mib,
             vram.scratch / mib,
+            vram.drafts / mib,
             available / mib,
             limits.vramUsable(driver, available) / mib,
             driver,
@@ -525,7 +641,14 @@ pub fn preflightVram(
     );
     if (limits.vramPlanFits(driver, planned, available)) return;
 
-    const reserved: u64 = vram.weights + vram.logits + vram.scratch;
+    // The draft state counts as a reservation at its bytes of this window, so the window that
+    // the refusal names fits with the drafts on.
+    const reserved: u64 = vram.weights + vram.logits + vram.scratch + vram.drafts;
+    if (vram.drafts > 0) {
+        log.err("vram budget: the draft state takes {d} MiB of the plan. --draft-max 0 decodes " ++
+            "plain and holds none of it", .{vram.drafts / mib});
+    }
+
     var refusal_buf: [kv_budget.vram_refusal_text_max]u8 = undefined;
     log.err("{s}", .{kv_budget.formatVramRefusal(&refusal_buf, .{
         .planned = planned,

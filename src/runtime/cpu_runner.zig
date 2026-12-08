@@ -132,15 +132,7 @@ const log_layer = std.log.scoped(.layer);
 /// The weight tensors of one layer, keyed by role. Null: the layer holds no such role.
 const LayerTensors = std.EnumArray(Weight, ?*const Tensor);
 
-/// What `commitDrafts` can take after the last step of a runner with drafting on.
-const DraftCommit = union(enum) {
-    /// No step ran since the last commit.
-    none,
-    /// The last step held no draft row. A commit of 0 rows can follow, and so can a step.
-    no_drafts,
-    /// The last step held this verify run. Its commit must come before the next step.
-    verify_run: step_row.VerifyRun,
-};
+const DraftCommit = step_row.DraftCommit;
 
 /// The forward-pass state of the family `Family` over `n_slots` independent KV slots. One slot is
 /// the CLI shape.

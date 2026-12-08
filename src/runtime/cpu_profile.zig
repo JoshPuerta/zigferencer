@@ -67,13 +67,13 @@ pub const CpuProfile = struct {
 pub fn isParallel(op: LayerOp) bool {
     return switch (op.class()) {
         .matmul, .attention, .recurrent => true,
-        .elementwise, .norm, .transfer => false,
+        .elementwise, .norm, .transfer, .drafts => false,
     };
 }
 
-/// True when `family` times this op. The two transfers and the rotation pass of a GPU step have no
-/// CPU form: a CPU projection rotates its own input inside its span. The ops of the next-token
-/// block take time only in a step with drafting on.
+/// True when `family` times this op. The transfers, the rotation pass, and the draft round parts
+/// of a GPU step have no CPU form: a CPU projection rotates its own input inside its span. The
+/// ops of the next-token block take time only in a step with drafting on.
 pub fn usedBy(op: LayerOp, family: Family) bool {
     return switch (op) {
         .embed,
@@ -103,6 +103,7 @@ pub fn usedBy(op: LayerOp, family: Family) bool {
         .nextn_proj,
         => family == .qwen,
         .stage_in, .readback, .hadamard_rotate => false,
+        .draft, .nextn_keys, .commit => false,
     };
 }
 
@@ -113,8 +114,10 @@ test "cpu profile: each family times a fixed op set" {
     var qwen: u32 = 0;
     var inkling: u32 = 0;
     for (std.enums.values(LayerOp)) |op| {
-        // Only the GPU transfers and the GPU rotation pass are dead on the CPU.
-        const gpu_only = op == .stage_in or op == .readback or op == .hadamard_rotate;
+        // Only the GPU transfers, the GPU rotation pass, and the parts of a GPU draft round are
+        // dead on the CPU.
+        const gpu_only = op == .stage_in or op == .readback or op == .hadamard_rotate or
+            op.class() == .drafts;
         try std.testing.expectEqual(!gpu_only, usedBy(op, .llama) or usedBy(op, .qwen));
         if (usedBy(op, .llama)) {
             // One op has one name, so a Llama line is also a Qwen line.

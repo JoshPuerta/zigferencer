@@ -66,6 +66,16 @@ pub const VerifyRun = struct {
     }
 };
 
+/// What `commitDrafts` of a runner with drafting on can take after its last step.
+pub const DraftCommit = union(enum) {
+    /// No step ran since the last commit.
+    none,
+    /// The last step held no draft row. A commit of 0 rows can follow, and so can a step.
+    no_drafts,
+    /// The last step held this verify run. Its commit must come before the next step.
+    verify_run: VerifyRun,
+};
+
 /// The logits that one prompt chunk asks for.
 pub const ChunkLogits = enum {
     /// The last row of the chunk wants logits: the chunk ends the prompt.

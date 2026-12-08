@@ -53,6 +53,11 @@ pub const profile_family: cpu_profile.Family = .qwen;
 /// The weight quants of the fused runner.
 pub const fused_quants: []const layer_kernels.WeightQuant = &.{ .q8_0, .q2_0, .f32 };
 
+/// The weight quants of the next-token block on the fused runner. The block is advisory, so its
+/// matrices can take the Q4_0 kernels, whose batch form does not keep the bits of a one-row step.
+/// The trunk reads no such quant, so every matmul of a verify run keeps those bits.
+pub const fused_block_quants: []const layer_kernels.WeightQuant = &.{ .q8_0, .q4_0 };
+
 /// From `gemm_min_batch` rows, the fused runner records the tiled GEMM.
 pub const fused_gemm = true;
 

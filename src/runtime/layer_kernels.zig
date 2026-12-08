@@ -27,8 +27,9 @@
 //! Set order. The sets of one op keep a fixed order. `project` follows its `outs` order, and
 //! `qkNorm` and `rope` put q before k. `attention` holds the resident set of a decode step or a
 //! prefill chunk, then the multi-stream set, then the split set. `gdn` holds the recurrence set,
-//! then the conv set, then the scan set. An op that rotates its output for a folded weight holds
-//! its rotation set after its own sets.
+//! then the conv set, then the scan set, then the replay set of a runner with drafting on. `pair`
+//! holds the set of the embedding half, then the set of the hidden half. An op that rotates its
+//! output for a folded weight holds its rotation set after its own sets.
 //!
 //! Ops. `LayerOp` comes from `core/layer_op.zig`, the one list of op names. A CPU kernel set opens
 //! the span of each op, and a fused kernel set marks each op, so both profiles read one list.
@@ -51,8 +52,8 @@ const DescriptorSet = if (build_options.use_vulkan) @import("vulkan").Descriptor
 /// The most weights of one `project` call: the four GDN input projections.
 pub const projections_max = 4;
 
-/// The most descriptor sets of one op: the four sets of the GDN input projections.
-pub const op_sets_max = 4;
+/// The most descriptor sets of one op: the five sets of a rotating GDN with drafting on.
+pub const op_sets_max = 5;
 
 // -- types ------------------------------------------------------------------
 
@@ -151,7 +152,8 @@ pub const Weight = enum {
 };
 
 /// The quantization of one matmul weight on a fused runner. It picks the matmul kernels of the
-/// weight and its upload. A family lists the quants its fused runner reads in `fused_quants`.
+/// weight and its upload. A family lists the quants its fused runner reads in `fused_quants`, and
+/// the quants of its next-token block in `fused_block_quants`.
 pub const WeightQuant = enum { q8_0, q4_0, q2_0, f32 };
 
 /// One weight of a `project` call and the activation it writes.
@@ -355,6 +357,7 @@ pub fn assertFusedFamily(comptime F: type) void {
     const Card = *const loader.ModelCard;
     assertDecls(F, .{
         .{ "fused_quants", []const WeightQuant },
+        .{ "fused_block_quants", []const WeightQuant },
         .{ "fused_gemm", bool },
         .{ "fused_rows_max", u32 },
         .{ "fused_gpu_runner", core_span.GpuRunner },

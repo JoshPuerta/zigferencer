@@ -123,7 +123,9 @@ pub const Early = struct {
     kv_dtype: dtype.KvDtype,
 };
 
-/// The drafts of a boot. A device runner decodes plain, so only the CPU runner reads them.
+/// The drafts of a boot. The CPU runner reads `cpu_rows`. The fused runner of `run` and
+/// `bench-model` takes `asked` when its draft state fits the device, and every other device runner
+/// decodes plain.
 pub const Drafts = struct {
     /// The drafts of each draft round that the flag or the file asks for. Zero: drafting off.
     asked: u32 = 0,
@@ -268,8 +270,9 @@ pub fn resolve(
         .flag = input.engine.max_seq,
         .session_bytes = session_bytes,
     };
-    // A device boot decodes plain and holds no block KV. A device boot of `run` that falls back
-    // to the host takes `hostWindow` at its placement.
+    // The host plan of a device boot holds no block KV: the fused runner holds its draft state
+    // on the device, beside the plan. A device boot of `run` that falls back to the host takes
+    // `hostWindow` at its placement.
     const window = if (needsDevice(kind, input.engine))
         device_window
     else

@@ -255,7 +255,7 @@ The GGUF header identifies the model architecture at load time, so one binary ha
 2. **Qwen3.5 hybrid family (`runtime/qwen_layer.zig`)**: Runs models such as Qwen3.5-2B and Qwen3.5-9B. Instead of using full attention in every layer, Qwen3.5 uses **Gated DeltaNet (GDN)** linear-attention layers for most of the stack, inserting a full-attention layer every `N` layers (`qwen35.full_attention_interval`, which is `4` in Qwen3.5-2B: 18 GDN layers and 6 full-attention layers).
    - **GDN layers** maintain a **fixed-size recurrent state** (`D x D` matrix per value head plus a short depthwise convolution ring of `conv_kernel - 1` inputs) that never grows with sequence length.
    - **Full-attention layers** add per-head Q/K RMSNorm, half-split (`neox`-style) RoPE, and a learned sigmoid output gate applied before `attn_o`.
-   - **Next-token blocks:** a file can hold full-attention blocks after the trunk (`ModelCard.nextn_layers`). The CPU runner runs the first block to propose drafts (see [Draft Rounds](#draft-rounds)).
+   - **Next-token blocks:** a file can hold full-attention blocks after the trunk (`ModelCard.nextn_layers`). The CPU runner and the fused GPU runner run the first block to propose drafts (see [Draft Rounds](#draft-rounds)).
 3. **Inkling-2 looped family (`runtime/inkling/`)**: Runs Inkling-2-Mini (`inkling2_loop`) on the CPU backends `naive`, `simd`, and `simd_pf`. A token runs the prelude layers once, the core layers for `LoopParams.laps` laps, and the coda layers once. Each run of one layer is a **visit**, and Inkling-2-Mini runs its 24 layers as 48 visits.
    - **Attention:** no RoPE. A relative bias table with a sink logit (`ops/inkling.zig`, `biasTable` and `relBiasAttention`). K and V pass a short convolution of 4 taps. A window layer attends to the last `sliding_window` positions, and a global layer attends to all of them.
    - **Depth mix:** the inputs of the attention, of the FFN, and of the head mix earlier visit outputs with learned queries (`depthMix`). A lap past the first also reads messages from the lap before (`loopGate`, `loopControl`).
@@ -317,18 +317,20 @@ A core correctness invariant holds across all runners: **a row computed inside a
 
 ### Draft Rounds
 
-A Qwen3.5 file with a next-token block, such as `Ternary-Bonsai-2.5-27B-Q2_0-mtp`, can decode in draft rounds on the CPU runner. The block proposes the next tokens, the drafts. The trunk then checks the pending token and all drafts in one `stepBatch`, and the loop keeps each token that the trunk picks itself. `generate.decode` takes the draft loop (`decodeDrafts`) when the runner declares `draftStep` and `commitDrafts` and its `draft_rows_max` is above 0. One draft round runs in four parts:
+A Qwen3.5 file with a next-token block, such as `Ternary-Bonsai-2.5-27B-Q2_0-mtp`, can decode in draft rounds on the CPU runner and on the fused GPU runner. The block proposes the next tokens, the drafts. The trunk then checks the pending token and all drafts in one `stepBatch`, and the loop keeps each token that the trunk picks itself. `generate.decode` takes the draft loop (`decodeDrafts`) when the runner declares `draftStep` and `commitDrafts` and its `draft_rows_max` is above 0. One draft round runs in four parts:
 
 1. **Plan:** `draft_round.draftCount` takes the smallest of `--draft-max`, the room left in the window, and the room left under the token cap.
 2. **Draft:** `draftStep` runs the block for one row, and the shared `lm_head` gives the draft logits. The host takes the argmax. The next draft step reads the output row of the previous one.
 3. **Verify:** one `stepBatch` steps a verify run: the pending row, then one row with `draft = true` for each draft, all of one slot and all with logits. A step holds at most one verify run (`step_row.verifyRun`).
 4. **Match and commit:** the loop picks a token from the logits of each row in order and emits it. It goes on to the next row only while the pick equals the draft of that row (`draft_round.onToken`). `commitDrafts(slot, matched)` then keeps the pending row and the matched drafts.
 
-The draft rows never write the recurrent state of the slot. They step a second set of GDN slabs that the runner owns (`gdn_draft_state`, `gdn_draft_conv`), and the step keeps their GDN inputs (`gdn_draft_inputs`). For a partial match, the commit steps the kept inputs of the matched rows again on the slot slabs with the same GDN kernel. When all drafts match, it swaps the slab slices of the slot with those of the draft rows. The KV rows of an unmatched draft lie above the position of the slot, and the next step writes them again before attention reads them. So the slot never rolls back, and between two draft rounds it holds the state of plain decode.
+The draft rows never write the recurrent state of the slot. They step a second set of GDN slabs that the runner owns (`gdn_draft_state`, `gdn_draft_conv`), and the step keeps their GDN inputs (`gdn_draft_inputs`). For a partial match, the commit steps the kept inputs of the matched rows again on the slot slabs with the same GDN kernel. When all drafts match, it swaps the slab slices of the slot with those of the draft rows.
 
-The CPU kernels give each row of a verify run the bits of its one-row step (`tests/qwen_draft_round_test.zig`). So a run with drafts emits the tokens and the logits of the same run with `--draft-max 0`, bit for bit. The drafts change only the count of trunk steps.
+The fused GPU runner has the same form with device buffers. Each recurrent layer holds one more region after the last slot in its GDN state buffer and its conv buffer, and one device buffer keeps the GDN inputs of the draft rows. `draftStep` is one submit. On a partial match, `commitDrafts` is one submit that replays the kept inputs through the GDN kernel on the slot region. On a full match, it is one submit that copies the draft region into the slot region. A verify run holds at most `row_matvec_max` rows, so each row keeps the bits of a one-row step. A longer run returns `error.TooManyRows`. The KV rows of an unmatched draft lie above the position of the slot, and the next step writes them again before attention reads them. So the slot never rolls back, and between two draft rounds it holds the state of plain decode.
 
-`--draft-max N` sets the drafts of each draft round on `run` and `bench-model`, from 0 to `limits.max_draft_rows`. The default is `limits.draft_rows_default` on a file with a next-token block, and 0 on any other file. A positive value on a file with no block refuses at boot. With drafting on, every trunk step also runs the block up to its KV commit, so each stepped position gets its block KV row. The fused and hybrid runners refuse a draft row, so a GPU boot decodes plain and logs one line. `serve` decodes plain on every runner, because a session blob holds no draft state. A CPU runner with drafting on refuses `evictSlot`, `restoreSlot`, and `cloneSlotState` (`error.DraftingOn`).
+The CPU kernels give each row of a verify run the bits of its one-row step (`tests/qwen_draft_round_test.zig`). The fused kernels do the same through the span matvec (`tests/qwen_vulkan_draft_round_test.zig`). So a run with drafts emits the tokens and the logits of the same run with `--draft-max 0`, bit for bit. The drafts change only the count of trunk steps.
+
+`--draft-max N` sets the drafts of each draft round on `run` and `bench-model`, from 0 to `limits.max_draft_rows`. The default on a file with a next-token block is `limits.draft_rows_default` (2) on the CPU runner and `limits.draft_rows_default_fused` (1) on the fused GPU runner. The default on any other file is 0. `--draft-max` sets either runner. A positive value on a file with no block refuses at boot. With drafting on, every trunk step also runs the block up to its KV commit, so each stepped position gets its block KV row. The hybrid runner refuses a draft row, so a hybrid boot decodes plain and logs one line. `serve` decodes plain on every runner, because a session blob holds no draft state. A run with `--prompt-cache` on the fused runner also decodes plain, with one line. A runner with drafting on refuses `evictSlot`, `restoreSlot`, `cloneSlotState`, and the other blob entries (`error.DraftingOn`).
 
 ### Placements: CPU, Fused GPU, and Hybrid
 
@@ -486,6 +488,8 @@ An Inkling-2 slot holds one KV region and one conv state for each visit, not for
 A window ring has no position axis that a rewind can restore, and a conv state has none either. So `InklingRunner` steps a slot only at its next position, and any other first position, a rewind included, returns `error.PositionNotNext`. The family entry sets `prompt_cache = false`.
 
 A CPU runner that drafts holds more state: the draft GDN slabs, the kept GDN inputs, the hidden rows, the extra logits rows, and the KV region of the next-token block. `kv_cost.draftCost` sizes it, and the RAM plan counts it as `kv_budget.DraftCost`.
+
+A fused runner that drafts holds the same kinds of state on the device: the block weights, the block KV, the draft region of each recurrent layer, the kept GDN inputs, the hidden rows, and the extra logits rows. `fused_drafts.vram` sizes it. The draft state is a term of the VRAM preflight and of its boot line. It is not a reservation of `KvPlan`, so the plan sizes the window without it. When the draft state does not fit beside the plan, the run decodes plain and logs one line that says so.
 
 ### Why Fixed Slots (No Paged Attention Yet)
 
@@ -697,7 +701,7 @@ prompt text
   Qwen3.5 path, `--prompt-cache` restores the saved state of a known prompt prefix and skips its
   prefill.
 - Hybrid: each step runs the host layers on the CPU, then the GPU layers.
-- Drafts: on a file with a next-token block, the CPU runner decodes in draft rounds (section 4).
+- Drafts: on a file with a next-token block, the CPU runner and the fused GPU runner decode in draft rounds (section 4). The hybrid runner and `serve` decode plain.
   One verify step checks the drafts of the block, and the text equals that of `--draft-max 0`.
 
 ### `serve`: many sessions
@@ -802,7 +806,7 @@ the time of the draft steps.
 | **Continuous batching** | Combining decode rows of active sessions with a prompt chunk of a waiting session into a single forward pass (`stepBatch`). |
 | **Decode** | Autoregressive generation phase: produces one new token per active session per step (memory-bandwidth bound). |
 | **Decode ring** | Two alternating Vulkan command buffers in `FusedRunner` (`runtime/gpu/decode_ring.zig`) that overlap recording step `p + 1` with executing step `p`. |
-| **Draft round** | One turn of the draft loop on the CPU runner: the next-token block proposes up to `--draft-max` tokens, one verify step checks them, and `commitDrafts` keeps the pending row and the matched drafts (`runtime/draft_round.zig`). |
+| **Draft round** | One turn of the draft loop on the CPU runner or the fused GPU runner: the next-token block proposes up to `--draft-max` tokens, one verify step checks them, and `commitDrafts` keeps the pending row and the matched drafts (`runtime/draft_round.zig`). |
 | **Forward pass** | Running a batch of input rows through all decoder layers, final norm, and `lm_head` to produce logits. |
 | **Gated DeltaNet (GDN)** | Linear-attention mixer used in most layers of Qwen3.5; maintains a fixed-size `D x D` recurrent state per value head and a short convolution ring instead of a growing KV cache. |
 | **GGUF** | Binary model format bundling metadata, tokenizer vocabulary, and quantized weight tensors in one file. |
@@ -810,7 +814,7 @@ the time of the draft steps.
 | **Layer kernel set** | The 10-method interface (`norm`, `project`, `qkNorm`, `rope`, `kvCommit`, `attention`, `gate`, `residual`, `swiglu`, `gdn`) called by `llama_layer` and `qwen_layer`. |
 | **Logits** | Raw unnormalized vocabulary scores emitted by `lm_head` before sampling. |
 | **Model ceiling** | Maximum sequence length allowed for a model: its GGUF context length capped by `limits.max_model_ctx` (262,144) and any registry `context_limit`. |
-| **Next-token block** | A full-attention layer after the trunk of a Qwen3.5 file that predicts a next token from a token and the hidden row of the trunk at the position before it. The CPU runner runs it to propose the drafts of a draft round. |
+| **Next-token block** | A full-attention layer after the trunk of a Qwen3.5 file that predicts a next token from a token and the hidden row of the trunk at the position before it. The CPU runner and the fused GPU runner run it to propose the drafts of a draft round. |
 | **Placement** | Where a model's layers execute: `cpu`, `fused` (all GPU), or `hybrid` (CPU prefix + GPU suffix). |
 | **Prefill** | Initial prompt-processing phase, executed in chunks of tokens (compute/throughput bound). |
 | **Prefix cache** | LRU cache storing KV/GDN state after a prompt prefix so repeated system prompts skip cold prefill. |

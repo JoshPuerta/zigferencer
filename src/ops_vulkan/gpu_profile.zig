@@ -63,9 +63,13 @@ const layer_marks_max: u32 = layer_op.op_count + 2 + 3 + 2 * attn_groups_max;
 /// The input copy, the final norm, its rotation pass, the lm_head, and the readback.
 const head_marks = 5;
 
+/// The marks of the next-token block at the end of a step with drafting on: the hidden rows, and
+/// the passes of one more layer.
+const block_marks: u32 = 1 + layer_marks_max;
+
 /// Bound on timestamps per profiled submit: the start, the marks of `limits.max_layers` layers,
-/// and the marks of the input copy and of the head.
-pub const prof_max: u32 = 1 + limits.max_layers * layer_marks_max + head_marks;
+/// the marks of the input copy and of the head, and the marks of the next-token block.
+pub const prof_max: u32 = 1 + limits.max_layers * layer_marks_max + head_marks + block_marks;
 
 /// Stdout buffer of one `report`.
 const report_buffer_bytes = 4096;

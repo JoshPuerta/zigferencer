@@ -258,6 +258,12 @@ pub const qwen_qk_norm_spv: [
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("qwen_qk_norm.spv").*;
 
+pub const nextn_pair_spv: [
+    @embedFile(
+        "nextn_pair.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("nextn_pair.spv").*;
+
 pub const memory_roof_read_spv: [
     @embedFile(
         "memory_roof_read.spv",
@@ -691,6 +697,7 @@ pub const spv_names: []const SpvName = if (core_log.hot) &.{
     .{ .code = &gdn_chunk_scan_spv, .name = "gdn_chunk_scan" },
     .{ .code = &gdn_chunk_norm_spv, .name = "gdn_chunk_norm" },
     .{ .code = &qwen_qk_norm_spv, .name = "qwen_qk_norm" },
+    .{ .code = &nextn_pair_spv, .name = "nextn_pair" },
     .{ .code = &memory_roof_read_spv, .name = "memory_roof_read" },
     .{ .code = &hadamard_rotate_spv, .name = "hadamard_rotate" },
     .{ .code = &gdn_decode_grouped_spv, .name = "gdn_decode_grouped" },

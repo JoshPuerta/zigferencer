@@ -16,6 +16,7 @@ that kernels include.
 | `rmsnorm.comp` | RMSNorm of one row. |
 | `rmsnorm_batch.comp` | RMSNorm of each row of a batch. |
 | `qwen_qk_norm.comp` | The per-head Q and K norm of Qwen3.5 full attention. |
+| `nextn_pair.comp` | One half of the pair of a next-token block: the RMSNorm of each row into a row of twice the width. |
 | `rope.comp` | RoPE of one head at one position. |
 | `rope_multi.comp` | RoPE of every head of one token. |
 | `rope_multi_batch.comp` | RoPE of every head of a batch of tokens. |

@@ -39,6 +39,7 @@ GPU skips the test, and the suite stays green.
 | `vulkan_hadamard_rotate_test.zig` | The Hadamard rotation on the GPU against the CPU rotation, bit for bit. |
 | `vulkan_gdn_head_order_test.zig` | The grouped head order of the GPU GDN kernels against the tiled order. |
 | `qwen_vulkan_rotation_test.zig` | A Qwen file with folded weights on the fused runner against the CPU runner. |
+| `qwen_vulkan_draft_round_test.zig` | A verify run and its commit against plain steps on the fused Qwen runner, byte for byte, and its picks against the CPU runner. |
 | `vulkan_attention_test.zig` | GPU attention against the CPU reference. |
 | `vulkan_prefill_kernels_test.zig` | The batched-prefill kernels at the Qwen shapes. |
 
@@ -58,6 +59,7 @@ The files group by the invariant each one pins.
 | Serve | `serve_integration`, `serve_resume`, `client_compaction`, `zmq_interop`, `openai_integration` | `Server`, `Client`, and the HTTP adapter | SmolLM2 or Qwen3.5-2B |
 | Kernel gates | the seven `vulkan_*` files | One `ops_vulkan` kernel against its CPU op, or the grouped GDN head order against the tiled order | a GPU, no GGUF |
 | Rotation | `qwen_vulkan_rotation` | The fused runner on a synthetic file with folded weights against the CPU runner | a GPU, no GGUF |
+| Draft rounds, GPU | `qwen_vulkan_draft_round` | `stepBatch` with a verify run, `commitDrafts`, `draftStep`, and the draft loop of `generate.decode` on the fused runner | a GPU, no GGUF |
 | Repo rules | `tidy_test` | The source tree, the scripts, and the `Makefile` | none |
 
 Three build arrays register the files, and the fixture is the shared dependency. The CPU files

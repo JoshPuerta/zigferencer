@@ -179,7 +179,9 @@ pub const Pipelines = struct {
     /// quants of its family.
     pub const Linear = struct {
         family_quants: []const WeightQuant,
-        /// At least one quant, and no quant outside `family_quants`.
+        /// The quants of the next-token block of the family.
+        block_quants: []const WeightQuant = &.{},
+        /// At least one quant, and no quant outside `family_quants` and `block_quants`.
         used: std.EnumSet(WeightQuant),
         /// True when the family records the GEMM form.
         gemm: bool,
@@ -229,7 +231,9 @@ pub const Pipelines = struct {
             if (!linear.used.contains(quant)) continue;
 
             // The weight check of the runner accepts a quant of the family only.
-            assert(std.mem.indexOfScalar(WeightQuant, linear.family_quants, quant) != null);
+            const trunk = std.mem.indexOfScalar(WeightQuant, linear.family_quants, quant);
+            const block = std.mem.indexOfScalar(WeightQuant, linear.block_quants, quant);
+            assert(trunk != null or block != null);
             const forms = matmul_kernel.quantForms(quant, linear.row_matvec_max, linear.gemm);
             p.linear.set(quant, try MatmulKernels.init(ctx, quant, forms));
         }

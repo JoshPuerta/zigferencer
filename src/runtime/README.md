@@ -55,6 +55,7 @@ comes in, and token ids go out.
 | `gpu/dispatch_guard.zig` | The gate of the head counts that a fused kernel dispatches. |
 | `gpu/qwen_gpu_guard.zig` | The load gate of the Qwen3.5 GPU kernels. |
 | `gpu/matmul_kernel.zig` | The matmul rules of the fused runners: the quant of each weight, the forms of each quant, and the kernel of each matmul. |
+| `gpu/fused_drafts.zig` | The draft state of a fused runner as pure sizes: the kept GDN inputs of a verify run, the hidden rows, and the device bytes. |
 | `gpu/rotation_plan.zig` | The rotation plan of a model with folded weights: the ops of each layer that rotate their output, and the load gate of the rotation. |
 
 ### Conversation

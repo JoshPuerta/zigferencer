@@ -247,6 +247,11 @@ pub const max_draft_rows: u32 = 7;
 /// when the second draft matches often, and prose seldom gives that match.
 pub const draft_rows_default: u32 = 2;
 
+/// The draft count of the fused GPU runner when no flag sets it. On the device a second draft
+/// costs more than its match rate returns on prose and structured text, and the first draft
+/// matches in almost every round.
+pub const draft_rows_default_fused: u32 = 1;
+
 /// Ceiling on physical VRAM KV slots, the conversations a device holds resident at once. 128 is the
 /// largest slot count a 16 GB card holds at f16 KV for the 9B model. A raise lands in two places:
 /// this constant and the clamp anchors in `core/kv_budget.zig`.
@@ -869,6 +874,8 @@ comptime {
     std.debug.assert(1 + max_draft_rows <= max_batch);
     std.debug.assert(draft_rows_default >= 1);
     std.debug.assert(draft_rows_default <= max_draft_rows);
+    std.debug.assert(draft_rows_default_fused >= 1);
+    std.debug.assert(draft_rows_default_fused <= draft_rows_default);
 
     // A default window floors at `min_kv_window` and otherwise lands on a
     // granule, so the floor must sit inside the first granule.

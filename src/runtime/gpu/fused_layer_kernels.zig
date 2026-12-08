@@ -28,6 +28,17 @@
 //! KV dtype, the GDN of a prefill chunk, and the attention of a row past one split. `attn_record`
 //! marks the attention passes up to the merges of the last record group.
 //!
+//! Next-token block. The runner records the block of a file with drafts through the same value,
+//! with tables that hold the block at the index `n_layers` after the trunk. `pair` records the
+//! `nextn_pair` op of the block. With `mark_as`, every pass of the value marks that one op, so a
+//! profile holds the block as one line apart from the trunk.
+//!
+//! Verify run. With `drafts`, the GDN of a step records the draft rows of a verify run apart from
+//! the pending row. The pending row steps the slabs of its slot. Then one transfer pass copies
+//! those slabs to the draft slabs, the region after the last slot, and keeps the GDN inputs of the
+//! draft rows. The draft rows then step the draft slabs through the same set. So a slot never
+//! holds the state of a draft, and the two dispatches hold the token loop of one run.
+//!
 //! Step kinds. `kind` picks the step input: one position, the step rows, or a prefill chunk.
 //! Decode records the commands of a batch of one step row at slot 0, except in `norm`, `rope`, and
 //! `attention`. So those three switch on the kind, and `gdn` and `kvCommit` switch for a prefill
@@ -60,6 +71,7 @@ const matmul_kernel = @import("matmul_kernel.zig");
 const attn_record = @import("attn_record.zig");
 const gpu_profile = @import("../../ops_vulkan/gpu_profile.zig");
 const fused_commands = @import("fused_commands.zig");
+const fused_drafts = @import("fused_drafts.zig");
 const fused_pipelines = @import("fused_pipelines.zig");
 const layer_kernels = @import("../layer_kernels.zig");
 const layer_op = @import("../../core/layer_op.zig");
@@ -80,6 +92,7 @@ const StepKind = layer_kernels.StepKind;
 const Weight = layer_kernels.Weight;
 const WeightQuant = layer_kernels.WeightQuant;
 const op_sets_max = layer_kernels.op_sets_max;
+const KeptLayout = fused_drafts.KeptLayout;
 const assert = std.debug.assert;
 
 const log_dispatch = std.log.scoped(.dispatch);
@@ -105,6 +118,34 @@ pub const MatmulKernel = matmul_kernel.MatmulKernel;
 
 /// The rows of one matmul and the input and output widths of its weight.
 pub const MatmulShape = struct { rows: u32, k: u32, n: u32 };
+
+/// The draft rows of the verify run of one step.
+pub const DraftRows = struct {
+    /// The step row of the pending token. The draft rows follow it.
+    pending: u32,
+    /// The draft rows, at least 1.
+    count: u32,
+};
+
+/// What the GDN of a runner with drafting on reads beside its sets. The runner owns every buffer.
+pub const Drafts = struct {
+    /// The region of the draft slabs in the state and conv buffers, as a slot index: the region
+    /// after the last slot.
+    slab_slot: u32,
+    /// The state buffer and the conv buffer of each layer of the range. A KV layer holds a null
+    /// handle.
+    state: []const vk.Buffer,
+    conv: []const vk.Buffer,
+    /// The index of each layer of the range among the recurrent layers. Null: a KV layer.
+    gdn_index: []const ?u32,
+    /// The kept inputs of the draft rows, and where each region sits.
+    kept: vk.Buffer,
+    kept_layout: KeptLayout,
+    /// The scratch buffers of the kept activations, in `fused_drafts.kept_acts` order.
+    acts: [fused_drafts.kept_acts.len]vk.Buffer,
+    /// The verify run of this step. Null: the step holds no draft row.
+    run: ?DraftRows,
+};
 
 /// The layer kernel set of the step entry `kind`.
 pub fn FusedLayerKernels(comptime kind: StepKind) type {
@@ -158,6 +199,11 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
         attn_plan: attn_split.AttnPlan,
         attn_shape: kernels.AttnShape,
         step: Step,
+        /// The draft state of a runner with drafting on. Null: drafting off, so a recurrent layer
+        /// binds no replay set.
+        drafts: ?Drafts = null,
+        /// The one op that every pass of this value marks. Null: each op marks itself.
+        mark_as: ?LayerOp = null,
 
         /// Record the RMS norm of `x` into `x_norm` with the norm weight that the set of `op`
         /// binds. A rotating norm also writes the rotated rows into `x_norm_rotated`.
@@ -337,7 +383,7 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
             const src = fused_commands.recordKvCommit(self.vkd.*, self.cb, self.commit, n);
             const narrowed = self.commit.kv_dtype != .f32;
             if (narrowed) {
-                self.prof.mark(self.cb, .initOne(.kv_commit), .narrow);
+                self.markOp(.kv_commit, .narrow);
             }
 
             switch (kind) {
@@ -364,7 +410,7 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
             }
 
             fused_commands.barrierTransferToShader(self.vkd.*, self.cb);
-            self.prof.mark(self.cb, .initOne(.kv_commit), if (narrowed) .copy else null);
+            self.markOp(.kv_commit, if (narrowed) .copy else null);
         }
 
         /// Record the attention of each step row over the positions `0..=pos` of its slot.
@@ -449,7 +495,9 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
             // Read the sets of a recurrent layer, which holds no KV.
             assert(self.kv_index[self.rangeIndex(layer)] == null);
             const rotates = self.opRotates(layer, .gdn);
-            const sets = self.opSets(layer, .gdn, if (rotates) 4 else 3);
+            // A runner with drafting on binds the replay set of the commit after the scan set.
+            const own: usize = if (self.drafts != null) 4 else 3;
+            const sets = self.opSets(layer, .gdn, own + @intFromBool(rotates));
             const g = self.card.gdn.?;
             const eps = self.card.rms_norm_eps;
             const n = self.rowCount();
@@ -459,12 +507,13 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
                 .decode, .decode_batch => {
                     // Record one dispatch per same-slot run. Runs touch disjoint state and rows,
                     // so no barrier sits between them. The run loop ends after `rowCount` rows.
+                    // A run ends before the draft rows of its slot, which step the draft slabs.
                     const k_gdn = &self.op_resources.gdn.?;
                     var start: u32 = 0;
                     while (start < n) {
                         const slot = self.rowSlot(start);
                         var end: u32 = start + 1;
-                        while (end < n and self.rowSlot(end) == slot) {
+                        while (end < n and self.rowSlot(end) == slot and !self.isDraftRow(end)) {
                             end += 1;
                         }
 
@@ -482,6 +531,13 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
                             slot * self.recurrent.conv,
                         );
                         start = end;
+                        while (start < n and self.isDraftRow(start)) {
+                            start += 1;
+                        }
+                    }
+
+                    if (self.draftRows()) |run| {
+                        self.gdnDraftRows(layer, sets[0], run);
                     }
                 },
                 .prefill_chunk => {
@@ -499,7 +555,7 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
                         eps,
                     );
                     fused_commands.barrierShader(self.vkd.*, self.cb);
-                    self.prof.mark(self.cb, .initOne(.gdn), .conv);
+                    self.markOp(.gdn, .conv);
                     k_chunk.recordScan(
                         self.cb,
                         sets[2],
@@ -515,8 +571,100 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
             // Close the pass with a barrier and a profile mark.
             self.closeShader(.gdn, if (kind == .prefill_chunk) .scan else null);
             if (rotates) {
-                self.rotate(sets[3], self.width(.mix_o));
+                self.rotate(sets[own], self.width(.mix_o));
             }
+        }
+
+        /// Record the two norms of a next-token block: the embedding rows in `x` into the first
+        /// half of each row of `pair`, and the hidden rows in `mix_out` into the second half.
+        pub fn pair(self: *Self, layer: u32) void {
+            assert(layer == self.card.n_layers);
+            const d = self.width(.x);
+            assert(self.width(.mix_out) == d);
+            assert(self.width(.pair) == 2 * d);
+
+            const sets = self.opSets(layer, .nextn_pair, 2);
+            const k_pair = &self.op_resources.pair.?;
+            const eps = self.card.rms_norm_eps;
+            const rows = self.rowCount();
+            k_pair.recordInto(self.cb, sets[0], rows, d, eps, 2 * d, 0);
+            k_pair.recordInto(self.cb, sets[1], rows, d, eps, 2 * d, d);
+            self.closeShader(.nextn_pair, null);
+        }
+
+        /// Record the draft rows `run` of a verify run on the draft slabs of a recurrent layer.
+        /// The pending row stepped the slabs of its slot before this call. One transfer pass
+        /// copies those slabs to the draft slabs and keeps the inputs of the draft rows.
+        fn gdnDraftRows(self: *Self, layer: u32, set: vk.DescriptorSet, run: DraftRows) void {
+            const d = &self.drafts.?;
+            const r = self.rangeIndex(layer);
+            assert(d.gdn_index[r] != null);
+            assert(run.count >= 1);
+            assert(run.pending + run.count < self.rowCount());
+
+            const vkd = self.vkd.*;
+            const slot = self.rowSlot(run.pending);
+            assert(slot < d.slab_slot);
+            const state_bytes: vk.DeviceSize = @as(vk.DeviceSize, self.recurrent.state) * 4;
+            const conv_bytes: vk.DeviceSize = @as(vk.DeviceSize, self.recurrent.conv) * 4;
+            const copy = fused_commands.copyDeviceToDevice;
+            fused_commands.barrierShaderToTransferWrite(vkd, self.cb);
+            copy(
+                vkd,
+                self.cb,
+                d.state[r],
+                slot * state_bytes,
+                d.state[r],
+                d.slab_slot * state_bytes,
+                state_bytes,
+            );
+            copy(
+                vkd,
+                self.cb,
+                d.conv[r],
+                slot * conv_bytes,
+                d.conv[r],
+                d.slab_slot * conv_bytes,
+                conv_bytes,
+            );
+            const first_draft = run.pending + 1;
+            const g = d.gdn_index[r].?;
+            for (d.acts, 0..) |act, a| {
+                const row_bytes = d.kept_layout.rowBytes(a);
+                const to = d.kept_layout.regionOffset(g, a);
+                copy(vkd, self.cb, act, first_draft * row_bytes, d.kept, to, run.count * row_bytes);
+            }
+
+            fused_commands.barrierTransferToShader(vkd, self.cb);
+
+            const g_card = self.card.gdn.?;
+            const draft_state = d.slab_slot * self.recurrent.state;
+            const draft_conv = d.slab_slot * self.recurrent.conv;
+            self.op_resources.gdn.?.recordRun(
+                self.cb,
+                set,
+                g_card.group_count,
+                g_card.time_step_rank,
+                g_card.state_size,
+                g_card.conv_kernel,
+                self.card.rms_norm_eps,
+                run.count,
+                first_draft,
+                draft_state,
+                draft_conv,
+            );
+        }
+
+        /// The draft rows of the verify run of this step. Null: the step holds none.
+        fn draftRows(self: *const Self) ?DraftRows {
+            const d = self.drafts orelse return null;
+            return d.run;
+        }
+
+        /// True when step row `i` is a draft row of the verify run of this step.
+        fn isDraftRow(self: *const Self, i: u32) bool {
+            const run = self.draftRows() orelse return false;
+            return i > run.pending and i <= run.pending + run.count;
         }
 
         /// True when a folded weight reads the output of `op` in `layer`.
@@ -539,7 +687,7 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
                 .sign_off = @intCast(sign_off.?),
             });
             fused_commands.barrierShader(self.vkd.*, self.cb);
-            self.prof.mark(self.cb, .initOne(.hadamard_rotate), null);
+            self.markOp(.hadamard_rotate, null);
         }
 
         /// The step rows of the value.
@@ -575,10 +723,11 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
             };
         }
 
-        /// The index of the model layer `layer` in the tables of the range.
+        /// The index of the model layer `layer` in the tables of the range. The tables of a
+        /// next-token block hold the block at the model index `n_layers`.
         fn rangeIndex(self: *const Self, layer: u32) u32 {
             assert(layer >= self.first_layer);
-            assert(layer < self.card.n_layers);
+            assert(layer <= self.card.n_layers);
             assert(self.kv_index.len == self.bindings.len);
 
             const r = layer - self.first_layer;
@@ -656,7 +805,16 @@ pub fn FusedLayerKernels(comptime kind: StepKind) type {
         /// Close an op, or its last pass `part`: one compute barrier, then the mark.
         fn closeShader(self: *Self, op: LayerOp, part: ?OpPart) void {
             fused_commands.barrierShader(self.vkd.*, self.cb);
-            self.prof.mark(self.cb, .initOne(op), part);
+            self.markOp(op, part);
+        }
+
+        /// Mark the pass `part` of `op`, or the one op of `mark_as` in place of every pass.
+        fn markOp(self: *Self, op: LayerOp, part: ?OpPart) void {
+            if (self.mark_as) |one| {
+                self.prof.mark(self.cb, .initOne(one), null);
+            } else {
+                self.prof.mark(self.cb, .initOne(op), part);
+            }
         }
     };
 }
@@ -677,8 +835,11 @@ pub const OpResources = struct {
     chunk_rows: [3]kernels.DeviceBuffer,
     /// The rotation pass. Null: no weight of the range is folded.
     rotate: ?kernels.HadamardRotate,
+    /// The pair of a next-token block. Null: the runner holds no block.
+    pair: ?kernels.NextnPair,
 
     pub const InitError = kernels.QwenQkNorm.InitError ||
+        kernels.NextnPair.InitError ||
         kernels.SigmoidGate.InitError ||
         kernels.GdnDecode.InitError ||
         kernels.GdnChunkParallel.InitError ||
@@ -690,13 +851,14 @@ pub const OpResources = struct {
 
     /// Build the kernels of the ops that the forward of `DecoderLayer` calls on `card`, and the
     /// GDN chunk rows at `rows` step rows. `plan` picks the head order of the GDN kernels and
-    /// asks for the rotation kernel.
+    /// asks for the rotation kernel. `block` asks for the pair kernel of a next-token block.
     pub fn init(
         comptime DecoderLayer: type,
         ctx: *const vulkan_ctx.Context,
         card: *const loader.ModelCard,
         rows: u32,
         plan: rotation_plan.RangePlan,
+        block: bool,
     ) InitError!OpResources {
         assert(rows >= 1);
         assert(rows <= attn_split.max_plan_rows);
@@ -709,6 +871,7 @@ pub const OpResources = struct {
             .gdn_chunk = null,
             .chunk_rows = @splat(.{ .ctx = ctx }),
             .rotate = null,
+            .pair = null,
         };
         errdefer self.deinit();
 
@@ -733,11 +896,19 @@ pub const OpResources = struct {
             self.rotate = try kernels.HadamardRotate.init(ctx);
         }
 
+        if (block) {
+            self.pair = try kernels.NextnPair.init(ctx);
+        }
+
         return self;
     }
 
     /// Free every kernel and buffer, in reverse construction order. An empty entry frees nothing.
     pub fn deinit(self: *OpResources) void {
+        if (self.pair) |*k| {
+            k.deinit();
+        }
+
         if (self.rotate) |*k| {
             k.deinit();
         }

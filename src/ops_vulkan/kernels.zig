@@ -97,6 +97,7 @@ pub const Rmsnorm = elementwise.Rmsnorm;
 pub const Swiglu = elementwise.Swiglu;
 pub const RmsnormBatch = elementwise.RmsnormBatch;
 pub const QwenQkNorm = elementwise.QwenQkNorm;
+pub const NextnPair = elementwise.NextnPair;
 pub const HadamardRotate = elementwise.HadamardRotate;
 pub const hadamardRotateOneShot = elementwise.hadamardRotateOneShot;
 

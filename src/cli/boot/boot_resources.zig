@@ -214,6 +214,37 @@ pub fn fusedOn(
     };
 }
 
+/// The draft rows of the fused runner of a `run` or `bench-model` boot on `ctxp`, with the draft
+/// line of the boot. The draft state must fit the usable VRAM beside `plan`. `prompt_cache` is
+/// true when the boot moves a prompt cache blob through the runner.
+pub fn fusedDraftRows(
+    comptime Family: type,
+    loaded: *const loader.Loaded,
+    kv_dtype: dtype.KvDtype,
+    drafts: resolve_mod.Drafts,
+    plan: kv_budget.KvPlan,
+    ctxp: anytype,
+    prompt_cache: bool,
+) u32 {
+    if (comptime !fused_build) @compileError("fusedDraftRows needs a fused build");
+
+    var fused = drafts;
+    if (!drafts.explicit) {
+        fused.asked = @min(drafts.asked, limits.draft_rows_default_fused);
+        fused.cpu_rows = @min(drafts.cpu_rows, fused.asked);
+    }
+    const rows = fused.asked;
+    const vram = Family.Fused.draftVram(loaded, kv_dtype, plan.n_slots, plan.window, rows);
+    const reserved = plan.vram.weights +| plan.vram.kv +| plan.vram.logits +| plan.vram.scratch;
+    const planned = reserved +| vram.total();
+    return boot_lines.logFusedDrafts(fused, .{
+        .prompt_cache = prompt_cache,
+        .vram_bytes = vram.total(),
+        .block_kv_bytes = vram.block_kv,
+        .fits = limits.vramPlanFits(ctxp.driver, planned, ctxp.deviceLocalAvailableBytes()),
+    });
+}
+
 /// Log the RAM plan of the all-host placement, or refuse.
 pub fn hostRamPlan(
     io: Io,
