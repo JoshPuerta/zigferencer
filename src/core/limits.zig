@@ -37,6 +37,9 @@ const std = @import("std");
 /// Tensor rank ceiling.
 pub const max_n_dims: u8 = 4;
 
+/// The taps of the Inkling-2 short convolution. The card check refuses a file with another count.
+pub const inkling_conv_taps: u32 = 4;
+
 /// Positions one split of the GPU attention walks. The build feeds it to glslc as ATTN_SPLIT. The
 /// resident and split shaders size their shared score row with it, 1 KiB at 256.
 pub const attn_split_len: u32 = 256;

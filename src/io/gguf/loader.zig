@@ -77,10 +77,6 @@ const llama_foldable = [_][]const u8{
 };
 const qwen35_foldable = llama_foldable ++ [_][]const u8{ "attn_qkv", "attn_gate", "ssm_out" };
 
-/// The short-conv taps that the Inkling-2 ops read. A test pairs it with `inkling.conv_taps`,
-/// because the loader sits below the ops.
-const inkling_conv_taps = 4;
-
 /// The most blocks of one file: `limits.max_layers` trunk layers and as many next-token blocks.
 /// The per-layer arrays hold one value per block, so the read checks this bound first.
 const block_count_max = 2 * limits.max_layers;
@@ -1476,11 +1472,11 @@ fn checkInklingTables(
         return error.BadKeyValue;
     }
 
-    if (k.conv_taps != inkling_conv_taps) {
+    if (k.conv_taps != limits.inkling_conv_taps) {
         refuse(
             refusal_level,
             "{s}: the card value shortconv.l_cache is {d}, and the short conv reads {d} taps",
-            .{ file, k.conv_taps, inkling_conv_taps },
+            .{ file, k.conv_taps, limits.inkling_conv_taps },
         );
         return error.BadKeyValue;
     }
@@ -1971,12 +1967,6 @@ fn zeroDim(dims: []const Dim, gdn: ?GdnParams) ?[]const u8 {
 
 // -- tests ------------------------------------------------------------------
 
-const inkling_ops = @import("../../ops/inkling.zig");
-
-test "the loader takes the short-conv tap count of the Inkling-2 op" {
-    comptime assert(inkling_conv_taps == inkling_ops.conv_taps);
-}
-
 test "zeroDim: the first zero card dimension or GDN parameter, else null" {
     const good = [_]Dim{ .{ .key = "a", .value = 1 }, .{ .key = "b", .value = 7 } };
     const gdn: GdnParams = .{
@@ -2093,7 +2083,7 @@ fn smallCard(comptime arch: Arch) ModelCard {
             .vocab_rows = 2 * card_tokens.len,
             .sliding_window = 8,
             .window_layers = window_layers,
-            .conv_taps = inkling_conv_taps,
+            .conv_taps = limits.inkling_conv_taps,
             .rel_rank = 4,
             .rel_extent = 8,
             .qk_clip = 4.0,
@@ -2517,10 +2507,10 @@ fn inklingCardCases() [68]CardCase {
             c.inkling.?.log_scale_floor = 0;
         }
         fn tapsThree(c: *ModelCard) void {
-            c.inkling.?.conv_taps = inkling_conv_taps - 1;
+            c.inkling.?.conv_taps = limits.inkling_conv_taps - 1;
         }
         fn tapsFive(c: *ModelCard) void {
-            c.inkling.?.conv_taps = inkling_conv_taps + 1;
+            c.inkling.?.conv_taps = limits.inkling_conv_taps + 1;
         }
         fn expertsZero(c: *ModelCard) void {
             c.inkling.?.moe.experts = 0;

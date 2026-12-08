@@ -80,8 +80,8 @@ pub const depth_eps: f32 = 1e-6;
 /// mix adds the current state.
 const depth_states_max: usize = limits.max_layers + 1;
 
-/// The taps of the short convolution. The card check refuses a file with another count.
-pub const conv_taps: usize = 4;
+/// The taps of the short convolution.
+pub const conv_taps: usize = limits.inkling_conv_taps;
 
 /// The inputs before the current token that the state of a stream keeps.
 const conv_lags: usize = conv_taps - 1;

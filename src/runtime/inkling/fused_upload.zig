@@ -531,7 +531,13 @@ pub fn guard(card: *const loader.ModelCard, refs: []const loader.TensorRef) Erro
             .text = "head_dim must be at most 128",
         },
         .{ .ok = k.rel_rank <= 64, .text = "the relative rank must be at most 64" },
-        .{ .ok = k.conv_taps == 4, .text = "the short conv must hold 4 taps" },
+        .{
+            .ok = k.conv_taps == limits.inkling_conv_taps,
+            .text = std.fmt.comptimePrint(
+                "the short conv must hold {d} taps",
+                .{limits.inkling_conv_taps},
+            ),
+        },
         .{ .ok = k.moe.experts <= limits.moe_experts_max, .text = "too many experts" },
         .{ .ok = k.moe.experts_used <= limits.moe_used_max, .text = "too many experts per row" },
         .{ .ok = k.moe.expert_ffn % 64 == 0, .text = "the expert width must be a multiple of 64" },
