@@ -65,10 +65,12 @@ load_probe() {
 # helper inside a probed op and not a probed op, so the report drops it and lists exactly what
 # `probed_ops` in `tools/simd_probe.zig` names. A probe wrapper, such as
 # `simd_probe.attentionPartF32`, pins one concrete instance of a generic kernel, so the report
-# reads it too. The probe `main` is not a kernel.
+# reads it too. The compiler quotes the name of a function in a generic type, such as
+# `"ops.linear_simd.PanelEntry(.{ ... },4).run"`, and the report reads it without the quotes.
+# The probe `main` is not a kernel.
 all_syms() {
-    grep -oE '^(ops|simd_probe)\.[A-Za-z0-9_.]+:' "$asm_file" |
-        sed 's/:$//' |
+    grep -oE '^(ops|simd_probe)\.[A-Za-z0-9_.]+:|^"(ops|simd_probe)\.[^"]+":' "$asm_file" |
+        sed -e 's/:$//' -e 's/^"\(.*\)"$/\1/' |
         grep -vE '(__anon_[0-9]+|^simd_probe\.main)$' |
         sort -u
 }
@@ -79,7 +81,7 @@ dump_kernel() {
     local sym="$1" body
     echo "== $sym  (target: $arch) =="
     body="$(awk -v s="$sym:" '
-        $0 == s { f = 1 }
+        $0 == s || $0 == "\"" substr(s, 1, length(s) - 1) "\":" { f = 1 }
         f && /^[[:space:]]*\.size[[:space:]]/ { exit }
         f { print }
     ' "$asm_file" |
@@ -103,8 +105,9 @@ dump_kernel() {
 # that `all_syms` states.
 readonly width_awk='
 function declkey(s,   d) { d = s; sub(/.*\./, "", d); return d }
-/^(ops|simd_probe)\.[A-Za-z0-9_.]+:$/ {
+/^(ops|simd_probe)\.[A-Za-z0-9_.]+:$|^"(ops|simd_probe)\.[^"]+":$/ {
     cur = substr($0, 1, length($0) - 1)
+    gsub(/"/, "", cur)
     if (cur ~ /__anon_[0-9]+/ || cur == "simd_probe.main") { cur = ""; next }
     if (!(cur in seen)) { seen[cur] = 1; order[++n] = cur }
     next
