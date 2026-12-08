@@ -225,6 +225,27 @@ pub fn wantLogitsFirst(rows: []const StepRow) u32 {
     return first;
 }
 
+/// The index of the first row that starts a slot at a position other than `next_pos[slot]`, or
+/// null. The rows of a slot ascend by one, so the first row of a slot names its start.
+pub fn firstBadStart(rows: []const StepRow, next_pos: []const u32) ?usize {
+    for (rows, 0..) |r, i| {
+        const starts_slot = i == 0 or rows[i - 1].slot != r.slot;
+        if (starts_slot and r.pos != next_pos[r.slot]) return i;
+    }
+
+    return null;
+}
+
+/// Set the next position of each slot to one past its last row.
+pub fn noteEnds(rows: []const StepRow, next_pos: []u32) void {
+    for (rows, 0..) |r, i| {
+        const ends_slot = i + 1 == rows.len or rows[i + 1].slot != r.slot;
+        if (ends_slot) {
+            next_pos[r.slot] = r.pos + 1;
+        }
+    }
+}
+
 // -- helpers ----------------------------------------------------------------
 
 /// The rule of draft row `i`: it follows the pending row or another draft row of its slot, and it
@@ -380,4 +401,18 @@ test "chunkRows: a chunk with no logits holds no want_logits row" {
         try std.testing.expect(!r.want_logits);
         try std.testing.expectEqual(@as(u32, @intCast(i)), r.pos);
     }
+}
+
+test "firstBadStart and noteEnds: the first row of a slot names its start, the last sets the next" {
+    var next_pos = [_]u32{ 3, 0 };
+    const rows = [_]StepRow{
+        .{ .slot = 0, .token = 1, .pos = 3, .want_logits = false },
+        .{ .slot = 0, .token = 2, .pos = 4, .want_logits = true },
+        .{ .slot = 1, .token = 3, .pos = 1, .want_logits = true },
+    };
+    try std.testing.expectEqual(@as(?usize, 2), firstBadStart(&rows, &next_pos));
+    try std.testing.expectEqual(@as(?usize, null), firstBadStart(rows[0..2], &next_pos));
+    noteEnds(&rows, &next_pos);
+    try std.testing.expectEqualSlices(u32, &.{ 5, 2 }, &next_pos);
+    try std.testing.expectEqual(@as(?usize, null), firstBadStart(&.{}, &next_pos));
 }

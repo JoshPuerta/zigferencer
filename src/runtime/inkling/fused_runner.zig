@@ -488,7 +488,7 @@ pub const InklingFusedRunner = struct {
 
         const n_floats = @as(usize, n_logits) * self.card.vocab_size;
         @memcpy(self.logits[0..n_floats], self.commands.stage_out.sliceTyped(f32, n_floats));
-        self.noteEnds(rows);
+        step_row.noteEnds(rows, self.next_pos);
         if (active) {
             try self.deliverProbe(rows, &copies.?, probe);
         }
@@ -588,7 +588,7 @@ pub const InklingFusedRunner = struct {
         const t_rec = std.Io.Clock.Timestamp.now(io, .awake);
         try self.commands.submitWaitUntimed();
         const t_wait = std.Io.Clock.Timestamp.now(io, .awake);
-        self.noteEnds(rows);
+        step_row.noteEnds(rows, self.next_pos);
         const n_floats = @as(usize, n_logits) * self.card.vocab_size;
         @memcpy(self.logits[0..n_floats], self.commands.stage_out.sliceTyped(f32, n_floats));
 
@@ -686,11 +686,8 @@ pub const InklingFusedRunner = struct {
 
     /// Refuse a row set whose first row of a slot is not the next position of that slot.
     fn checkStarts(self: *const Self, rows: []const StepRow) !void {
-        for (rows, 0..) |r, i| {
-            const starts_slot = i == 0 or rows[i - 1].slot != r.slot;
-            if (starts_slot and r.pos != self.next_pos[r.slot]) {
-                return self.refuseStart(r.slot, r.pos);
-            }
+        if (step_row.firstBadStart(rows, self.next_pos)) |i| {
+            return self.refuseStart(rows[i].slot, rows[i].pos);
         }
     }
 
@@ -704,16 +701,6 @@ pub const InklingFusedRunner = struct {
             slot, pos, self.next_pos[slot],
         });
         return error.PositionNotNext;
-    }
-
-    /// The last row of each slot sets its next position.
-    fn noteEnds(self: *Self, rows: []const StepRow) void {
-        for (rows, 0..) |r, i| {
-            const ends_slot = i + 1 == rows.len or rows[i + 1].slot != r.slot;
-            if (ends_slot) {
-                self.next_pos[r.slot] = r.pos + 1;
-            }
-        }
     }
 
     /// The record of one step row: its slot, its position, and the log scale of the position.

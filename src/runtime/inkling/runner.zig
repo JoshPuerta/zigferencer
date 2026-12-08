@@ -447,17 +447,16 @@ pub const InklingRunner = struct {
         const run = try step_row.verifyRun(rows, 0);
         assert(run == null);
         assert(n_logits <= self.logitRowsMax());
-        for (rows, 0..) |r, i| {
+        for (rows) |r| {
             assert(r.token < self.card.vocab_size);
-            // The rows of a slot ascend by one, so the first row of a slot names its start.
-            const starts_slot = i == 0 or rows[i - 1].slot != r.slot;
-            if (starts_slot and r.pos != self.next_pos[r.slot]) {
-                log.warn(
-                    "slot {d} steps at position {d}, but its next position is {d}",
-                    .{ r.slot, r.pos, self.next_pos[r.slot] },
-                );
-                return error.PositionNotNext;
-            }
+        }
+        if (step_row.firstBadStart(rows, self.next_pos)) |i| {
+            const r = rows[i];
+            log.warn(
+                "slot {d} steps at position {d}, but its next position is {d}",
+                .{ r.slot, r.pos, self.next_pos[r.slot] },
+            );
+            return error.PositionNotNext;
         }
 
         log.debug(
@@ -469,13 +468,7 @@ pub const InklingRunner = struct {
             .f16 => self.forward(f16, probe, rows),
         }
 
-        // The last row of a slot sets its next position.
-        for (rows, 0..) |r, i| {
-            const ends_slot = i + 1 == rows.len or rows[i + 1].slot != r.slot;
-            if (ends_slot) {
-                self.next_pos[r.slot] = r.pos + 1;
-            }
-        }
+        step_row.noteEnds(rows, self.next_pos);
     }
 
     fn prefillRows(
