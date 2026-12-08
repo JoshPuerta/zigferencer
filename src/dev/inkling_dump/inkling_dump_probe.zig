@@ -15,7 +15,7 @@
 //! counts the forward order, not the cache layer of the reference. The compare script maps it.
 //!
 //! Routes. `RoutesFile` is a second output, `--routes-out`. It holds the router logits and the
-//! expert ids of every visit of every row of every step, with no dump position and no filter.
+//! expert ids of every visit of every row of every step, with no dump position and no selection.
 //! The file starts with the line `zfroutes1<TAB>experts<TAB>E<TAB>used<TAB>K<LF>`. Then come the
 //! records, each of `8 + 4 * E + 4 * K` bytes, all little-endian: `pos` (u32, the position of the
 //! row), `visit` (u32, the forward order as in the names above), `E` router logits (f32), and `K`
@@ -33,7 +33,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
-const filter_mod = @import("inkling_dump_filter.zig");
+const limits = zigferencer.limits;
 const Checkpoint = zigferencer.inkling_probe.Checkpoint;
 const StepRow = zigferencer.step_row.StepRow;
 
@@ -77,6 +77,27 @@ pub const gpu_missing = [_]Checkpoint{ .kqv_out, .ffn_moe_gate_up, .ffn_moe_out,
 pub const routes_magic = "zfroutes1";
 
 pub const StepError = Allocator.Error || error{ RankMissing, RankRepeated, RankOutOfRange };
+
+pub const CheckpointSet = std.EnumSet(Checkpoint);
+
+/// One bit per visit. A loop card holds at most `limits.max_layer_visits` visits.
+pub const VisitSet = std.StaticBitSet(limits.max_layer_visits);
+
+/// The checkpoints that a dump keeps: a set of checkpoints times a set of visits. A checkpoint
+/// outside the visits takes no visit, so its checkpoint alone selects it.
+pub const Selection = struct {
+    checkpoints: CheckpointSet,
+    visits: VisitSet,
+
+    pub const all: Selection = .{ .checkpoints = .initFull(), .visits = .initFull() };
+
+    pub fn keeps(self: Selection, cp: Checkpoint, visit: ?u32) bool {
+        if (!self.checkpoints.contains(cp)) return false;
+        const v = visit orelse return true;
+        assert(v < limits.max_layer_visits);
+        return self.visits.isSet(v);
+    }
+};
 
 /// The two files of one dump and the running event and byte counts.
 pub const DumpFiles = struct {
@@ -255,11 +276,11 @@ pub const RoutesFile = struct {
 /// The checkpoints of one step, held until `finish` writes them. `begin` opens a step.
 pub const StepDump = struct {
     gpa: Allocator,
-    /// Null takes every checkpoint.
-    filter: ?*const filter_mod.Filter,
+    /// `embd` is outside it: every step writes `embd`.
+    selection: Selection,
     /// The expert ranks of a row: the `ranks` of a per-expert checkpoint.
     ranks: u32,
-    /// The routes output, or null for none. It sees every row, whatever the target and filter.
+    /// The routes output, or null for none. It sees every row, whatever the target and selection.
     routes: ?*RoutesFile = null,
 
     graph: u32 = 0,
@@ -274,10 +295,10 @@ pub const StepDump = struct {
     /// returns it.
     failed: ?StepError = null,
 
-    pub fn init(gpa: Allocator, filter: ?*const filter_mod.Filter, ranks: u32) StepDump {
+    pub fn init(gpa: Allocator, selection: Selection, ranks: u32) StepDump {
         assert(ranks >= 1);
         assert(ranks <= ranks_max);
-        return .{ .gpa = gpa, .filter = filter, .ranks = ranks };
+        return .{ .gpa = gpa, .selection = selection, .ranks = ranks };
     }
 
     pub fn deinit(self: *StepDump) void {
@@ -365,11 +386,7 @@ pub const StepDump = struct {
 
         const target = self.target orelse return;
         if (r.pos != target) return;
-
-        var name_buf: [name_bytes_max]u8 = undefined;
-        if (self.filter) |f| {
-            if (!f.matches(nameOf(&name_buf, cp, visit))) return;
-        }
+        if (!self.selection.keeps(cp, visit)) return;
 
         self.put(cp, visit, rank, kind, bits) catch |err| {
             self.failed = err;
@@ -485,7 +502,7 @@ comptime {
 }
 
 test "StepDump: embd keeps every row, the dump row keeps its ranks in rank order" {
-    var dump: StepDump = .init(testing.allocator, null, 2);
+    var dump: StepDump = .init(testing.allocator, .all, 2);
     defer dump.deinit();
     const probe: Probe = .{ .dump = &dump };
 
@@ -531,10 +548,9 @@ test "StepDump: embd keeps every row, the dump row keeps its ranks in rank order
     try testing.expectEqual(@as(u32, 11), std.mem.readInt(u32, data[40..44], .little));
 }
 
-test "StepDump: a step with no dump row writes embd alone, and the filter drops names" {
-    var f: filter_mod.Filter = undefined;
-    try f.compile("^l_out-");
-    var dump: StepDump = .init(testing.allocator, &f, 1);
+test "StepDump: a step with no dump row writes embd alone, and the selection drops checkpoints" {
+    var selection: Selection = .{ .checkpoints = .initOne(.l_out), .visits = .initFull() };
+    var dump: StepDump = .init(testing.allocator, selection, 1);
     defer dump.deinit();
     const probe: Probe = .{ .dump = &dump };
     const r: StepRow = .{ .slot = 0, .token = 1, .pos = 0, .want_logits = true };
@@ -551,10 +567,27 @@ test "StepDump: a step with no dump row writes embd alone, and the filter drops 
     probe.floats(.ffn_out, 0, r, 0, &.{3});
     try testing.expectEqual(@as(usize, 1), dump.entries.items.len);
     try testing.expectEqual(Checkpoint.l_out, dump.entries.items[0].cp);
+    dump.entries.clearRetainingCapacity();
+    dump.values.clearRetainingCapacity();
+    dump.embd.clearRetainingCapacity();
+
+    // A visit outside the set drops a visited checkpoint. A checkpoint without a visit stays.
+    selection.checkpoints.insert(.result_norm);
+    selection.visits = .initEmpty();
+    selection.visits.set(2);
+    dump.selection = selection;
+    dump.begin(2, 1, 0);
+    probe.floats(.embd, null, r, 0, &.{1});
+    probe.floats(.l_out, 1, r, 0, &.{2});
+    probe.floats(.l_out, 2, r, 0, &.{3});
+    probe.floats(.result_norm, null, r, 0, &.{4});
+    try testing.expectEqual(@as(usize, 2), dump.entries.items.len);
+    try testing.expectEqual(@as(?u32, 2), dump.entries.items[0].visit);
+    try testing.expectEqual(Checkpoint.result_norm, dump.entries.items[1].cp);
 }
 
 test "StepDump: a missing rank and a repeated rank are errors, not zeros" {
-    var dump: StepDump = .init(testing.allocator, null, 2);
+    var dump: StepDump = .init(testing.allocator, .all, 2);
     defer dump.deinit();
     const probe: Probe = .{ .dump = &dump };
     const r: StepRow = .{ .slot = 0, .token = 1, .pos = 0, .want_logits = true };
@@ -585,10 +618,9 @@ test "StepDump: a missing rank and a repeated rank are errors, not zeros" {
     try testing.expectError(error.RankOutOfRange, dump.finish(&files));
 }
 
-test "RoutesFile: every row and visit becomes one record, with no target and no filter" {
-    var f: filter_mod.Filter = undefined;
-    try f.compile("^nothing-matches$");
-    var dump: StepDump = .init(testing.allocator, &f, 2);
+test "RoutesFile: every row and visit becomes one record, with no target and no selection" {
+    const none: Selection = .{ .checkpoints = .initEmpty(), .visits = .initFull() };
+    var dump: StepDump = .init(testing.allocator, none, 2);
     defer dump.deinit();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -637,6 +669,6 @@ test "RoutesFile: every row and visit becomes one record, with no target and no 
     try testing.expectEqual(@as(f32, 16), first);
     try testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, r2[20..24], .little));
     try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, r2[24..28], .little));
-    // The filter and the missing target keep the dump itself empty but for embd.
+    // The empty selection and the missing target keep the dump itself empty but for embd.
     try testing.expectEqual(@as(usize, 0), dump.entries.items.len);
 }

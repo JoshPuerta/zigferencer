@@ -30,7 +30,6 @@ test {
     _ = @import("compare_logits_cmd.zig");
     _ = @import("gpu_selftest/gpu_selftest_rate.zig");
     _ = @import("inkling_dump/inkling_dump_cmd.zig");
-    _ = @import("inkling_dump/inkling_dump_filter.zig");
     _ = @import("inkling_dump/inkling_dump_probe.zig");
     _ = @import("gpu_selftest/gpu_selftest_roof.zig");
     _ = @import("gpu_selftest/gpu_selftest_span.zig");

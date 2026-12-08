@@ -21,6 +21,9 @@
 //!
 //! Bounds. A dump holds at most `positions_max` positions. One position writes every checkpoint
 //! of every visit, so a long prompt never writes its whole history.
+//!
+//! Selection. `--checkpoints` and `--visits` select a set of checkpoints times a set of visits. A
+//! visit past the visits of the file is a usage error, so a selection never drops a visit silently.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -46,7 +49,6 @@ const thread_policy = zigferencer.thread_policy;
 const Pool = zigferencer.pool.Pool;
 const StepRow = step_row.StepRow;
 
-const filter_mod = @import("inkling_dump_filter.zig");
 const probe_mod = @import("inkling_dump_probe.zig");
 const logits_file = @import("../bench_model/bench_model_logits.zig");
 
@@ -54,6 +56,8 @@ const log = std.log.scoped(.inkling_dump);
 
 const Runner = zigferencer.family.Of(.inkling2_loop).Cpu;
 const GpuRunner = zigferencer.family.Of(.inkling2_loop).Fused;
+const Checkpoint = zigferencer.inkling_probe.Checkpoint;
+const Selection = probe_mod.Selection;
 const fused_build = build_options.use_vulkan_fused_ops;
 
 // -- constants --------------------------------------------------------------
@@ -62,6 +66,15 @@ const fused_build = build_options.use_vulkan_fused_ops;
 pub const positions_max = 64;
 
 const io_buffer_bytes = 64 * 1024;
+
+/// The dump names of every checkpoint, in forward order, for the usage errors.
+const checkpoint_names: []const u8 = namesText(1 << 16);
+
+/// The same names in lines of at most `help_names_width` bytes, for `--help`.
+const checkpoint_names_help: []const u8 = namesText(help_names_width);
+
+/// A line of this width fits between the text column of `--help` and its right margin.
+const help_names_width = 64;
 
 // -- types ------------------------------------------------------------------
 
@@ -72,7 +85,8 @@ const Flags = struct {
     force_tokens: ?[]const u8 = null,
     max_tokens: ?u32 = null,
     dump_dir: []const u8 = "inkling-dump",
-    dump_filter: ?[]const u8 = null,
+    checkpoints: ?[]const u8 = null,
+    visits: ?[]const u8 = null,
     routes_out: ?[]const u8 = null,
     tokens: []const u8 = "end",
     backend: Backend = .cpu,
@@ -96,7 +110,7 @@ const Flags = struct {
         \\  zigferencer-dev inkling-dump Inkling-2-Mini-Uncensored-AD-IQ2_M \
         \\      --prompt "The capital of France is" --dump-dir p1-ours
         \\  zigferencer-dev inkling-dump Inkling-2-Mini-Uncensored-AD-IQ2_M --prompt "$P" \
-        \\      --force-tokens ref.bin -n 36 --tokens end+35 --dump-filter '^(l_out|ffn_moe_topk)-'
+        \\      --force-tokens ref.bin -n 36 --tokens end+35 --checkpoints l_out,ffn_moe_topk
         \\
         ,
     };
@@ -115,12 +129,18 @@ const Flags = struct {
             .text = "the folder of data.bin, index.tsv, and meta.txt",
             .value = "DIR",
         },
-        .dump_filter = args.Doc{
-            .text = "keep the checkpoints whose name holds a match of RE.\n" ++
-                "ECMAScript search syntax, a subset: . ^ $ ( ) | * + ? [ ] \\d.\n" ++
-                "embd is written for every step, whatever the filter",
-            .value = "RE",
+        .checkpoints = args.Doc{
+            .text = "keep these checkpoints, comma-separated, or none. The names:\n" ++
+                checkpoint_names_help ++ ".\n" ++
+                "embd is written for every step, whatever the selection",
+            .value = "LIST",
             .default = "every checkpoint",
+        },
+        .visits = args.Doc{
+            .text = "keep these visits, comma-separated. A checkpoint outside the visits\n" ++
+                "(embd, norm, result_norm, result_output) takes no visit",
+            .value = "LIST",
+            .default = "every visit",
         },
         .routes_out = args.Doc{
             .text = "write the router logits and the expert ids of every visit of every row\n" ++
@@ -171,6 +191,10 @@ pub const Summary = struct {
 
 pub const PositionsError = error{ BadPositions, TooManyPositions, PositionPastRun };
 
+pub const CheckpointsError = error{ BadCheckpoints, UnknownCheckpoint };
+
+pub const VisitsError = error{ BadVisits, VisitPastLimit };
+
 // -- api --------------------------------------------------------------------
 
 pub fn run(ctx: context.Context) !void {
@@ -184,6 +208,8 @@ pub fn run(ctx: context.Context) !void {
         return args.fail(io, "--backend gpu needs a build with -Dops-backend=vulkan_fused", .{});
     }
 
+    const selection = try selectionOf(io, flags);
+
     const path = try modelPath(ctx, flags.model);
     var loaded = try loader.load(io, ctx.arena, path);
     defer loaded.close();
@@ -192,6 +218,15 @@ pub fn run(ctx: context.Context) !void {
         return args.fail(io, "{s} is a {t} file, not an Inkling-2 file", .{ path, card.arch });
     }
     try boot_resources.checkLoaded(&loaded);
+
+    if (flags.visits != null) {
+        const visit_count = card.inkling.?.loop.visits(card.n_layers);
+        if (firstVisitFrom(selection.visits, visit_count)) |visit| {
+            return args.fail(io, "--visits: visit {d} is past the {d} visits of {s} (0..{d})", .{
+                visit, visit_count, path, visit_count - 1,
+            });
+        }
+    }
 
     const v = try vocab_mod.buildFromParsed(ctx.arena, loaded.parsed);
     const ids = try bpe.encodeAlloc(&v, ctx.arena, prompt, true);
@@ -220,13 +255,6 @@ pub fn run(ctx: context.Context) !void {
     const targets = parsePositions(&target_buf, flags.tokens, prompt_len, total_len) catch |err|
         return args.fail(io, "--tokens {s}: {t}", .{ flags.tokens, err });
 
-    var filter: ?*filter_mod.Filter = null;
-    if (flags.dump_filter) |pattern| {
-        const f = try ctx.arena.create(filter_mod.Filter);
-        f.compile(pattern) catch |err| return args.fail(io, "--dump-filter: {t}", .{err});
-        filter = f;
-    }
-
     const turn: Turn = .{
         .prompt = ids,
         .forced = forced,
@@ -235,8 +263,8 @@ pub fn run(ctx: context.Context) !void {
         .targets = targets,
     };
     switch (flags.backend) {
-        .cpu => try runCpu(ctx, flags, path, &loaded, filter, turn),
-        .gpu => try runGpu(ctx, flags, path, &loaded, filter, turn),
+        .cpu => try runCpu(ctx, flags, path, &loaded, selection, turn),
+        .gpu => try runGpu(ctx, flags, path, &loaded, selection, turn),
     }
 }
 
@@ -369,6 +397,51 @@ pub fn parsePositions(
     return list[0..unique];
 }
 
+/// Parse a list of checkpoint dump names, or `none` for the empty set. `bad` takes the first
+/// unknown name.
+pub fn parseCheckpoints(
+    text: []const u8,
+    bad: *[]const u8,
+) CheckpointsError!probe_mod.CheckpointSet {
+    if (std.mem.eql(u8, std.mem.trim(u8, text, " "), "none")) return .initEmpty();
+
+    var set: probe_mod.CheckpointSet = .initEmpty();
+    var items = std.mem.splitScalar(u8, text, ',');
+    while (items.next()) |raw| {
+        const item = std.mem.trim(u8, raw, " ");
+        if (item.len == 0) return error.BadCheckpoints;
+        if (std.mem.eql(u8, item, "none")) return error.BadCheckpoints;
+        set.insert(checkpointOf(item) orelse {
+            bad.* = item;
+            return error.UnknownCheckpoint;
+        });
+    }
+
+    assert(set.count() >= 1);
+    return set;
+}
+
+/// Parse a list of visit numbers. Each number must lie below `limits.max_layer_visits`.
+pub fn parseVisits(text: []const u8) VisitsError!probe_mod.VisitSet {
+    var set: probe_mod.VisitSet = .initEmpty();
+    var items = std.mem.splitScalar(u8, text, ',');
+    while (items.next()) |raw| {
+        const item = std.mem.trim(u8, raw, " ");
+        if (item.len == 0) return error.BadVisits;
+        // `parseInt` takes a sign, and an overflow then means a big number alone.
+        if (std.mem.indexOfNone(u8, item, "0123456789") != null) return error.BadVisits;
+        const v = std.fmt.parseInt(u32, item, 10) catch |err| switch (err) {
+            error.Overflow => return error.VisitPastLimit,
+            error.InvalidCharacter => unreachable,
+        };
+        if (v >= limits.max_layer_visits) return error.VisitPastLimit;
+        set.set(v);
+    }
+
+    assert(set.count() >= 1);
+    return set;
+}
+
 // -- helpers ----------------------------------------------------------------
 
 fn runCpu(
@@ -376,7 +449,7 @@ fn runCpu(
     flags: Flags,
     path: []const u8,
     loaded: *const loader.Loaded,
-    filter: ?*filter_mod.Filter,
+    selection: Selection,
     turn: Turn,
 ) !void {
     const io = ctx.io;
@@ -396,7 +469,7 @@ fn runCpu(
         .policy = policy,
         .kv_dtype = flags.kv_dtype,
     });
-    try dumpRun(ctx, flags, path, loaded, filter, turn, &runner, policy.n_threads);
+    try dumpRun(ctx, flags, path, loaded, selection, turn, &runner, policy.n_threads);
 }
 
 fn runGpu(
@@ -404,7 +477,7 @@ fn runGpu(
     flags: Flags,
     path: []const u8,
     loaded: *const loader.Loaded,
-    filter: ?*filter_mod.Filter,
+    selection: Selection,
     turn_in: Turn,
 ) !void {
     // `run` refuses the flag in a build without the fused runner, before the model loads.
@@ -428,7 +501,7 @@ fn runGpu(
             .max_rows = turn.ub,
         });
         defer runner.deinit();
-        try dumpRun(ctx, flags, path, loaded, filter, turn, runner, 0);
+        try dumpRun(ctx, flags, path, loaded, selection, turn, runner, 0);
     }
 }
 
@@ -438,7 +511,7 @@ fn dumpRun(
     flags: Flags,
     path: []const u8,
     loaded: *const loader.Loaded,
-    filter: ?*filter_mod.Filter,
+    selection: Selection,
     turn: Turn,
     runner: anytype,
     threads: u32,
@@ -448,7 +521,7 @@ fn dumpRun(
     var files: probe_mod.DumpFiles = undefined;
     try files.create(io, ctx.arena, Io.Dir.cwd(), flags.dump_dir);
     defer files.close(io);
-    var dump: probe_mod.StepDump = .init(ctx.gpa, filter, card.inkling.?.moe.experts_used);
+    var dump: probe_mod.StepDump = .init(ctx.gpa, selection, card.inkling.?.moe.experts_used);
     defer dump.deinit();
     var routes: probe_mod.RoutesFile = undefined;
     if (flags.routes_out) |route_path| {
@@ -464,11 +537,14 @@ fn dumpRun(
     if (dump.routes != null) {
         try routes.flush();
     }
-    // Each step writes one `embd` tensor, so any other tensor came from a matched name.
-    if (filter != null and files.event == summary.steps) {
-        log.warn("--dump-filter matched no checkpoint of the dump", .{});
+    // Each step writes one `embd` tensor, so any other tensor came from the selection.
+    var asked = selection.checkpoints;
+    asked.remove(.embd);
+    if (asked.count() > 0 and files.event == summary.steps) {
+        log.warn("the selection matched no checkpoint of the dump", .{});
     }
-    try writeMeta(io, ctx.arena, flags, path, turn, fed_ids, threads);
+    const visit_count = card.inkling.?.loop.visits(card.n_layers);
+    try writeMeta(io, ctx.arena, flags, path, turn, fed_ids, threads, selection, visit_count);
 
     const w = &ctx.stdout.interface;
     try w.print(
@@ -527,6 +603,77 @@ fn position(item: []const u8, prompt_len: u32) PositionsError!u32 {
     return std.fmt.parseInt(u32, item, 10) catch error.BadPositions;
 }
 
+/// The selection of `--checkpoints` and `--visits`. A bad list is a usage error.
+fn selectionOf(io: Io, flags: Flags) error{UsageError}!Selection {
+    var selection: Selection = .all;
+    if (flags.checkpoints) |text| {
+        var bad: []const u8 = text;
+        selection.checkpoints = parseCheckpoints(text, &bad) catch |err| switch (err) {
+            error.BadCheckpoints => return args.fail(
+                io,
+                "--checkpoints {s}: none takes no other name, and an item cannot be empty",
+                .{text},
+            ),
+            error.UnknownCheckpoint => return args.fail(
+                io,
+                "--checkpoints: {s} is not a checkpoint. The names: none " ++ checkpoint_names,
+                .{bad},
+            ),
+        };
+    }
+    if (flags.visits) |text| {
+        selection.visits = parseVisits(text) catch |err| switch (err) {
+            error.BadVisits => return args.fail(io, "--visits {s}: a list of numbers", .{text}),
+            error.VisitPastLimit => return args.fail(
+                io,
+                "--visits {s}: a visit must be below {d}",
+                .{ text, limits.max_layer_visits },
+            ),
+        };
+    }
+
+    return selection;
+}
+
+/// The dump names of every checkpoint, split with `\n` before a line passes `width` bytes.
+fn namesText(comptime width: usize) []const u8 {
+    comptime var text: []const u8 = "";
+    comptime var line: usize = 0;
+    inline for (comptime std.enums.values(Checkpoint), 0..) |cp, i| {
+        const name = comptime cp.dumpName();
+        if (i > 0 and line + 1 + name.len > width) {
+            text = text ++ "\n";
+            line = 0;
+        } else if (i > 0) {
+            text = text ++ " ";
+            line += 1;
+        }
+        text = text ++ name;
+        line += name.len;
+    }
+    return text;
+}
+
+fn checkpointOf(name: []const u8) ?Checkpoint {
+    for (std.enums.values(Checkpoint)) |cp| {
+        if (std.mem.eql(u8, name, cp.dumpName())) return cp;
+    }
+
+    return null;
+}
+
+/// The first visit of `set` at or past `count`, or null when every visit lies below it.
+fn firstVisitFrom(set: probe_mod.VisitSet, count: u32) ?u32 {
+    assert(count >= 1);
+    assert(count <= limits.max_layer_visits);
+    var it = set.iterator(.{});
+    while (it.next()) |v| {
+        if (v >= count) return @intCast(v);
+    }
+
+    return null;
+}
+
 /// The file of `name`: a path that ends in `.gguf`, or the file of a registry name.
 fn modelPath(ctx: context.Context, name: ?[]const u8) ![]const u8 {
     if (name) |n| {
@@ -575,6 +722,8 @@ fn writeMeta(
     turn: Turn,
     fed_ids: []const u32,
     threads: u32,
+    selection: Selection,
+    visit_count: u32,
 ) !void {
     const meta_path = try std.fs.path.join(arena, &.{ flags.dump_dir, "meta.txt" });
     const file = try Io.Dir.cwd().createFile(io, meta_path, .{});
@@ -593,7 +742,21 @@ fn writeMeta(
         }
         try w.writeAll("\n");
     }
-    try w.print("filter\t{s}\n", .{flags.dump_filter orelse ""});
+    try w.writeAll("checkpoints\t");
+    var cps = selection.checkpoints.iterator();
+    var first = true;
+    while (cps.next()) |cp| {
+        try w.print("{s}{s}", .{ if (first) "" else " ", cp.dumpName() });
+        first = false;
+    }
+    try w.writeAll("\nvisits\t");
+    first = true;
+    for (0..visit_count) |v| {
+        if (!selection.visits.isSet(v)) continue;
+        try w.print("{s}{d}", .{ if (first) "" else " ", v });
+        first = false;
+    }
+    try w.writeAll("\n");
     try idLine(w, "positions", turn.targets);
     try idLine(w, "prompt_ids", turn.prompt);
     try idLine(w, "fed_ids", fed_ids);
@@ -672,6 +835,103 @@ test "parsePositions: forms, order, repeats, and refusals" {
     try testing.expectEqual(@as(usize, 64), (try parsePositions(&buf, "0-63", 100, 100)).len);
 }
 
+test "parseCheckpoints: names, none, and refusals that name the unknown item" {
+    var bad: []const u8 = "";
+    const set = try parseCheckpoints("l_out, Qcur,l_out", &bad);
+    try testing.expectEqual(@as(usize, 2), set.count());
+    try testing.expect(set.contains(.l_out));
+    try testing.expect(set.contains(.q_cur));
+    try testing.expectEqual(@as(usize, 0), (try parseCheckpoints("none", &bad)).count());
+
+    // The flag takes the dump names alone, so the enum spelling is unknown.
+    try testing.expectError(error.UnknownCheckpoint, parseCheckpoints("l_out,q_cur", &bad));
+    try testing.expectEqualStrings("q_cur", bad);
+    try testing.expectError(error.UnknownCheckpoint, parseCheckpoints("l_out-3", &bad));
+    try testing.expectError(error.BadCheckpoints, parseCheckpoints("none,l_out", &bad));
+    try testing.expectError(error.BadCheckpoints, parseCheckpoints("l_out,,norm", &bad));
+    try testing.expectError(error.BadCheckpoints, parseCheckpoints("", &bad));
+    for (std.enums.values(Checkpoint)) |cp| {
+        try testing.expect(std.mem.indexOf(u8, checkpoint_names, cp.dumpName()) != null);
+        try testing.expect((try parseCheckpoints(cp.dumpName(), &bad)).contains(cp));
+    }
+    var lines = std.mem.splitScalar(u8, checkpoint_names_help, '\n');
+    while (lines.next()) |line| {
+        try testing.expect(line.len <= help_names_width);
+    }
+}
+
+test "parseVisits: numbers below the limit, and the model bound after the load" {
+    const set = try parseVisits("47, 0,5,0");
+    try testing.expectEqual(@as(usize, 3), set.count());
+    try testing.expect(set.isSet(0) and set.isSet(5) and set.isSet(47));
+    try testing.expect(!set.isSet(1));
+    try testing.expectEqual(@as(?u32, null), firstVisitFrom(set, 48));
+    try testing.expectEqual(@as(?u32, 47), firstVisitFrom(set, 47));
+
+    const top = limits.max_layer_visits - 1;
+    var buf: [16]u8 = undefined;
+    const top_text = try std.fmt.bufPrint(&buf, "{d}", .{top});
+    try testing.expect((try parseVisits(top_text)).isSet(top));
+    const past_text = try std.fmt.bufPrint(&buf, "{d}", .{top + 1});
+    try testing.expectError(error.VisitPastLimit, parseVisits(past_text));
+    try testing.expectError(error.VisitPastLimit, parseVisits("99999999999"));
+    try testing.expectError(error.BadVisits, parseVisits("1,x"));
+    try testing.expectError(error.BadVisits, parseVisits("1,,2"));
+    try testing.expectError(error.BadVisits, parseVisits("-1"));
+    try testing.expectError(error.BadVisits, parseVisits(""));
+}
+
+test "dumpTurn: a selection writes the checkpoints of the full dump that it names, unchanged" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const loaded = try tinyLoaded(arena);
+    const k = loaded.card.inkling.?.loop;
+    const visit_count = k.visits(loaded.card.n_layers);
+
+    const prompt = [_]u32{ 1, 4, 2, 7, 0, 3 };
+    const forced = [_]u32{ 3, 6 };
+    const targets = [_]u32{ prompt.len - 1, prompt.len + forced.len - 1 };
+    const turn: Turn = .{
+        .prompt = &prompt,
+        .forced = &forced,
+        .fed = forced.len,
+        .ub = 4,
+        .targets = &targets,
+    };
+    var bad: []const u8 = "";
+    var some: Selection = .{
+        .checkpoints = try parseCheckpoints("l_out,ffn_moe_topk,result_output", &bad),
+        .visits = try parseVisits("0"),
+    };
+    some.visits.set(visit_count - 1);
+    const none: Selection = .{
+        .checkpoints = try parseCheckpoints("none", &bad),
+        .visits = .initFull(),
+    };
+    var fed: [forced.len]u32 = undefined;
+    const full = try recordOf(arena, &loaded, turn, &fed, .all);
+    const picked = try recordOf(arena, &loaded, turn, &fed, some);
+    try testing.expectEqualStrings("", try recordOf(arena, &loaded, turn, &fed, none));
+
+    // The selected record is the full record without the lines of other names and visits.
+    var want: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, full, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const name = line[0..std.mem.indexOfScalar(u8, line, ' ').?];
+        const dash = std.mem.lastIndexOfScalar(u8, name, '-');
+        const stem = if (dash) |d| name[0..d] else name;
+        const cp = checkpointOf(stem).?;
+        const visit: ?u32 = if (dash) |d| try std.fmt.parseInt(u32, name[d + 1 ..], 10) else null;
+        if (!some.keeps(cp, visit)) continue;
+        try want.print(arena, "{s}\n", .{line});
+    }
+    try testing.expectEqualStrings(want.items, picked);
+    // Each position holds l_out and ffn_moe_topk at two visits, and the head output.
+    try testing.expectEqual(targets.len * 5, std.mem.count(u8, picked, "\n"));
+}
+
 /// The index lines of a dump without the embd lines, with the graph and offset columns cut, and
 /// the values of each line after it. Two dumps of one sequence then compare as text.
 fn dumpRecord(arena: Allocator, dir: Io.Dir) ![]const u8 {
@@ -713,7 +973,13 @@ fn tinyLoaded(arena: Allocator) !loader.Loaded {
 
 /// Dump `turn` on the tiny file and return its record. Every CPU backend reads every weight type
 /// of the file, so a refusal here fails the test.
-fn recordOf(arena: Allocator, loaded: *const loader.Loaded, turn: Turn, fed: []u32) ![]const u8 {
+fn recordOf(
+    arena: Allocator,
+    loaded: *const loader.Loaded,
+    turn: Turn,
+    fed: []u32,
+    selection: Selection,
+) ![]const u8 {
     const total: u32 = @intCast(turn.prompt.len + turn.fed);
     var pool: Pool = undefined;
     try pool.init(testing.io, 2, 0);
@@ -731,7 +997,7 @@ fn recordOf(arena: Allocator, loaded: *const loader.Loaded, turn: Turn, fed: []u
     var files: probe_mod.DumpFiles = undefined;
     try files.create(testing.io, arena, tmp.dir, "dump");
     const ranks = loaded.card.inkling.?.moe.experts_used;
-    var dump: probe_mod.StepDump = .init(testing.allocator, null, ranks);
+    var dump: probe_mod.StepDump = .init(testing.allocator, selection, ranks);
     defer dump.deinit();
     const summary = try dumpTurn(&runner, turn, &dump, &files, fed);
     try files.flush();
@@ -761,7 +1027,7 @@ test "dumpTurn: one-row steps and wide steps dump the same bits on the tiny file
             .ub = ub,
             .targets = &targets,
         };
-        record.* = try recordOf(arena, &loaded, turn, &fed);
+        record.* = try recordOf(arena, &loaded, turn, &fed, .all);
         try testing.expectEqualSlices(u32, &forced, &fed);
     }
 
@@ -798,7 +1064,7 @@ test "dumpTurn: the argmax path feeds its own picks, and a forced run of them du
         .ub = 4,
         .targets = &targets,
     };
-    const argmax_record = try recordOf(arena, &loaded, argmax_turn, &argmax_fed);
+    const argmax_record = try recordOf(arena, &loaded, argmax_turn, &argmax_fed, .all);
     for (argmax_fed) |id| {
         try testing.expect(id < loaded.card.vocab_size);
     }
@@ -806,7 +1072,7 @@ test "dumpTurn: the argmax path feeds its own picks, and a forced run of them du
     var forced_fed: [fed_n]u32 = undefined;
     var forced_turn = argmax_turn;
     forced_turn.forced = &argmax_fed;
-    const forced_record = try recordOf(arena, &loaded, forced_turn, &forced_fed);
+    const forced_record = try recordOf(arena, &loaded, forced_turn, &forced_fed, .all);
     try testing.expectEqualSlices(u32, &argmax_fed, &forced_fed);
     try testing.expectEqualStrings(argmax_record, forced_record);
 }
@@ -848,7 +1114,7 @@ test "dumpTurn: the routes file holds one record per row and visit, and matches 
     try files.create(testing.io, arena, tmp.dir, "dump");
     var routes: probe_mod.RoutesFile = undefined;
     try routes.create(testing.io, arena, tmp.dir, "routes.bin", moe.experts, moe.experts_used);
-    var dump: probe_mod.StepDump = .init(testing.allocator, null, moe.experts_used);
+    var dump: probe_mod.StepDump = .init(testing.allocator, .all, moe.experts_used);
     defer dump.deinit();
     dump.routes = &routes;
     _ = try dumpTurn(&runner, turn, &dump, &files, &fed);
@@ -983,7 +1249,7 @@ fn writeDump(arena: Allocator, dir: Io.Dir, runner: anytype, turn: Turn, fed: []
     try files.create(testing.io, arena, dir, "dump");
     var routes: probe_mod.RoutesFile = undefined;
     try routes.create(testing.io, arena, dir, "routes.bin", moe.experts, moe.experts_used);
-    var dump: probe_mod.StepDump = .init(testing.allocator, null, moe.experts_used);
+    var dump: probe_mod.StepDump = .init(testing.allocator, .all, moe.experts_used);
     defer dump.deinit();
     dump.routes = &routes;
     _ = try dumpTurn(runner, turn, &dump, &files, fed);
