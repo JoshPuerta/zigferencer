@@ -1,10 +1,11 @@
-//! `zigferencer gpu-selftest [gdn|attn|matmul|roof|span]` checks one GPU kernel against its
+//! `zigferencer gpu-selftest [gdn|attn|matmul|roof|span|moe]` checks one GPU kernel against its
 //! verified CPU reference on random inputs. A divergence shows here as a numeric diff
 //! on one kernel, not as wrong tokens many layers deep in an end-to-end run.
 //! Each check stays small, because a long submit is fragile under a translation-layer driver.
 //! `roof` measures the memory rates of the device and the rate of the Q8_0 decode matvec
 //! against them. `span` checks the Q2_0 span matvec of a step of 1 to 8 rows against the f64 sum
-//! and against a one-row dispatch, and it measures its rate.
+//! and against a one-row dispatch, and it measures its rate. `moe` checks the grouped expert
+//! linears, the router, and the picks of Inkling-2-Mini, and it measures the rates.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -19,6 +20,7 @@ const gpu_selftest_gdn = @import("gpu_selftest_gdn.zig");
 const gpu_selftest_matmul = @import("gpu_selftest_matmul.zig");
 const gpu_selftest_roof = @import("gpu_selftest_roof.zig");
 const gpu_selftest_span = @import("gpu_selftest_span.zig");
+const gpu_selftest_moe = @import("gpu_selftest_moe.zig");
 
 // -- types ------------------------------------------------------------------
 
@@ -32,7 +34,7 @@ const Flags = struct {
 
     pub const positional = "kernel";
     pub const help: args.Help = .{
-        .usage = "zigferencer-dev gpu-selftest [gdn|attn|matmul|roof|span] [flags]   " ++
+        .usage = "zigferencer-dev gpu-selftest [gdn|attn|matmul|roof|span|moe] [flags]   " ++
             "(vulkan builds only)",
         .about =
         \\Bit-check one GPU kernel against its CPU reference on random inputs.
@@ -40,13 +42,15 @@ const Flags = struct {
         \\attention kernel set, matmul the Q8_0 prefill matmuls. Exits non-zero on a
         \\numeric mismatch. roof prints the copy, read, and Q8_0 matvec rates of
         \\device memory. span checks the Q2_0 span matvec of 1 to 8 rows and prints
-        \\its rate. Only roof and span read the flags.
+        \\its rate. moe checks the grouped expert linears of Inkling-2-Mini at a
+        \\decode step and a prefill chunk, the router forms, and the router picks,
+        \\and prints their rates. Only roof, span, and moe read the flags.
         \\
         ,
     };
     pub const docs = .{
         .repeat = args.Doc{
-            .text = "roof, span: runs of each line, 1..64",
+            .text = "roof, span, moe: runs of each line, 1..64",
             .default = std.fmt.comptimePrint("{d}", .{gpu_selftest_roof.repeat_default}),
         },
         .roof_mib = args.Doc{
@@ -60,7 +64,7 @@ const Flags = struct {
             .value = "DIR",
         },
         .seed = args.Doc{
-            .text = "roof, span: the seed of the random weights and input",
+            .text = "roof, span, moe: the seed of the random weights and input",
             .value = "N",
             .default = std.fmt.comptimePrint("{d}", .{gpu_selftest_roof.seed_default}),
         },
@@ -99,9 +103,13 @@ pub fn run(ctx: context.Context) !void {
         return gpu_selftest_span.spanCheck(ctx, .{ .repeat = flags.repeat, .seed = flags.seed });
     }
 
+    if (std.mem.eql(u8, which, "moe")) {
+        return gpu_selftest_moe.moeCheck(ctx, .{ .repeat = flags.repeat, .seed = flags.seed });
+    }
+
     return args.fail(
         ctx.io,
-        "unknown kernel '{s}' (expected gdn|attn|matmul|roof|span)",
+        "unknown kernel '{s}' (expected gdn|attn|matmul|roof|span|moe)",
         .{which},
     );
 }

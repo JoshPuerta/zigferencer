@@ -21,9 +21,12 @@
 //
 // Schedule
 //   grid       (min(G, GRID_X), ceil(G / GRID_X), 1), with G = ceil(n / (4 / segments * OUTPUTS)).
-//              Under GROUPED: (G, slots, 1), and G must fit GRID_X.
+//              Under GROUPED: (ceil(G / sets), slots, 1), and G must fit GRID_X.
 //   workgroup  128 lanes as 4 waves of 32. Wave v owns output group v / segments and k segment
-//              v % segments. A workgroup owns 4 / segments groups of OUTPUTS outputs.
+//              v % segments. A workgroup owns 4 / segments groups of OUTPUTS outputs: one output
+//              set. Under GROUPED it walks `sets` adjacent output sets of its slot, so the setup
+//              and the pairs of a chunk serve each set. Pass 1 then decodes UNITS_AHEAD units for
+//              each step and issues their loads before the adds.
 //
 //     pass 1  sum     each lane adds its terms for each row and output, then stores the partials
 //     pass 2  reduce  a tree over each line of 32 * segments partials: at level h, entry i < h
@@ -47,20 +50,22 @@
 //   Pass 2: a level reads adjacent floats of a line, so adjacent threads read different banks.
 //   Waves: the map takes groups of 32 lanes, and the only sync is the workgroup barrier. A driver
 //   that runs 64-lane waves gives the same bits.
-//   Under GROUPED a slot past the used count exits before the first barrier. The exit
-//   depends on the workgroup alone, so every lane of the workgroup takes it.
+//   Under GROUPED a slot past the used count exits after the setup. The exit depends on the
+//   workgroup alone, so every lane of the workgroup takes it. The slot, the offsets, and the
+//   setup tables load in one step, so a workgroup waits for two loads before the pairs.
 //
 // Numerics
 //   Every add of pass 2 is `precise`. With the segments from the shape alone, no blob reorders an
-//   add, and row r gets the one-row bits. The include declares no tolerance: each kernel states
-//   its own bound.
+//   add, and row r gets the one-row bits. Neither `sets` nor UNITS_AHEAD changes the order of an
+//   add. The include declares no tolerance: each kernel states its own bound.
 //
 // Defines
 //   SPAN_SETUP       the declarations that the decode reads, after the lane map
 //   SPAN_UNITS       the units of one output row
 //   SPAN_UNIT(u)     the terms of unit u for each row and output, into partial[r][o]
 //   SPAN_STORE(g, r, o)  the write of line `local`: group g, chunk row r, output o
-//   GROUPED     the grouped form: the grid y axis walks the group slots of a step
+//   GROUPED     the grouped form: the grid y axis walks the group slots of a step, and the push
+//               constants hold `sets` after `pair_div`
 
 // -- configuration ----------------------------------------------------------
 #if !defined(GRID_X) || !defined(OUTPUTS) || !defined(ROWS)
@@ -91,6 +96,64 @@ shared uint lds_pairs[ROWS];
 #endif
 
 // -- main -------------------------------------------------------------------
+// The reduce of both forms: the tree of the header, then the store of the first `lines` threads.
+// The shape depends on segments alone, so every blob adds in one order.
+#define SPAN_REDUCE \
+    uint line_len = segments * LANES + 1u; \
+    for (uint r = 0u; r < ROWS; ++r) { \
+        for (uint o = 0u; o < OUTPUTS; ++o) { \
+            uint line = (group * ROWS + r) * OUTPUTS + o; \
+            lds_partials[line * line_len + seg * LANES + lane] = partial[r][o]; \
+        } \
+    } \
+    barrier(); \
+    uint lines = groups * ROWS * OUTPUTS; \
+    uint level_shift = uint(findLSB(segments * LANES)); \
+    while (level_shift > 0u) { \
+        level_shift -= 1u; \
+        uint half_len = 1u << level_shift; \
+        uint pairs = lines << level_shift; \
+        for (uint t = local; t < pairs; t += WAVES * LANES) { \
+            uint at = (t >> level_shift) * line_len + (t & (half_len - 1u)); \
+            precise float sum = lds_partials[at]; \
+            sum += lds_partials[at + half_len]; \
+            lds_partials[at] = sum; \
+        } \
+        barrier(); \
+    } \
+    if (local < lines) { \
+        uint g = local / (ROWS * OUTPUTS); \
+        uint r = (local / OUTPUTS) % ROWS; \
+        uint o = local % OUTPUTS; \
+        SPAN_STORE(g, r, o) \
+    }
+
+#ifdef GROUPED
+// A step of pass 1 issues the loads of UNITS_AHEAD units before their adds, in unit order. A
+// blob with more rows holds more registers for each unit, so it takes fewer units.
+#if ROWS == 1
+#define UNITS_AHEAD 4
+#elif ROWS <= 3
+#define UNITS_AHEAD 2
+#else
+#define UNITS_AHEAD 1
+#endif
+
+#if UNITS_AHEAD == 4
+#define SPAN_AHEAD(u) \
+    { uint u_0 = u; SPAN_UNIT(u_0) } \
+    { uint u_1 = u + LANES; SPAN_UNIT(u_1) } \
+    { uint u_2 = u + 2u * LANES; SPAN_UNIT(u_2) } \
+    { uint u_3 = u + 3u * LANES; SPAN_UNIT(u_3) }
+#elif UNITS_AHEAD == 2
+#define SPAN_AHEAD(u) \
+    { uint u_0 = u; SPAN_UNIT(u_0) } \
+    { uint u_1 = u + LANES; SPAN_UNIT(u_1) }
+#else
+#define SPAN_AHEAD(u) \
+    { uint u_0 = u; SPAN_UNIT(u_0) }
+#endif
+
 void main() {
     uint local = gl_LocalInvocationID.x;
     uint wave = local / LANES;
@@ -99,28 +162,30 @@ void main() {
     uint groups = WAVES / segments;
     uint group = wave / segments;
     uint seg = wave % segments;
-#ifdef GROUPED
-    uint wg = gl_WorkGroupID.x;
     uint slot = gl_WorkGroupID.y;
-    if (slot >= used_buf.data[0]) {
-        return;
-    }
 
-    uint expert = used_buf.data[1u + slot];
+    // The slot and its pair range load before the setup, so their latency overlaps the setup
+    // loads. A slot past the used count reads the range of expert 0 and exits below.
+    uint used_count = used_buf.data[0];
+    uint slot_expert = used_buf.data[1u + slot];
+    uint expert = slot < used_count ? slot_expert : 0u;
     uint pair_first = offsets_buf.data[expert];
     uint pair_count = offsets_buf.data[expert + 1u] - pair_first;
-#else
-    uint wg = gl_WorkGroupID.y * GRID_X + gl_WorkGroupID.x;
-#endif
-    uint j0 = (wg * groups + group) * OUTPUTS;
 
     // The host passes a k of whole blocks, so the segments split the units evenly.
     SPAN_SETUP
+    if (slot >= used_count) {
+        return;
+    }
+
     uint seg_units = SPAN_UNITS / segments;
     uint unit_begin = seg * seg_units;
     uint unit_end = unit_begin + seg_units;
+    uint set_outputs = groups * OUTPUTS;
+    uint wg_total = (params.n + set_outputs - 1u) / set_outputs;
+    uint wg_first = gl_WorkGroupID.x * params.sets;
+    uint wg_end = min(wg_first + params.sets, wg_total);
 
-#ifdef GROUPED
     // A chunk row past the pairs of the slot reads the last pair and writes nothing.
     for (uint chunk = 0u; chunk < pair_count; chunk += ROWS) {
         uint chunk_rows = min(ROWS, pair_count - chunk);
@@ -129,7 +194,51 @@ void main() {
         }
         barrier();
 
-#endif
+        // The workgroup walks `sets` output sets, so the setup and the pairs serve each of them.
+        for (uint wg = wg_first; wg < wg_end; ++wg) {
+            uint j0 = (wg * groups + group) * OUTPUTS;
+            float partial[ROWS][OUTPUTS];
+            for (uint r = 0u; r < ROWS; ++r) {
+                for (uint o = 0u; o < OUTPUTS; ++o) {
+                    partial[r][o] = 0.0;
+                }
+            }
+
+            // The terms of the units of this lane, UNITS_AHEAD units for each step of the loop.
+            uint u = unit_begin + lane;
+            for (; u + uint(UNITS_AHEAD - 1) * LANES < unit_end; u += uint(UNITS_AHEAD) * LANES) {
+                SPAN_AHEAD(u)
+            }
+
+            for (; u < unit_end; u += LANES) {
+                SPAN_UNIT(u)
+            }
+
+            SPAN_REDUCE
+
+            // The next set or chunk writes the lines and the pairs that this store reads.
+            barrier();
+        }
+    }
+}
+#else
+void main() {
+    uint local = gl_LocalInvocationID.x;
+    uint wave = local / LANES;
+    uint lane = local % LANES;
+    uint segments = params.segments;
+    uint groups = WAVES / segments;
+    uint group = wave / segments;
+    uint seg = wave % segments;
+    uint wg = gl_WorkGroupID.y * GRID_X + gl_WorkGroupID.x;
+    uint j0 = (wg * groups + group) * OUTPUTS;
+
+    // The host passes a k of whole blocks, so the segments split the units evenly.
+    SPAN_SETUP
+    uint seg_units = SPAN_UNITS / segments;
+    uint unit_begin = seg * seg_units;
+    uint unit_end = unit_begin + seg_units;
+
     float partial[ROWS][OUTPUTS];
     for (uint r = 0u; r < ROWS; ++r) {
         for (uint o = 0u; o < OUTPUTS; ++o) {
@@ -142,42 +251,6 @@ void main() {
         SPAN_UNIT(u)
     }
 
-    uint line_len = segments * LANES + 1u;
-    for (uint r = 0u; r < ROWS; ++r) {
-        for (uint o = 0u; o < OUTPUTS; ++o) {
-            uint line = (group * ROWS + r) * OUTPUTS + o;
-            lds_partials[line * line_len + seg * LANES + lane] = partial[r][o];
-        }
-    }
-    barrier();
-
-    // Pass 2: a tree over each line. Level h adds entry i + h into entry i for i < h, and h
-    // halves down to 1. The shape depends on segments alone, so every blob adds in one order.
-    uint lines = groups * ROWS * OUTPUTS;
-    uint level_shift = uint(findLSB(segments * LANES));
-    while (level_shift > 0u) {
-        level_shift -= 1u;
-        uint half_len = 1u << level_shift;
-        uint pairs = lines << level_shift;
-        for (uint t = local; t < pairs; t += WAVES * LANES) {
-            uint at = (t >> level_shift) * line_len + (t & (half_len - 1u));
-            precise float sum = lds_partials[at];
-            sum += lds_partials[at + half_len];
-            lds_partials[at] = sum;
-        }
-        barrier();
-    }
-
-    if (local < lines) {
-        uint g = local / (ROWS * OUTPUTS);
-        uint r = (local / OUTPUTS) % ROWS;
-        uint o = local % OUTPUTS;
-        SPAN_STORE(g, r, o)
-    }
-
-#ifdef GROUPED
-        // The next chunk writes the lines that this store reads.
-        barrier();
-    }
-#endif
+    SPAN_REDUCE
 }
+#endif

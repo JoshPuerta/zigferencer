@@ -86,7 +86,7 @@
 //   4     readonly   u32   offsets[experts + 1], GROUPED only
 //   5     readonly   u32   order[pairs], GROUPED only
 //   6     readonly   u32   used[1 + experts], GROUPED only
-//   push  uint k, uint n, uint segments, and uint pair_div under GROUPED
+//   push  uint k, uint n, uint segments, and uint pair_div, uint sets under GROUPED
 //
 // Defines
 //   GRID_X     workgroups on the x axis, from `limits.reduce_grid_x`
@@ -144,6 +144,7 @@ layout(push_constant) uniform Params {
     uint segments;
 #ifdef GROUPED
     uint pair_div;
+    uint sets;
 #endif
 } params;
 

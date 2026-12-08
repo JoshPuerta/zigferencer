@@ -34,4 +34,5 @@ test {
     _ = @import("inkling_dump/inkling_dump_probe.zig");
     _ = @import("gpu_selftest/gpu_selftest_roof.zig");
     _ = @import("gpu_selftest/gpu_selftest_span.zig");
+    _ = @import("gpu_selftest/gpu_selftest_moe.zig");
 }

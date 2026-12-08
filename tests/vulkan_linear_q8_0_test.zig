@@ -551,6 +551,7 @@ fn runQ20SpanCheck(
 /// outputs after the last row must stay NaN.
 fn runF32RowsCheck(
     allocator: std.mem.Allocator,
+    quant: kernels.LinearReduce.Quant,
     in_features: usize,
     out_features: usize,
     rows: u32,
@@ -579,7 +580,7 @@ fn runF32RowsCheck(
     var weight = try kernels.Q80Weight.initF32(ctx, weight_values, in_features, out_features);
     defer weight.deinit();
 
-    var kernel = try kernels.LinearReduce.init(ctx, .f32);
+    var kernel = try kernels.LinearReduce.init(ctx, quant);
     defer kernel.deinit();
 
     try kernel.dispatchRows(&weight, input, rows, out);
@@ -769,14 +770,23 @@ test "LinearSpan Q2_0: every row count of one and two segments, with tail groups
     }
 }
 
-test "LinearReduce F32: the rows on z give the lane-order bits, none past the last row" {
-    // The GDN gate shape [5120, 48], with one row and with rows past a full wave of outputs.
-    for ([_]u32{ 1, 3, 70 }) |rows| {
-        try runF32RowsCheck(std.testing.allocator, 5120, 48, rows);
+test "LinearReduce F32: the lane-order bits at each k remainder and row count" {
+    // The Inkling-2 router [2304, 128] at decode, a draft round, and a prefill chunk. A step of 8
+    // loads covers 256 values of k, so 100 runs the single loop alone, 300 and 5120 + 40 run both
+    // loops with lanes of unequal counts, and 5120 runs whole steps. A k that is no multiple of 32
+    // leaves the last lanes short.
+    for ([_]u32{ 1, 3, 128 }) |rows| {
+        try runF32RowsCheck(std.testing.allocator, .f32, 2304, 128, rows);
+    }
+    for ([_]usize{ 100, 300, 5120, 5160 }) |k| {
+        try runF32RowsCheck(std.testing.allocator, .f32, k, 33, 2);
     }
 
-    // A k that is no multiple of 32 leaves the last lanes short.
-    try runF32RowsCheck(std.testing.allocator, 100, 33, 2);
+    // The Qwen GDN gate shape [5120, 48] of Bonsai-27B: decode, a draft round, rows past a full
+    // wave of outputs, and the most rows of one step.
+    for ([_]u32{ 1, 3, 70, zigferencer.limits.step_rows_max }) |rows| {
+        try runF32RowsCheck(std.testing.allocator, .f32, 5120, 48, rows);
+    }
 }
 
 test "LinearBatch and LinearGemm Q2_0: each stays within its tolerance of linearF32Q20" {

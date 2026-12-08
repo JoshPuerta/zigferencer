@@ -24,8 +24,8 @@
 //                      2w + o and n / 2 + 2w + o, o < 2
 //
 // Schedule
-//   grid       (spanGroups(n, segments), slots, 1). Workgroup (x, y) owns the output groups of x
-//              for the expert of group slot y.
+//   grid       (ceil(spanGroups(n, segments) / sets), slots, 1). Workgroup (x, y) owns the output
+//              sets x * sets .. x * sets + sets - 1 for the expert of group slot y.
 //   workgroup  128 lanes as 4 waves of 32, with the map of `span_body.glsl`.
 //   lane       Lane L of a wave owns the vec4s L, L + 32, ... of its k segment.
 //
@@ -58,7 +58,7 @@
 //   6     readonly   u32   order[pairs]
 //   7     readonly   u32   used[1 + experts]
 //   8     readonly   vec4  grid[512], the magnitudes of the 256 grid entries
-//   push  uint k, uint n, uint segments, uint pair_div, float beta, float linear_beta
+//   push  uint k, uint n, uint segments, uint pair_div, uint sets, float beta, float linear_beta
 //
 // Defines
 //   GRID_X, OUTPUTS, ROWS, INPUT_F32  as `linear_q2_0_span.comp`, OUTPUTS must be 4
@@ -121,6 +121,7 @@ layout(push_constant) uniform Params {
     uint n;
     uint segments;
     uint pair_div;
+    uint sets;
     float beta;
     float linear_beta;
 } params;

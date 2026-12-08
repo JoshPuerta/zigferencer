@@ -45,7 +45,7 @@
 //   The push constants match `linear_q8_0_reduce.comp`, so one host wrapper records both.
 //
 // Defines
-//   GRID_X  workgroups on the x axis, from `limits.reduce_grid_x`
+//   GRID_X       workgroups on the x axis, from `limits.reduce_grid_x`
 
 #version 450
 
@@ -54,6 +54,10 @@
 #ifndef GRID_X
 #error "GRID_X must come from the build (the vulkan_shaders table)"
 #endif
+
+// A lane step loads 8 element pairs before it adds them, so more loads are in flight per step.
+// The adds keep the element order, so the bits stay the bits of the lane order.
+const uint STEP_LOADS = 8u;
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -95,7 +99,21 @@ void main() {
     uint in_base = params.in_off + row * params.k;
     uint w_base = j * params.k;
     precise float partial = 0.0;
-    for (uint i = local; i < params.k; i += 32u) {
+    uint i = local;
+    for (; i + 32u * (STEP_LOADS - 1u) < params.k; i += 32u * STEP_LOADS) {
+        float a[STEP_LOADS];
+        float w[STEP_LOADS];
+        for (uint t = 0u; t < STEP_LOADS; ++t) {
+            a[t] = input_buf.data[in_base + i + 32u * t];
+            w[t] = weight_buf.data[w_base + i + 32u * t];
+        }
+
+        for (uint t = 0u; t < STEP_LOADS; ++t) {
+            partial += a[t] * w[t];
+        }
+    }
+
+    for (; i < params.k; i += 32u) {
         partial += input_buf.data[in_base + i] * weight_buf.data[w_base + i];
     }
 

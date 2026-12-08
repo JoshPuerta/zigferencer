@@ -10,7 +10,8 @@
 //! of a step, and each row gets the bits of a one-row dispatch.
 //!
 //! F32. The F32 reduce reads the small GDN gate matrices that a quantized file keeps in f32. It
-//! records every row of a step in one dispatch, so it has no batch and no GEMM form.
+//! records every row of a step in one dispatch, so it has no batch and no GEMM form. A lane keeps
+//! the loads of 8 steps in flight before it adds them, and the adds keep the lane order.
 
 const std = @import("std");
 const vk = @import("vulkan");

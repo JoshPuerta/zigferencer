@@ -10,6 +10,11 @@
 //! expert holds at most one pair per step row, so R is the step rows, at most `rows_max`. Each
 //! pair sums as a row alone, and the k segments come from the matrix shape and the picks per row,
 //! so a pair has the bits of a step of one row.
+//!
+//! Sets. A workgroup walks `Shape.sets` adjacent output sets of its slot. At decode a slot holds
+//! one pair and k is short, so a workgroup of one set spends most of its time on the slot, the
+//! offsets, the pairs, and the decode table. A workgroup of more sets runs those loads once for
+//! all of its sets.
 
 const std = @import("std");
 const vk = @import("vulkan");
@@ -171,6 +176,9 @@ pub const LinearGroup = struct {
         pair_div: u32,
         beta: f32 = 1,
         linear_beta: f32 = 1,
+        /// The output sets of one workgroup. Null takes `limits.groupSets`. A test or a selftest
+        /// sets it to compare counts, because no count moves a bit.
+        group_sets: ?u32 = null,
 
         /// The k segments of the matrix: a function of the matrix and the picks per row alone.
         pub fn segments(shape: Shape) u32 {
@@ -181,15 +189,25 @@ pub const LinearGroup = struct {
         pub fn slots(shape: Shape) u32 {
             return @min(shape.experts, shape.rows * shape.used);
         }
+
+        /// The output sets that one workgroup walks.
+        pub fn sets(shape: Shape) u32 {
+            const groups = limits.spanGroups(shape.n, shape.segments());
+            const count = shape.group_sets orelse limits.groupSets(groups, shape.slots());
+            std.debug.assert(count >= 1);
+            std.debug.assert(count <= limits.group_sets_max);
+            return count;
+        }
     };
 
     /// Must match the `Params` block of the grouped kernels. The Q2_0 and IQ4_NL kernels read the
-    /// first four words, and the push range covers all six.
+    /// first five words, and the push range covers all seven.
     const PushConsts = extern struct {
         k: u32,
         n: u32,
         segments: u32,
         pair_div: u32,
+        sets: u32,
         beta: f32,
         linear_beta: f32,
     };
@@ -267,6 +285,9 @@ pub const LinearGroup = struct {
         // The grouped kernels read the x index alone, so the groups must fit one axis.
         std.debug.assert(groups <= limits.reduce_grid_x);
         std.debug.assert(groups <= max_workgroups_x);
+        const sets = shape.sets();
+        const workgroups = std.math.divCeil(u32, groups, sets) catch unreachable;
+        std.debug.assert(@as(u64, workgroups) * sets >= groups);
 
         const rows = @min(shape.rows, rows_max);
         const pc: PushConsts = .{
@@ -274,11 +295,12 @@ pub const LinearGroup = struct {
             .n = shape.n,
             .segments = segments,
             .pair_div = shape.pair_div,
+            .sets = sets,
             .beta = shape.beta,
             .linear_beta = shape.linear_beta,
         };
         moe.recordPipeline(self.ctx, cb, &self.pipelines[rows - 1], set, std.mem.asBytes(&pc));
-        self.ctx.vkd.cmdDispatch(cb, groups, shape.slots(), 1);
+        self.ctx.vkd.cmdDispatch(cb, workgroups, shape.slots(), 1);
     }
 
     /// Run one dispatch on host data and wait. `input` holds the input rows, the groups come from

@@ -30,9 +30,10 @@
 //! `checkPrepQrShared` holds the Q and R pair apart. The split and the merge read Q, R, the sinks,
 //! and the gate from `proj` through four read-only bindings.
 //!
-//! Matmuls. A Q8_0 matmul and the F32 router take the kernel of the shared matmul rule. A step of
-//! more than `row_matvec_max` rows takes the batch kernel or the GEMM, so such a step gives a row
-//! other bits than a step of that row alone. Every other op gives a row the bits of the row alone.
+//! Matmuls. A Q8_0 matmul takes the kernel of the shared matmul rule. A step of more than
+//! `row_matvec_max` rows takes the batch kernel or the GEMM, so such a step gives a row other
+//! bits than a step of that row alone. Every other op gives a row the bits of the row alone. The
+//! F32 router takes the F32 reduce (`LinearReduce.Quant.f32`): one dispatch for all rows.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -284,7 +285,9 @@ pub const Kernels = struct {
     down_q2: ?kernels.LinearGroup,
     head: kernels.LinearHead,
     attn: kernels.InklingAttention,
-    /// The Q8_0 matmul kernels and the F32 router kernel of the shared matmul rule.
+    /// The F32 router. A step runs one router dispatch over all rows.
+    router: kernels.LinearReduce,
+    /// The Q8_0 matmul kernels of the shared matmul rule.
     linear: std.EnumArray(WeightQuant, ?MatmulKernels),
 
     pub const Needs = struct { iq4_nl: bool, q2_0: bool };
@@ -299,10 +302,10 @@ pub const Kernels = struct {
         const kv: kernels.InklingPrep.Kv = if (kv_dtype == .f32) .f32 else .f16;
         self.linear = .initFill(null);
         errdefer self.deinitLinear();
-        for ([_]WeightQuant{ .q8_0, .f32 }) |quant| {
-            const forms = matmul_kernel.quantForms(quant, row_matvec_max, true);
-            self.linear.set(quant, try MatmulKernels.init(ctx, quant, forms));
-        }
+        const forms = matmul_kernel.quantForms(.q8_0, row_matvec_max, true);
+        self.linear.set(.q8_0, try MatmulKernels.init(ctx, .q8_0, forms));
+        self.router = try .init(ctx, .f32);
+        errdefer self.router.deinit();
 
         self.mix = try .init(ctx);
         errdefer self.mix.deinit();
@@ -349,6 +352,7 @@ pub const Kernels = struct {
         self.control.deinit();
         self.gate.deinit();
         self.mix.deinit();
+        self.router.deinit();
         self.deinitLinear();
     }
 
@@ -1151,9 +1155,7 @@ pub const Program = struct {
             barrierShader(vkd, cb);
         }
 
-        prof.mark(cb, .initOne(.ffn_norm), null);
-
-        self.matmul(cb, .f32, sets.router, "ffn_gate_inp", n, l.d, l.experts);
+        self.kernels.router.recordRows(cb, sets.router, l.d, l.experts, n);
         barrierShader(vkd, cb);
         self.kernels.topk.recordInto(cb, sets.topk, .{
             .rows = n,
@@ -1171,6 +1173,9 @@ pub const Program = struct {
             .ids_off = v * r * l.used,
         });
         barrierShader(vkd, cb);
+        // The router, the picks, and the groups close on `ffn_norm`, so the `gate_up_proj` line
+        // times the expert linear alone.
+        prof.mark(cb, .initOne(.ffn_norm), null);
         self.kernels.gate_up.recordInto(cb, sets.gate_up, .{
             .k = l.d,
             .n = 2 * l.ffn,

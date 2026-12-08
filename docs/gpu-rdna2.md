@@ -317,7 +317,9 @@ A tile helps only when the same bytes feed more than one output.
   matrix-vector kernel for one row only and has no GEMM. The F32 matrix-vector kernel
   serves the small GDN gate matrices. It puts the rows of
   a step on the z axis of the grid, so one dispatch serves every row, and it has no
-  batch or GEMM form.
+  batch or GEMM form. A lane issues the loads of 8 steps before it adds them, so it does not wait
+  one memory latency for each 32 values of K. The adds keep their order, so the bits stay the
+  bits of the lane order.
 
 ## 9. Quantized weights without 8-bit storage
 

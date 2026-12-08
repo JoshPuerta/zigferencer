@@ -179,6 +179,14 @@ pub const span_rows_max: u32 = 8;
 /// many waves holds at most about a third of the work.
 pub const span_waves_min: u32 = 8192;
 
+/// The fewest waves of one grouped span dispatch that `groupSets` aims for: twice the 2304 resident
+/// waves of an RX 6800 XT. A workgroup that walks more output sets pays its setup and its pair
+/// loads once for all of them, so the count trades workgroups for work per workgroup.
+pub const group_waves_min: u32 = 2 * 2304;
+
+/// The most output sets that one workgroup of a grouped span dispatch walks.
+pub const group_sets_max: u32 = 8;
+
 /// Largest decoder stack the engine allocates scratch for. SmolLM2-135M has 30, Llama-3.1-8B has
 /// 32, Ternary-Bonsai-2.5-27B has 64, and Llama-3.1-70B has 80. The loader checks the trunk count,
 /// so a next-token block past the trunk does not count.
@@ -629,6 +637,23 @@ pub fn spanGroups(n: u32, segments: u32) u32 {
     return groups;
 }
 
+/// The output sets that one workgroup of a grouped span dispatch walks: the largest power of two
+/// up to `group_sets_max` that keeps at least `group_waves_min` waves over `slots` group slots of
+/// `groups` output sets each, else 1. A set count moves no bit of an output.
+pub fn groupSets(groups: u32, slots: u32) u32 {
+    std.debug.assert(groups >= 1);
+    std.debug.assert(slots >= 1);
+
+    var sets: u32 = 1;
+    while (sets < group_sets_max) : (sets *= 2) {
+        const workgroups = std.math.divCeil(u32, groups, sets * 2) catch unreachable;
+        if (@as(u64, workgroups) * slots * span_waves < group_waves_min) break;
+    }
+    std.debug.assert(sets >= 1);
+    std.debug.assert(sets <= group_sets_max);
+    return sets;
+}
+
 /// Shared memory of one span workgroup at `rows` rows, in bytes. It mirrors `lds_partials` of
 /// `linear_q2_0_span.comp`: one line of 32 * segments + 1 floats for each output of each row of
 /// each group, sized for the widest case.
@@ -1023,6 +1048,35 @@ test "spanSegments: the count is the smallest that reaches the wave floor, never
         }
         // The count reads the outputs alone.
         try std.testing.expectEqual(segments, spanSegments(64, n));
+    }
+}
+
+test "groupSets: the Inkling-2 expert shapes at decode and prefill, and the edges" {
+    // Each case: output sets of one slot, slots, sets. 288 sets is n = 2304 at 2 segments.
+    const cases = [_][3]u32{
+        .{ 288, 8, 2 }, // decode: 8 slots of 1 row
+        .{ 288, 16, 4 }, // a draft round of 2 rows
+        .{ 288, 128, 8 }, // prefill: every expert holds pairs
+        .{ 1, 1, 1 },
+        .{ 1, 128, 1 },
+        .{ 4096, 128, group_sets_max },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c[2], groupSets(c[0], c[1]));
+    }
+
+    // The count keeps the wave floor whenever one set per workgroup reaches it.
+    for ([_]u32{ 1, 3, 36, 288, 1025 }) |groups| {
+        for ([_]u32{ 1, 2, 8, 64, 128 }) |slots| {
+            const sets = groupSets(groups, slots);
+            const workgroups = std.math.divCeil(u32, groups, sets) catch unreachable;
+            const waves = @as(u64, workgroups) * slots * span_waves;
+            if (@as(u64, groups) * slots * span_waves >= group_waves_min) {
+                try std.testing.expect(waves >= group_waves_min);
+            } else {
+                try std.testing.expectEqual(@as(u32, 1), sets);
+            }
+        }
     }
 }
 

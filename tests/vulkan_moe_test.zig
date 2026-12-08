@@ -303,6 +303,10 @@ const GroupCase = struct {
     /// The case must leave a tail of output groups in the last workgroup (n / 4 is not a
     /// multiple of the groups per workgroup).
     tail: bool = false,
+    /// The output sets of one workgroup. Null takes the rule of `LinearGroup.Shape.sets`.
+    group_sets: ?u32 = null,
+    /// A buffer that takes the outputs of the step, for a bit compare across cases.
+    keep: ?[]f32 = null,
 };
 
 /// A case in the column order of `GroupCase`.
@@ -499,6 +503,7 @@ fn runGroup(
         .pair_div = if (case.gate_up) case.used else 1,
         .beta = situ_beta,
         .linear_beta = situ_linear_beta,
+        .group_sets = case.group_sets,
     };
     @memset(out, std.math.nan(f32));
     try kernel.runOneShot(weight, input, offsets, order, used_list, shape, out);
@@ -578,6 +583,10 @@ fn checkGroupCase(ctx: *const Context, gpa: std.mem.Allocator, case: GroupCase, 
     const out = try gpa.alloc(f32, pairs * width);
     defer gpa.free(out);
     try runGroup(&kernel, weight, case, gpa, ids, input, out);
+    if (case.keep) |keep| {
+        try std.testing.expectEqual(out.len, keep.len);
+        @memcpy(keep, out);
+    }
 
     // Each row alone, as a step of one row.
     const alone = try gpa.alloc(f32, case.used * width);
@@ -711,6 +720,64 @@ test "LinearGroup: hand-built picks reach the unused slots, the chunk edges, and
     for (cases, 0..) |case, i| {
         const err = try checkGroupCase(ctx, gpa, case, 0x6b00 + i);
         std.debug.print("forced case {d} {t}: rel_max={e}\n", .{ i, case.quant.kind, err });
+    }
+}
+
+test "LinearGroup: the output sets of a workgroup move no bit, at decode and over chunks" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ctx = try openContext(arena_state.allocator());
+    defer ctx.deinit();
+
+    const gpa = std.testing.allocator;
+    const Q = kernels.LinearGroup.Quant;
+    // Decode: 1 row of 8 picks, so 8 slots of 1 pair, at the Inkling-2 widths. Chunks: 10 rows
+    // run two chunks of the rows-8 blob. n = 4100 at 1 segment leaves 257 output sets, so a
+    // workgroup of 2, 4, or 8 sets meets the end of the matrix inside its walk.
+    const cases = [_]GroupCase{
+        groupCase(Q.iq2_xxs_situ, 2304, 2304, 12, 1, 8, true, false),
+        groupCase(Q.iq4_nl, 1152, 2304, 12, 1, 8, false, false),
+        groupCase(Q.q2_0, 1152, 2304, 12, 1, 8, false, false),
+        groupCase(Q.iq2_xxs_situ, 256, 4100, 12, 3, 8, true, false),
+        groupCase(Q.iq4_nl, 1152, 2304, 12, 10, 2, false, false),
+    };
+    const sets_list = [_]?u32{ null, 1, 2, 4, 8 };
+    for (cases, 0..) |case, i| {
+        const width = pairWidth(case);
+        const first = try gpa.alloc(f32, case.rows * case.used * width);
+        defer gpa.free(first);
+        const other = try gpa.alloc(f32, first.len);
+        defer gpa.free(other);
+        for (sets_list, 0..) |sets, t| {
+            var run = case;
+            run.group_sets = sets;
+            run.keep = if (t == 0) first else other;
+            const err = try checkGroupCase(ctx, gpa, run, 0x6c00 + i);
+            if (t == 0) {
+                const shape: kernels.LinearGroup.Shape = .{
+                    .k = case.k,
+                    .n = case.n,
+                    .experts = case.experts,
+                    .rows = case.rows,
+                    .used = case.used,
+                    .pair_div = if (case.gate_up) case.used else 1,
+                };
+                std.debug.print("sets case {d} {t}: rule sets={d} rel_max={e}\n", .{
+                    i,
+                    case.quant.kind,
+                    shape.sets(),
+                    err,
+                });
+                continue;
+            }
+
+            for (first, other, 0..) |a, b, e| {
+                if (@as(u32, @bitCast(a)) == @as(u32, @bitCast(b))) continue;
+
+                std.debug.print("case {d} sets {?d} entry {d}: {e} {e}\n", .{ i, sets, e, a, b });
+                return error.SetsMoveBits;
+            }
+        }
     }
 }
 
