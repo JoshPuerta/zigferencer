@@ -119,6 +119,9 @@ pub const Options = struct {
 
 pub const FoldedDtype = enum { f32, q8_0, q2_0 };
 
+/// The dtype of the head of an Inkling file. A Q8_0 head has a CPU kernel and no GPU kernel.
+pub const InklingHeadDtype = enum { q6_k, q8_0 };
+
 pub const GateDtype = enum { q8_0, f32 };
 
 pub const NextnDtype = enum { q4_0, q8_0 };
@@ -515,6 +518,11 @@ pub fn inklingCard() loader.ModelCard {
 /// Write the tiny Inkling-2 file of `inklingCard`, with the 7 weight types of the real file. The
 /// quant blocks hold hashed bytes under one small scale, so every code of each format occurs.
 pub fn buildInkling(arena: Allocator) !Built {
+    return buildInklingHead(arena, .q6_k);
+}
+
+/// `buildInkling` with the head at `head_dtype`.
+pub fn buildInklingHead(arena: Allocator, head_dtype: InklingHeadDtype) !Built {
     // F32 vectors and router, Q8_0 attention and loop matrices, a Q4_K token table, a Q6_K head,
     // IQ2_XXS `gate_up` experts, and Q2_0 (layers 0..2) and IQ4_NL (layers 3..7) `down` experts.
     const c = inklingCard();
@@ -525,7 +533,7 @@ pub fn buildInkling(arena: Allocator) !Built {
     const w: Writer = .{ .arena = arena, .out = &out, .fields = &fields, .group = &group };
 
     var specs: std.ArrayList(InklingSpec) = .empty;
-    try inklingSpecs(arena, &c, &specs);
+    try inklingSpecs(arena, &c, head_dtype, &specs);
 
     const p = "inkling2_loop";
     const n_kvs: u64 = 38;
@@ -957,6 +965,7 @@ fn writeHadamardKeys(
 fn inklingSpecs(
     arena: Allocator,
     c: *const loader.ModelCard,
+    head_dtype: InklingHeadDtype,
     specs: *std.ArrayList(InklingSpec),
 ) !void {
     var layer: u32 = 0;
@@ -986,7 +995,15 @@ fn inklingSpecs(
             .dtype = .f32,
             .fill = .norm,
         },
-        .{ .name = loader.head_tensor, .dims = .{ d, rows, 0 }, .dtype = .q6_k, .fill = .quant },
+        .{
+            .name = loader.head_tensor,
+            .dims = .{ d, rows, 0 },
+            .dtype = switch (head_dtype) {
+                .q6_k => .q6_k,
+                .q8_0 => .q8_0,
+            },
+            .fill = .quant,
+        },
         .{ .name = loader.output_norm_tensor, .dims = .{ d, 0, 0 }, .dtype = .f32, .fill = .norm },
         .{
             .name = inkling_weights.output_res_query_tensor,

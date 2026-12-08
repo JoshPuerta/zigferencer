@@ -44,7 +44,13 @@ pub fn run(ctx: context.Context) !void {
 /// Pick the path of this build and these flags.
 fn benchFamily(comptime Family: type, b: *const common.Bench, _: void) !void {
     if (comptime family.hasGpuRunner(Family)) {
-        if (b.opt.engine.gpu_layers == null) return fused.bench(Family, b);
+        const layers = b.opt.engine.gpu_layers orelse return fused.bench(Family, b);
+        if (comptime !family.hasHybridRunner(Family)) {
+            // The boot refused a split of a family without one, so a count other than zero
+            // names every layer.
+            if (layers.isZeroCount()) return host.bench(Family, b);
+            return fused.bench(Family, b);
+        }
         return hybrid_path.bench(Family, b);
     } else {
         return host.bench(Family, b);

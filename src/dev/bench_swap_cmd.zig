@@ -201,6 +201,9 @@ fn runFused(ctx: context.Context, opt_in: Opt) !void {
             if (comptime !family.hasGpuRunner(Family)) {
                 return family.refuseNoGpuRunner(arch);
             }
+            if (comptime !family.hasHybridRunner(Family)) {
+                return family.refuseNoLayerRunner(arch, "bench-swap");
+            }
             return benchOne(Family, &bench);
         },
     }

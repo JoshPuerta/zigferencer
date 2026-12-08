@@ -70,6 +70,9 @@ const Entry = struct {
     }
 };
 
+/// The checkpoints that the GPU runner cannot dump: the fused kernels keep no buffer for them.
+pub const gpu_missing = [_]Checkpoint{ .kqv_out, .ffn_moe_gate_up, .ffn_moe_out, .ffn_out };
+
 /// The magic word of the first field of a routes file.
 pub const routes_magic = "zfroutes1";
 

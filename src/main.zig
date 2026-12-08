@@ -318,6 +318,16 @@ fn isUserError(err: anyerror) bool {
         error.HadamardRotationUnsupported,
         error.QwenHeadDimUnsupported,
         error.NoKvLayerInRange,
+        // The Inkling GPU runner logged the file value, the plan, or the step past a kernel.
+        error.SplitUnsupported,
+        error.ModelShapeUnsupported,
+        error.MixStatesPastKernel,
+        error.AttentionShape,
+        error.AttentionView,
+        error.AttentionRowTable,
+        error.AttentionBufferShort,
+        error.AttentionIndexOverflow,
+        error.AttentionHeadsUnsupported,
         // The fused init logged the device failure and the retry.
         error.DeviceFailedAtInit,
         // Configuration refusals.
@@ -349,6 +359,7 @@ fn isUserError(err: anyerror) bool {
 
 pub const test_fakes = @import("runtime/testing/test_fakes.zig");
 pub const test_gguf = @import("runtime/testing/test_gguf.zig");
+pub const inkling_reference = @import("runtime/inkling/reference_test.zig");
 pub const test_fixtures = @import("core/test_fixtures.zig");
 const prop = @import("core/utils/prop.zig");
 
@@ -472,6 +483,9 @@ test {
         _ = &family.Of(.qwen35).Hybrid.logitRowsMax;
         _ = &family.Of(.llama).Fused.init;
         _ = &family.Of(.qwen35).Fused.init;
+        // The Inkling GPU runner tests are device-free and run only through this pull.
+        _ = @import("runtime/inkling/fused_runner.zig");
+        _ = &family.Of(.inkling2_loop).Fused.init;
     }
 }
 

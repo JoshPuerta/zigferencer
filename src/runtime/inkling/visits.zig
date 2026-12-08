@@ -181,6 +181,28 @@ pub fn kvRegion(k: loader.InklingParams, v: u32) KvRegion {
     return .{ .kind = kind, .index = index };
 }
 
+/// The depth buffers of the plan of `card`, for a budget that holds no allocator. The plan
+/// lives in a stack buffer that holds the largest plan at the engine limits.
+pub fn depthCount(card: *const loader.ModelCard) u32 {
+    var buf: [plan_bytes_max]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&buf);
+    // The buffer holds the plan at `max_layer_visits` and `max_layers`.
+    const plan = visitPlan(fba.allocator(), card) catch unreachable;
+    assert(plan.depth_count >= 1);
+    return plan.depth_count;
+}
+
+/// The bytes of the largest plan: the visits, three source lists of each visit (the two block
+/// lists and the messages), the output list, the read marks, and the depth of each output, with
+/// one alignment of padding for each slice.
+const plan_bytes_max: usize = blk: {
+    const v: usize = limits.max_layer_visits;
+    const list = (limits.max_layers + 1) * @sizeOf(Src) + @alignOf(Src);
+    const visit_bytes = v * @sizeOf(Visit) + @alignOf(Visit);
+    const marks = v + v * @sizeOf(?u32) + @alignOf(?u32);
+    break :blk visit_bytes + 3 * v * list + list + marks;
+};
+
 /// Build the plan of `card`. The arena owns the slices.
 pub fn visitPlan(arena: Allocator, card: *const loader.ModelCard) Allocator.Error!VisitPlan {
     const k = card.inkling.?;

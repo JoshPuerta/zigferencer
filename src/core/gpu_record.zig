@@ -39,7 +39,14 @@ pub const GpuLevel = enum(u8) { off, submit, phases };
 
 /// The runner that recorded a GPU command buffer. `staging` is `kernels.submitOnce`, which no
 /// runner owns.
-pub const GpuRunner = enum(u8) { llama_fused, qwen_fused, llama_hybrid, qwen_hybrid, staging };
+pub const GpuRunner = enum(u8) {
+    llama_fused,
+    qwen_fused,
+    llama_hybrid,
+    qwen_hybrid,
+    staging,
+    inkling_fused,
+};
 
 /// What a GPU command buffer did. The last four are the labels of `kernels.SubmitLabel`.
 pub const GpuLabel = enum(u8) { decode, decode_batch, prefill_chunk, copy, fill, clone, dispatch };

@@ -309,7 +309,8 @@ fn serveOnDevice(
     const name = b.model.pub_name;
 
     const t_init = Io.Clock.Timestamp.now(ctx.io, .awake);
-    if (b.flags.engine.gpu_layers == null) {
+    // The resolved flag maps `auto` of a family without a split to the whole model.
+    if (b.device_input.input.engine.gpu_layers == null) {
         log.info("initializing GPU: context + weight upload to VRAM...", .{});
     } else {
         log.info("initializing GPU: context + suffix weight upload to VRAM...", .{});
@@ -336,7 +337,16 @@ fn serveOnDevice(
             log.info("--gpu-layers auto: the {s} CPU runner decodes every layer", .{Family.name});
             return .{ .all_host = c };
         },
-        .hybrid => |h| try serveHybrid(Family, b, open, h, cfg, launcher),
+        .hybrid => |h| {
+            if (comptime family.hasHybridRunner(Family)) {
+                try serveHybrid(Family, b, open, h, cfg, launcher);
+            } else {
+                // The boot maps the flag of a family without a split to the whole model, so
+                // this refusal guards a later change of that map.
+                log.err("the architecture {t} has no split placement", .{b.loaded.card.arch});
+                return error.SplitUnsupported;
+            }
+        },
         .fused => |f| try serveFused(Family, b, open, f, cfg, launcher),
     }
 

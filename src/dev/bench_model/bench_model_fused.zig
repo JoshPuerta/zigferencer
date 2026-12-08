@@ -52,14 +52,10 @@ pub fn bench(comptime Family: type, b: *const Bench) !void {
         ctxp,
         false,
     );
-    const runner = try Family.Fused.initDrafts(
-        ctx.gpa,
-        ctxp,
-        b.loaded,
-        f.plan,
-        kv_dtype,
-        draft_rows,
-    );
+    const runner = if (comptime zigferencer.runner_surface.hasDraftEntries(Family.Fused))
+        try Family.Fused.initDrafts(ctx.gpa, ctxp, b.loaded, f.plan, kv_dtype, draft_rows)
+    else
+        try Family.Fused.init(ctx.gpa, ctxp, b.loaded, f.plan, kv_dtype);
     defer runner.deinit();
 
     const v = try vocab_mod.buildFromParsed(ctx.arena, b.loaded.parsed);
@@ -147,7 +143,10 @@ fn profileOneStep(runner: anytype, io: Io, prompt_ids: []const u32, after: u32) 
     const prefilled = try generate.prefillChunks(runner, prompt_ids);
     const pos = prefilled.pos;
     const token = try decodeUntimed(runner, io, sampler.greedy(prefilled.last_logits), pos, after);
-    if (runner.draft_rows_max > 0) return profileDraftRound(runner, io, token, pos + after);
+    const Runner = std.meta.Child(@TypeOf(runner));
+    if (comptime zigferencer.runner_surface.hasDraftEntries(Runner)) {
+        if (runner.draft_rows_max > 0) return profileDraftRound(runner, io, token, pos + after);
+    }
 
     try runner.profileStep(io, token, pos + after, "profile");
 }

@@ -36,6 +36,7 @@ const time = @import("../core/utils/time.zig");
 const vocab_mod = @import("../core/tokenizer/vocab.zig");
 const loader = @import("../io/gguf/loader.zig");
 const generate = @import("../runtime/generate.zig");
+const runner_surface = @import("../runtime/runner_surface.zig");
 const thread_policy = @import("../runtime/thread_policy.zig");
 const Pool = @import("../runtime/pool.zig").Pool;
 const prompt_cache_mod = @import("../runtime/prompt_cache.zig");
@@ -225,6 +226,8 @@ fn runFamily(comptime Family: type, b: *const Boot) !void {
     if (comptime family.hasGpuRunner(Family)) {
         const layers = gpu_layers orelse return runFused(Family, &turn);
         if (!cpu_pinned) {
+            // The boot refused a split of a family without one, so the flag names every layer.
+            if (comptime !family.hasHybridRunner(Family)) return runFused(Family, &turn);
             switch (try attemptDevice(Family, &turn, layers.pin())) {
                 .done => return,
                 .all_host => |placement| host = placement,
@@ -362,14 +365,10 @@ fn runFusedOn(
         ctxp,
         cached,
     );
-    const runner = try Family.Fused.initDrafts(
-        ctx.gpa,
-        ctxp,
-        b.loaded,
-        f.plan,
-        kv_dtype,
-        draft_rows,
-    );
+    const runner = if (comptime runner_surface.hasDraftEntries(Family.Fused))
+        try Family.Fused.initDrafts(ctx.gpa, ctxp, b.loaded, f.plan, kv_dtype, draft_rows)
+    else
+        try Family.Fused.init(ctx.gpa, ctxp, b.loaded, f.plan, kv_dtype);
     defer runner.deinit();
 
     log.info("{s} gpu runner ready in {d:.0} ms", .{ Family.name, time.msSince(ctx.io, t_init) });

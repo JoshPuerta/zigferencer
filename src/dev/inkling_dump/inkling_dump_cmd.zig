@@ -13,10 +13,17 @@
 //! prefill step, which streams each weight the fewest times. `--ub 1` is the one-row step form
 //! that proves the rule on a real file.
 //!
+//! Backends. `--backend cpu` runs the CPU runner. `--backend gpu` runs the fused GPU runner
+//! through the same probe and the same dump format, and only a fused build takes it. The GPU
+//! runner keeps no buffer for `gpu_missing`, so a GPU dump lacks those checkpoints, and its
+//! `meta.txt` lists them on the `missing` line. A GPU dump takes at most
+//! `GpuRunner.prefill_rows_max` rows per prompt step.
+//!
 //! Bounds. A dump holds at most `positions_max` positions. One position writes every checkpoint
 //! of every visit, so a long prompt never writes its whole history.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const zigferencer = @import("zigferencer");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -46,6 +53,8 @@ const logits_file = @import("../bench_model/bench_model_logits.zig");
 const log = std.log.scoped(.inkling_dump);
 
 const Runner = zigferencer.family.Of(.inkling2_loop).Cpu;
+const GpuRunner = zigferencer.family.Of(.inkling2_loop).Fused;
+const fused_build = build_options.use_vulkan_fused_ops;
 
 // -- constants --------------------------------------------------------------
 
@@ -66,6 +75,7 @@ const Flags = struct {
     dump_filter: ?[]const u8 = null,
     routes_out: ?[]const u8 = null,
     tokens: []const u8 = "end",
+    backend: Backend = .cpu,
     ub: u32 = limits.max_prefill_chunk,
     kv_dtype: dtype.KvDtype = .f32,
     threads: ?u32 = null,
@@ -117,6 +127,10 @@ const Flags = struct {
                 "to FILE (format in inkling_dump_probe.zig). No position cap applies",
             .value = "FILE",
         },
+        .backend = args.Doc{
+            .text = "cpu runs the CPU runner. gpu runs the fused GPU runner of a fused build.\n" ++
+                "A gpu dump lacks the checkpoints that meta.txt lists on its missing line",
+        },
         .tokens = args.Doc{
             .text = std.fmt.comptimePrint(
                 "dump positions: P, A-B, end, end+K, comma-separated, at most {d}.\n" ++
@@ -135,6 +149,9 @@ const Flags = struct {
         .threads = args.Doc{ .text = "pool threads", .default = "the host default" },
     };
 };
+
+/// The runner that a dump run steps.
+pub const Backend = enum { cpu, gpu };
 
 /// What one dump run steps.
 pub const Turn = struct {
@@ -162,6 +179,9 @@ pub fn run(ctx: context.Context) !void {
     const prompt = flags.prompt orelse return args.fail(io, "--prompt is required", .{});
     if (flags.ub == 0 or flags.ub > limits.max_prefill_chunk) {
         return args.fail(io, "--ub must be in 1..{d}", .{limits.max_prefill_chunk});
+    }
+    if (flags.backend == .gpu and !fused_build) {
+        return args.fail(io, "--backend gpu needs a build with -Dops-backend=vulkan_fused", .{});
     }
 
     const path = try modelPath(ctx, flags.model);
@@ -207,36 +227,6 @@ pub fn run(ctx: context.Context) !void {
         filter = f;
     }
 
-    var policy = thread_policy.Policy.forHost(io);
-    if (flags.threads) |t| {
-        policy.n_threads = @max(t, 1);
-    }
-    var pool: Pool = undefined;
-    try thread_policy.initPool(&pool, io, policy);
-    defer pool.deinit();
-
-    var runner = try Runner.init(ctx.arena, &loaded, .{
-        .plan = kv_budget.pinned(1, @intCast(total)),
-        .max_rows = flags.ub,
-        .pool = &pool,
-        .policy = policy,
-        .kv_dtype = flags.kv_dtype,
-    });
-
-    var files: probe_mod.DumpFiles = undefined;
-    try files.create(io, ctx.arena, Io.Dir.cwd(), flags.dump_dir);
-    defer files.close(io);
-    var dump: probe_mod.StepDump = .init(ctx.gpa, filter, card.inkling.?.moe.experts_used);
-    defer dump.deinit();
-    var routes: probe_mod.RoutesFile = undefined;
-    if (flags.routes_out) |route_path| {
-        const moe = card.inkling.?.moe;
-        try routes.create(io, ctx.arena, Io.Dir.cwd(), route_path, moe.experts, moe.experts_used);
-        dump.routes = &routes;
-    }
-    defer if (dump.routes != null) routes.close(io);
-
-    const fed_ids = try ctx.arena.alloc(u32, fed);
     const turn: Turn = .{
         .prompt = ids,
         .forced = forced,
@@ -244,24 +234,10 @@ pub fn run(ctx: context.Context) !void {
         .ub = flags.ub,
         .targets = targets,
     };
-    const summary = try dumpTurn(&runner, turn, &dump, &files, fed_ids);
-    try files.flush();
-    if (dump.routes != null) {
-        try routes.flush();
+    switch (flags.backend) {
+        .cpu => try runCpu(ctx, flags, path, &loaded, filter, turn),
+        .gpu => try runGpu(ctx, flags, path, &loaded, filter, turn),
     }
-    // Each step writes one `embd` tensor, so any other tensor came from a matched name.
-    if (filter != null and files.event == summary.steps) {
-        log.warn("--dump-filter matched no checkpoint of the dump", .{});
-    }
-    try writeMeta(io, ctx.arena, flags, path, turn, fed_ids, policy.n_threads);
-
-    const w = &ctx.stdout.interface;
-    try w.print(
-        "inkling-dump: {d} prompt ids, {d} fed, {d} steps, {d} positions, {d} tensors, " ++
-            "{d} bytes in {s}\n",
-        .{ ids.len, fed, summary.steps, summary.dumped, files.event, files.offset, flags.dump_dir },
-    );
-    try w.flush();
 }
 
 /// Step `turn` on `runner` from position 0, and write the dump rows of `turn.targets`. The fed
@@ -395,6 +371,150 @@ pub fn parsePositions(
 
 // -- helpers ----------------------------------------------------------------
 
+fn runCpu(
+    ctx: context.Context,
+    flags: Flags,
+    path: []const u8,
+    loaded: *const loader.Loaded,
+    filter: ?*filter_mod.Filter,
+    turn: Turn,
+) !void {
+    const io = ctx.io;
+    var policy = thread_policy.Policy.forHost(io);
+    if (flags.threads) |t| {
+        policy.n_threads = @max(t, 1);
+    }
+    var pool: Pool = undefined;
+    try thread_policy.initPool(&pool, io, policy);
+    defer pool.deinit();
+
+    const total: u32 = @intCast(turn.prompt.len + turn.fed);
+    var runner = try Runner.init(ctx.arena, loaded, .{
+        .plan = kv_budget.pinned(1, total),
+        .max_rows = turn.ub,
+        .pool = &pool,
+        .policy = policy,
+        .kv_dtype = flags.kv_dtype,
+    });
+    try dumpRun(ctx, flags, path, loaded, filter, turn, &runner, policy.n_threads);
+}
+
+fn runGpu(
+    ctx: context.Context,
+    flags: Flags,
+    path: []const u8,
+    loaded: *const loader.Loaded,
+    filter: ?*filter_mod.Filter,
+    turn_in: Turn,
+) !void {
+    // `run` refuses the flag in a build without the fused runner, before the model loads.
+    if (comptime !fused_build) {
+        unreachable;
+    } else {
+        var turn = turn_in;
+        if (turn.ub > GpuRunner.prefill_rows_max) {
+            log.info("--ub {d} is past the GPU step of {d} rows: the run takes {d}", .{
+                turn.ub, GpuRunner.prefill_rows_max, GpuRunner.prefill_rows_max,
+            });
+            turn.ub = GpuRunner.prefill_rows_max;
+        }
+
+        const ctxp = try boot_resources.openDevice(ctx);
+        defer ctxp.deinit();
+        const total: u32 = @intCast(turn.prompt.len + turn.fed);
+        const runner = try GpuRunner.initOptions(ctx.gpa, ctxp, loaded, .{
+            .plan = try gpuPlan(ctx.io, loaded, ctxp, flags.kv_dtype, total),
+            .kv_dtype = flags.kv_dtype,
+            .max_rows = turn.ub,
+        });
+        defer runner.deinit();
+        try dumpRun(ctx, flags, path, loaded, filter, turn, runner, 0);
+    }
+}
+
+/// Open the files, step `turn` on `runner`, and write the meta file and the summary line.
+fn dumpRun(
+    ctx: context.Context,
+    flags: Flags,
+    path: []const u8,
+    loaded: *const loader.Loaded,
+    filter: ?*filter_mod.Filter,
+    turn: Turn,
+    runner: anytype,
+    threads: u32,
+) !void {
+    const io = ctx.io;
+    const card = loaded.card;
+    var files: probe_mod.DumpFiles = undefined;
+    try files.create(io, ctx.arena, Io.Dir.cwd(), flags.dump_dir);
+    defer files.close(io);
+    var dump: probe_mod.StepDump = .init(ctx.gpa, filter, card.inkling.?.moe.experts_used);
+    defer dump.deinit();
+    var routes: probe_mod.RoutesFile = undefined;
+    if (flags.routes_out) |route_path| {
+        const moe = card.inkling.?.moe;
+        try routes.create(io, ctx.arena, Io.Dir.cwd(), route_path, moe.experts, moe.experts_used);
+        dump.routes = &routes;
+    }
+    defer if (dump.routes != null) routes.close(io);
+
+    const fed_ids = try ctx.arena.alloc(u32, turn.fed);
+    const summary = try dumpTurn(runner, turn, &dump, &files, fed_ids);
+    try files.flush();
+    if (dump.routes != null) {
+        try routes.flush();
+    }
+    // Each step writes one `embd` tensor, so any other tensor came from a matched name.
+    if (filter != null and files.event == summary.steps) {
+        log.warn("--dump-filter matched no checkpoint of the dump", .{});
+    }
+    try writeMeta(io, ctx.arena, flags, path, turn, fed_ids, threads);
+
+    const w = &ctx.stdout.interface;
+    try w.print(
+        "inkling-dump: {d} prompt ids, {d} fed, {d} steps, {d} positions, {d} tensors, " ++
+            "{d} bytes in {s}\n",
+        .{
+            turn.prompt.len, turn.fed,     summary.steps,  summary.dumped,
+            files.event,     files.offset, flags.dump_dir,
+        },
+    );
+    try w.flush();
+}
+
+/// The plan of one slot of `window` rows on the device of `ctxp`. A plan that the budget narrows
+/// below `window` is a refusal, because the run needs every position.
+fn gpuPlan(
+    io: Io,
+    loaded: *const loader.Loaded,
+    ctxp: anytype,
+    kv_dtype: dtype.KvDtype,
+    window: u32,
+) !kv_budget.KvPlan {
+    const card = loaded.card;
+    const ceiling = limits.contextCeiling(card.context_length, null);
+    const caps = try GpuRunner.kvCaps(
+        loaded,
+        ceiling,
+        ctxp.deviceLocalAvailableBytes(),
+        ctxp.driver,
+        1,
+        kv_dtype,
+    );
+    const plan = try kv_budget.kvPlan(
+        caps,
+        GpuRunner.kvCostModel(card, kv_dtype),
+        .{ .window = window, .slots = 1, .batch = 1 },
+    );
+    if (plan.window < window) {
+        return args.fail(io, "the device budget holds {d} positions, the run needs {d}", .{
+            plan.window, window,
+        });
+    }
+
+    return plan;
+}
+
 /// One position: a number, `end`, or `end+K`.
 fn position(item: []const u8, prompt_len: u32) PositionsError!u32 {
     const last = prompt_len - 1;
@@ -465,6 +585,14 @@ fn writeMeta(
 
     try w.print("model\t{s}\nprompt_tokens\t{d}\nfed\t{d}\n", .{ path, turn.prompt.len, turn.fed });
     try w.print("ub\t{d}\nkv_dtype\t{t}\nthreads\t{d}\n", .{ turn.ub, flags.kv_dtype, threads });
+    try w.print("backend\t{t}\n", .{flags.backend});
+    if (flags.backend == .gpu) {
+        try w.writeAll("missing\t");
+        for (probe_mod.gpu_missing, 0..) |cp, i| {
+            try w.print("{s}{s}", .{ if (i == 0) "" else " ", cp.dumpName() });
+        }
+        try w.writeAll("\n");
+    }
     try w.print("filter\t{s}\n", .{flags.dump_filter orelse ""});
     try idLine(w, "positions", turn.targets);
     try idLine(w, "prompt_ids", turn.prompt);
@@ -757,4 +885,227 @@ test "dumpTurn: the routes file holds one record per row and visit, and matches 
         seen += 1;
     }
     try testing.expectEqual(@as(u32, @intCast(visit_count)), seen);
+}
+
+/// One tensor of a dump: the name, whether it holds ids, and its bytes in `data.bin`.
+const DumpItem = struct {
+    name: []const u8,
+    is_ids: bool,
+    bytes: []const u8,
+};
+
+/// Every tensor of the dump in `dump/` of `dir`, without the `embd` tensors.
+fn loadDump(arena: Allocator, dir: Io.Dir) ![]const DumpItem {
+    const index = try dir.readFileAlloc(testing.io, "dump/index.tsv", arena, .limited(1 << 22));
+    const data = try dir.readFileAlloc(testing.io, "dump/data.bin", arena, .limited(1 << 26));
+    var items: std.ArrayList(DumpItem) = .empty;
+    var lines = std.mem.splitScalar(u8, index, '\n');
+    _ = lines.next();
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var cols: [10][]const u8 = undefined;
+        var it = std.mem.splitScalar(u8, line, '\t');
+        for (&cols) |*c| {
+            c.* = it.next().?;
+        }
+        if (std.mem.eql(u8, cols[2], "embd")) continue;
+
+        var count: usize = 1;
+        for (cols[5..9]) |c| {
+            count *= try std.fmt.parseInt(usize, c, 10);
+        }
+        const offset = try std.fmt.parseInt(usize, cols[9], 10);
+        try items.append(arena, .{
+            .name = cols[2],
+            .is_ids = std.mem.eql(u8, cols[4], "i32"),
+            .bytes = data[offset..][0 .. 4 * count],
+        });
+    }
+
+    return items.items;
+}
+
+fn findItem(items: []const DumpItem, name: []const u8) ?DumpItem {
+    for (items) |item| {
+        if (std.mem.eql(u8, item.name, name)) return item;
+    }
+
+    return null;
+}
+
+/// True when `name` is a checkpoint of `gpu_missing`, with or without its visit suffix.
+fn isGpuMissing(name: []const u8) bool {
+    const stem = name[0 .. std.mem.lastIndexOfScalar(u8, name, '-') orelse name.len];
+    for (probe_mod.gpu_missing) |cp| {
+        if (std.mem.eql(u8, stem, cp.dumpName())) return true;
+    }
+
+    return false;
+}
+
+/// The values of `bytes` as f32 or u32 bits, little-endian.
+fn wordAt(bytes: []const u8, i: usize) u32 {
+    return std.mem.readInt(u32, bytes[4 * i ..][0..4], .little);
+}
+
+/// Every value of `got` lies within `rel` of the largest value of `want`.
+fn expectNear(want: []const u8, got: []const u8, rel: f64) !void {
+    try testing.expectEqual(want.len, got.len);
+    var scale: f64 = 0;
+    for (0..want.len / 4) |i| {
+        scale = @max(scale, @abs(@as(f32, @bitCast(wordAt(want, i)))));
+    }
+    for (0..want.len / 4) |i| {
+        const a: f32 = @bitCast(wordAt(want, i));
+        const b: f32 = @bitCast(wordAt(got, i));
+        try testing.expect(@abs(a - b) <= rel * scale);
+    }
+}
+
+/// The software-device choice of the environment, as the Vulkan tests read it.
+fn testDeviceOptions() !limits.DeviceOptions {
+    const name = limits.software_device_env;
+    const text = std.testing.environ.getAlloc(testing.allocator, name) catch |e| switch (e) {
+        error.EnvironmentVariableMissing => return .{},
+        error.InvalidWtf8 => unreachable,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer testing.allocator.free(text);
+
+    return .{ .software = try limits.parseSoftwareDevice(text) };
+}
+
+/// One dump of `turn` into `dump/` and `routes.bin` of `dir`. `runner` is any runner with the
+/// probe step.
+fn writeDump(arena: Allocator, dir: Io.Dir, runner: anytype, turn: Turn, fed: []u32) !void {
+    const moe = runner.card.inkling.?.moe;
+    var files: probe_mod.DumpFiles = undefined;
+    try files.create(testing.io, arena, dir, "dump");
+    var routes: probe_mod.RoutesFile = undefined;
+    try routes.create(testing.io, arena, dir, "routes.bin", moe.experts, moe.experts_used);
+    var dump: probe_mod.StepDump = .init(testing.allocator, null, moe.experts_used);
+    defer dump.deinit();
+    dump.routes = &routes;
+    _ = try dumpTurn(runner, turn, &dump, &files, fed);
+    try files.flush();
+    try routes.flush();
+    files.close(testing.io);
+    routes.close(testing.io);
+}
+
+test "dumpTurn: the GPU dump has the CPU checkpoints except the listed ones, and the same routes" {
+    if (comptime !fused_build) return error.SkipZigTest;
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const loaded = try tinyLoaded(arena);
+    const card = loaded.card;
+    const moe = card.inkling.?.moe;
+
+    const prompt = [_]u32{ 1, 4, 2, 7, 0, 3, 5 };
+    const forced = [_]u32{ 3, 6 };
+    const total: u32 = prompt.len + forced.len;
+    const targets = [_]u32{total - 1};
+    const turn: Turn = .{
+        .prompt = &prompt,
+        .forced = &forced,
+        .fed = forced.len,
+        .ub = 4,
+        .targets = &targets,
+    };
+
+    var cpu_tmp = testing.tmpDir(.{});
+    defer cpu_tmp.cleanup();
+    {
+        var pool: Pool = undefined;
+        try pool.init(testing.io, 2, 0);
+        defer pool.deinit();
+        var runner = try Runner.init(arena, &loaded, .{
+            .plan = kv_budget.pinned(1, total),
+            .max_rows = turn.ub,
+            .pool = &pool,
+            .policy = .{ .n_threads = 2, .min_parallel_flops = 0 },
+            .kv_dtype = .f32,
+        });
+        var fed: [forced.len]u32 = undefined;
+        try writeDump(arena, cpu_tmp.dir, &runner, turn, &fed);
+    }
+
+    var gpu_tmp = testing.tmpDir(.{});
+    defer gpu_tmp.cleanup();
+    {
+        const options = try testDeviceOptions();
+        var ctx = zigferencer.vulkan_ctx.Context.init(testing.allocator, options) catch |e|
+            switch (e) {
+                error.NoVulkanDevice,
+                error.NoComputeQueue,
+                error.InitializationFailed,
+                error.IncompatibleDriver,
+                error.FeatureNotPresent,
+                => return error.SkipZigTest,
+                else => return e,
+            };
+        defer ctx.deinit();
+        const runner = try GpuRunner.initOptions(testing.allocator, &ctx, &loaded, .{
+            .plan = try gpuPlan(testing.io, &loaded, &ctx, .f32, total),
+            .kv_dtype = .f32,
+            .max_rows = turn.ub,
+        });
+        defer runner.deinit();
+        var fed: [forced.len]u32 = undefined;
+        try writeDump(arena, gpu_tmp.dir, runner, turn, &fed);
+        try testing.expectEqualSlices(u32, &forced, &fed);
+    }
+
+    // The bound of the runner test: four times the dot lengths of the longest path, in u.
+    const k = card.inkling.?.loop;
+    const visits = k.visits(card.n_layers);
+    const path = zigferencer.inkling_reference.pathLength(&card, visits, total);
+    const rel = 4 * @as(f64, @floatFromInt(path)) * std.math.pow(f64, 2, -24);
+
+    const cpu_items = try loadDump(arena, cpu_tmp.dir);
+    const gpu_items = try loadDump(arena, gpu_tmp.dir);
+    var kept: usize = 0;
+    for (cpu_items) |want| {
+        if (isGpuMissing(want.name)) {
+            try testing.expect(findItem(gpu_items, want.name) == null);
+            continue;
+        }
+
+        const got = findItem(gpu_items, want.name) orelse {
+            std.debug.print("the GPU dump lacks {s}\n", .{want.name});
+            return error.TestUnexpectedResult;
+        };
+        try testing.expectEqual(want.is_ids, got.is_ids);
+        if (want.is_ids) {
+            try testing.expectEqualSlices(u8, want.bytes, got.bytes);
+        } else {
+            try expectNear(want.bytes, got.bytes, rel);
+        }
+        kept += 1;
+    }
+    try testing.expectEqual(kept, gpu_items.len);
+    try testing.expect(kept > visits);
+
+    // The routes files: the same header, the same keys in the same order, near logits, same ids.
+    const want = try cpu_tmp.dir.readFileAlloc(testing.io, "routes.bin", arena, .limited(1 << 22));
+    const got = try gpu_tmp.dir.readFileAlloc(testing.io, "routes.bin", arena, .limited(1 << 22));
+    try testing.expectEqual(want.len, got.len);
+    const head_len = std.mem.indexOfScalar(u8, want, '\n').? + 1;
+    try testing.expectEqualStrings(want[0..head_len], got[0..head_len]);
+    const rec: usize = @intCast(probe_mod.RoutesFile.recordBytes(moe.experts, moe.experts_used));
+    try testing.expectEqual(@as(usize, total) * visits, (want.len - head_len) / rec);
+    var off = head_len;
+    while (off < want.len) : (off += rec) {
+        try testing.expectEqualSlices(u8, want[off..][0..8], got[off..][0..8]);
+        const logits_len = 4 * @as(usize, moe.experts);
+        try expectNear(want[off + 8 ..][0..logits_len], got[off + 8 ..][0..logits_len], rel);
+        const ids_at = off + 8 + logits_len;
+        try testing.expectEqualSlices(
+            u8,
+            want[ids_at..][0 .. 4 * moe.experts_used],
+            got[ids_at..][0 .. 4 * moe.experts_used],
+        );
+    }
 }

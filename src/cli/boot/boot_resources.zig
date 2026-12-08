@@ -4,6 +4,9 @@
 //! Logged gaps. A missing figure logs one line, so a skipped guard stays visible. The RAM line
 //! prints once per boot through `PendingDeviceResolve.ram`. The heap-size line prints once per
 //! process.
+//!
+//! Comptime. `figure` and `Payload` read a runner figure that is a plain value or an error union,
+//! so a runner that refuses a file in its figures and one that never refuses share one boot path.
 
 const std = @import("std");
 const Io = std.Io;
@@ -14,6 +17,7 @@ const args = @import("../args.zig");
 const select = @import("../select.zig");
 const family = @import("../../resolve/family.zig");
 const weight_check = @import("../../runtime/weight_check.zig");
+const runner_surface = @import("../../runtime/runner_surface.zig");
 const resolve_mod = @import("../../resolve/resolve.zig");
 const dtype = @import("../../core/dtype.zig");
 const kv_budget = @import("../../core/kv_budget.zig");
@@ -112,18 +116,25 @@ pub const baseWindow = resolve_mod.baseWindow;
 pub fn resolveLoaded(
     ctx: context.Context,
     kind: resolve_mod.Kind,
-    input: resolve_mod.Input,
+    input_flags: resolve_mod.Input,
     entry: resolve_mod.Entry,
     loaded: *const loader.Loaded,
 ) !LoadedBoot {
+    // A family without a split takes every layer on the device or none, so the plans below read
+    // the whole-model value of the flag.
+    var input = input_flags;
     if (comptime fused_build) {
         if (wantsDevice(input)) {
             try family.checkGpuRunner(loaded.card.arch);
         }
+
+        const arch = loaded.card.arch;
+        const layers = input.engine.gpu_layers;
+        input.engine.gpu_layers = try family.wholeModelLayers(arch, layers, loaded.card.n_layers);
     }
 
     try checkLoaded(loaded);
-    const model_needs = modelNeeds(loaded);
+    const model_needs = try modelNeeds(loaded, wantsDevice(input));
     const ram_free = hostRamFree(ctx.io);
     const resources: resolve_mod.Resources = .{ .ram_free = ram_free, .model = model_needs };
     const plan = switch (resolve_mod.resolve(kind, input, entry, loaded.card, resources)) {
@@ -227,6 +238,8 @@ pub fn fusedDraftRows(
     prompt_cache: bool,
 ) u32 {
     if (comptime !fused_build) @compileError("fusedDraftRows needs a fused build");
+    // A runner without draft entries decodes plain, and the loader refuses a block on its file.
+    if (comptime !runner_surface.hasDraftEntries(Family.Fused)) return 0;
 
     var fused = drafts;
     if (!drafts.explicit) {
@@ -284,8 +297,9 @@ pub fn refusePastModel(io: Io, pin: ?u32, n_layers: u32) error{UsageError}!void 
 }
 
 /// The weight census of one model and the reservations of its fused runner. A build without the
-/// fused ops measures the census only.
-pub fn modelNeeds(loaded: *const loader.Loaded) resolve_mod.ModelNeeds {
+/// fused ops measures the census only. `wants_device` is false for a zero `--gpu-layers` count.
+/// A weight that the fused runner cannot read is its typed refusal, with one line.
+pub fn modelNeeds(loaded: *const loader.Loaded, wants_device: bool) !resolve_mod.ModelNeeds {
     const card = loaded.card;
     var m: resolve_mod.ModelNeeds = .{
         .n_layers = card.n_layers,
@@ -298,8 +312,13 @@ pub fn modelNeeds(loaded: *const loader.Loaded) resolve_mod.ModelNeeds {
         switch (card.arch) {
             inline else => |arch| {
                 const Family = family.Of(arch);
+                // A zero count of a family without a split runs on the CPU and reads no device
+                // figure, so a file past the GPU runner still runs there.
+                const measured = wants_device or comptime family.hasHybridRunner(Family);
                 if (comptime family.hasGpuRunner(Family)) {
-                    measureFused(Family, loaded, &m);
+                    if (measured) {
+                        try measureFused(Family, loaded, &m);
+                    }
                 }
             },
         }
@@ -376,18 +395,31 @@ fn measureFused(
     comptime Family: type,
     loaded: *const loader.Loaded,
     m: *resolve_mod.ModelNeeds,
-) void {
+) !void {
     const card = loaded.card;
-    m.weights = Family.Fused.weightsVramBytes(loaded);
+    m.weights = try figure(Family.Fused.weightsVramBytes(loaded));
     m.logits_row = Family.Fused.logitsVramBytes(card.vocab_size, 1);
 
     const ceiling = @min(card.context_length, limits.max_model_ctx);
     for (std.enums.values(dtype.KvDtype)) |d| {
         m.scratch.set(d, Family.Fused.scratchVramBytes(card, d));
-        const runner_caps = Family.Fused.kvCaps(loaded, ceiling, 0, .other, 1, d);
+        const runner_caps = try figure(Family.Fused.kvCaps(loaded, ceiling, 0, .other, 1, d));
         const resolve_caps = resolve_mod.caps(card, m.*, 0, .other, ceiling, 1, d);
         std.debug.assert(std.meta.eql(resolve_caps, runner_caps));
     }
+}
+
+/// The value of a runner figure. A runner that refuses a file in its figures returns an error
+/// union, and the other runners return the value.
+fn figure(value: anytype) !Payload(@TypeOf(value)) {
+    return if (comptime @typeInfo(@TypeOf(value)) == .error_union) try value else value;
+}
+
+fn Payload(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .error_union => |e| e.payload,
+        else => T,
+    };
 }
 
 // -- tests ------------------------------------------------------------------

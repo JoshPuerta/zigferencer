@@ -54,7 +54,7 @@ pub const MatmulKernels = struct {
     pub const Forms = matmul_kernel.Forms;
 
     /// The kernels of `quant` with `forms`.
-    fn init(
+    pub fn init(
         ctx: *const vulkan_ctx.Context,
         quant: WeightQuant,
         forms: Forms,
@@ -115,12 +115,12 @@ pub const MatmulKernels = struct {
     }
 
     /// The set layout of the matvec of the quant, which every linear pipeline shares.
-    fn setLayout(self: *const MatmulKernels) vk.DescriptorSetLayout {
+    pub fn setLayout(self: *const MatmulKernels) vk.DescriptorSetLayout {
         if (self.reduce) |*r| return r.pipeline.set_layout;
         return self.span.?.setLayout();
     }
 
-    fn deinit(self: *MatmulKernels) void {
+    pub fn deinit(self: *MatmulKernels) void {
         if (self.gemm) |*k| {
             k.deinit();
         }

@@ -751,10 +751,14 @@ test "textOfTokens: the server encoding of the text holds the asked count" {
     }
 }
 
-test "runsCpuOps: a family with no GPU runner always gets CPU workers" {
-    try std.testing.expect(runsCpuOps(.inkling2_loop));
-    const qwen_runs = !fused_build or !family.hasGpuRunner(family.Of(.qwen35));
-    try std.testing.expectEqual(qwen_runs, runsCpuOps(.qwen35));
+test "runsCpuOps: a CPU build and a family with no GPU runner get CPU workers" {
+    inline for (comptime std.enums.values(loader.Arch)) |arch| {
+        const runs = !fused_build or !family.hasGpuRunner(family.Of(arch));
+        try std.testing.expectEqual(runs, runsCpuOps(arch));
+        if (!fused_build) {
+            try std.testing.expect(runsCpuOps(arch));
+        }
+    }
 }
 
 test "sessionCounts: the powers of two below the most, then the most" {

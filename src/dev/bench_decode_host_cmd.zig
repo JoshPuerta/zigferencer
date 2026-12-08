@@ -223,6 +223,9 @@ fn runFused(ctx: context.Context, pub_name: ?[]const u8, opt: Opt) !void {
             if (comptime !family.hasGpuRunner(Family)) {
                 return family.refuseNoGpuRunner(arch);
             }
+            if (comptime !family.hasHybridRunner(Family)) {
+                return family.refuseNoLayerRunner(arch, "bench-decode-host");
+            }
             return benchFamily(Family, &bench);
         },
     }

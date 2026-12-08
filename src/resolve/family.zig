@@ -10,8 +10,12 @@
 //!
 //! Comptime. `Of` returns the entry of an architecture, so a new architecture fails the build until
 //! its entry exists. An entry without a GPU runner sets `Fused` and `Hybrid` to `void`. A device
-//! dispatch site names them only behind `hasGpuRunner`, and the boot refuses a device placement of
-//! such a family with `checkGpuRunner` before it opens a device.
+//! dispatch site names them only behind `hasGpuRunner` and `hasHybridRunner`, and the boot refuses
+//! a device placement of such a family with `checkGpuRunner` before it opens a device.
+//!
+//! Placements. A family can hold a whole-model GPU runner and no hybrid runner, because a looped
+//! model runs its core layers in several laps, and a split by layer range does not cut such a
+//! program. The boot refuses a split of such a family with `wholeModelLayers`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -35,6 +39,7 @@ const qwen_layer = @import("../runtime/qwen_layer.zig");
 // analyzes the device code.
 const fused_build = build_options.use_vulkan_fused_ops;
 const fused_runner = if (fused_build) @import("../runtime/gpu/fused_runner.zig") else void;
+const inkling_fused = if (fused_build) @import("../runtime/inkling/fused_runner.zig") else void;
 const hybrid_runner = if (fused_build) @import("../runtime/hybrid_runner.zig") else void;
 
 const log = std.log.scoped(.family);
@@ -60,8 +65,45 @@ pub fn Of(comptime arch: loader.Arch) type {
 
 /// Whether the entry `Family` has a GPU runner in this build. A CPU build has none.
 pub fn hasGpuRunner(comptime Family: type) bool {
-    comptime std.debug.assert((Family.Fused == void) == (Family.Hybrid == void));
+    comptime std.debug.assert(Family.Hybrid == void or Family.Fused != void);
     return Family.Fused != void;
+}
+
+/// Whether the entry `Family` has a hybrid runner in this build: a split by layer range.
+pub fn hasHybridRunner(comptime Family: type) bool {
+    comptime std.debug.assert(Family.Hybrid == void or Family.Fused != void);
+    return Family.Hybrid != void;
+}
+
+/// The `--gpu-layers` value of a device boot of `arch`. A family without a hybrid runner keeps
+/// zero, maps `auto` and every layer to null (the whole model), and refuses a count between.
+pub fn wholeModelLayers(
+    arch: loader.Arch,
+    gpu_layers: ?kv_budget.GpuLayers,
+    n_layers: u32,
+) error{SplitUnsupported}!?kv_budget.GpuLayers {
+    const layers = gpu_layers orelse return null;
+    const hybrid = switch (arch) {
+        inline else => |a| comptime !hasGpuRunner(Of(a)) or hasHybridRunner(Of(a)),
+    };
+    if (hybrid) return layers;
+
+    switch (layers) {
+        .auto => return null,
+        .count => |n| {
+            if (n == 0) return layers;
+            if (n >= n_layers) return null;
+
+            const fmt = "--gpu-layers {d}: the architecture {t} runs every layer on the GPU or " ++
+                "none. Use --gpu-layers {d}, or --gpu-layers 0 for the CPU backend";
+            switch (refusal_level) {
+                .err => log.err(fmt, .{ n, arch, n_layers }),
+                else => log.debug(fmt, .{ n, arch, n_layers }),
+            }
+
+            return error.SplitUnsupported;
+        },
+    }
 }
 
 /// Refuse a device placement of `arch`, with one line and a typed error. The line names the
@@ -72,6 +114,19 @@ pub fn refuseNoGpuRunner(arch: loader.Arch) error{UnsupportedArchitecture} {
     switch (refusal_level) {
         .err => log.err(fmt, .{arch}),
         else => log.debug(fmt, .{arch}),
+    }
+
+    return error.UnsupportedArchitecture;
+}
+
+/// Refuse a dev command that reads the surface of a GPU runner by layer range on a family whose
+/// GPU runner walks a visit plan. The line names the commands that run that runner.
+pub fn refuseNoLayerRunner(arch: loader.Arch, command: []const u8) error{UnsupportedArchitecture} {
+    const fmt = "{s} needs a GPU runner by layer range, and the architecture {t} has none. " ++
+        "run, serve, and bench-model run its GPU runner";
+    switch (refusal_level) {
+        .err => log.err(fmt, .{ command, arch }),
+        else => log.debug(fmt, .{ command, arch }),
     }
 
     return error.UnsupportedArchitecture;
@@ -221,18 +276,24 @@ const Qwen = struct {
 const Inkling = struct {
     pub const name = "inkling";
     pub const Cpu = InklingRunner;
-    // The family has no GPU runner in any build. The boot refuses a device placement.
-    pub const Fused = void;
+    pub const Fused = if (fused_build) inkling_fused.InklingFusedRunner else void;
+    // The core layers run in laps, so a split by layer range has no meaning for the family.
     pub const Hybrid = void;
     pub const profile_family: cpu_profile.Family = .inkling;
 
-    // A build that names the entry checks its runner. The runner holds the conv states.
+    // A build that names the entry checks its runners. The runners hold the conv states.
     comptime {
         runner_surface.requireSurface(Cpu, kv_budget.KvPlan);
         runner_surface.requireRecurrentState(Cpu);
+        if (fused_build) {
+            runner_surface.requireSurface(Fused, kv_budget.KvPlan);
+            runner_surface.requireRecurrentState(Fused);
+        }
     }
 
-    /// No fused plan exists for the family. The placement reads the value of every entry.
+    /// The fused bench runs the profile flags in place of a warmup.
+    pub const fused_warmup = false;
+
     pub const fused_min_slots: u32 = 1;
 
     pub const prompt_cache = false;
@@ -340,20 +401,51 @@ test "hybrid surface: the marker follows the CPU runner, and the slot reset exis
     try std.testing.expect(!Of(.llama).Hybrid.has_recurrent_state);
     try std.testing.expect(Of(.qwen35).Hybrid.has_recurrent_state);
     inline for (comptime std.enums.values(loader.Arch)) |arch| {
-        if (comptime !hasGpuRunner(Of(arch))) continue;
+        if (comptime !hasHybridRunner(Of(arch))) continue;
         try std.testing.expect(@hasDecl(Of(arch).Hybrid, "resetSlotState"));
         try std.testing.expect(@hasDecl(Of(arch).Hybrid, "decodeHost"));
     }
 }
 
-test "gpu runner: a GPU build refuses a device placement of a family without one" {
+test "gpu runner: a GPU build holds a runner of every family, and a split of the looped one" {
     if (comptime !fused_build) return error.SkipZigTest;
 
-    try checkGpuRunner(.llama);
-    try checkGpuRunner(.qwen35);
-    try std.testing.expect(!hasGpuRunner(Of(.inkling2_loop)));
-    const refused = checkGpuRunner(.inkling2_loop);
-    try std.testing.expectError(error.UnsupportedArchitecture, refused);
+    inline for (comptime std.enums.values(loader.Arch)) |arch| {
+        try checkGpuRunner(arch);
+    }
+
+    try std.testing.expect(hasHybridRunner(Of(.llama)));
+    try std.testing.expect(hasHybridRunner(Of(.qwen35)));
+    try std.testing.expect(hasGpuRunner(Of(.inkling2_loop)));
+    try std.testing.expect(!hasHybridRunner(Of(.inkling2_loop)));
+}
+
+test "wholeModelLayers: a looped family takes every layer or none, and a split refuses" {
+    const n: u32 = 24;
+    const GpuLayers = kv_budget.GpuLayers;
+    const fused = comptime fused_build;
+    // Zero keeps the CPU, and no flag keeps the default placement, in every family.
+    for (std.enums.values(loader.Arch)) |arch| {
+        try std.testing.expectEqual(@as(?GpuLayers, null), try wholeModelLayers(arch, null, n));
+        const zero: GpuLayers = .{ .count = 0 };
+        try std.testing.expectEqual(@as(?GpuLayers, zero), try wholeModelLayers(arch, zero, n));
+    }
+
+    // A family with a split keeps the flag as it is.
+    const twelve: GpuLayers = .{ .count = 12 };
+    try std.testing.expectEqual(@as(?GpuLayers, twelve), try wholeModelLayers(.qwen35, twelve, n));
+    try std.testing.expectEqual(@as(?GpuLayers, .auto), try wholeModelLayers(.llama, .auto, n));
+
+    // The looped family: `auto` and every layer are the whole model, and a split refuses.
+    const arch: loader.Arch = .inkling2_loop;
+    if (!fused) return;
+    try std.testing.expectEqual(@as(?GpuLayers, null), try wholeModelLayers(arch, .auto, n));
+    const all: GpuLayers = .{ .count = n };
+    try std.testing.expectEqual(@as(?GpuLayers, null), try wholeModelLayers(arch, all, n));
+    for ([_]u32{ 1, 12, n - 1 }) |count| {
+        const refused = wholeModelLayers(arch, .{ .count = count }, n);
+        try std.testing.expectError(error.SplitUnsupported, refused);
+    }
 }
 
 test "gpu runner: a CPU build holds no GPU runner in any family" {

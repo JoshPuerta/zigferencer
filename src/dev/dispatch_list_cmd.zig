@@ -251,6 +251,9 @@ fn listFamily(comptime Family: type, b: *const common.Bench, out: Out) !void {
     if (comptime !family.hasGpuRunner(Family)) {
         return family.refuseNoGpuRunner(b.loaded.card.arch);
     }
+    if (comptime !family.hasHybridRunner(Family)) {
+        return family.refuseNoLayerRunner(b.loaded.card.arch, "dispatch-list");
+    }
 
     if (out.host_layers) |host_layers| return listSuffix(Family, b, out, host_layers);
     if (b.opt.engine.gpu_layers == null) return listFused(Family, b, out);

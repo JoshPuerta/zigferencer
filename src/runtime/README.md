@@ -85,7 +85,7 @@ comes in, and token ids go out.
 | --- | --- |
 | [`testing/`](./testing) | `test_fakes.zig`, the shared test windows, the canned-logits fakes, and `CannedLogitsRunner`, the minimal runner. `test_gguf.zig`, a tiny valid GGUF file of each family, written in memory for the tests. |
 | `next_token_test.zig` | The tests of the next-token block on the CPU runner. |
-| `inkling/reference_test.zig` | An f64 reference forward of the tiny Inkling-2 file, and the bound of the runner logits against it. |
+| `inkling/reference_test.zig` | The f64 reference logits of the tiny Inkling-2 file, and the bound of the runner logits against them. |
 
 ## How the pieces fit
 
