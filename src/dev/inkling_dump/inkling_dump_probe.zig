@@ -14,6 +14,14 @@
 //! Names. A checkpoint name is the dump name of `Checkpoint`, then `-v` for visit v. The visit
 //! counts the forward order, not the cache layer of the reference. The compare script maps it.
 //!
+//! Routes. `RoutesFile` is a second output, `--routes-out`. It holds the router logits and the
+//! expert ids of every visit of every row of every step, with no dump position and no filter.
+//! The file starts with the line `zfroutes1<TAB>experts<TAB>E<TAB>used<TAB>K<LF>`. Then come the
+//! records, each of `8 + 4 * E + 4 * K` bytes, all little-endian: `pos` (u32, the position of the
+//! row), `visit` (u32, the forward order as in the names above), `E` router logits (f32), and `K`
+//! expert ids (u32, rank order). The records of one step follow the order of the visits, and the
+//! rows of a visit follow the order of the step. A reader keys a record by (pos, visit).
+//!
 //! Experts. The probe sees one expert of a row at a time, in expert order, not in rank order. So a
 //! step collects the ranks of a checkpoint into one tensor of `[width * used]` values, rank-major.
 //! The write refuses a checkpoint with a missing rank, and a rank that arrives twice is a refusal.
@@ -61,6 +69,9 @@ const Entry = struct {
         return @as(usize, self.width) * self.ranks;
     }
 };
+
+/// The magic word of the first field of a routes file.
+pub const routes_magic = "zfroutes1";
 
 pub const StepError = Allocator.Error || error{ RankMissing, RankRepeated, RankOutOfRange };
 
@@ -140,6 +151,104 @@ pub const DumpFiles = struct {
     }
 };
 
+/// The routes file of one run. A probe call cannot return an error, so `failed` keeps the first
+/// write error and `StepDump.finish` returns it.
+pub const RoutesFile = struct {
+    file: Io.File,
+    writer: Io.File.Writer,
+    experts: u32,
+    used: u32,
+    /// The logits of the row and visit that wait for their ids.
+    logits: []f32,
+    waiting: ?struct { pos: u32, visit: u32 } = null,
+    records: u64 = 0,
+    failed: ?Io.Writer.Error = null,
+
+    pub const Error = Io.File.OpenError || Allocator.Error || Io.Writer.Error;
+
+    /// Create the file `path` and write its header line.
+    pub fn create(
+        self: *RoutesFile,
+        io: Io,
+        arena: Allocator,
+        base: Io.Dir,
+        path: []const u8,
+        experts: u32,
+        used: u32,
+    ) Error!void {
+        assert(experts >= 1);
+        assert(used >= 1 and used <= experts);
+
+        self.file = try base.createFile(io, path, .{});
+        errdefer self.file.close(io);
+        self.writer = self.file.writer(io, try arena.alloc(u8, io_buffer_bytes));
+        self.experts = experts;
+        self.used = used;
+        self.logits = try arena.alloc(f32, experts);
+        self.waiting = null;
+        self.records = 0;
+        self.failed = null;
+        try self.writer.interface.print(
+            "{s}\texperts\t{d}\tused\t{d}\n",
+            .{ routes_magic, experts, used },
+        );
+    }
+
+    pub fn close(self: *RoutesFile, io: Io) void {
+        self.file.close(io);
+    }
+
+    pub fn flush(self: *RoutesFile) Io.Writer.Error!void {
+        try self.writer.interface.flush();
+    }
+
+    /// The bytes of one record.
+    pub fn recordBytes(experts: u32, used: u32) u64 {
+        return 8 + 4 * @as(u64, experts) + 4 * @as(u64, used);
+    }
+
+    /// Take the logits or the ids of one visit of one row. The logits arrive first, and the ids
+    /// complete the record.
+    fn note(self: *RoutesFile, cp: Checkpoint, visit: u32, pos: u32, bits: []const u32) void {
+        if (self.failed != null) return;
+
+        switch (cp) {
+            .ffn_moe_logits => {
+                assert(self.waiting == null);
+                assert(bits.len == self.experts);
+                @memcpy(std.mem.sliceAsBytes(self.logits), std.mem.sliceAsBytes(bits));
+                self.waiting = .{ .pos = pos, .visit = visit };
+            },
+            .ffn_moe_topk => {
+                const w = self.waiting.?;
+                assert(w.pos == pos and w.visit == visit);
+                assert(bits.len == self.used);
+                self.waiting = null;
+                self.write(pos, visit, bits) catch |err| {
+                    self.failed = err;
+                };
+            },
+            else => unreachable,
+        }
+    }
+
+    fn write(self: *RoutesFile, pos: u32, visit: u32, ids: []const u32) Io.Writer.Error!void {
+        const w = &self.writer.interface;
+        try w.writeInt(u32, pos, .little);
+        try w.writeInt(u32, visit, .little);
+        const logits: []const u32 = @ptrCast(self.logits);
+        if (native_little) {
+            try w.writeAll(std.mem.sliceAsBytes(logits));
+            try w.writeAll(std.mem.sliceAsBytes(ids));
+        } else {
+            try w.writeSliceSwap(u32, logits);
+            try w.writeSliceSwap(u32, ids);
+        }
+
+        self.records += 1;
+    }
+};
+
 /// The checkpoints of one step, held until `finish` writes them. `begin` opens a step.
 pub const StepDump = struct {
     gpa: Allocator,
@@ -147,6 +256,8 @@ pub const StepDump = struct {
     filter: ?*const filter_mod.Filter,
     /// The expert ranks of a row: the `ranks` of a per-expert checkpoint.
     ranks: u32,
+    /// The routes output, or null for none. It sees every row, whatever the target and filter.
+    routes: ?*RoutesFile = null,
 
     graph: u32 = 0,
     rows: u32 = 0,
@@ -194,6 +305,10 @@ pub const StepDump = struct {
             self.entries.clearRetainingCapacity();
         }
         if (self.failed) |err| return err;
+        if (self.routes) |rf| {
+            if (rf.failed) |err| return err;
+            assert(rf.waiting == null);
+        }
 
         // The runner notes `embd` for every row, so the reader can count the rows of the step.
         assert(self.embd_width >= 1);
@@ -236,6 +351,13 @@ pub const StepDump = struct {
                 self.failed = err;
             };
             return;
+        }
+
+        if (self.routes) |rf| {
+            switch (cp) {
+                .ffn_moe_logits, .ffn_moe_topk => rf.note(cp, visit.?, r.pos, bits),
+                else => {},
+            }
         }
 
         const target = self.target orelse return;
@@ -458,4 +580,60 @@ test "StepDump: a missing rank and a repeated rank are errors, not zeros" {
     probe.floats(.embd, null, r, 0, &.{1});
     probe.floats(.ffn_moe_down, 0, r, 2, &.{ 4, 5 });
     try testing.expectError(error.RankOutOfRange, dump.finish(&files));
+}
+
+test "RoutesFile: every row and visit becomes one record, with no target and no filter" {
+    var f: filter_mod.Filter = undefined;
+    try f.compile("^nothing-matches$");
+    var dump: StepDump = .init(testing.allocator, &f, 2);
+    defer dump.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var files: DumpFiles = undefined;
+    try files.create(testing.io, arena, tmp.dir, "dump");
+    defer files.close(testing.io);
+    var routes: RoutesFile = undefined;
+    try routes.create(testing.io, arena, tmp.dir, "routes.bin", 3, 2);
+    defer routes.close(testing.io);
+    dump.routes = &routes;
+    const probe: Probe = .{ .dump = &dump };
+
+    dump.begin(0, 2, null);
+    const rows = [_]StepRow{
+        .{ .slot = 0, .token = 1, .pos = 6, .want_logits = false },
+        .{ .slot = 0, .token = 2, .pos = 7, .want_logits = true },
+    };
+    for (rows) |r| {
+        probe.floats(.embd, null, r, 0, &.{ 0, 0 });
+    }
+    for ([_]u32{ 0, 1 }) |visit| {
+        for (rows) |r| {
+            const base: f32 = @floatFromInt(10 * visit + r.pos);
+            probe.floats(.ffn_moe_logits, visit, r, 0, &.{ base, base + 0.5, base + 0.25 });
+            probe.ids(.ffn_moe_topk, visit, r, 0, &.{ 2, visit });
+            probe.floats(.ffn_moe_weights_scaled, visit, r, 0, &.{ 1, 1 });
+        }
+    }
+    try dump.finish(&files);
+    try routes.flush();
+    try testing.expectEqual(@as(u64, 4), routes.records);
+
+    const bytes = try tmp.dir.readFileAlloc(testing.io, "routes.bin", arena, .limited(4096));
+    const head = "zfroutes1\texperts\t3\tused\t2\n";
+    try testing.expectStringStartsWith(bytes, head);
+    const rec = RoutesFile.recordBytes(3, 2);
+    try testing.expectEqual(head.len + 4 * rec, bytes.len);
+    // The third record is visit 1 of position 6.
+    const r2 = bytes[head.len + 2 * rec ..][0..rec];
+    try testing.expectEqual(@as(u32, 6), std.mem.readInt(u32, r2[0..4], .little));
+    try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, r2[4..8], .little));
+    const first: f32 = @bitCast(std.mem.readInt(u32, r2[8..12], .little));
+    try testing.expectEqual(@as(f32, 16), first);
+    try testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, r2[20..24], .little));
+    try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, r2[24..28], .little));
+    // The filter and the missing target keep the dump itself empty but for embd.
+    try testing.expectEqual(@as(usize, 0), dump.entries.items.len);
 }

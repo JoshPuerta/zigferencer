@@ -64,6 +64,7 @@ const Flags = struct {
     max_tokens: ?u32 = null,
     dump_dir: []const u8 = "inkling-dump",
     dump_filter: ?[]const u8 = null,
+    routes_out: ?[]const u8 = null,
     tokens: []const u8 = "end",
     ub: u32 = limits.max_prefill_chunk,
     kv_dtype: dtype.KvDtype = .f32,
@@ -110,6 +111,11 @@ const Flags = struct {
                 "embd is written for every step, whatever the filter",
             .value = "RE",
             .default = "every checkpoint",
+        },
+        .routes_out = args.Doc{
+            .text = "write the router logits and the expert ids of every visit of every row\n" ++
+                "to FILE (format in inkling_dump_probe.zig). No position cap applies",
+            .value = "FILE",
         },
         .tokens = args.Doc{
             .text = std.fmt.comptimePrint(
@@ -222,6 +228,13 @@ pub fn run(ctx: context.Context) !void {
     defer files.close(io);
     var dump: probe_mod.StepDump = .init(ctx.gpa, filter, card.inkling.?.moe.experts_used);
     defer dump.deinit();
+    var routes: probe_mod.RoutesFile = undefined;
+    if (flags.routes_out) |route_path| {
+        const moe = card.inkling.?.moe;
+        try routes.create(io, ctx.arena, Io.Dir.cwd(), route_path, moe.experts, moe.experts_used);
+        dump.routes = &routes;
+    }
+    defer if (dump.routes != null) routes.close(io);
 
     const fed_ids = try ctx.arena.alloc(u32, fed);
     const turn: Turn = .{
@@ -233,6 +246,9 @@ pub fn run(ctx: context.Context) !void {
     };
     const summary = try dumpTurn(&runner, turn, &dump, &files, fed_ids);
     try files.flush();
+    if (dump.routes != null) {
+        try routes.flush();
+    }
     // Each step writes one `embd` tensor, so any other tensor came from a matched name.
     if (filter != null and files.event == summary.steps) {
         log.warn("--dump-filter matched no checkpoint of the dump", .{});
@@ -665,4 +681,80 @@ test "dumpTurn: the argmax path feeds its own picks, and a forced run of them du
     const forced_record = try recordOf(arena, &loaded, forced_turn, &forced_fed);
     try testing.expectEqualSlices(u32, &argmax_fed, &forced_fed);
     try testing.expectEqualStrings(argmax_record, forced_record);
+}
+
+test "dumpTurn: the routes file holds one record per row and visit, and matches the dump ids" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const loaded = try tinyLoaded(arena);
+    const card = loaded.card;
+    const moe = card.inkling.?.moe;
+
+    const prompt = [_]u32{ 1, 4, 2, 7, 0, 3, 5 };
+    const forced = [_]u32{ 3, 6 };
+    const total: u32 = prompt.len + forced.len;
+    const targets = [_]u32{total - 1};
+    var fed: [forced.len]u32 = undefined;
+    const turn: Turn = .{
+        .prompt = &prompt,
+        .forced = &forced,
+        .fed = forced.len,
+        .ub = 4,
+        .targets = &targets,
+    };
+
+    var pool: Pool = undefined;
+    try pool.init(testing.io, 2, 0);
+    defer pool.deinit();
+    var runner = try Runner.init(arena, &loaded, .{
+        .plan = kv_budget.pinned(1, total),
+        .max_rows = turn.ub,
+        .pool = &pool,
+        .policy = .{ .n_threads = 2, .min_parallel_flops = 0 },
+        .kv_dtype = .f32,
+    });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var files: probe_mod.DumpFiles = undefined;
+    try files.create(testing.io, arena, tmp.dir, "dump");
+    var routes: probe_mod.RoutesFile = undefined;
+    try routes.create(testing.io, arena, tmp.dir, "routes.bin", moe.experts, moe.experts_used);
+    var dump: probe_mod.StepDump = .init(testing.allocator, null, moe.experts_used);
+    defer dump.deinit();
+    dump.routes = &routes;
+    _ = try dumpTurn(&runner, turn, &dump, &files, &fed);
+    try files.flush();
+    try routes.flush();
+    files.close(testing.io);
+    routes.close(testing.io);
+
+    const k = card.inkling.?.loop;
+    const visit_count: u64 = card.n_layers + (k.laps - 1) * (k.stop - k.start);
+    try testing.expectEqual(@as(u64, total) * visit_count, routes.records);
+
+    // The last row of the run is the dump row: its records match the ids of the dump.
+    const bytes = try tmp.dir.readFileAlloc(testing.io, "routes.bin", arena, .limited(1 << 22));
+    const head_len = std.mem.indexOfScalar(u8, bytes, '\n').? + 1;
+    const rec: usize = @intCast(probe_mod.RoutesFile.recordBytes(moe.experts, moe.experts_used));
+    try testing.expectEqual(head_len + rec * routes.records, bytes.len);
+    const dumped = try dumpRecord(arena, tmp.dir);
+    var seen: u32 = 0;
+    var off = head_len;
+    while (off < bytes.len) : (off += rec) {
+        const pos = std.mem.readInt(u32, bytes[off..][0..4], .little);
+        const visit = std.mem.readInt(u32, bytes[off + 4 ..][0..4], .little);
+        try testing.expect(visit < visit_count);
+        if (pos != total - 1) continue;
+
+        const ids_at = off + 8 + 4 * @as(usize, moe.experts);
+        var want: std.ArrayList(u8) = .empty;
+        try want.print(arena, "ffn_moe_topk-{d} i32 {d}:", .{ visit, moe.experts_used });
+        for (bytes[ids_at..][0 .. 4 * moe.experts_used]) |b| {
+            try want.print(arena, "{x:0>2}", .{b});
+        }
+        try testing.expect(std.mem.indexOf(u8, dumped, want.items) != null);
+        seen += 1;
+    }
+    try testing.expectEqual(@as(u32, @intCast(visit_count)), seen);
 }
