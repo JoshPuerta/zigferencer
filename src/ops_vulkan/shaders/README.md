@@ -36,13 +36,20 @@ that kernels include.
 | `linear_q6_k_span.comp` | The Q6_K head of 1 to 8 rows over the span map. With `SOFTCAP`, the softcap of the file in the store. |
 | `moe_topk.comp` | The router top k of each row and the route weights of its picks. |
 | `moe_groups.comp` | The pairs of a step sorted by expert, and the list of the used experts. |
+| `moe_sum_conv.comp` | The expert sum in rank order, the post conv, the residual into the stream, and the keep rule of one visit. |
+| `inkling_mix.comp` | The depth mix of an Inkling-2 visit (0 to 4 queries over up to 16 states), with an optional RMS norm of each output. |
+| `inkling_gate.comp` | The loop gate of each row and controller. |
+| `inkling_control.comp` | The loop control of each row, with its RMS norm. |
+| `inkling_prep.comp` | The K and V short convs, the clips of Q, K, and R, the norm of V, the log scale, and the KV write of each row. Its `KV_F16` form stores f16 rows. |
+| `inkling_conv_res.comp` | The post conv of the attention output and the block rule into the FFN input. |
 | `linear_q2_0_batch.comp` | The Q2_0 batched matmul. The Q2_0 GEMM compiles `linear_q8_0_gemm.comp` with `W_Q2_0`. |
 | `linear_f32_reduce.comp` | The F32 matvec of small matrices, with the rows of a step on the grid z axis. |
 | `attention.comp` | Decode attention for a row that fits the split length. |
 | `attention_batch.comp` | Causal prefill attention over the resident prefix of a chunk. |
 | `attention_multi_stream.comp` | Decode attention over independent K and V slabs. |
-| `attention_split.comp` | The first pass of attention for a row past the split length. |
-| `attention_merge.comp` | The second pass: the ordered merge of the split records. |
+| `attention_split.comp` | The first pass of attention for a row past the split length. With `REL_BIAS`, the pass of an Inkling-2 visit: every row in one dispatch, the bias of a distance on the fly, and a tiled fold with a rescale. |
+| `attention_split_body.glsl` | The include file with the shared main of `attention_split.comp`, so the plain blobs and the `REL_BIAS` blobs share one source. |
+| `attention_merge.comp` | The second pass: the ordered merge of the split records. With `REL_BIAS`, the merge starts from the sink record and ends with the output gate. |
 | `kv_commit_f16.comp` | The f32 to f16 narrowing of the KV commit scratch. |
 | `gdn_decode.comp` | The Gated-DeltaNet step of one token. |
 | `gdn_chunk_conv.comp` | The conv and norm frontend of chunked GDN prefill. |
@@ -60,9 +67,12 @@ that a runner swaps by shape.
 
 | Value | File | Holds | Made by | Read by |
 | --- | --- | --- | --- | --- |
-| Matvec family | `linear_q8_0.comp`, `_reduce`, `_subgroup`, `linear_q4_0_reduce.comp`, `linear_q2_0_span.comp`, `linear_f32_reduce.comp` | One matmul over one storage-buffer surface | `build.zig` | `LinearQ80`, `LinearReduce`, `LinearSpan`, `LinearQ80Subgroup` |
+| Matvec family | `linear_q8_0.comp`, `_reduce`, `_subgroup`, `linear_q4_0_reduce.comp`, `linear_q2_0_span.comp`, `linear_q6_k_span.comp`, `linear_f32_reduce.comp` | One matmul over one storage-buffer surface | `build.zig` | `LinearQ80`, `LinearReduce`, `LinearSpan`, `LinearHead`, `LinearQ80Subgroup` |
+| Grouped expert family | `linear_iq2_xxs_group.comp`, `linear_iq4_nl_group.comp`, `linear_q2_0_span.comp` with `GROUPED` | The expert linears over the pairs of a step, one group slot on the grid y axis | `build.zig` | `LinearGroup` |
+| MoE routing | `moe_topk.comp`, `moe_groups.comp` | The picks of each row, and the pairs sorted by expert | `build.zig` | `MoeTopK`, `MoeGroups` |
+| Inkling-2 row kernels | `inkling_*.comp`, `moe_sum_conv.comp` | The ops of a visit around the matmuls, over every row of a step | `build.zig` | `InklingMix`, `InklingGate`, `InklingControl`, `InklingPrep`, `InklingConvRes`, `MoeSumConv` |
 | Batch matmul family | `linear_q8_0_batch.comp`, `linear_q8_0_gemm.comp`, `linear_q4_0_batch.comp`, `linear_q2_0_batch.comp` | The same matmul with a row count `b` | `build.zig` | `LinearBatch`, `LinearGemm` |
-| Attention family | `attention*.comp` | A resident pass, or a split pass and a merge | `build.zig` | `Attention`, `AttentionBatch`, `AttentionMultiStream`, `AttentionSplit` |
+| Attention family | `attention*.comp` | A resident pass, or a split pass and a merge | `build.zig` | `Attention`, `AttentionBatch`, `AttentionMultiStream`, `AttentionSplit`, `InklingAttention` |
 | GDN family | `gdn_*.comp` | The decode step, or the three chunked prefill passes | `build.zig` | `GdnDecode`, `GdnChunkParallel` |
 | Rotation | `hadamard_rotate.comp`, `hadamard_block.glsl` | One pass after the op that writes the input of a folded weight | `build.zig` | `HadamardRotate` |
 
@@ -105,14 +115,17 @@ rows share one cache and differ by causal `t_len`. In `attention_multi_stream` t
   `gdn_chunk_scan`, and `gdn_chunk_norm` compile a second time with `GROUPED_HEADS`, for a model
   whose folded `ssm_out` reads the value heads in the grouped order.
 - **An include file holds a body that kernels share.** `hadamard_block.glsl` is the rotation of one
-  block, so one source fixes the order of its operations. The `includes` column of the
+  block, so one source fixes the order of its operations. `span_body.glsl` is the span skeleton of
+  the Q2_0, Q6_K, and grouped linears. A kernel gives it four hooks, `SPAN_SETUP`, `SPAN_UNITS`,
+  `SPAN_UNIT(u)`, and `SPAN_STORE(g, r, o)`, as macros, so the kernel keeps the token stream of its
+  own `main`. `attention_split_body.glsl` is the main of the split pass. The `includes` column of the
   `vulkan_shaders` table names the files that an entry includes, and the build compiles the entry
   again when one of them changes. `tools/shader_lint.zig` reads a `.glsl` file with the rules of a
   kernel.
 - **Bit-exact or a measured tolerance, and nothing between.** A bit-exact kernel keeps the CPU
   reduction order and marks every accumulator `precise`. Then the device compiler cannot fuse `a*b +
   c` into an `fma`. The bit-exact kernels are `vec_add`, `residual_add`, `linear_q8_0`,
-  `kv_commit_f16`, and `hadamard_rotate`. A kernel that reorders a reduction, or that reads a GPU
+  `kv_commit_f16`, `hadamard_rotate`, `inkling_conv_res`, and `moe_sum_conv`. A kernel that reorders a reduction, or that reads a GPU
   transcendental, declares a measured `.relative` value on its `Pipeline` wrapper in `../kernels/`.
   The `Numerics` section of each header names the value its wrapper declares. `tools/bench.zig`
   prints the relative error per variant and fails the line on drift. `qwen_qk_norm.comp` is the one
@@ -135,7 +148,9 @@ rows share one cache and differ by causal `t_len`. In `attention_multi_stream` t
   CPU. The Q4_0 kernels unpack a nibble as `(nibble - 8) * scale`. The Q2_0 kernels read the 16
   code bytes of a block as 4 words and unpack a 2-bit code as `(code - 1) * scale`. The load
   interleaves the code words of an output in groups of 32. Word `w` holds the codes of 4 input
-  vec4s, one per slot `s`, and code `b` of slot `s` sits at bits `8b + 2s`.
+  vec4s, one per slot `s`, and code `b` of slot `s` sits at bits `8b + 2s`. The IQ2_XXS, IQ4_NL,
+  and Q6_K kernels read planes: the upload splits each block into arrays of one field each (`d`,
+  the codes, the signs, the scales), so the lanes of a wave read adjacent bytes of each array.
 - **The f16 narrowing pins its rounding rule.** `kv_commit_f16.comp` declares the SPIR-V
   `RoundingModeRTE` execution mode at width 16 through `GL_EXT_spirv_intrinsics`. The device then
   rounds to nearest even by declaration and not by default. `tests/vulkan_kv_commit_f16_test.zig`

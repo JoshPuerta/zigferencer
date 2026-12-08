@@ -28,6 +28,9 @@ comes in, and token ids go out.
 | `inkling/visits.zig` | `visitPlan`, the table of the visits of a card that the step walks, with the depth sources of each mix. |
 | `inkling/weights.zig` | The check of the weights against the card, the binding, and the zero-copy expert views. |
 | `inkling/probe.zig` | The comptime dump hook of the step. Every product build takes `NoProbe`. |
+| `inkling/fused_runner.zig` | `InklingFusedRunner`, the GPU forward pass of an Inkling-2 file: the device weights, the KV regions, rings, and conv states, and one command buffer per step. A runner beside `FusedRunner`, because it walks the visit plan. |
+| `inkling/fused_visit.zig` | The device step: the scratch, the descriptor sets of each visit, and `recordStep`, which records the 48 visits in the order of the plan. |
+| `inkling/fused_upload.zig` | The walk over the device weights. The byte sum of the planner, the arena dry run, and the upload read the one walk. |
 
 ### CPU threads
 
@@ -103,6 +106,7 @@ The runtime owns the middle of that chain.
 | `FusedRunner(Family)` | `gpu/fused_runner.zig` | The pipelines, the device buffers, the descriptor sets, and a `FusedCommands` | The `resolve/family` entry | `Sessions`, `HybridRunner` |
 | `HybridRunner(Family)` | `hybrid_runner.zig` | A CPU prefix runner and a fused suffix runner | The `resolve/family` entry | `Sessions` |
 | `InklingRunner` | `inkling/runner.zig` | The bound weights, the visit plan, the KV regions, the conv states, and the scratch | The `resolve/family` entry | `Sessions`, `generate`, `dev/inkling_dump` |
+| `InklingFusedRunner` | `inkling/fused_runner.zig` | The device weights, the KV regions, the rings, the conv states, and the scratch of every visit | The `resolve/family` entry | `Sessions`, `generate`, `dev/inkling_dump` |
 | `VisitPlan` | `inkling/visits.zig` | For each visit: the layer, the lap, the KV region, and the depth sources of each mix | `visitPlan`, once at init | `InklingRunner` |
 | `KvCache` | `kv_cache.zig` | One flat K and V slab per slot | `CpuRunner` | `CpuLayerKernels` |
 | `Sessions` | `session.zig` | The slots, the positions, the RNG, and the sampling params | `cli/boot/serve_boot`, `dev/` tools | `serve/residency`, `serve/scheduler` |
@@ -112,7 +116,8 @@ The runtime owns the middle of that chain.
 | `Context` | `ops_vulkan/vulkan_ctx.zig` | The Vulkan device, queue, and command pool | `vulkan_runner.Runner`, `cli/boot/boot_resources` | Every GPU kernel |
 
 The runners form a grid of three placements for two families. `resolve/family` names the six, and
-a seventh: `InklingRunner`, the CPU runner of the Inkling-2 family. That family has no GPU runner.
+two more for the Inkling-2 family: `InklingRunner` on the CPU and `InklingFusedRunner` on the GPU.
+That family has no hybrid runner, and `--gpu-layers` takes the whole model or none of it.
 
 | Placement | Llama | Qwen3.5 |
 | --- | --- | --- |
@@ -141,7 +146,7 @@ A model file reaches the serving layer through this chain.
   io/gguf/loader.Loaded  +  core/kv_budget.KvPlan (LayerSplit for a hybrid)
           |
           v
-  runner.init            CpuRunner | *FusedRunner | *HybridRunner | InklingRunner
+  runner.init            CpuRunner | *FusedRunner | *HybridRunner | InklingRunner | InklingFusedRunner
           |   owns the KV and the recurrent state, takes StepRow rows in stepBatch
           v
   Sessions(Runner)       the conversations, the RNG, the sampling
@@ -217,7 +222,7 @@ calls `runner_surface.requireSurface` for its runners, `step` included. It check
 table against the CPU runner of each family always, and against the fused and the hybrid runner of
 each family on a `vulkan_fused` build. It checks that the fused and CPU runners read a `KvPlan` and
 that the hybrids read a `LayerSplit`. It checks the recurrent-state marker on the Qwen runners and
-on `InklingRunner`, and its false value on the Llama family. A drifting runner therefore fails to
+on both Inkling-2 runners, and its false value on the Llama family. A drifting runner therefore fails to
 compile, not to serve.
 
 ## Rules

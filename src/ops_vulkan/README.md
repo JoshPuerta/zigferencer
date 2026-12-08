@@ -18,7 +18,12 @@ plain slice goes in, a caller-owned `[]f32` comes out, and no device handle esca
 | `kernels/rope.zig` | `Rope`, `RopeMulti`, and `RopeMultiBatch`. |
 | `kernels/attention.zig` | The attention kernels, `SplitAttnKernels`, and `KvCommitF16`. |
 | `kernels/linear.zig` | The Q8_0, Q4_0, Q2_0, and F32 linear kernels: `LinearReduce`, `LinearSpan`, `LinearBatch`, and `LinearGemm`, with a `Quant` entry for each quant. |
+| `kernels/planes.zig` | `PlaneForm` and `PlaneWeight`: the split of IQ2_XXS, IQ4_NL, and Q6_K blocks into planes at upload. |
 | `kernels/linear_head.zig` | `LinearHead`: the Q6_K head over the planes of `kernels/planes.zig`, with the softcap. |
+| `kernels/linear_group.zig` | `LinearGroup`: the grouped expert linears of a step (Q2_0, IQ4_NL, IQ2_XXS, and IQ2_XXS with SiTU) over the group slots of `kernels/moe.zig`. |
+| `kernels/moe.zig` | `MoeTopK` and `MoeGroups`: the router top k of each row, and the pairs of a step sorted by expert. |
+| `kernels/inkling.zig` | The Inkling-2 row kernels: `InklingMix`, `InklingGate`, `InklingControl`, `InklingPrep`, `InklingConvRes`, and `MoeSumConv`, and the `StepRowRecord` table of the rows of a step. |
+| `kernels/inkling_attn.zig` | `InklingAttention`: the split pass and the merge pass of the attention with a relative bias and a sink, with the checks of every index the shaders form. |
 | `kernels/gdn.zig` | `GdnDecode` and `GdnChunkParallel`. |
 | `kernels/memory_roof.zig` | `MemoryRoof`: the copy and read runs of the device memory roof. |
 | `kernels/pipeline_stats.zig` | The statistics and the internal representations of a compute pipeline, such as the ISA text. |

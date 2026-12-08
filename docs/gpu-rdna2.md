@@ -254,11 +254,31 @@ How the kernels use this:
   input loads of a wave reads 32 adjacent vec4s, and the 4 codes of one vec4 come out with
   one shift and one mask. Each slot has its own block scale. One dispatch takes the 1 to 8
   rows of a step, and a lane decodes each word once for all the rows.
+- `span_body.glsl` holds this lane map for every span kernel. A kernel gives the body its decode
+  as four macro hooks, and the body owns the k segments, the partials of the rows, the LDS tree
+  of pass 2, and the line store. The tree has a fixed shape for each segment count, so a row has
+  the same bits at every row count. The kernels on the body are `linear_q2_0_span`,
+  `linear_q6_k_span` (the head of Inkling-2, with an optional softcap in the store), and the
+  grouped linears. With `GROUPED`, the grid y axis is the slot of a used expert, and a chunk
+  loop walks the pairs of that expert, so one dispatch serves all the experts of a step.
+  `linear_iq2_xxs_group` keeps the 512 vec4 level grid in 8 KiB of LDS. `linear_iq4_nl_group`
+  keeps its 16 levels in 64 bytes of LDS.
+- `moe_topk` gives one workgroup of 128 lanes to a row, with 2 experts to a lane, and ranks
+  each key by counting the keys above it. `moe_groups` gives one workgroup to the step, and a
+  scan of the lane totals places each pair next to the pairs of its expert.
   `linear_f32_reduce` gives lane `L` the elements `L`, `L + 32`, and so on, so a wave
   reads 128 adjacent bytes of the weight and of the input at each step.
 - The Hadamard rotation gives lane `t` the values `4t` to `4t + 3` of a block and their
   signs, so a wave reads 128 adjacent values and 128 adjacent signs.
 - Split attention loads K in 16-byte vectors, eight loads for each 128-byte line.
+- The attention of Inkling-2 is the split pass with `REL_BIAS`. One dispatch serves every row
+  of a visit. Each row reads its slot and position from a table in the step, and it computes the
+  bias of each distance on the fly, so the step builds no bias table. A split walks tiles of
+  `ATTN_SPLIT` positions with a running maximum, and the merge starts from the sink.
+- The row kernels of an Inkling-2 visit (`inkling_mix`, `inkling_gate`, `inkling_control`,
+  `inkling_prep`, `inkling_conv_res`, and `moe_sum_conv`) give one workgroup to a row, or to a
+  row and a head. They take every row of a step in one dispatch, and no kernel reads the order
+  or the count of the rows.
 - One counter-example stays on purpose. The resident decode attention gives each
   lane its own K row, so the K reads do not coalesce across the wave. Its V pass
   gives each lane one dimension, and those reads do coalesce.
@@ -311,6 +331,12 @@ as 32-bit words and takes each value out with `bitfieldExtract(int(word), (i & 3
 mask. A Q2_0 block holds 64 2-bit codes and one f16 scale, 18 bytes in all. Its 16 code
 bytes go to the second array, where a shader reads them as 4 words. Code `i` of a block
 is the 2 bits at `2 * (i % 16)` of word `i / 16`, and the weight is `scale * (code - 1)`.
+The Q2_0 code words of the Qwen path are interleaved at load (section 7).
+
+The IQ2_XXS, IQ4_NL, and Q6_K weights of Inkling-2 take the same route to the same end. At load
+`kernels/planes.zig` splits each block into one array for each field: the f16 `d`, the codes or
+indices, the signs, and the scales. A Q6_K block, for example, becomes 4 arrays: `d`, `ql`, `qh`,
+and the int8 scales. The span kernels then read each array with adjacent lanes on adjacent bytes.
 
 The split also helps the reads: each array is contiguous, so a wave reads the scales
 and the values with coalesced loads.
@@ -349,6 +375,9 @@ synchronization alone. The fused runners record the whole step instead:
   bound once, when the runner starts.
 - A barrier sits between two dispatches only when the second reads what the first
   wrote.
+- `InklingFusedRunner` records an Inkling-2 step the same way. It walks the 48 visits of the
+  visit plan in one command buffer, and every op runs over all the rows of the step. The KV
+  regions, the window rings, and the conv states stay in VRAM.
 - The decode ring (`runtime/gpu/decode_ring.zig`) holds two command buffers. While the
   GPU runs step N, the host records the predicted step N + 1 into the other buffer.
   When the prediction misses, the next step records its own buffer before it submits.

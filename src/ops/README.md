@@ -13,8 +13,8 @@ on no backend.
 | `naive.zig` | The scalar reference and the whole op surface. |
 | `simd.zig` | The vector backend for AVX2 and FMA or NEON, without prefetch, the control for `simd_pf`. |
 | `simd_pf.zig` | The vector backend for AVX2 and FMA or NEON, with prefetch, the auto default. |
-| `linear_simd.zig` | The Q8_0, Q4_0, and Q2_0 linear kernels that both SIMD backends share. |
-| `attention_simd.zig` | The vector attention kernels that both SIMD backends share. |
+| `linear_simd.zig` | The Q8_0, Q4_0, Q2_0, Q6_K, IQ2_XXS, and IQ4_NL linear kernels that both SIMD backends share. |
+| `attention_simd.zig` | The vector attention kernels that both SIMD backends share. The relative-bias attention of Inkling-2 has its vector form in `inkling.zig`. |
 | `elementwise_simd.zig` | The vector `residualAdd`, `rmsnorm`, `swiglu`, and `sigmoidGate` of both SIMD backends. |
 | `exp_simd.zig` | The vector `expNeg` and `sigmoid`. |
 | `lane_tree_simd.zig` | The sum of the 8 lanes of a vector in one fixed order (`laneSum`, `transposeAdd`), and the `dot` and `sumSquares` that use it. |
@@ -26,15 +26,15 @@ on no backend.
 | `hadamard_simd.zig` | The vector form of the Hadamard rotation that both SIMD backends share, with the bits of `hadamard.zig`. |
 | `quant_decode.zig` | The index maps and the dequants of Q4_K, IQ2_XXS, and IQ4_NL, and the scalar IQ2_XXS and IQ4_NL linears. |
 | `moe.zig` | The mixture-of-experts math of Inkling-2: the router top-k, the route weights, the expert groups of a step, SiTU, and the expert sum. |
-| `inkling.zig` | The Inkling-2 math: the depth mix, the loop control, the short convolution, the norm clip, the log scale, the bias table, the attention with a relative bias and a sink, and the softcap. |
+| `inkling.zig` | The Inkling-2 math: the depth mix, the loop control, the short convolution, the norm clip, the log scale, the bias table, the attention with a relative bias and a sink (a scalar fold and a vector fold over tiles of `limits.attn_cpu_tile` positions), and the softcap. |
 
 ## How the pieces fit
 
 `naive.zig` defines the op surface, and the two SIMD files repeat it. Each SIMD file re-exports
 what it does not override. So every backend offers the same names, and a missing override is a
 fallback, never a gap. The decodes of `quant_decode.zig` follow the same rule: `naive` re-exports
-its dequants and its scalar IQ2_XXS and IQ4_NL linears. The SIMD files take the vector IQ2_XXS and
-IQ4_NL linears of `linear_simd.zig` and the naive Q4_K decode. `runtime/linear_dispatch` reads
+its dequants and its scalar IQ2_XXS and IQ4_NL linears. The SIMD files take the vector IQ2_XXS,
+IQ4_NL, and Q6_K linears of `linear_simd.zig` and the naive Q4_K decode. `runtime/linear_dispatch` reads
 these names, so a backend without them refuses those weight types.
 
 | Value | File | Holds | Made by | Read by |
@@ -65,7 +65,7 @@ these names, so a backend without them refuses those weight types.
 | `gdn.chunkScan` | `gdn.zig` | The chunked matrix form of the same recurrence | the file itself | `tools/simd_probe`, the tests |
 | The Q4_K, IQ2_XXS, and IQ4_NL decodes | `quant_decode.zig` | `dequantQ4K`, `dequantIq2Xxs`, `dequantIq4Nl`, and `linearF32Iq2Xxs` and `linearF32Iq4Nl` with their batch forms. A batch decodes each block once for a tile of rows | the file itself | `naive`, which re-exports them |
 | The MoE math | `moe.zig` | `routeTopK`, `routeWeights`, `ExpertGroups`, `situ`, and `sumExperts` | the file itself | `runtime/inkling/runner` |
-| The Inkling-2 math | `inkling.zig` | `depthMix`, `loopGate`, `loopControl`, `shortConv`, `normClip`, `logScale`, `biasTable`, `relBiasAttention`, and `softcap` | the file itself | `runtime/inkling/runner`, the tests |
+| The Inkling-2 math | `inkling.zig` | `depthMix`, `loopGate`, `loopControl`, `shortConv`, `normClip`, `logScale`, `biasTable`, `relBiasAttention`, `relBiasAttentionVec`, and `softcap` | the file itself | `naive` (scalar form), `simd` and `simd_pf` (vector form), `runtime/inkling/runner`, the tests |
 
 A runner picks the backend once, at compile time. The `ops` constant of `runtime/cpu_runner`,
 `runtime/cpu_layer_kernels`, and `runtime/linear_dispatch` reads `build_options`, and `build.zig`
@@ -79,8 +79,8 @@ sets them from `-Dops-backend`:
        otherwise       -->  ops/naive.zig
 ```
 
-The SIMD files share the Q8_0, Q4_0, and Q2_0 linears, the attention kernels, the elementwise ops,
-and the GDN step:
+The SIMD files share the Q8_0, Q4_0, Q2_0, Q6_K, IQ2_XXS, and IQ4_NL linears, the attention kernels,
+the elementwise ops, and the GDN step:
 
 ```
   simd.zig     --> linear_simd.plain         ---+--> lane_tree_simd.transposeAdd, laneSum
