@@ -88,12 +88,27 @@
 //   GROUPED_HEADS  o_out holds the value heads in the grouped order: value head ki + vk * n_k is
 //                  head ki * v_per_k + vk of o_out. Without the define, o_out holds the tiled
 //                  order, head vh at head vh. Every other buffer holds the tiled order.
+//   FUSED_PROJ     The Qwen4 inputs: binding 0 holds rows of q | k | v | z, convDim + value_dim
+//                  each (`gdn.splitQkvGate`), binding 1 holds rows of beta_in | alpha, 2 n_v each
+//                  (`gdn.splitBetaAlpha`), and bindings 2 to 8 hold conv_w to o_out in order.
+//   SIGMOID_GATE   The gated norm takes sigmoid(z_j) in place of silu(z_j) (`gdn.OutputGate`).
 
 #version 450
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 // -- bindings ---------------------------------------------------------------
+#ifdef FUSED_PROJ
+layout(std430, set = 0, binding = 0)  readonly  buffer B0  { float qkv[]; };
+layout(std430, set = 0, binding = 1)  readonly  buffer B1  { float beta_alpha[]; };
+layout(std430, set = 0, binding = 2)  readonly  buffer B2  { float conv_w[]; };
+layout(std430, set = 0, binding = 3)  readonly  buffer B3  { float ssm_a[]; };
+layout(std430, set = 0, binding = 4)  readonly  buffer B4  { float dt_bias[]; };
+layout(std430, set = 0, binding = 5)  readonly  buffer B5  { float ssm_norm[]; };
+layout(std430, set = 0, binding = 6)            buffer B6  { float state[]; };
+layout(std430, set = 0, binding = 7)            buffer B7  { float conv_state[]; };
+layout(std430, set = 0, binding = 8)  writeonly buffer B8  { float o_out[]; };
+#else
 layout(std430, set = 0, binding = 0)  readonly  buffer B0  { float qkv[]; };
 layout(std430, set = 0, binding = 1)  readonly  buffer B1  { float z[]; };
 layout(std430, set = 0, binding = 2)  readonly  buffer B2  { float alpha[]; };
@@ -105,6 +120,7 @@ layout(std430, set = 0, binding = 7)  readonly  buffer B7  { float ssm_norm[]; }
 layout(std430, set = 0, binding = 8)            buffer B8  { float state[]; };
 layout(std430, set = 0, binding = 9)            buffer B9  { float conv_state[]; };
 layout(std430, set = 0, binding = 10) writeonly buffer B10 { float o_out[]; };
+#endif
 
 layout(push_constant) uniform Params {
     uint  D;
@@ -125,6 +141,27 @@ const uint MAX_V_PER_K = 8u;
 #define OUT_HEAD(ki, vk, vh) ((ki) * v_per_k + (vk))
 #else
 #define OUT_HEAD(ki, vk, vh) (vh)
+#endif
+
+// The row stride of q | k | v, the z, alpha, and beta_in of value head vh, and the gate.
+#ifdef FUSED_PROJ
+#define QKV_STRIDE (convDim + value_dim)
+#define AB_STRIDE (2u * p.n_v)
+#define Z_AT(vh) qkv[qkv_off + convDim + (vh) * D + j]
+#define ALPHA_AT(vh) beta_alpha[ab_off + p.n_v + (vh)]
+#define BETA_AT(vh) beta_alpha[ab_off + (vh)]
+#else
+#define QKV_STRIDE convDim
+#define AB_STRIDE p.n_v
+#define Z_AT(vh) z[v_off + (vh) * D + j]
+#define ALPHA_AT(vh) alpha[ab_off + (vh)]
+#define BETA_AT(vh) beta_in[ab_off + (vh)]
+#endif
+
+#ifdef SIGMOID_GATE
+#define GATE(x) sigmoidf(x)
+#else
+#define GATE(x) silu(x)
 #endif
 
 shared float qsh[128];
@@ -167,9 +204,9 @@ void main() {
     float eps = p.eps;
 
     for (uint t = 0u; t < p.n_tokens; t++) {
-        uint qkv_off = (p.row0 + t) * convDim;
+        uint qkv_off = (p.row0 + t) * QKV_STRIDE;
         uint v_off   = (p.row0 + t) * value_dim;
-        uint ab_off  = (p.row0 + t) * p.n_v;
+        uint ab_off  = (p.row0 + t) * AB_STRIDE;
 
         // Pass 1: conv and SiLU of the q and k of this key head and the v of its value heads.
         float qv = conv_silu(ki * D + j, qkv_off, K, convDim);
@@ -205,9 +242,9 @@ void main() {
             uint vh = ki + vk * p.n_k;
             // `ssm_a` and `dt_bias` are per-layer weights and carry no batch row.
             // `alpha` and `beta_in` are per-token projections at offset `ab_off`.
-            float g = ssm_a[vh] * softplusf(alpha[ab_off + vh] + dt_bias[vh]);
+            float g = ssm_a[vh] * softplusf(ALPHA_AT(vh) + dt_bias[vh]);
             float decay = exp(g);
-            float beta = sigmoidf(beta_in[ab_off + vh]);
+            float beta = sigmoidf(BETA_AT(vh));
             uint sbase = p.state_off + vh * D * D;
 
             float kvmem = 0.0;
@@ -235,7 +272,7 @@ void main() {
 
             float invo = inversesqrt(sso / float(D) + eps);
             o_out[v_off + OUT_HEAD(ki, vk, vh) * D + j] =
-                oj * invo * ssm_norm[j] * silu(z[v_off + vh * D + j]);
+                oj * invo * ssm_norm[j] * GATE(Z_AT(vh));
             barrier();  // every lane is done with `osh` before the next head or token reuses it
         }
     }

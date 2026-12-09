@@ -1,0 +1,244 @@
+// engram_gate: the engram of one layer after its key and value linears, one workgroup per stream
+// over a run of rows of one slot.
+//
+// What
+//   The norms of the key and of the state, `engram.gatedValues`, the norm of the gated values,
+//   `engram.addShortConv`, and the add into the state (`naive.residualAdd`). The conv carries a
+//   state from row to row of a slot, so one dispatch runs the rows of one slot in row order.
+//
+// Math
+//   For stream s of row t, with rms(x, w)_j = (x_j * (1 / sqrt(sum_j x_j^2 / d + eps))) * w_j:
+//
+//     Kn = rms(key_s, norm_key_s),  Q = rms(H_s, norm_query_s)
+//     g  = (sum_j Kn_j * Q_j) / root_d,  g = sqrt(max(|g|, 1e-6)) * sign(g)
+//     G_j = (1 / (1 + exp(-g))) * V_j,  Gn = rms(G, norm_conv_s)
+//     c_i = (0 + w_i0 * st_0i) + w_i1 * st_1i + ... + w_i,K-1 * Gn_i,  i = s * d + j
+//     H_i = H_i + (G_j + c_i * (1 / (1 + exp(-c_i))))
+//
+//   Tap k reads slot k * dil of the conv state of channel i, slot 0 the oldest. After the tap
+//   sum, slot r takes slot r + 1, and the last slot takes Gn_i. Each sum over j runs as lane
+//   terms in t ascending, then a tree of the 256 partials at stride 128, 64, ..., 1.
+//
+// Schedule
+//   grid       (S, 1, 1)
+//   workgroup  256 lanes. Workgroup s owns stream s of each row of the run.
+//   lane       Lane L owns the entries j = L + 256 t of stream s, the channels s * d + j.
+//
+//     pass 1  squares  each lane sums the squares of its key and state entries, two columns
+//     pass 2  tree     8 levels fold both columns
+//     pass 3  dot      each lane sums Kn_j * Q_j
+//     pass 4  tree     8 levels fold that column, then every lane forms the gate
+//     pass 5  squares  each lane sums the squares of its G_j
+//     pass 6  tree     8 levels fold that column
+//     pass 7  conv     each lane runs the conv of its channels and adds into the state
+//
+//   A lane owns the conv state of its channels, so the state needs no barrier. The rows of a run
+//   take n_rows dispatches of one row each with the same bits. The host asserts d a multiple of
+//   256. A runner records one dispatch for each slot run, as for the GDN step.
+//
+// Memory
+//   LDS holds two columns of 256 partials and the gate. The driver limit is 32 KiB.
+//
+//     lds_sum   [2 * 256] f32  2 KiB
+//
+// Hardware
+//   Waves: 256 lanes are 8 wave32 waves. The S workgroups own disjoint channels and need no sync.
+//   Loads: the lanes of a wave read adjacent floats of the key, the state, V, and each weight.
+//   The conv state of a slot is (K - 1) * dil rows of S * d floats, and a lane reads its own
+//   column. A row costs 7 barriers. The engram runs once a token, so the kernel is not hot.
+//
+// Numerics
+//   Tolerance: `EngramGate` declares `.relative = 1e-4`. Every add and multiply is `precise`, so
+//   the bits follow from the order of the Math. The three norms and the dot take the tree order,
+//   and the gate and the SiLU take the device `exp` and `sqrt`. The host gives root_d.
+//
+// Bindings
+//   0     readonly   f32  key[rows * S * d]       the key linear, before its norm
+//   1     readonly   f32  value[rows * d]         the value linear
+//   2     readonly   f32  norm_key[S * d]
+//   3     readonly   f32  norm_query[S * d]
+//   4     readonly   f32  norm_conv[S * d]
+//   5     readonly   f32  conv_w[S * d * K]       channel i at i * K, tap k at i * K + k
+//   6     readwrite  f32  h[rows * S * d]
+//   7     readwrite  f32  conv_state[]            slot r of channel i at conv_off + r * S * d + i
+//   push  uint d, streams, kernel, dilation, n_rows, row0, conv_off, float eps, root_d
+//   The run reads the rows row0 .. row0 + n_rows - 1 of key, value, and h.
+
+#version 450
+
+// -- configuration ----------------------------------------------------------
+// `gated_residual.lanes` holds the same value on the host.
+#define LANES 256u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer KeyBuf {
+    float data[];
+} key_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer ValueBuf {
+    float data[];
+} value_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer NormKeyBuf {
+    float data[];
+} norm_key_buf;
+
+layout(std430, set = 0, binding = 3) readonly buffer NormQueryBuf {
+    float data[];
+} norm_query_buf;
+
+layout(std430, set = 0, binding = 4) readonly buffer NormConvBuf {
+    float data[];
+} norm_conv_buf;
+
+layout(std430, set = 0, binding = 5) readonly buffer ConvWBuf {
+    float data[];
+} conv_w_buf;
+
+layout(std430, set = 0, binding = 6) buffer HBuf {
+    float data[];
+} h_buf;
+
+layout(std430, set = 0, binding = 7) buffer ConvStateBuf {
+    float data[];
+} conv_buf;
+
+layout(push_constant) uniform Params {
+    uint d;
+    uint streams;
+    uint kernel;
+    uint dilation;
+    uint n_rows;
+    uint row0;
+    uint conv_off;
+    float eps;
+    float root_d;
+} params;
+
+shared float lds_sum[2u * LANES];
+
+// -- helpers ----------------------------------------------------------------
+
+// Fold the first `columns` columns of `lds_sum` into entry 0 of each, one barrier a level.
+void foldColumns(uint local, uint columns) {
+    for (uint h = LANES / 2u; h > 0u; h >>= 1) {
+        for (uint e = local; e < columns * h; e += LANES) {
+            uint c = e / h;
+            uint i = e - c * h;
+            precise float sum = lds_sum[c * LANES + i] + lds_sum[c * LANES + i + h];
+            lds_sum[c * LANES + i] = sum;
+        }
+
+        barrier();
+    }
+}
+
+// The norm factor of a column total, in the order of `naive.rmsnorm`.
+float normFactor(float total) {
+    precise float mean = total / float(params.d) + params.eps;
+    return 1.0 / sqrt(mean);
+}
+
+// The sigmoid in the order of `engram.sigmoid`.
+float sigmoidOf(float x) {
+    precise float den = 1.0 + exp(-x);
+    return 1.0 / den;
+}
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint local = gl_LocalInvocationID.x;
+    uint d = params.d;
+    uint state = params.streams * d;
+    uint taps = params.kernel;
+    uint slots = (taps - 1u) * params.dilation;
+
+    for (uint t = 0u; t < params.n_rows; t++) {
+        uint row = params.row0 + t;
+        uint at = row * state + s * d;
+
+        // Pass 1: the squares of the key and of the state.
+        precise float sq_key = 0.0;
+        precise float sq_h = 0.0;
+        for (uint j = local; j < d; j += LANES) {
+            precise float kv = key_buf.data[at + j];
+            precise float hv = h_buf.data[at + j];
+            sq_key = sq_key + kv * kv;
+            sq_h = sq_h + hv * hv;
+        }
+
+        lds_sum[local] = sq_key;
+        lds_sum[LANES + local] = sq_h;
+        barrier();
+
+        // Pass 2: the two totals.
+        foldColumns(local, 2u);
+        float inv_key = normFactor(lds_sum[0]);
+        float inv_h = normFactor(lds_sum[LANES]);
+        barrier();
+
+        // Pass 3: the dot of the normed key and the normed state.
+        precise float dot_part = 0.0;
+        for (uint j = local; j < d; j += LANES) {
+            precise float kx = key_buf.data[at + j] * inv_key;
+            precise float kn = kx * norm_key_buf.data[s * d + j];
+            precise float qx = h_buf.data[at + j] * inv_h;
+            precise float q = qx * norm_query_buf.data[s * d + j];
+            dot_part = dot_part + kn * q;
+        }
+
+        lds_sum[local] = dot_part;
+        barrier();
+
+        // Pass 4: the total and the gate.
+        foldColumns(local, 1u);
+        float g = lds_sum[0] / params.root_d;
+        precise float root = sqrt(max(abs(g), 1e-6)) * sign(g);
+        float gate = sigmoidOf(root);
+        barrier();
+
+        // Pass 5: the squares of the gated values.
+        precise float sq_g = 0.0;
+        for (uint j = local; j < d; j += LANES) {
+            precise float gv = gate * value_buf.data[row * d + j];
+            sq_g = sq_g + gv * gv;
+        }
+
+        lds_sum[local] = sq_g;
+        barrier();
+
+        // Pass 6: the total.
+        foldColumns(local, 1u);
+        float inv_g = normFactor(lds_sum[0]);
+        barrier();
+
+        // Pass 7: the conv of each channel, the ring shift, and the add into the state.
+        for (uint j = local; j < d; j += LANES) {
+            uint i = s * d + j;
+            precise float gv = gate * value_buf.data[row * d + j];
+            precise float gx = gv * inv_g;
+            precise float gn = gx * norm_conv_buf.data[i];
+            precise float acc = 0.0;
+            for (uint k = 0u; k + 1u < taps; k++) {
+                precise float tap = conv_w_buf.data[i * taps + k];
+                acc = acc + tap * conv_buf.data[params.conv_off + k * params.dilation * state + i];
+            }
+
+            precise float last = conv_w_buf.data[i * taps + taps - 1u] * gn;
+            acc = acc + last;
+            for (uint r = 0u; r + 1u < slots; r++) {
+                uint dst = params.conv_off + r * state + i;
+                conv_buf.data[dst] = conv_buf.data[dst + state];
+            }
+
+            conv_buf.data[params.conv_off + (slots - 1u) * state + i] = gn;
+            precise float silu = acc * sigmoidOf(acc);
+            precise float p = gv + silu;
+            precise float sum = h_buf.data[row * state + i] + p;
+            h_buf.data[row * state + i] = sum;
+        }
+    }
+}

@@ -12,14 +12,64 @@ const SpvName = spirv.SpvName;
 
 /// The blobs of this file whose bits depend on the order of their float sums, as `ordered_blobs`
 /// of `spirv.zig`.
-const ordered_blobs = [_][]const u8{};
+const ordered_blobs = [_][]const u8{
+    "gated_residual_epilogue",
+    "gated_residual_epilogue_ffn",
+    "gated_residual_rank",
+    "gated_residual_mix",
+    "engram_gate",
+};
 
 /// The families of one blob per row count under the same rule, as `ordered_prefixes` of
 /// `spirv.zig`. Each prefix must match at least one blob.
 const ordered_prefixes = [_][]const u8{};
 
+// One blob per shader row, in the form that "SPIR-V embeds" of `spirv.zig` states.
+pub const gated_residual_epilogue_spv: [
+    @embedFile(
+        "gated_residual_epilogue.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("gated_residual_epilogue.spv").*;
+
+pub const gated_residual_epilogue_ffn_spv: [
+    @embedFile(
+        "gated_residual_epilogue_ffn.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("gated_residual_epilogue_ffn.spv").*;
+
+pub const gated_residual_rank_spv: [
+    @embedFile(
+        "gated_residual_rank.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("gated_residual_rank.spv").*;
+
+pub const gated_residual_mix_spv: [
+    @embedFile(
+        "gated_residual_mix.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("gated_residual_mix.spv").*;
+
+pub const engram_gate_spv: [
+    @embedFile(
+        "engram_gate.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("engram_gate.spv").*;
+
+pub const gdn_decode_fused_sigmoid_spv: [
+    @embedFile(
+        "gdn_decode_fused_sigmoid.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("gdn_decode_fused_sigmoid.spv").*;
+
 /// The name of each blob of this file. `spirv.spv_names` holds them in a trace build.
-pub const spv_name_list = [_]SpvName{};
+pub const spv_name_list = [_]SpvName{
+    .{ .code = &gated_residual_epilogue_spv, .name = "gated_residual_epilogue" },
+    .{ .code = &gated_residual_epilogue_ffn_spv, .name = "gated_residual_epilogue_ffn" },
+    .{ .code = &gated_residual_rank_spv, .name = "gated_residual_rank" },
+    .{ .code = &gated_residual_mix_spv, .name = "gated_residual_mix" },
+    .{ .code = &engram_gate_spv, .name = "engram_gate" },
+    .{ .code = &gdn_decode_fused_sigmoid_spv, .name = "gdn_decode_fused_sigmoid" },
+};
 
 // -- tests ------------------------------------------------------------------
 

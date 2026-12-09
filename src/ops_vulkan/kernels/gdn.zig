@@ -1,5 +1,5 @@
-//! The Gated DeltaNet kernel wrappers of the Qwen3.5 linear-attention layers: the decode step and
-//! the chunk-parallel prefill.
+//! The Gated DeltaNet kernel wrappers of the Qwen3.5 and Qwen4 linear-attention layers: the decode
+//! step and the chunk-parallel prefill.
 
 const std = @import("std");
 const vk = @import("vulkan");
@@ -34,8 +34,22 @@ pub const GdnDecode = struct {
     pipeline: Pipeline,
     oneshot: OneShot,
     bufs: [11]HostBuffer,
+    form: Form = .split_silu,
 
     const n_bindings = 11;
+
+    /// The bindings of the `fused_sigmoid` form: q | k | v | z, beta_in | alpha, conv_w, ssm_a,
+    /// dt_bias, ssm_norm, state, conv_state, o_out.
+    const n_bindings_fused = 9;
+
+    /// The input layout and the gate of the gated norm.
+    pub const Form = enum {
+        /// Qwen3.5: q | k | v, z, alpha, and beta_in in their own buffers, and the SiLU gate.
+        split_silu,
+        /// Qwen4: the outputs of the fused `attn_qkv_gate` and `ssm_beta_alpha` linears as they
+        /// are, and the sigmoid gate (`gdn.OutputGate.sigmoid`). The output holds the tiled order.
+        fused_sigmoid,
+    };
 
     pub const requires: op_requires.OpRequires = .{
         .arch = .any,
@@ -64,6 +78,27 @@ pub const GdnDecode = struct {
 
     pub fn init(ctx: *const vulkan_ctx.Context) InitError!GdnDecode {
         return initWith(ctx, .tiled);
+    }
+
+    /// The kernel of `form`. The `split_silu` form writes the tiled order.
+    pub fn initForm(ctx: *const vulkan_ctx.Context, form: Form) InitError!GdnDecode {
+        switch (form) {
+            .split_silu => return initWith(ctx, .tiled),
+            .fused_sigmoid => {
+                const spv = &spirv.gated.gdn_decode_fused_sigmoid_spv;
+                const pipeline = try Pipeline.init(ctx, spv, n_bindings_fused, @sizeOf(Push));
+                errdefer pipeline.deinit(ctx);
+
+                const oneshot = try OneShot.init(ctx, pipeline.set_layout, n_bindings_fused);
+                return .{
+                    .ctx = ctx,
+                    .pipeline = pipeline,
+                    .oneshot = oneshot,
+                    .bufs = @splat(.{ .ctx = ctx }),
+                    .form = .fused_sigmoid,
+                };
+            },
+        }
     }
 
     /// The kernel that writes its output in `order`.
@@ -235,6 +270,8 @@ pub const GdnDecode = struct {
         conv_state: []f32,
         o_out: []f32,
     ) RunError!void {
+        std.debug.assert(self.form == .split_silu);
+
         // Check every slice against the head shape.
         const key_dim: usize = @as(usize, n_k_heads) * head_dim;
         const value_dim: usize = @as(usize, n_v_heads) * head_dim;
@@ -350,6 +387,8 @@ pub const GdnDecode = struct {
         conv_state: []f32,
         o_out: []f32, // [n_tokens*value_dim]
     ) RunError!void {
+        std.debug.assert(self.form == .split_silu);
+
         // Check every slice against the head shape.
         const t: usize = n_tokens;
         const key_dim: usize = @as(usize, n_k_heads) * head_dim;
@@ -421,6 +460,89 @@ pub const GdnDecode = struct {
         @memcpy(state, self.bufs[8].sliceTyped(f32, state.len));
         @memcpy(conv_state, self.bufs[9].sliceTyped(f32, conv_state.len));
         @memcpy(o_out, self.bufs[10].sliceTyped(f32, o_out.len));
+    }
+
+    /// Run `n_tokens` tokens of the `fused_sigmoid` form through one `recordChunk` dispatch.
+    /// `qkv_gate` holds rows of `convDim + valueDim` and `beta_alpha` rows of `2 * n_v`, the
+    /// outputs of the fused linears, as `gdn.splitQkvGate` and `gdn.splitBetaAlpha` cut them.
+    pub fn runFused(
+        self: *GdnDecode,
+        n_tokens: u32,
+        n_k_heads: u32,
+        n_v_heads: u32,
+        head_dim: u32,
+        conv_kernel: u32,
+        qkv_gate: []const f32,
+        beta_alpha: []const f32,
+        conv_w: []const f32,
+        ssm_a: []const f32,
+        dt_bias: []const f32,
+        ssm_norm: []const f32,
+        eps: f32,
+        state: []f32,
+        conv_state: []f32,
+        o_out: []f32,
+    ) RunError!void {
+        std.debug.assert(self.form == .fused_sigmoid);
+        std.debug.assert(n_tokens >= 1);
+
+        // Check every slice against the head shape.
+        const t: usize = n_tokens;
+        const key_dim: usize = @as(usize, n_k_heads) * head_dim;
+        const value_dim: usize = @as(usize, n_v_heads) * head_dim;
+        const conv_dim: usize = 2 * key_dim + value_dim;
+        if (head_dim != limits.gdn_head_dim or n_v_heads % n_k_heads != 0) return error.DimMismatch;
+        if (n_v_heads / n_k_heads > limits.gdn_max_v_per_k) return error.DimMismatch;
+        if (qkv_gate.len != t * (conv_dim + value_dim) or o_out.len != t * value_dim) {
+            return error.DimMismatch;
+        }
+        if (beta_alpha.len != t * 2 * n_v_heads) return error.DimMismatch;
+        if (ssm_a.len != n_v_heads or dt_bias.len != n_v_heads) return error.DimMismatch;
+        if (conv_w.len != @as(usize, conv_kernel) * conv_dim) return error.DimMismatch;
+        if (ssm_norm.len != head_dim) return error.DimMismatch;
+        if (state.len != value_dim * head_dim) return error.DimMismatch;
+        if (conv_state.len != @as(usize, conv_kernel - 1) * conv_dim) return error.DimMismatch;
+
+        // Upload the inputs. The state and the ring go in and come back, and o_out comes back.
+        const inputs = [n_bindings_fused][]const f32{
+            qkv_gate, beta_alpha, conv_w, ssm_a, dt_bias, ssm_norm, state, conv_state, o_out,
+        };
+        var infos: [n_bindings_fused]vk.DescriptorBufferInfo = undefined;
+        for (self.bufs[0..n_bindings_fused], inputs, &infos) |*buf, src, *info| {
+            const bytes: vk.DeviceSize = @intCast(src.len * @sizeOf(f32));
+            try buf.ensure(bytes);
+            @memcpy(buf.sliceTyped(f32, src.len), src);
+            info.* = .{ .buffer = buf.buffer, .offset = 0, .range = bytes };
+        }
+
+        updateStorageBindings(self.ctx, self.oneshot.desc_set, &infos);
+
+        // Record one dispatch over the whole run.
+        try self.ctx.vkd.resetCommandBuffer(self.oneshot.cmd_buffer, .{});
+        const begin: vk.CommandBufferBeginInfo = .{ .flags = .{ .one_time_submit_bit = true } };
+        try self.ctx.vkd.beginCommandBuffer(self.oneshot.cmd_buffer, &begin);
+        self.recordChunk(
+            self.oneshot.cmd_buffer,
+            self.oneshot.desc_set,
+            n_k_heads,
+            n_v_heads,
+            head_dim,
+            conv_kernel,
+            eps,
+            n_tokens,
+        );
+        try self.ctx.vkd.endCommandBuffer(self.oneshot.cmd_buffer);
+
+        const cmds = [_]vk.CommandBuffer{self.oneshot.cmd_buffer};
+        const submits = [_]vk.SubmitInfo{
+            .{ .command_buffer_count = 1, .p_command_buffers = &cmds },
+        };
+        try self.ctx.vkd.queueSubmit(self.ctx.queue, &submits, .null_handle);
+        try self.ctx.vkd.queueWaitIdle(self.ctx.queue);
+
+        @memcpy(state, self.bufs[6].sliceTyped(f32, state.len));
+        @memcpy(conv_state, self.bufs[7].sliceTyped(f32, conv_state.len));
+        @memcpy(o_out, self.bufs[8].sliceTyped(f32, o_out.len));
     }
 };
 

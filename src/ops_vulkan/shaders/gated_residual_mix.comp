@@ -1,0 +1,175 @@
+// gated_residual_mix: the up linear of a gated residual prologue over Q8_0 blocks, with the stream
+// mix in the store, one workgroup per output entry and row.
+//
+// What
+//   Steps 4 and 5 of a gated residual prologue: G = up . r over the S * d outputs of `hc_*_up`,
+//   then `gated_residual.mixStreams` of G and the normed state Hn into u. The up linear has
+//   k = R = 256, 8 Q8_0 blocks an output, so a wave of 32 lanes takes the 8 blocks of the S = 4
+//   outputs s * d + j that one entry u_j reads.
+//
+// Math
+//   With blk_c the 32 values of r from c * 32, and q, sc the quants and the scale of a block:
+//
+//     part_sc  = sum_{e < 32} (r_e * sc) * q_e                    e ascending from 0
+//     G_s      = (0 + part_s0) + part_s1 + ... + part_s7          c ascending
+//     t_s      = (1 / (1 + exp(-G_s))) * Hn[s * d + j]
+//     u_j      = ((0 + t_0) + t_1 + t_2 + t_3) / S                s ascending
+//
+//   The terms of a block follow the CPU order of `naive.linearF32Q80`. The sum of an output
+//   splits at the block edges, so G_s differs from the CPU sum by the order of the adds.
+//
+// Schedule
+//   grid       (d, rows, 1)
+//   workgroup  32 lanes. Workgroup (j, i) owns entry j of row i.
+//   lane       Lane 8 s + c owns block c of output s * d + j.
+//
+//     pass 1  block    each lane sums its block of 32 terms, one quant word at a time
+//     pass 2  stream   lanes s < S sum the 8 block partials of stream s and form t_s
+//     pass 3  mix      lane 0 adds t_0 to t_3 and writes u_j
+//
+//   No count of the schedule depends on the rows, so row i gets the bits of a dispatch of row i
+//   alone. The host asserts S = 4, R = 256, and d a multiple of 256.
+//
+// Memory
+//   LDS holds the 32 block partials and the 4 terms. The driver limit is 32 KiB.
+//
+//     lds_part  [32] f32  128 B
+//     lds_term  [4] f32   16 B
+//
+// Hardware
+//   Waves: 32 lanes are one wave32 wave. Lane fit: a matvec of k = 256 gives a 32-lane wave 8
+//   blocks, so a wave that takes one output idles 24 lanes. Here the 4 outputs of one entry
+//   fill the wave. Loads: the 8 lanes of a stream read 8 adjacent blocks of one output. Each
+//   lane reads 32 floats of r, and a workgroup reads 4 floats of Hn. The cache holds r (1 KiB a
+//   row) and Hn across the workgroups of a row.
+//   The source writes each block as 8 calls and each sum as a chain, so the SPIR-V holds no loop
+//   of float operations for the unroller to copy without its NoContraction marks.
+//
+// Numerics
+//   Tolerance: `GatedResidualMix` declares `.relative = 2e-4`. Every add and multiply is
+//   `precise`, so the bits follow from the order of the Math. The order of G_s differs from the
+//   CPU sum of 256 terms. The sigmoid takes the device `exp`.
+//
+// Bindings
+//   0     readonly   f32   r[rows * R]
+//   1     readonly   f16   scales[(R / 32) * S * d]     output o at o * 8, block c at o * 8 + c
+//   2     readonly   uint  quants[(R / 4) * S * d]      output o at o * 64, block c at + c * 8
+//   3     readonly   f32   hn[rows * S * d]
+//   4     writeonly  f32   u[rows * d]
+//   push  uint d
+//
+//   The scales and the quants hold the layout of `linear_q8_0_reduce.comp`.
+
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// -- configuration ----------------------------------------------------------
+// `gated_residual.streams` and `gated_residual.rank` hold the same values on the host.
+#define STREAMS 4u
+#define RANK 256u
+#define BLOCKS 8u
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer RBuf {
+    float data[];
+} r_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer ScalesBuf {
+    float16_t data[];
+} scales_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer QuantsBuf {
+    uint data[];
+} quants_buf;
+
+layout(std430, set = 0, binding = 3) readonly buffer HnBuf {
+    float data[];
+} hn_buf;
+
+layout(std430, set = 0, binding = 4) writeonly buffer UBuf {
+    float data[];
+} u_buf;
+
+layout(push_constant) uniform Params {
+    uint d;
+} params;
+
+shared float lds_part[32];
+shared float lds_term[STREAMS];
+
+// -- helpers ----------------------------------------------------------------
+
+// The partial after the 4 terms of quant word g of block c, in element order.
+float addWord(float partial, uint r_off, uint c, uint g, uint word, float scale) {
+    uint base = r_off + c * 32u + g * 4u;
+    precise float sum = partial;
+    precise float t0 = r_buf.data[base] * scale;
+    sum = sum + t0 * float(bitfieldExtract(int(word), 0, 8));
+    precise float t1 = r_buf.data[base + 1u] * scale;
+    sum = sum + t1 * float(bitfieldExtract(int(word), 8, 8));
+    precise float t2 = r_buf.data[base + 2u] * scale;
+    sum = sum + t2 * float(bitfieldExtract(int(word), 16, 8));
+    precise float t3 = r_buf.data[base + 3u] * scale;
+    sum = sum + t3 * float(bitfieldExtract(int(word), 24, 8));
+    return sum;
+}
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint j = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    uint d = params.d;
+    uint s = lane / BLOCKS;
+    uint c = lane % BLOCKS;
+    uint o = s * d + j;
+    uint words = o * (RANK / 4u) + c * 8u;
+    uint r_off = row * RANK;
+
+    // Pass 1: the 32 terms of block c of output o.
+    float scale = float(scales_buf.data[o * BLOCKS + c]);
+    precise float part = 0.0;
+    part = addWord(part, r_off, c, 0u, quants_buf.data[words], scale);
+    part = addWord(part, r_off, c, 1u, quants_buf.data[words + 1u], scale);
+    part = addWord(part, r_off, c, 2u, quants_buf.data[words + 2u], scale);
+    part = addWord(part, r_off, c, 3u, quants_buf.data[words + 3u], scale);
+    part = addWord(part, r_off, c, 4u, quants_buf.data[words + 4u], scale);
+    part = addWord(part, r_off, c, 5u, quants_buf.data[words + 5u], scale);
+    part = addWord(part, r_off, c, 6u, quants_buf.data[words + 6u], scale);
+    part = addWord(part, r_off, c, 7u, quants_buf.data[words + 7u], scale);
+    lds_part[lane] = part;
+    barrier();
+
+    // Pass 2: lane s sums the block partials of stream s and forms its term.
+    if (lane < STREAMS) {
+        uint at = lane * BLOCKS;
+        precise float g = 0.0;
+        g = g + lds_part[at];
+        g = g + lds_part[at + 1u];
+        g = g + lds_part[at + 2u];
+        g = g + lds_part[at + 3u];
+        g = g + lds_part[at + 4u];
+        g = g + lds_part[at + 5u];
+        g = g + lds_part[at + 6u];
+        g = g + lds_part[at + 7u];
+        precise float den = 1.0 + exp(-g);
+        precise float term = (1.0 / den) * hn_buf.data[row * STREAMS * d + lane * d + j];
+        lds_term[lane] = term;
+    }
+
+    barrier();
+
+    // Pass 3: lane 0 adds the streams in ascending s.
+    if (lane == 0u) {
+        precise float sum = 0.0;
+        sum = sum + lds_term[0];
+        sum = sum + lds_term[1];
+        sum = sum + lds_term[2];
+        sum = sum + lds_term[3];
+        precise float u = sum / float(STREAMS);
+        u_buf.data[row * d + j] = u;
+    }
+}

@@ -8,4 +8,11 @@ const ShaderRow = shader_rows.ShaderRow;
 
 // -- constants --------------------------------------------------------------
 
-pub const rows = [_]ShaderRow{};
+pub const rows = [_]ShaderRow{
+    .{ .name = "gated_residual_epilogue" },
+    .variant("gated_residual_epilogue_ffn", "gated_residual_epilogue", &.{"FFN_SUM"}),
+    .{ .name = "gated_residual_rank" },
+    .{ .name = "gated_residual_mix" },
+    .{ .name = "engram_gate" },
+    .variant("gdn_decode_fused_sigmoid", "gdn_decode", &.{ "FUSED_PROJ", "SIGMOID_GATE" }),
+};

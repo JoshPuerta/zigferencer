@@ -1,0 +1,63 @@
+// gated_residual_rank: the rank mix `gated_residual.mixRank` of each row, one workgroup per row.
+//
+// What
+//   Step 3 of a gated residual prologue: the down outputs of the fused down-inject linear give
+//   the input of the up linear. The output mix of the model reads a down linear with no inject
+//   outputs, and the same blob serves it through the row stride.
+//
+// Math
+//   With p the down-inject row and i < R:
+//
+//     x_i = p[i] / S
+//     r_i = x_i / (1 + exp(-x_i))
+//
+// Schedule
+//   grid       (rows, 1, 1)
+//   workgroup  64 lanes. Workgroup i owns row i.
+//   lane       Lane L owns the outputs L, L + 64, ... below R.
+//
+// Hardware
+//   Waves: 64 lanes are 2 wave32 waves. The lanes share nothing, so the kernel holds no barrier.
+//   Loads: the lanes of a wave read adjacent floats of the row. A row is R + S floats, so the
+//   kernel costs one dispatch and almost no bytes.
+//
+// Numerics
+//   Tolerance: `GatedResidualRank` declares `.relative = 1e-5`. Each add is `precise`. The
+//   device `exp` errs by up to 3 + 2 |x| ulp and the division by 2.5 ulp (the Vulkan limits).
+//   That error passes into r_i scaled by exp(-x) / (1 + exp(-x)), which is below 1.
+//
+// Bindings
+//   0     readonly   f32  proj[]          row i at i * p_rstride, the R down outputs first
+//   1     writeonly  f32  r[rows * R]
+//   push  uint rank, streams, p_rstride
+
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer ProjBuf {
+    float data[];
+} proj_buf;
+
+layout(std430, set = 0, binding = 1) writeonly buffer RBuf {
+    float data[];
+} r_buf;
+
+layout(push_constant) uniform Params {
+    uint rank;
+    uint streams;
+    uint p_rstride;
+} params;
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint local = gl_LocalInvocationID.x;
+    float n_streams = float(params.streams);
+    for (uint i = local; i < params.rank; i += 64u) {
+        precise float x = proj_buf.data[row * params.p_rstride + i] / n_streams;
+        precise float den = 1.0 + exp(-x);
+        r_buf.data[row * params.rank + i] = x / den;
+    }
+}

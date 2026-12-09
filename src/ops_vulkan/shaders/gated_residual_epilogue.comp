@@ -1,0 +1,278 @@
+// gated_residual_epilogue: the write back of a gated residual unit into the streams of a row, then
+// the stream norm of the next prologue, one workgroup per row.
+//
+// What
+//   A unit of a Qwen4 layer ends here: `gated_residual.injectWeights` and `writeBack`, then
+//   `naive.rmsnorm` of each stream with the norm weight of the next unit. The same blob also
+//   broadcasts the embedding into the streams, or runs the norm alone. FFN_SUM first forms the
+//   output of the MoE unit: `moe.sumExperts` in rank order, then `moe.addSharedExpert`.
+//
+// Math
+//   With p the down-inject row (R down outputs, then S inject outputs), s < S, and j < d:
+//
+//     w_s      = 2 * (1 / (1 + exp(-(p[R + s] / S))))
+//     a_j      = (0 + rw_0 * down_0j) + rw_1 * down_1j + ...      FFN_SUM, rank ascending
+//     a_j      = a_j + (1 / (1 + exp(-router[256]))) * shared_j   FFN_SUM
+//     H_sj     = a_j                                               source embed
+//     H_sj     = H_sj + a_j * w_s                                  source unit
+//     ss_s     = sum_j H_sj^2                                      lane terms, then a tree
+//     Hn_sj    = (H_sj * (1 / sqrt(ss_s / d + eps))) * norm_w_sj   when norm is 1
+//
+//   Source none leaves H as it is. Lane L adds the squares of j = L + 256 t in t ascending, and
+//   a tree folds the 256 partials of each stream at stride 128, 64, ..., 1.
+//
+// Schedule
+//   grid       (rows, 1, 1)
+//   workgroup  256 lanes. Workgroup i owns row i and every stream of it.
+//   lane       Lane L owns the entries j = L + 256 t of each stream s, at s * d + j.
+//
+//     pass 1  write    each lane forms a_j once, writes H_sj of each stream, adds H_sj^2
+//     pass 2  tree     8 levels fold the S columns of partials, one barrier a level
+//     pass 3  norm     each lane reads its H_sj again and writes Hn_sj
+//
+//   No count of the schedule depends on the rows, so row i gets the bits of a dispatch of row i
+//   alone. The host asserts S = 4, R = 256, and d a multiple of 256.
+//
+// Memory
+//   LDS holds one column of 256 partials a stream. The driver limit is 32 KiB.
+//
+//     lds_sum  [STREAMS_MAX * 256] f32  4 KiB
+//
+// Hardware
+//   Waves: 256 lanes are 8 wave32 waves. The rows are independent, so the workgroups need no sync.
+//   Loads: the lanes of a wave read adjacent floats of H, a, the downs, and the norm weight. At
+//   d = 2048 a row reads 0.13 MB, a streaming kernel under the memory roof.
+//   Pass 3 reads H back from the writes of its own lane, so it needs no barrier on H.
+//   Every loop of float operations runs to a count from the push block, so the unroller does not
+//   copy it and every NoContraction mark stays.
+//
+// Numerics
+//   Tolerance: `GatedResidualEpilogue` declares `.relative = 1e-4`, the bound of the norm. Every
+//   add and multiply is `precise`. So the write back, the expert sum, and the shared add give the
+//   bits of the CPU order for equal inject weights and an equal gate. The weights and the gate
+//   take the device `exp`. The norm factor errs by (m / 2 + 22) u on the device, m = d / 256,
+//   and by (d / 2 + 3) u in `naive.rmsnorm`: 6.3e-5 of |Hn| at d = 2048.
+//
+// Bindings
+//   0     readonly   f32  a[]           row i at a_off + i * a_rstride: unit output or embedding
+//   1     readonly   f32  proj[]        row i at i * p_rstride: R down, then S inject outputs
+//   2     readonly   f32  norm_w[S * d] the norm weight of the next unit, stream s at s * d
+//   3     readwrite  f32  h[rows * S * d]
+//   4     writeonly  f32  hn[rows * S * d]
+//   FFN_SUM: 0 downs, 1 route_w, 2 shared, 3 router, 4 proj, 5 norm_w, 6 h, 7 hn.
+//   0     readonly   f32  downs[rows * k * d]   pair i * k + r at (i * k + r) * d
+//   1     readonly   f32  route_w[rows * k]     the route weights, rank order
+//   2     readonly   f32  shared[rows * d]      the shared expert down
+//   3     readonly   f32  router[]              row i at i * router_rstride, gate at router_col
+//   5     readonly   f32  norm_w[S * d]
+//   6     readwrite  f32  h[rows * S * d]
+//   7     writeonly  f32  hn[rows * S * d]
+//   push  uint d, streams, rank, source, norm, a_off, a_rstride, p_rstride, used,
+//         router_rstride, router_col, float eps. source: 0 embed, 1 unit, 2 none.
+//
+// Defines
+//   FFN_SUM  a_j is the expert sum and the gated shared expert. Source must be unit.
+
+#version 450
+
+// -- configuration ----------------------------------------------------------
+// `gated_residual.lanes` and `gated_residual.streams` hold the same values on the host.
+#define LANES 256u
+#define STREAMS_MAX 4u
+#define SOURCE_EMBED 0u
+#define SOURCE_UNIT 1u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+#ifdef FFN_SUM
+layout(std430, set = 0, binding = 0) readonly buffer DownsBuf {
+    float data[];
+} downs_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer RouteBuf {
+    float data[];
+} route_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer SharedBuf {
+    float data[];
+} shared_buf;
+
+layout(std430, set = 0, binding = 3) readonly buffer RouterBuf {
+    float data[];
+} router_buf;
+
+layout(std430, set = 0, binding = 4) readonly buffer ProjBuf {
+    float data[];
+} proj_buf;
+
+layout(std430, set = 0, binding = 5) readonly buffer NormBuf {
+    float data[];
+} norm_buf;
+
+layout(std430, set = 0, binding = 6) buffer HBuf {
+    float data[];
+} h_buf;
+
+layout(std430, set = 0, binding = 7) writeonly buffer HnBuf {
+    float data[];
+} hn_buf;
+#else
+layout(std430, set = 0, binding = 0) readonly buffer ABuf {
+    float data[];
+} a_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer ProjBuf {
+    float data[];
+} proj_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer NormBuf {
+    float data[];
+} norm_buf;
+
+layout(std430, set = 0, binding = 3) buffer HBuf {
+    float data[];
+} h_buf;
+
+layout(std430, set = 0, binding = 4) writeonly buffer HnBuf {
+    float data[];
+} hn_buf;
+#endif
+
+layout(push_constant) uniform Params {
+    uint d;
+    uint streams;
+    uint rank;
+    uint source;
+    uint norm;
+    uint a_off;
+    uint a_rstride;
+    uint p_rstride;
+    uint used;
+    uint router_rstride;
+    uint router_col;
+    float eps;
+} params;
+
+shared float lds_sum[STREAMS_MAX * LANES];
+
+// -- helpers ----------------------------------------------------------------
+
+// The inject weight of stream s in the order of `gated_residual.injectWeights`.
+float injectWeight(uint row, uint s) {
+    float p = proj_buf.data[row * params.p_rstride + params.rank + s];
+    precise float x = p / float(params.streams);
+    precise float den = 1.0 + exp(-x);
+    precise float w = 2.0 * (1.0 / den);
+    return w;
+}
+
+#ifdef FFN_SUM
+// The gate of the shared expert in the order of `moe.addSharedExpert`.
+float sharedGate(uint row) {
+    float z = router_buf.data[row * params.router_rstride + params.router_col];
+    precise float den = 1.0 + exp(-z);
+    precise float gate = 1.0 / den;
+    return gate;
+}
+
+// The output of the MoE unit at entry j: the expert sum from zero, then the shared add.
+float unitValue(uint row, uint j, float gate) {
+    uint d = params.d;
+    uint k = params.used;
+    precise float acc = 0.0;
+    for (uint r = 0u; r < k; r++) {
+        precise float term = route_buf.data[row * k + r] * downs_buf.data[(row * k + r) * d + j];
+        acc = acc + term;
+    }
+
+    precise float shared_term = gate * shared_buf.data[row * d + j];
+    precise float sum = acc + shared_term;
+    return sum;
+}
+#else
+float unitValue(uint row, uint j, float gate) {
+    return a_buf.data[params.a_off + row * params.a_rstride + j];
+}
+#endif
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint local = gl_LocalInvocationID.x;
+    uint d = params.d;
+    uint n_streams = params.streams;
+    uint h_off = row * n_streams * d;
+
+    float w[STREAMS_MAX];
+    for (uint s = 0u; s < n_streams; s++) {
+        w[s] = params.source == SOURCE_UNIT ? injectWeight(row, s) : 0.0;
+    }
+
+#ifdef FFN_SUM
+    float gate = sharedGate(row);
+#else
+    float gate = 0.0;
+#endif
+
+    // Pass 1: the unit value of each entry once, the new H of each stream, and its square.
+    precise float part[STREAMS_MAX];
+    for (uint s = 0u; s < n_streams; s++) {
+        part[s] = 0.0;
+    }
+
+    for (uint j = local; j < d; j += LANES) {
+        float a = params.source == SOURCE_UNIT || params.source == SOURCE_EMBED ?
+            unitValue(row, j, gate) : 0.0;
+        for (uint s = 0u; s < n_streams; s++) {
+            uint at = h_off + s * d + j;
+            precise float hv = h_buf.data[at];
+            if (params.source == SOURCE_EMBED) {
+                hv = a;
+            } else if (params.source == SOURCE_UNIT) {
+                precise float term = a * w[s];
+                hv = hv + term;
+            }
+
+            h_buf.data[at] = hv;
+            precise float sq = hv * hv;
+            part[s] = part[s] + sq;
+        }
+    }
+
+    for (uint s = 0u; s < n_streams; s++) {
+        lds_sum[s * LANES + local] = part[s];
+    }
+
+    barrier();
+
+    // Pass 2: entry i of each column takes entry i + h at level h.
+    for (uint h = LANES / 2u; h > 0u; h >>= 1) {
+        for (uint e = local; e < n_streams * h; e += LANES) {
+            uint c = e / h;
+            uint i = e - c * h;
+            precise float sum = lds_sum[c * LANES + i] + lds_sum[c * LANES + i + h];
+            lds_sum[c * LANES + i] = sum;
+        }
+
+        barrier();
+    }
+
+    if (params.norm == 0u) return;
+
+    // Pass 3: the norm of each stream from the H that this lane wrote.
+    float inv[STREAMS_MAX];
+    for (uint s = 0u; s < n_streams; s++) {
+        precise float mean = lds_sum[s * LANES] / float(d) + params.eps;
+        inv[s] = 1.0 / sqrt(mean);
+    }
+
+    for (uint j = local; j < d; j += LANES) {
+        for (uint s = 0u; s < n_streams; s++) {
+            uint at = h_off + s * d + j;
+            precise float x = h_buf.data[at] * inv[s];
+            precise float y = x * norm_buf.data[s * d + j];
+            hn_buf.data[at] = y;
+        }
+    }
+}
