@@ -2,9 +2,10 @@
 //!
 //! Lines. The ops of `layer_op.LayerOp` are the lines of every family, and a report groups them by
 //! `OpClass`. A family times a fixed set of ops, and the timed brackets do not overlap. For the
-//! llama and qwen families the set partitions one decode step: together the brackets cover the
-//! step. The inkling runner times only the ops of the enum with the same meaning, so its
-//! depth mixes, router, and conv steps stay outside every bracket. `CpuProfile` records its family,
+//! llama runner and the Qwen3.5 runner the set partitions one decode step: together the brackets
+//! cover the step. The inkling runner times only the ops of the enum with the same meaning, so its
+//! depth mixes, router, and conv steps stay outside every bracket. The Qwen4 runner takes the qwen
+//! lines in the same way, and its header names the parts outside. `CpuProfile` records its family,
 //! so the report prints only the lines of the family. Every Llama op is also a Qwen op.
 //!
 //! Source. The runners open one `span.begin` scope per op. A caller installs `CpuProfile.sums`

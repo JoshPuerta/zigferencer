@@ -13,7 +13,6 @@
 //! pick and the next expert of each route.
 
 const std = @import("std");
-const build_options = @import("build_options");
 const kv_budget = @import("../../core/kv_budget.zig");
 const Tensor = @import("../../core/tensor.zig").Tensor;
 const loader = @import("../../io/gguf/loader.zig");
@@ -32,8 +31,6 @@ const StepRow = step_row.StepRow;
 const assert = std.debug.assert;
 
 // -- constants --------------------------------------------------------------
-
-const runs = !build_options.cpu_ops_simd and !build_options.cpu_ops_simd_pf;
 
 /// The two tokens of the check. Token 4 is not the engram eos id, so the n-grams hold real ids.
 const tokens = [_]u32{ 3, 4 };
@@ -709,8 +706,6 @@ fn expectClose(want: []const f64, got: []const f32) !void {
 // -- tests ------------------------------------------------------------------
 
 test "Qwen4Runner: every layer and the logits of two tokens match the f64 definition" {
-    if (!runs) return error.SkipZigTest;
-
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

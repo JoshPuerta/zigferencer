@@ -42,6 +42,11 @@
 //! `checkpoint.zig`. `stepBatch` takes `NoProbe`, so the product step holds no probe code.
 //!
 //! Comptime. The KV element type and the probe type select the code of a step at build time.
+//!
+//! Profile. A trace build times the ops that have a line of the qwen profile with the same meaning:
+//! the projections, the GDN step, the attention, the gate, the expert and shared-expert linears,
+//! the SwiGLU, the output mix, and the head. The engram, the unit prologues and epilogues, and the
+//! router stay outside every bracket.
 
 const std = @import("std");
 const span = @import("../../core/span.zig");
@@ -830,8 +835,10 @@ pub const Qwen4Runner = struct {
         const index = self.gdn_index[layer].?;
         const wt = &self.weights;
         const u = s.u[0 .. n * w.d];
+        const sp_proj = span.begin(.ofOps(.initOne(.gdn_proj)));
         self.linear(wt.matrix(layer, .attn_qkv_gate), u, s.gdn_proj, n);
         self.linear(wt.matrix(layer, .ssm_beta_alpha), u, s.beta_alpha, n);
+        sp_proj.end();
 
         const sp = span.begin(.ofOps(.initOne(.gdn)));
         var rows_buf: [limits.step_rows_max]parallel.GdnRow = undefined;
@@ -858,7 +865,9 @@ pub const Qwen4Runner = struct {
         });
         sp.end();
 
+        const sp_out = span.begin(.ofOps(.initOne(.gdn_out)));
         self.linear(wt.matrix(layer, .ssm_out), s.o_value[0 .. n * w.value], s.unit_out, n);
+        sp_out.end();
     }
 
     /// The dense gated attention of the rows: the projections, the prologue of each row, the KV
@@ -871,9 +880,11 @@ pub const Qwen4Runner = struct {
         const index = self.kv_index[layer].?;
         const wt = &self.weights;
         const u = s.u[0 .. n * w.d];
+        const sp_proj = span.begin(.ofOps(.initOne(.attn_proj)));
         self.linear(wt.matrix(layer, .attn_q), u, s.q_gate, n);
         self.linear(wt.matrix(layer, .attn_k), u, s.k, n);
         self.linear(wt.matrix(layer, .attn_v), u, s.v, n);
+        sp_proj.end();
 
         const q_norm = wt.vector(layer, .attn_q_norm);
         const k_norm = wt.vector(layer, .attn_k_norm);
@@ -893,11 +904,13 @@ pub const Qwen4Runner = struct {
         }
 
         // Every row writes its K and V rows before any row attends.
+        const sp_kv = span.begin(.ofOps(.initOne(.kv_commit)));
         for (rows, 0..) |r, i| {
             const cache = &self.kv[r.slot];
             store(E, cache.kDstAs(E, index, r.pos), s.k[i * w.kv ..][0..w.kv]);
             store(E, cache.vDstAs(E, index, r.pos), s.v[i * w.kv ..][0..w.kv]);
         }
+        sp_kv.end();
 
         const sp = span.begin(.ofOps(.initOne(.attention)));
         var rows_buf: [limits.step_rows_max]parallel.AttentionRow(E) = undefined;
@@ -925,11 +938,15 @@ pub const Qwen4Runner = struct {
         );
         sp.end();
 
+        const sp_gate = span.begin(.ofOps(.initOne(.attn_gate)));
         for (0..n) |i| {
             ops.sigmoidGate(s.gate[i * w.q ..][0..w.q], s.o[i * w.q ..][0..w.q]);
         }
+        sp_gate.end();
 
+        const sp_out = span.begin(.ofOps(.initOne(.o_proj)));
         self.linear(wt.matrix(layer, .attn_output), s.o[0 .. n * w.q], s.unit_out, n);
+        sp_out.end();
     }
 
     /// The MoE of the rows into `unit_out`: the router, the softmax top-k, the route weights, the
@@ -959,7 +976,6 @@ pub const Qwen4Runner = struct {
         }
 
         const groups: moe.ExpertGroups = .init(s.ids[0 .. n * k], s.offsets, s.order[0 .. n * k]);
-        const sp = span.begin(.ofOps(.initOne(.gate_up_proj)));
         var e: u32 = 0;
         while (e < w.experts) : (e += 1) {
             const pairs = groups.pairs(e);
@@ -972,22 +988,27 @@ pub const Qwen4Runner = struct {
             }
 
             const gathered = s.gather_in[0 .. g * d];
+            const sp_gate_up = span.begin(.ofOps(.initOne(.gate_up_proj)));
             self.linear(wt.expert(layer, .gate, e), gathered, s.gather_gate, g);
             self.linear(wt.expert(layer, .up, e), gathered, s.gather_up, g);
+            sp_gate_up.end();
+            const sp_swiglu = span.begin(.ofOps(.initOne(.swiglu)));
             for (0..g) |j| {
                 const gate = s.gather_gate[j * w.ffn ..][0..w.ffn];
                 ops.swiglu(gate, s.gather_up[j * w.ffn ..][0..w.ffn], gate);
             }
+            sp_swiglu.end();
 
             const acts = s.gather_gate[0 .. g * w.ffn];
+            const sp_down = span.begin(.ofOps(.initOne(.down_proj)));
             self.linear(wt.expert(layer, .down, e), acts, s.gather_down, g);
+            sp_down.end();
             for (pairs, 0..) |p, j| {
                 const down = s.gather_down[j * d ..][0..d];
                 @memcpy(s.downs[p * d ..][0..d], down);
                 note(probe, .ffn_down_proj, layer, rows[p / k], @intCast(p % k), down);
             }
         }
-        sp.end();
 
         for (rows, 0..) |r, i| {
             const out = s.unit_out[i * d ..][0..d];
@@ -997,15 +1018,21 @@ pub const Qwen4Runner = struct {
 
         // The shared expert, gated by one dot of its gate vector with the mix.
         const fs = w.shared_ffn;
+        const sp_gate_up = span.begin(.ofOps(.initOne(.gate_up_proj)));
         self.linear(wt.matrix(layer, .ffn_gate_shexp), u, s.shared_gate, n);
         self.linear(wt.matrix(layer, .ffn_up_shexp), u, s.shared_up, n);
+        sp_gate_up.end();
+        const sp_swiglu = span.begin(.ofOps(.initOne(.swiglu)));
         for (0..n) |i| {
             const gate = s.shared_gate[i * fs ..][0..fs];
             ops.swiglu(gate, s.shared_up[i * fs ..][0..fs], gate);
         }
+        sp_swiglu.end();
 
         const shared_acts = s.shared_gate[0 .. n * fs];
+        const sp_down = span.begin(.ofOps(.initOne(.down_proj)));
         self.linear(wt.matrix(layer, .ffn_down_shexp), shared_acts, s.shared_down, n);
+        sp_down.end();
         const shared_gate = wt.vector(layer, .ffn_gate_inp_shexp);
         for (rows, 0..) |r, i| {
             const shared = s.shared_down[i * d ..][0..d];

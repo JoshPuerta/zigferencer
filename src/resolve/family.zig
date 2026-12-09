@@ -49,9 +49,9 @@ const fused_runner = if (fused_build) @import("../runtime/gpu/fused_runner.zig")
 const inkling_fused = if (fused_build) @import("../runtime/inkling/fused_runner.zig") else void;
 const hybrid_runner = if (fused_build) @import("../runtime/hybrid_runner.zig") else void;
 
-// The SIMD GDN has no sigmoid output gate, so the Qwen4 runner takes the scalar backend alone. A
-// GPU build runs its CPU runners on the SIMD backend.
-const naive_cpu = !build_options.cpu_ops_simd and !build_options.cpu_ops_simd_pf and !fused_build;
+// The Qwen4 runner runs on each CPU backend. A GPU build holds no Qwen4 runner, so it refuses the
+// file.
+const qwen4_cpu = !fused_build;
 
 const log = std.log.scoped(.family);
 
@@ -359,14 +359,14 @@ const Inkling = struct {
 
 const Qwen4 = struct {
     pub const name = "qwen4";
-    pub const Cpu = if (naive_cpu) Qwen4Runner else void;
+    pub const Cpu = if (qwen4_cpu) Qwen4Runner else void;
     pub const Fused = void;
     pub const Hybrid = void;
     pub const profile_family: cpu_profile.Family = .qwen;
 
     /// The line of the refusal of a build without the runner.
-    pub const runner_builds = "the qwen4exp runner runs on the scalar CPU backend alone. " ++
-        "Build with -Dops-backend=naive to run the file";
+    pub const runner_builds = "the qwen4exp runner runs on a CPU build alone. " ++
+        "Build with -Dops-backend=simd_pf, simd, or naive to run the file";
 
     // A build that names the entry checks its runner. The runner holds the recurrent states.
     comptime {
@@ -533,10 +533,10 @@ test "wholeModelLayers: a looped family takes every layer or none, and a split r
 }
 
 test "no runner: a family with a card and no runner refuses every boot, and the others pass" {
-    // The Qwen4 runner exists on the scalar backend alone, and no build holds its GPU runner.
-    try std.testing.expectEqual(naive_cpu, hasCpuRunner(Of(.qwen4exp)));
+    // The Qwen4 runner exists on every CPU build, and no build holds its GPU runner.
+    try std.testing.expectEqual(qwen4_cpu, hasCpuRunner(Of(.qwen4exp)));
     try std.testing.expect(!hasGpuRunner(Of(.qwen4exp)));
-    if (naive_cpu) {
+    if (qwen4_cpu) {
         try checkCpuRunner(.qwen4exp);
     } else {
         try std.testing.expectError(error.UnsupportedArchitecture, checkCpuRunner(.qwen4exp));

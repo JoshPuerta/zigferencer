@@ -28,11 +28,18 @@ comes in, and token ids go out.
 | `inkling/runner.zig` | `InklingRunner`, the CPU forward pass of an Inkling-2 file: the visits, the KV regions and rings, the conv states, the experts, and the head. |
 | `inkling/visits.zig` | `visitPlan`, the table of the visits of a card that the step walks, with the depth sources of each mix. |
 | `inkling/weights.zig` | The check of the weights against the card, the binding, and the zero-copy expert views. |
-| `qwen4/weights.zig` | The weight table of a Qwen4 file: the roles, the layers that hold them, their dims and dtypes, and the check against the card. The family has no runner. |
 | `inkling/checkpoint.zig` | `Checkpoint`, the checkpoints of the Inkling-2 step on the CPU and on the GPU. |
 | `inkling/fused_runner.zig` | `InklingFusedRunner`, the GPU forward pass of an Inkling-2 file: the device weights, the KV regions, rings, and conv states, and one command buffer per step. A runner beside `FusedRunner`, because it walks the visit plan. |
 | `inkling/fused_visit.zig` | The device step: the scratch, the descriptor sets of each visit, and `recordStep`, which records the 48 visits in the order of the plan. |
 | `inkling/fused_upload.zig` | The walk over the device weights. The byte sum of the planner, the arena dry run, and the upload read the one walk. With the expert home `on_demand`, the expert matrices fill the frame store. |
+
+### The Qwen4 runner
+
+| File | Holds |
+| --- | --- |
+| `qwen4/runner.zig` | `Qwen4Runner`, the CPU forward pass of a Qwen4 file on each CPU backend: the residual streams, the KV regions, the GDN and engram states, the experts, and the head. |
+| `qwen4/weights.zig` | The weight table of a Qwen4 file: the roles, the layers that hold them, their dims and dtypes, and the check against the card. |
+| `qwen4/checkpoint.zig` | `Checkpoint`, the checkpoints of the Qwen4 step on the CPU. |
 
 ### CPU threads
 
@@ -92,6 +99,9 @@ comes in, and token ids go out.
 | [`testing/`](./testing) | `test_fakes.zig`, the shared test windows, the canned-logits fakes, and `CannedLogitsRunner`, the minimal runner. `test_gguf.zig`, a tiny valid GGUF file of each family, written in memory for the tests. |
 | `next_token_test.zig` | The tests of the next-token block on the CPU runner. |
 | `inkling/reference_test.zig` | The f64 reference logits of the tiny Inkling-2 file, and the bound of the runner logits against them. |
+| `qwen4/reference_test.zig` | An independent f64 forward pass of the tiny Qwen4 file, and the bound of the runner state and logits against it. |
+| `qwen4/runner_test.zig` | The invariants of `Qwen4Runner` on the tiny Qwen4 file: batch rows, prefill chunks, threads, clones, resets, blob restores, and the window bound. |
+| `qwen4/load_test.zig` | The tests of a Qwen4 model in shard files: one table over two shards, each split refusal, and the weight table. |
 
 ## How the pieces fit
 
@@ -110,6 +120,7 @@ The runtime owns the middle of that chain.
 | `HybridRunner(Family)` | `hybrid_runner.zig` | A CPU prefix runner and a fused suffix runner | The `resolve/family` entry | `Sessions` |
 | `InklingRunner` | `inkling/runner.zig` | The bound weights, the visit plan, the KV regions, the conv states, and the scratch | The `resolve/family` entry | `Sessions`, `generate`, `dev/dump` |
 | `InklingFusedRunner` | `inkling/fused_runner.zig` | The device weights, the KV regions, the rings, the conv states, and the scratch of every visit | The `resolve/family` entry | `Sessions`, `generate`, `dev/dump` |
+| `Qwen4Runner` | `qwen4/runner.zig` | The bound weights, the residual streams, the KV regions, the GDN and engram states, and the scratch | The `resolve/family` entry | `Sessions`, `generate`, `dev/dump` |
 | `VisitPlan` | `inkling/visits.zig` | For each visit: the layer, the lap, the KV region, and the depth sources of each mix | `visitPlan`, once at init | `InklingRunner` |
 | `KvCache` | `kv_cache.zig` | One flat K and V slab per slot | `CpuRunner` | `CpuLayerKernels` |
 | `Sessions` | `session.zig` | The slots, the positions, the RNG, and the sampling params | `cli/boot/serve_boot`, `dev/` tools | `serve/residency`, `serve/scheduler` |

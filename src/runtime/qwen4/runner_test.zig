@@ -7,10 +7,9 @@
 //! Window. The tiny card selects 8 positions in groups of 4, so its dense bound is 11 positions.
 //! Every sequence here fills that window, past the 9 inputs of the engram conv.
 //!
-//! Backend. The runner takes the scalar backend alone, so a SIMD build skips these tests.
+//! Backend. Each invariant holds on every CPU backend, so every CPU build runs these tests.
 
 const std = @import("std");
-const build_options = @import("build_options");
 const dtype = @import("../../core/dtype.zig");
 const kv_budget = @import("../../core/kv_budget.zig");
 const loader = @import("../../io/gguf/loader.zig");
@@ -29,9 +28,6 @@ const StepRow = step_row.StepRow;
 const assert = std.debug.assert;
 
 // -- constants --------------------------------------------------------------
-
-/// The runner runs on the scalar backend alone.
-const runs = !build_options.cpu_ops_simd and !build_options.cpu_ops_simd_pf;
 
 /// The dense bound of the tiny card: 8 selected positions plus an open group of 3.
 const window: u32 = 11;
@@ -207,8 +203,6 @@ test "Qwen4Runner: the surface of a runner with recurrent state, a probe entry, 
 }
 
 test "Qwen4Runner: a chunked prefill gives the logits of the decode of each token, bit for bit" {
-    if (!runs) return error.SkipZigTest;
-
     for ([_]dtype.KvDtype{ .f32, .f16 }) |kv_dtype| {
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
@@ -241,8 +235,6 @@ test "Qwen4Runner: a chunked prefill gives the logits of the decode of each toke
 }
 
 test "Qwen4Runner: rows of two slots in one batch give the bits of each slot run alone" {
-    if (!runs) return error.SkipZigTest;
-
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
 
@@ -270,8 +262,6 @@ test "Qwen4Runner: rows of two slots in one batch give the bits of each slot run
 }
 
 test "Qwen4Runner: 1 thread and 8 threads give the same bits" {
-    if (!runs) return error.SkipZigTest;
-
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
 
@@ -289,8 +279,6 @@ test "Qwen4Runner: 1 thread and 8 threads give the same bits" {
 }
 
 test "Qwen4Runner: a clone continues as its source, and a reset slot runs as a fresh one" {
-    if (!runs) return error.SkipZigTest;
-
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
 
@@ -340,8 +328,6 @@ test "Qwen4Runner: a clone continues as its source, and a reset slot runs as a f
 }
 
 test "Qwen4Runner: a blob restore rolls back the KV, the GDN, and both engram states together" {
-    if (!runs) return error.SkipZigTest;
-
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
 
@@ -389,8 +375,6 @@ test "Qwen4Runner: a blob restore rolls back the KV, the GDN, and both engram st
 }
 
 test "Qwen4Runner: the probe sees every checkpoint and changes no value" {
-    if (!runs) return error.SkipZigTest;
-
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
 
@@ -446,8 +430,6 @@ test "Qwen4Runner: the probe sees every checkpoint and changes no value" {
 }
 
 test "Qwen4Runner: a slot steps only at its next position, and a refused step changes nothing" {
-    if (!runs) return error.SkipZigTest;
-
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
 
@@ -490,8 +472,6 @@ test "Qwen4Runner: a slot steps only at its next position, and a refused step ch
 }
 
 test "Qwen4Runner: init takes a window at the dense bound and refuses one past it" {
-    if (!runs) return error.SkipZigTest;
-
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
 
@@ -509,8 +489,6 @@ test "Qwen4Runner: init takes a window at the dense bound and refuses one past i
 }
 
 test "Sessions over the tiny Qwen4 file: a turn, a clone, and a reused slot" {
-    if (!runs) return error.SkipZigTest;
-
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
 

@@ -12,10 +12,14 @@
 //!    so the panel width changes no bit.
 //! 4. Every sum over the elements of a head is `lane_tree_simd.sumSquares` or `lane_tree_simd.dot`,
 //!    in the one order of that file.
-//! 5. Every SiLU is `x * exp_simd.sigmoid(x)`.
+//! 5. Every SiLU is `x * exp_simd.sigmoid(x)`, and every sigmoid is `exp_simd.sigmoid(x)`.
 //!
 //! So a key-head split, a thread split, and a split of the channels into ranges give the bits of
 //! the serial step of this file.
+//!
+//! Output gate. The gated norm takes the gate activation of `gdn.Dims.output_gate`: the SiLU
+//! (`gatedRmsNormInplace`) or the sigmoid (`gatedRmsNormSigmoidInplace`). Both forms are one body
+//! with the same norm and the same product order, and only the gate factor differs.
 //!
 //! The conv. `convStepSilu` runs `gdn.convStep`, the scalar conv of the reference, and only the
 //! SiLU after it takes the lanes. Each channel adds its taps in one fixed order, so the conv keeps
@@ -63,6 +67,7 @@ const LaneMath = struct {
     pub const l2normInplace = gdn_simd.l2normInplace;
     pub const recurStep = gdn_simd.recurStep;
     pub const gatedRmsNormInplace = gdn_simd.gatedRmsNormInplace;
+    pub const gatedRmsNormSigmoidInplace = gdn_simd.gatedRmsNormSigmoidInplace;
 };
 
 // -- helpers ----------------------------------------------------------------
@@ -112,6 +117,23 @@ fn l2normInplace(x: []f32, eps: f32) void {
 /// Gated RMSNorm over the value dim of one head, then the product with `silu(gate)`, in place.
 /// `o[j] = o[j] * rsqrt(mean(o^2) + eps) * weight[j] * silu(gate[j])`, in that order.
 fn gatedRmsNormInplace(o: []f32, weight: []const f32, gate: []const f32, eps: f32) void {
+    gatedRmsNormGate(.silu, o, weight, gate, eps);
+}
+
+/// The gated norm of `gatedRmsNormInplace` with the sigmoid gate, in the same order.
+/// `o[j] = o[j] * rsqrt(mean(o^2) + eps) * weight[j] * sigmoid(gate[j])`.
+fn gatedRmsNormSigmoidInplace(o: []f32, weight: []const f32, gate: []const f32, eps: f32) void {
+    gatedRmsNormGate(.sigmoid, o, weight, gate, eps);
+}
+
+/// The one body of both gated norms. The activation of the gate is the only difference.
+inline fn gatedRmsNormGate(
+    comptime act: gdn.OutputGate,
+    o: []f32,
+    weight: []const f32,
+    gate: []const f32,
+    eps: f32,
+) void {
     const dim = o.len;
     assert(dim > 0);
     assert(weight.len == dim);
@@ -124,13 +146,22 @@ fn gatedRmsNormInplace(o: []f32, weight: []const f32, gate: []const f32, eps: f3
         const ov: Vec = o[j..][0..lanes].*;
         const wv: Vec = weight[j..][0..lanes].*;
         const gv: Vec = gate[j..][0..lanes].*;
-        o[j..][0..lanes].* = ov * inv * wv * silu(gv);
+        o[j..][0..lanes].* = ov * inv * wv * gateFactor(act, gv);
     }
 
     if (j < dim) {
         const ov = loadPad(o[j..]);
-        storePart(o[j..], ov * inv * loadPad(weight[j..]) * silu(loadPad(gate[j..])));
+        const gv = gateFactor(act, loadPad(gate[j..]));
+        storePart(o[j..], ov * inv * loadPad(weight[j..]) * gv);
     }
+}
+
+/// The gate factor of the activation `act` in each lane.
+inline fn gateFactor(comptime act: gdn.OutputGate, x: Vec) Vec {
+    return switch (act) {
+        .silu => silu(x),
+        .sigmoid => exp_simd.sigmoid(x),
+    };
 }
 
 /// One head's gated delta-rule step in the readout form: decay, read with k and q, delta,
@@ -285,9 +316,9 @@ const TestToken = struct {
     b: []const f32,
 };
 
-/// One full GDN step in f64, written from the recurrence of the `gdn.zig` header: the conv and
-/// the SiLU, the q and k norms and the q scale, then per value head the decay, the read with k,
-/// the delta, the rank-1 write, the read with q, and the gated norm. `x` is `convDim` scratch.
+/// One full GDN step in f64 from the recurrence of the `gdn.zig` header: the conv, the norms, then
+/// per value head the decay, the read with k, the delta, the write, the read with q, and the gated
+/// norm with the gate of `d`. `x` is `convDim` scratch.
 fn stepF64(
     d: gdn.Dims,
     w: TestWeights,
@@ -367,7 +398,12 @@ fn stepF64(
 
         const inv = 1 / @sqrt(ss / @as(f64, @floatFromInt(dim)) + w.eps);
         for (oh, 0..) |*oj, j| {
-            oj.* = oj.* * inv * w.ssm_norm[j] * siluF64(tok.z[vh * dim + j]);
+            const z: f64 = tok.z[vh * dim + j];
+            const act = switch (d.output_gate) {
+                .silu => siluF64(z),
+                .sigmoid => 1 / (1 + @exp(-z)),
+            };
+            oj.* = oj.* * inv * w.ssm_norm[j] * act;
         }
     }
 }
@@ -542,24 +578,29 @@ test "gdn lanes: six steps track the f64 step at every panel shape" {
     // Head dims 1 and 7 are one padded panel alone, 8 one narrow panel, 24 three, 40 a wide and
     // a narrow panel, and 128 the registry width. Head dim 41 adds a padded panel, which the
     // loader accepts below 128. Each head dim also runs with three value heads per key head.
+    // Each shape runs with both output gates.
     const head_dims = [_]usize{ 1, 7, 8, 24, 40, 41, 128 };
     for (head_dims) |dim| {
         for ([_][2]usize{ .{ 1, 1 }, .{ 2, 6 } }) |heads| {
-            const d: gdn.Dims = .{
-                .n_k_heads = heads[0],
-                .n_v_heads = heads[1],
-                .head_dim = dim,
-                .conv_kernel = 4,
-            };
-            const gap = try trackF64(std.testing.allocator, d, 0x6D17_5100 + dim, 6, -1);
-            // Measured over these 14 shapes on x86_64 with FMA and glibc: the lane gap at most
-            // 3.04e-7 on the readout and 3.08e-7 on the state, the reference gap at most 6.85e-7
-            // and 2.31e-7. The per-head scalars call the expf and logf of libm, so each bound
-            // keeps a margin over its maximum for another libm.
-            try std.testing.expect(gap.lane.o <= 5e-7);
-            try std.testing.expect(gap.lane.state <= 5e-7);
-            try std.testing.expect(gap.reference.o <= 1e-6);
-            try std.testing.expect(gap.reference.state <= 4e-7);
+            for ([_]gdn.OutputGate{ .silu, .sigmoid }) |gate| {
+                const d: gdn.Dims = .{
+                    .n_k_heads = heads[0],
+                    .n_v_heads = heads[1],
+                    .head_dim = dim,
+                    .conv_kernel = 4,
+                    .output_gate = gate,
+                };
+                const gap = try trackF64(std.testing.allocator, d, 0x6D17_5100 + dim, 6, -1);
+                // Measured over these 14 shapes with the silu gate on x86_64 with FMA and glibc:
+                // the lane gap at most 3.04e-7 on the readout and 3.08e-7 on the state, the
+                // reference gap at most 6.85e-7 and 2.31e-7. The sigmoid gate gives at most
+                // 2.62e-7, 3.08e-7, 3.58e-7, and 2.31e-7. The per-head scalars call the expf and
+                // logf of libm, so each bound keeps a margin over its maximum for another libm.
+                try std.testing.expect(gap.lane.o <= 5e-7);
+                try std.testing.expect(gap.lane.state <= 5e-7);
+                try std.testing.expect(gap.reference.o <= 1e-6);
+                try std.testing.expect(gap.reference.state <= 4e-7);
+            }
         }
     }
 }
@@ -587,11 +628,26 @@ test "gdn lanes: stepKeyHead in reverse order gives the bits of step at any chan
     const gpa = std.testing.allocator;
     // The 2B, the 9B, and two small shapes. At head dim 41 and 12 a head starts at a channel off
     // the lane grid, so a value meets another lane position in `step` than in `stepKeyHead`.
+    // The last two shapes take the sigmoid gate: the Qwen4 layer and a shape off the lane grid.
     const shapes = [_]gdn.Dims{
         .{ .n_k_heads = 16, .n_v_heads = 16, .head_dim = 128, .conv_kernel = 4 },
         .{ .n_k_heads = 16, .n_v_heads = 32, .head_dim = 128, .conv_kernel = 4 },
         .{ .n_k_heads = 2, .n_v_heads = 6, .head_dim = 41, .conv_kernel = 4 },
         .{ .n_k_heads = 3, .n_v_heads = 3, .head_dim = 12, .conv_kernel = 4 },
+        .{
+            .n_k_heads = 16,
+            .n_v_heads = 32,
+            .head_dim = 128,
+            .conv_kernel = 4,
+            .output_gate = .sigmoid,
+        },
+        .{
+            .n_k_heads = 2,
+            .n_v_heads = 6,
+            .head_dim = 41,
+            .conv_kernel = 4,
+            .output_gate = .sigmoid,
+        },
     };
     for (shapes, 0..) |d, si| {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -670,6 +726,51 @@ test "gdn lanes: stepKeyHead in reverse order gives the bits of step at any chan
                     std.mem.sliceAsBytes(p[1]),
                 );
             }
+        }
+    }
+}
+
+test "gdn lanes: a gated norm value has the bits of its own inputs in the stated product order" {
+    // Head dims 1, 7, and 9 end in a padded vector, and 8, 41, and 128 cover the full vectors.
+    // The oracle computes each value in a vector of its own, so a value at another lane position,
+    // another product order, or another gate activation gives other bits.
+    var prng = std.Random.DefaultPrng.init(0x6D17_5400);
+    const r = prng.random();
+    const eps: f32 = 1e-6;
+    for ([_]usize{ 1, 7, 8, 9, 41, 128 }) |dim| {
+        inline for (.{ gdn.OutputGate.silu, gdn.OutputGate.sigmoid }) |act| {
+            var o: [max_head_dim]f32 = undefined;
+            var weight: [max_head_dim]f32 = undefined;
+            var gate: [max_head_dim]f32 = undefined;
+            fillUniform(r, o[0..dim], -2, 2);
+            fillUniform(r, weight[0..dim], 0.5, 1.5);
+            fillUniform(r, gate[0..dim], -8, 8);
+
+            var want: [max_head_dim]f32 = undefined;
+            const ss = lane_tree_simd.sumSquares(o[0..dim]);
+            const inv: Vec = @splat(1.0 / @sqrt(ss / @as(f32, @floatFromInt(dim)) + eps));
+            for (0..dim) |j| {
+                const g: Vec = @splat(gate[j]);
+                const factor = switch (act) {
+                    .silu => g * exp_simd.sigmoid(g),
+                    .sigmoid => exp_simd.sigmoid(g),
+                };
+                const ov: Vec = @splat(o[j]);
+                const wv: Vec = @splat(weight[j]);
+                const one = ov * inv * wv * factor;
+                want[j] = one[0];
+            }
+
+            const got = o[0..dim];
+            switch (act) {
+                .silu => gatedRmsNormInplace(got, weight[0..dim], gate[0..dim], eps),
+                .sigmoid => gatedRmsNormSigmoidInplace(got, weight[0..dim], gate[0..dim], eps),
+            }
+            try std.testing.expectEqualSlices(
+                u8,
+                std.mem.sliceAsBytes(want[0..dim]),
+                std.mem.sliceAsBytes(got),
+            );
         }
     }
 }
