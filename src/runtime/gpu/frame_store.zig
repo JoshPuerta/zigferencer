@@ -31,6 +31,12 @@
 //! line, never a retry with a smaller count, because a failed allocation of host-visible memory
 //! can remove the device.
 //!
+//! Boot fill. `fillAt` writes one file range into a part of a frame, at an offset inside the
+//! part, so two ranges of the file can fill one part. The fills of a (part, expert) must come in
+//! ascending order with no gap and no overlap, so a part is complete when the next free byte
+//! equals its stride. Then its fills cover it exactly once. `finishFill` checks that each part
+//! of each expert is complete.
+//!
 //! Allocation. Every device byte, every host frame, and every scratch array comes from `init`.
 //! `finishFill` frees the boot stage. `scrub` is a test entry and allocates its own stage.
 
@@ -103,6 +109,10 @@ pub const Scrub = struct {
 
 pub const PlanError = error{ DeviceFramesShort, HostFramesShort };
 
+/// The refusals of a fill range: it starts before or after the next free byte of its part, or it
+/// passes the end of the part.
+pub const FillError = error{ FillOverlap, FillGap, FillPastPart };
+
 pub const InitError = error{
     FrameViewPastRange,
     FrameViewPastAllocation,
@@ -163,8 +173,8 @@ pub const FrameStore = struct {
     stage_used: u64 = 0,
     pending: []kernels.Copy,
     pending_len: u32 = 0,
-    /// One bit for each (part, expert) that `fill` wrote.
-    filled: std.DynamicBitSetUnmanaged,
+    /// The next free byte of each (part, expert): the bytes that the fills wrote from offset 0.
+    filled: []u64,
     booted: bool = false,
 
     /// Allocate the frames of `config.plan`. Refuses a view past a device limit before the first
@@ -205,8 +215,9 @@ pub const FrameStore = struct {
         errdefer gpa.free(words);
         const pending = try gpa.alloc(kernels.Copy, fill_copies_max);
         errdefer gpa.free(pending);
-        var filled: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, n_parts * config.experts);
-        errdefer filled.deinit(gpa);
+        const filled = try gpa.alloc(u64, n_parts * config.experts);
+        errdefer gpa.free(filled);
+        @memset(filled, 0);
 
         const lim = ctx.buffer_limits;
         const seg = @min(kernels.VramArena.seg_bytes_quants, lim.allocation_size);
@@ -277,7 +288,7 @@ pub const FrameStore = struct {
         self.table.deinit();
         self.host_arena.deinit();
         self.device.deinit();
-        self.filled.deinit(gpa);
+        gpa.free(self.filled);
         gpa.free(self.pending);
         gpa.free(self.words);
         gpa.free(self.regions);
@@ -328,8 +339,7 @@ pub const FrameStore = struct {
 
     // -- boot fill ------------------------------------------------------
 
-    /// Copy the bytes of part `part` of `expert` into the frame that `table` names. A host frame
-    /// takes the bytes in place. A device frame takes them through the boot stage.
+    /// Copy every byte of part `part` of `expert` into the frame that `table` names, in one fill.
     pub fn fill(
         self: *FrameStore,
         layer: u32,
@@ -338,18 +348,38 @@ pub const FrameStore = struct {
         expert: u32,
         bytes: []const u8,
     ) kernels.SubmitError!void {
+        assert(bytes.len == self.partOf(layer, part).layout.stride);
+        assert(self.filled[self.fillIndex(layer, part, expert)] == 0);
+        self.fillAt(layer, table, part, expert, 0, bytes) catch |err| switch (err) {
+            // A whole part at offset 0 of an empty part is the next range.
+            error.FillOverlap, error.FillGap, error.FillPastPart => unreachable,
+            else => |e| return e,
+        };
+    }
+
+    /// Copy `bytes` into part `part` of `expert` at `offset`, in the frame that `table` names.
+    /// The range must start at the next free byte of the part and end inside it. A host frame
+    /// takes the bytes in place. A device frame takes them through the boot stage.
+    pub fn fillAt(
+        self: *FrameStore,
+        layer: u32,
+        table: *const ExpertFrames,
+        part: u32,
+        expert: u32,
+        offset: u64,
+        bytes: []const u8,
+    ) (FillError || kernels.SubmitError)!void {
         assert(!self.booted);
+        assert(bytes.len >= 1);
+        assert(expert < self.experts);
         self.assertTable(table);
         const p = self.partOf(layer, part);
-        assert(bytes.len == p.layout.stride);
-
-        const bit = (@as(usize, self.layers[layer].first_part) + part) * self.experts + expert;
-        assert(!self.filled.isSet(bit));
-        self.filled.set(bit);
+        const index = self.fillIndex(layer, part, expert);
+        self.filled[index] = try fillRange(self.filled[index], p.layout.stride, offset, bytes.len);
 
         const at = expert_frames.tierIndex(self.dev, table.frameOf(expert).?);
         switch (at.tier) {
-            .host => @memcpy(self.hostBytesOf(p, at.index), bytes),
+            .host => @memcpy(self.hostBytesOf(p, at.index)[offset..][0..bytes.len], bytes),
             .device => {
                 const full = self.stage_used + bytes.len > self.stage.capacity;
                 if (full or self.pending_len == self.pending.len) {
@@ -363,7 +393,7 @@ pub const FrameStore = struct {
                     .dst = to.buffer,
                     .size = bytes.len,
                     .src_offset = self.stage_used,
-                    .dst_offset = to.offset,
+                    .dst_offset = to.offset + offset,
                 };
                 self.pending_len += 1;
                 self.stage_used += bytes.len;
@@ -376,7 +406,12 @@ pub const FrameStore = struct {
     pub fn finishFill(self: *FrameStore, tables: []const ExpertFrames) kernels.SubmitError!void {
         assert(!self.booted);
         assert(tables.len == self.layers.len);
-        assert(self.filled.count() == self.filled.capacity());
+        // `fillRange` admits no gap and no overlap, so a full part holds each byte once.
+        for (self.parts, 0..) |p, i| {
+            for (self.filled[i * self.experts ..][0..self.experts]) |covered| {
+                assert(covered == p.layout.stride);
+            }
+        }
         try self.flush();
 
         const Tables = struct {
@@ -567,6 +602,13 @@ pub const FrameStore = struct {
     }
 
     // -- helpers --------------------------------------------------------
+
+    /// The entry of (part, expert) of `layer` in `filled`.
+    fn fillIndex(self: *const FrameStore, layer: u32, part: u32, expert: u32) usize {
+        assert(part < self.layers[layer].parts);
+        assert(expert < self.experts);
+        return (@as(usize, self.layers[layer].first_part) + part) * self.experts + expert;
+    }
 
     fn partOf(self: *const FrameStore, layer: u32, part: u32) *const Part {
         assert(layer < self.layers.len);
@@ -774,6 +816,21 @@ pub fn refusalLine(buf: []u8, budget: expert_frames.FrameBudget) ?[]const u8 {
     };
 }
 
+/// The next free byte of a part of `stride` bytes after a fill of `len` bytes at `offset`, with
+/// `covered` bytes filled before. The fills of a part go in ascending order: one that starts
+/// before `covered` overlaps a fill, and one that starts after it leaves a gap.
+pub fn fillRange(covered: u64, stride: u64, offset: u64, len: u64) FillError!u64 {
+    assert(len >= 1);
+    assert(covered <= stride);
+    if (offset < covered) return error.FillOverlap;
+    if (offset > covered) return error.FillGap;
+    if (len > stride - offset) return error.FillPastPart;
+
+    const next = covered + len;
+    assert(next <= stride);
+    return next;
+}
+
 /// The bytes between the frame tables of two layers: the words of one table, up to a multiple of
 /// the storage offset alignment.
 pub fn tableStride(experts: u32, offset_alignment: u64) u64 {
@@ -963,6 +1020,39 @@ test "tableStride: the table of a layer fits its stride at each alignment" {
             try std.testing.expect(stride < 4 * (1 + @as(u64, experts)) + @max(alignment, 4));
             try std.testing.expectEqual(@as(u64, 0), stride % @max(alignment, 4));
         }
+    }
+}
+
+test "fillRange: two fills cover a part once, and a gap, an overlap, or a long fill refuses" {
+    // The gate bytes, then the up bytes of one expert: one part of two fills.
+    const gate = 1_179_648 / 2;
+    const stride = 2 * gate;
+    const after_gate = try fillRange(0, stride, 0, gate);
+    try std.testing.expectEqual(@as(u64, gate), after_gate);
+    try std.testing.expectEqual(@as(u64, stride), try fillRange(after_gate, stride, gate, gate));
+
+    try std.testing.expectError(error.FillGap, fillRange(0, stride, 1, gate));
+    try std.testing.expectError(error.FillGap, fillRange(after_gate, stride, gate + 1, 1));
+    try std.testing.expectError(error.FillOverlap, fillRange(after_gate, stride, gate - 1, gate));
+    try std.testing.expectError(error.FillOverlap, fillRange(stride, stride, 0, stride));
+    try std.testing.expectError(error.FillPastPart, fillRange(after_gate, stride, gate, gate + 1));
+    try std.testing.expectError(error.FillPastPart, fillRange(0, stride, 0, stride + 1));
+}
+
+test "fillRange: every split of a part into ascending ranges covers each byte once" {
+    // Each set bit of `cuts` ends a range, so the walk tries every split of 12 bytes.
+    const stride = 12;
+    var cuts: u16 = 0;
+    while (cuts < 1 << (stride - 1)) : (cuts += 1) {
+        var covered: u64 = 0;
+        var start: u64 = 0;
+        for (1..stride + 1) |end| {
+            const last = end == stride;
+            if (!last and (cuts >> @intCast(end - 1)) & 1 == 0) continue;
+            covered = try fillRange(covered, stride, start, end - start);
+            start = end;
+        }
+        try std.testing.expectEqual(@as(u64, stride), covered);
     }
 }
 
