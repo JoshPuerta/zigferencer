@@ -7,7 +7,28 @@
 const std = @import("std");
 const core_log = @import("../../core/utils/log.zig");
 
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+
 // -- constants --------------------------------------------------------------
+
+/// The blobs whose bits depend on the order of their float sums. A driver can fuse a multiply
+/// and an add that carry no NoContraction mark, and a fused pair rounds once in place of twice.
+/// So each blob here must mark every float add, subtract, and multiply. Add the name of a blob
+/// when its header states such a bit rule.
+const ordered_blobs = [_][]const u8{
+    "inkling_mix",
+    "linear_q8_0_reduce",
+    "linear_f32_reduce",
+};
+
+const spirv_magic: u32 = 0x07230203;
+const header_words = 5;
+const op_decorate: u32 = 71;
+const op_fadd: u32 = 129;
+const op_fsub: u32 = 131;
+const op_fmul: u32 = 133;
+const decoration_no_contraction: u32 = 42;
 
 // One blob per shader, in the form that "SPIR-V embeds" in the header states.
 pub const vec_add_spv: [
@@ -938,6 +959,52 @@ pub const spv_names: []const SpvName = if (core_log.hot) &.{
 /// One entry of `spv_names`.
 pub const SpvName = struct { code: *const anyopaque, name: []const u8 };
 
+/// The float adds, subtracts, and multiplies of a blob, and the count of them without the
+/// NoContraction mark.
+pub const FloatOps = struct { ops: u32, open: u32 };
+
+// -- api --------------------------------------------------------------------
+
+/// Count the float operations of a SPIR-V module and those that a driver can fuse.
+pub fn floatOps(gpa: Allocator, words: []const u32) (Allocator.Error || error{Invalid})!FloatOps {
+    if (words.len < header_words) return error.Invalid;
+    if (words[0] != spirv_magic) return error.Invalid;
+
+    const bound = words[3];
+    var pinned: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, bound);
+    defer pinned.deinit(gpa);
+
+    // The first pass reads the marks and the second reads the operations, so the order of the
+    // module sections does not matter.
+    var counts: FloatOps = .{ .ops = 0, .open = 0 };
+    for (0..2) |pass| {
+        var at: usize = header_words;
+        // Each step moves past one instruction of at least one word.
+        while (at < words.len) {
+            const count = words[at] >> 16;
+            const opcode = words[at] & 0xffff;
+            if (count == 0 or at + count > words.len) return error.Invalid;
+
+            const float_op = opcode == op_fadd or opcode == op_fsub or opcode == op_fmul;
+            const marks = opcode == op_decorate and count >= 3 and
+                words[at + 2] == decoration_no_contraction;
+            if (pass == 0 and marks) {
+                if (words[at + 1] >= bound) return error.Invalid;
+                pinned.set(words[at + 1]);
+            } else if (pass == 1 and float_op) {
+                if (count < 5 or words[at + 2] >= bound) return error.Invalid;
+                counts.ops += 1;
+                counts.open += @intFromBool(!pinned.isSet(words[at + 2]));
+            }
+
+            at += count;
+        }
+    }
+
+    assert(counts.open <= counts.ops);
+    return counts;
+}
+
 // -- tests ------------------------------------------------------------------
 
 test "spv_names holds an entry for every SPIR-V blob of this file" {
@@ -964,4 +1031,51 @@ test "spv_names holds an entry for every SPIR-V blob of this file" {
     if (core_log.hot) {
         try std.testing.expectEqual(declared, spv_names.len);
     }
+}
+
+test "every blob of ordered_blobs marks each float add and multiply NoContraction" {
+    // The loop walks every declaration of this file at compile time.
+    @setEvalBranchQuota(10_000);
+    const gpa = std.testing.allocator;
+    var parsed: usize = 0;
+    var ordered: usize = 0;
+    inline for (@typeInfo(@This()).@"struct".decls) |decl| {
+        if (comptime !std.mem.endsWith(u8, decl.name, "_spv")) continue;
+
+        const name = decl.name[0 .. decl.name.len - "_spv".len];
+        const counts = try floatOps(gpa, std.mem.bytesAsSlice(u32, &@field(@This(), decl.name)));
+        parsed += 1;
+        for (ordered_blobs) |blob| {
+            if (!std.mem.eql(u8, blob, name)) continue;
+
+            ordered += 1;
+            try std.testing.expect(counts.ops > 0);
+            std.testing.expectEqual(@as(u32, 0), counts.open) catch |err| {
+                std.debug.print("{s}: {d} of {d} float ops lack NoContraction\n", .{
+                    name,
+                    counts.open,
+                    counts.ops,
+                });
+                return err;
+            };
+        }
+    }
+
+    try std.testing.expect(parsed > ordered_blobs.len);
+    try std.testing.expectEqual(ordered_blobs.len, ordered);
+}
+
+test "floatOps counts the float operations that lack the mark, and refuses a cut module" {
+    const gpa = std.testing.allocator;
+    // Ids: 1 the float type, 2 an operand, 3 to 6 results. Only result 3 carries the mark.
+    const words = [_]u32{ spirv_magic, 0x00010500, 0, 7, 0 } ++
+        [_]u32{ 3 << 16 | op_decorate, 3, decoration_no_contraction } ++
+        [_]u32{ 5 << 16 | op_fadd, 1, 3, 2, 2 } ++
+        [_]u32{ 5 << 16 | op_fmul, 1, 4, 2, 2 } ++
+        [_]u32{ 5 << 16 | op_fsub, 1, 5, 2, 2 } ++
+        // OpIAdd: an integer add is not a float operation.
+        [_]u32{ 5 << 16 | 128, 1, 6, 2, 2 };
+    try std.testing.expectEqual(FloatOps{ .ops = 3, .open = 2 }, try floatOps(gpa, &words));
+    try std.testing.expectError(error.Invalid, floatOps(gpa, words[0 .. words.len - 1]));
+    try std.testing.expectError(error.Invalid, floatOps(gpa, words[1..]));
 }
