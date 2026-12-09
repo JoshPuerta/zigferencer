@@ -803,15 +803,9 @@ pub const FrameNeeds = struct {
         return self.spare_frames * distinctSum(self.frames());
     }
 
-    /// The device bytes of the frame tables of every layer: `1 + experts` words of each layer, up
-    /// to a multiple of the storage offset alignment.
+    /// The device bytes of the frame tables of every layer.
     pub fn tableBytes(self: *const FrameNeeds, offset_alignment: u64) u64 {
-        assert(self.experts >= 1);
-        assert(std.math.isPowerOfTwo(offset_alignment));
-        const words = @as(u64, @sizeOf(u32)) * (1 + self.experts);
-        const stride = std.mem.alignForward(u64, words, @max(offset_alignment, @sizeOf(u32)));
-        assert(stride >= words);
-        return self.n_layers * stride;
+        return self.n_layers * tableStride(self.experts, offset_alignment);
     }
 
     /// The input of `planFrames` at two byte budgets.
@@ -829,6 +823,17 @@ pub const FrameNeeds = struct {
 };
 
 // -- api --------------------------------------------------------------------
+
+/// The bytes between the device frame tables of two layers: the `1 + experts` words of one table,
+/// up to a multiple of the storage offset alignment.
+pub fn tableStride(experts: u32, offset_alignment: u64) u64 {
+    assert(experts >= 1);
+    assert(std.math.isPowerOfTwo(offset_alignment));
+    const words = @as(u64, @sizeOf(u32)) * (1 + experts);
+    const stride = std.mem.alignForward(u64, words, @max(offset_alignment, @sizeOf(u32)));
+    assert(stride >= words);
+    return stride;
+}
 
 /// Refuse a table shape that a protocol cannot run.
 pub fn checkConfig(c: Config) ConfigError!void {

@@ -1117,7 +1117,7 @@ pub const Qwen4Runner = struct {
 
 /// The engram layer of the card, or null. The hash multipliers of the file belong to one layer,
 /// so the runner refuses a card with more than one.
-fn engramLayer(e: card_qwen4.Engram) error{UnsupportedArchitecture}!?u32 {
+pub fn engramLayer(e: card_qwen4.Engram) error{UnsupportedArchitecture}!?u32 {
     const count = e.layers.count();
     if (count == 0) return null;
     if (count > 1) {
@@ -1129,7 +1129,7 @@ fn engramLayer(e: card_qwen4.Engram) error{UnsupportedArchitecture}!?u32 {
 }
 
 /// The engram hash of the header, checked against the table of the file.
-fn engramHash(
+pub fn engramHash(
     arena: Allocator,
     card: *const loader.ModelCard,
     table: ?Tensor,

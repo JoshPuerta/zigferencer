@@ -406,11 +406,13 @@ pub fn initFused(
 ) !*Runner {
     if (comptime FramesOptionOf(Runner) != void) {
         if (frames) |option| {
-            return Runner.initOptions(gpa, ctxp, loaded, .{
+            const runner = try Runner.initOptions(gpa, ctxp, loaded, .{
                 .plan = plan,
                 .kv_dtype = kv_dtype,
                 .frames = option,
             });
+            logFramesFill(runner);
+            return runner;
         }
     }
 
@@ -418,6 +420,14 @@ pub fn initFused(
         return Runner.initDrafts(gpa, ctxp, loaded, plan, kv_dtype, draft_rows);
     }
     return Runner.init(gpa, ctxp, loaded, plan, kv_dtype);
+}
+
+/// Log the boot fill line of a runner that states the fill of its expert frames.
+pub fn logFramesFill(runner: anytype) void {
+    if (comptime @hasDecl(std.meta.Child(@TypeOf(runner)), "framesFill")) {
+        const fill = runner.framesFill();
+        boot_lines.logFramesFill(fill.bytes, fill.seconds);
+    }
 }
 
 /// The type of the expert frames option of `Runner`, or `void` for a runner without frames.

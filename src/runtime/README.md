@@ -39,7 +39,10 @@ comes in, and token ids go out.
 | --- | --- |
 | `qwen4/runner.zig` | `Qwen4Runner`, the CPU forward pass of a Qwen4 file on each CPU backend: the residual streams, the KV regions, the GDN and engram states, the experts, and the head. |
 | `qwen4/weights.zig` | The weight table of a Qwen4 file: the roles, the layers that hold them, their dims and dtypes, and the check against the card. |
-| `qwen4/checkpoint.zig` | `Checkpoint`, the checkpoints of the Qwen4 step on the CPU. |
+| `qwen4/checkpoint.zig` | `Checkpoint`, the checkpoints of the Qwen4 step on the CPU and on the GPU. |
+| `qwen4/fused_runner.zig` | `Qwen4FusedRunner`, the GPU forward pass of a Qwen4 file: the device weights, the expert frames, the KV regions, the GDN and engram states, and one command buffer per step. A runner beside `FusedRunner`, with no layer range. |
+| `qwen4/fused_layers.zig` | The device step: the scratch, the kernels, the descriptor sets of each layer, and `recordStep`, which records the layers in the order of the CPU runner. |
+| `qwen4/fused_upload.zig` | The walk over the device weights. The byte sums of the boot, the frame shape of each layer, the arena dry run, and the upload read the one walk. Every routed expert fills the frame store. |
 
 ### CPU threads
 
@@ -61,6 +64,8 @@ comes in, and token ids go out.
 | `gpu/fused_layer_bind.zig` | The bind pass: it makes the descriptor sets of every layer op at init. Each bind method pairs with the record method of the same name in `gpu/fused_layer_kernels.zig`. |
 | `gpu/fused_commands.zig` | `FusedCommands`, the command buffers, stages, and barriers of a fused runner. |
 | `gpu/fused_weights.zig` | `WeightMemory`, the weight arenas of a fused runner and their upload through one host stage. |
+| `gpu/frame_plans.zig` | `FramePlans`, the pending plans of the frame tables between the steps of a fused runner with expert frames, the route stage, and the counters. Both runners with experts call it. |
+| `gpu/fused_head.zig` | `recordPlaneHead`, the plane head of a fused runner in chunks of rows. |
 | `gpu/frame_store.zig` | `FrameStore`, the bytes of the expert frames of `core/expert_frames.zig`: the device frames, the host frames, the spare frames, the frame tables, the boot fill, and the record of the exchanges of a step. |
 | `gpu/fused_pipelines.zig` | `Pipelines`, the kernels of a fused runner with their pipelines. |
 | `gpu/decode_ring.zig` | `DecodeRing`, the two decode command buffers of a GPU runner. |
@@ -121,6 +126,7 @@ The runtime owns the middle of that chain.
 | `InklingRunner` | `inkling/runner.zig` | The bound weights, the visit plan, the KV regions, the conv states, and the scratch | The `resolve/family` entry | `Sessions`, `generate`, `dev/dump` |
 | `InklingFusedRunner` | `inkling/fused_runner.zig` | The device weights, the KV regions, the rings, the conv states, and the scratch of every visit | The `resolve/family` entry | `Sessions`, `generate`, `dev/dump` |
 | `Qwen4Runner` | `qwen4/runner.zig` | The bound weights, the residual streams, the KV regions, the GDN and engram states, and the scratch | The `resolve/family` entry | `Sessions`, `generate`, `dev/dump` |
+| `Qwen4FusedRunner` | `qwen4/fused_runner.zig` | The device weights, the expert frames and their tables, the KV regions, the GDN and engram states, the engram history, and the scratch of a step | The `resolve/family` entry | `generate`, `dev/dump` |
 | `VisitPlan` | `inkling/visits.zig` | For each visit: the layer, the lap, the KV region, and the depth sources of each mix | `visitPlan`, once at init | `InklingRunner` |
 | `KvCache` | `kv_cache.zig` | One flat K and V slab per slot | `CpuRunner` | `CpuLayerKernels` |
 | `Sessions` | `session.zig` | The slots, the positions, the RNG, and the sampling params | `cli/boot/serve_boot`, `dev/` tools | `serve/residency`, `serve/scheduler` |
@@ -130,8 +136,9 @@ The runtime owns the middle of that chain.
 | `Context` | `ops_vulkan/vulkan_ctx.zig` | The Vulkan device, queue, and command pool | `vulkan_runner.Runner`, `cli/boot/boot_resources` | Every GPU kernel |
 
 The runners form a grid of three placements for two families. `resolve/family` names the six, and
-two more for the Inkling-2 family: `InklingRunner` on the CPU and `InklingFusedRunner` on the GPU.
-That family has no hybrid runner, and `--gpu-layers` takes the whole model or none of it.
+two more for each family with an own runner: `InklingRunner` and `Qwen4Runner` on the CPU, and
+`InklingFusedRunner` and `Qwen4FusedRunner` on the GPU. These families have no hybrid runner, and
+`--gpu-layers` takes the whole model or none of it.
 
 | Placement | Llama | Qwen3.5 |
 | --- | --- | --- |
@@ -160,7 +167,7 @@ A model file reaches the serving layer through this chain.
   io/gguf/loader.Loaded  +  core/kv_budget.KvPlan (LayerSplit for a hybrid)
           |
           v
-  runner.init            CpuRunner | *FusedRunner | *HybridRunner | InklingRunner | InklingFusedRunner
+  runner.init            CpuRunner | *FusedRunner | *HybridRunner | an own runner of the Inkling-2 or Qwen4 family
           |   owns the KV and the recurrent state, takes StepRow rows in stepBatch
           v
   Sessions(Runner)       the conversations, the RNG, the sampling
@@ -222,7 +229,7 @@ serve residency, and the CLI decode loop with no further work.
 | `commitDrafts` | `fn (*Self, u32, u32) !void` | the draft loop of `generate.decode`, after each verify run | a runner that takes draft rows. It brings `draft_rows_max` with it |
 | `draftStep` | `fn (*Self, u32, u32, u32, DraftFrom) ![]f32` | the draft loop of `generate.decode`, once for each draft of a draft round | a runner that takes draft rows. Its presence and `commitDrafts` select the draft loop. A file with no next-token block gives a typed error |
 | `draft_rows_max` | `u32` | the draft loop of `generate.decode`, as the most drafts of one draft round. Zero selects the plain loop | a runner that takes draft rows |
-| `Checkpoint` | an exhaustive enum | the dev command `dump`, as the names of a dump | a runner with the probe entry: `CpuRunner`, `InklingRunner` |
+| `Checkpoint` | an exhaustive enum | the dev command `dump`, as the names of a dump | a runner with the probe entry: `CpuRunner`, `InklingRunner`, `Qwen4Runner`, `Qwen4FusedRunner` |
 | `stepBatchProbed` | `fn (*Self, []const StepRow, probe: anytype) !void` | the dev command `dump`, with a file probe of `Checkpoint` | a runner with the probe entry. `stepBatch` is this step with `NoProbe(Checkpoint)` |
 
 `Self` is the runner's own type, and every method takes a pointer to it. Each runner family declares
@@ -234,7 +241,8 @@ and `draft_rows_max` (`runner_surface.requireDraftHooks`). The two probe entries
 `hasProbeEntry` needs both, and a `Checkpoint` without `stepBatchProbed` fails the build. The check
 calls `stepBatchProbed` with `NoProbe(Checkpoint)`, because the probe argument is generic.
 `InklingFusedRunner` declares `stepBatchProbed` with the Inkling-2 checkpoints and no `Checkpoint`.
-So it is not a runner with the probe entry, and `dump --backend gpu` names it directly.
+So it is not a runner with the probe entry. `dump --backend gpu` names the GPU runner of an
+Inkling-2 or a Qwen4 file directly.
 
 `Sessions(RunnerT)` checks the entries it reads when a pool type is built. Every build that names a
 pool, test fakes included, fails to compile on a drifted runner. Each entry of `resolve/family.zig`
@@ -242,7 +250,7 @@ calls `runner_surface.requireSurface` for its runners, `step` included. It check
 table against the CPU runner of each family always, and against the fused and the hybrid runner of
 each family on a `vulkan_fused` build. It checks that the fused and CPU runners read a `KvPlan` and
 that the hybrids read a `LayerSplit`. It checks the recurrent-state marker on the Qwen runners and
-on both Inkling-2 runners, and its false value on the Llama family. A drifting runner therefore fails to
+on the Inkling-2 and Qwen4 runners, and its false value on the Llama family. A drifting runner therefore fails to
 compile, not to serve.
 
 ## Rules

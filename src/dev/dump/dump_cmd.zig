@@ -17,11 +17,15 @@
 //! widest prefill step, which streams each weight the fewest times. `--prefill-chunk 1` is the
 //! one-row step form that proves the rule on a real file.
 //!
-//! Backends. `--backend cpu` runs the CPU runner. `--backend gpu` runs the fused GPU runner of
-//! Inkling-2 through the same probe and the same dump format, and only a fused build takes it. That
-//! runner keeps no buffer for `gpu_missing`, so a GPU dump lacks those checkpoints, and its
-//! `meta.txt` lists them on the `missing` line. A GPU dump takes at most
-//! `GpuRunner.prefill_rows_max` rows per prompt step.
+//! Backends. `--backend cpu` runs the CPU runner. `--backend gpu` runs the fused GPU runner of an
+//! Inkling-2 or a Qwen4 file through the same probe and the same dump format, and only a fused
+//! build takes it. The Inkling-2 GPU runner keeps no buffer for `gpu_missing`, so its dump lacks
+//! those checkpoints, and its `meta.txt` lists them on the `missing` line. A GPU dump takes at
+//! most `prefill_rows_max` rows of its runner per prompt step.
+//!
+//! Frames. A GPU runner that states its expert frames boots through the placement of the boot, as
+//! `bench-model` does: `--expert-frames` plans the frames, and the run refuses a file that does
+//! not fit with the line of the boot.
 //!
 //! Bounds. A dump holds at most `positions_max` positions. One position writes every checkpoint
 //! of every visit, so a long prompt never writes its whole history.
@@ -41,6 +45,8 @@ const context = zigferencer.cli.context;
 const args = zigferencer.cli.args;
 const select = zigferencer.cli.select;
 const boot_resources = zigferencer.cli.boot_resources;
+const boot_lines = zigferencer.cli.boot_lines;
+const resolve_mod = zigferencer.resolve;
 const registry = zigferencer.registry;
 const loader = zigferencer.loader;
 const vocab_mod = zigferencer.vocab;
@@ -156,9 +162,9 @@ const Flags = struct {
             .value = "FILE",
         },
         .backend = args.Doc{
-            .text = "cpu runs the CPU runner. gpu runs the fused GPU runner of Inkling-2 on a\n" ++
-                "fused build. A gpu dump lacks the checkpoints that meta.txt lists on its\n" ++
-                "missing line",
+            .text = "cpu runs the CPU runner. gpu runs the fused GPU runner of an Inkling-2 or\n" ++
+                "a Qwen4 file on a fused build. A gpu dump lacks the checkpoints that\n" ++
+                "meta.txt lists on its missing line",
         },
         .tokens = args.Doc{
             .text = std.fmt.comptimePrint(
@@ -201,8 +207,8 @@ const Meta = struct {
     threads: u32,
 };
 
-/// The file of a model and its load rule.
-const ModelPath = struct { path: []const u8, prefault: bool };
+/// The file of a model, its load rule, and the registry values that a device placement reads.
+const ModelPath = struct { path: []const u8, prefault: bool, entry: resolve_mod.Entry };
 
 pub const Summary = struct {
     steps: u32,
@@ -247,7 +253,7 @@ pub fn run(ctx: context.Context) !void {
                     "so dump cannot run {s}";
                 return args.fail(io, fmt, .{ arch, path });
             } else {
-                return runArch(arch, ctx, flags, prompt, path, &loaded, visits);
+                return runArch(arch, ctx, flags, prompt, model, &loaded, visits);
             }
         },
     }
@@ -446,16 +452,18 @@ fn runArch(
     ctx: context.Context,
     flags: Flags,
     prompt: []const u8,
-    path: []const u8,
+    model: ModelPath,
     loaded: *const loader.Loaded,
     visits: ?dump_probe.VisitSet,
 ) !void {
     const io = ctx.io;
     const card = &loaded.card;
+    const path = model.path;
     const Runner = family.Of(arch).Cpu;
     const D = dump_probe.Dump(Runner.Checkpoint);
-    if (flags.backend == .gpu and arch != .inkling2_loop) {
-        const fmt = "--backend gpu runs the Inkling-2 GPU runner, and {s} is a {t} file";
+    if (flags.backend == .gpu and !comptime hasGpuDump(arch)) {
+        const fmt = "--backend gpu runs the GPU runner of an Inkling-2 or a Qwen4 file, and " ++
+            "{s} is a {t} file";
         return args.fail(io, fmt, .{ path, arch });
     }
     if (flags.routes_out != null and !D.has_routes) {
@@ -510,8 +518,10 @@ fn runArch(
         .prefill_chunk = flags.prefill_chunk,
         .targets = targets,
     };
-    if (comptime arch == .inkling2_loop) {
-        if (flags.backend == .gpu) return runGpu(D, ctx, flags, path, loaded, selection, turn);
+    if (comptime hasGpuDump(arch)) {
+        if (flags.backend == .gpu) {
+            return runGpu(arch, D, ctx, flags, model, loaded, selection, turn);
+        }
     }
 
     assert(flags.backend == .cpu);
@@ -549,10 +559,11 @@ fn runCpu(
 }
 
 fn runGpu(
+    comptime arch: loader.Arch,
     comptime D: type,
     ctx: context.Context,
     flags: Flags,
-    path: []const u8,
+    model: ModelPath,
     loaded: *const loader.Loaded,
     selection: D.Selection,
     turn_in: Turn,
@@ -561,36 +572,74 @@ fn runGpu(
     if (comptime !fused_build) {
         unreachable;
     } else {
+        const Fused = family.Of(arch).Fused;
         var turn = turn_in;
-        if (turn.prefill_chunk > GpuRunner.prefill_rows_max) {
+        if (turn.prefill_chunk > Fused.prefill_rows_max) {
             log.info("--prefill-chunk {d} is past the GPU step of {d} rows: the run takes {d}", .{
-                turn.prefill_chunk, GpuRunner.prefill_rows_max, GpuRunner.prefill_rows_max,
+                turn.prefill_chunk, Fused.prefill_rows_max, Fused.prefill_rows_max,
             });
-            turn.prefill_chunk = GpuRunner.prefill_rows_max;
+            turn.prefill_chunk = Fused.prefill_rows_max;
         }
 
         const ctxp = try boot_resources.openDevice(ctx);
         defer ctxp.deinit();
         const total: u32 = @intCast(turn.prompt.len + turn.fed);
-        // The dump plans no placement, so a runner with frame needs has no frame plan here.
-        comptime assert(!boot_resources.hasFrameNeeds(GpuRunner));
         const budget = try frames_flags.budgetOf(ctx.io, flags.frames);
-        const frames = try frames_flags.runnerOption(GpuRunner, ctx.io, null, budget);
-        const runner = try GpuRunner.initOptions(ctx.gpa, ctxp, loaded, .{
-            .plan = try gpuPlan(ctx.io, loaded, ctxp, flags.kv_dtype, total),
+        const placed = try gpuPlace(Fused, ctx, flags, model.entry, loaded, ctxp, budget, total);
+        const runner = try Fused.initOptions(ctx.gpa, ctxp, loaded, .{
+            .plan = placed.plan,
             .kv_dtype = flags.kv_dtype,
             .max_rows = turn.prefill_chunk,
-            .frames = frames,
+            .frames = placed.frames,
         });
         defer runner.deinit();
-        try dumpRun(D, ctx, flags, path, loaded, selection, turn, runner, 0);
-        if (frames != null) {
+        boot_resources.logFramesFill(runner);
+        try dumpRun(D, ctx, flags, model.path, loaded, selection, turn, runner, 0);
+        if (placed.frames != null) {
             var buf: [256]u8 = undefined;
             var fw: Io.File.Writer = .initStreaming(.stdout(), ctx.io, &buf);
             try runner.printFrames(&fw.interface);
             try fw.interface.flush();
         }
     }
+}
+
+/// The plan and the expert frames of the GPU runner `Fused` for one slot of `window` rows. A
+/// runner with frame needs takes the placement of the boot with its preflight. Any other runner
+/// takes the plan of the planner, and a count of the flag.
+fn gpuPlace(
+    comptime Fused: type,
+    ctx: context.Context,
+    flags: Flags,
+    entry: resolve_mod.Entry,
+    loaded: *const loader.Loaded,
+    ctxp: anytype,
+    budget: ?frames_flags.Budget,
+    window: u32,
+) !struct { plan: kv_budget.KvPlan, frames: ?boot_resources.FramesOptionOf(Fused) } {
+    const io = ctx.io;
+    if (comptime !boot_resources.hasFrameNeeds(Fused)) {
+        return .{
+            .plan = try gpuPlan(Fused, io, loaded, ctxp, flags.kv_dtype, window),
+            .frames = try frames_flags.runnerOption(Fused, io, null, budget),
+        };
+    }
+
+    const input: resolve_mod.Input = .{
+        .engine = .{ .kv_dtype = flags.kv_dtype, .max_seq = window },
+        .expert_frames = frames_flags.inputFlag(budget),
+    };
+    const boot = try boot_resources.resolveLoaded(ctx, .bench, input, entry, loaded);
+    const f = try boot_resources.fusedOn(io, &boot.device_input, ctxp);
+    _ = try boot_lines.logFused(io, entry.pub_name, f, true, false, flags.kv_dtype);
+    if (f.plan.window < window) {
+        return args.fail(io, "the device budget holds {d} positions, the run needs {d}", .{
+            f.plan.window, window,
+        });
+    }
+
+    const frames = try frames_flags.runnerOption(Fused, io, f.frames, budget);
+    return .{ .plan = f.plan, .frames = frames };
 }
 
 /// Open the files, step `turn` on `runner`, and write the meta file and the summary line.
@@ -657,6 +706,7 @@ fn ranksOf(card: *const loader.ModelCard) u32 {
 /// The plan of one slot of `window` rows on the device of `ctxp`. A plan that the budget narrows
 /// below `window` is a refusal, because the run needs every position.
 fn gpuPlan(
+    comptime Fused: type,
     io: Io,
     loaded: *const loader.Loaded,
     ctxp: anytype,
@@ -665,7 +715,7 @@ fn gpuPlan(
 ) !kv_budget.KvPlan {
     const card = loaded.card;
     const ceiling = limits.contextCeiling(card.context_length, null);
-    const caps = try GpuRunner.kvCaps(
+    const caps = try Fused.kvCaps(
         loaded,
         ceiling,
         ctxp.deviceLocalAvailableBytes(),
@@ -675,7 +725,7 @@ fn gpuPlan(
     );
     const plan = try kv_budget.kvPlan(
         caps,
-        GpuRunner.kvCostModel(card, kv_dtype),
+        Fused.kvCostModel(card, kv_dtype),
         .{ .window = window, .slots = 1, .batch = 1 },
     );
     if (plan.window < window) {
@@ -797,12 +847,27 @@ fn firstVisitFrom(set: dump_probe.VisitSet, count: u32) ?u32 {
 /// name. A path outside the registry reads every page in advance, as the registry default does.
 fn modelPath(ctx: context.Context, name: ?[]const u8) !ModelPath {
     if (name) |n| {
-        if (std.mem.endsWith(u8, n, ".gguf")) return .{ .path = n, .prefault = true };
+        if (std.mem.endsWith(u8, n, ".gguf")) {
+            // A path names no registry entry. The dump takes a raw prompt, so no chat rule applies.
+            const entry: resolve_mod.Entry = .{
+                .pub_name = n,
+                .chat_template_kind = .llama3,
+                .kv_dtype_default = .f32,
+                .context_limit = null,
+            };
+            return .{ .path = n, .prefault = true, .entry = entry };
+        }
     }
 
     const model = try select.model(ctx, name);
     const path = try registry.resolveLoadPath(ctx.arena, ctx.io, ctx.models_root, model.*);
-    return .{ .path = path, .prefault = model.prefault };
+    return .{ .path = path, .prefault = model.prefault, .entry = boot_resources.entryOf(model) };
+}
+
+/// True when the build holds a GPU runner of `arch` with the probe entry and the checkpoints of
+/// its CPU runner.
+fn hasGpuDump(comptime arch: loader.Arch) bool {
+    return fused_build and (arch == .inkling2_loop or arch == .qwen4exp);
 }
 
 /// The fed ids of a logits file. The file must hold the run of these prompt ids.
@@ -864,9 +929,12 @@ fn writeMeta(
     });
     try w.print("backend\t{t}\n", .{flags.backend});
     if (flags.backend == .gpu) {
+        // Only the Inkling-2 GPU runner lacks checkpoints of its CPU runner.
         try w.writeAll("missing\t");
-        for (dump_probe.gpu_missing, 0..) |cp, i| {
-            try w.print("{s}{s}", .{ if (i == 0) "" else " ", @tagName(cp) });
+        if (comptime D.CheckpointSet == std.EnumSet(@TypeOf(dump_probe.gpu_missing[0]))) {
+            for (dump_probe.gpu_missing, 0..) |cp, i| {
+                try w.print("{s}{s}", .{ if (i == 0) "" else " ", @tagName(cp) });
+            }
         }
         try w.writeAll("\n");
     }
@@ -1385,15 +1453,27 @@ fn testDeviceOptions() !limits.DeviceOptions {
 /// One dump of `turn` into `dump/` and `routes.bin` of `dir`. `runner` is any runner with the
 /// probe step.
 fn writeDump(arena: Allocator, dir: Io.Dir, runner: anytype, turn: Turn, fed: []u32) !void {
+    return writeDumpOf(InklingDump, arena, dir, runner, turn, fed);
+}
+
+/// `writeDump` for the dump type `D` of the checkpoints of `runner`.
+fn writeDumpOf(
+    comptime D: type,
+    arena: Allocator,
+    dir: Io.Dir,
+    runner: anytype,
+    turn: Turn,
+    fed: []u32,
+) !void {
     const moe = runner.card.moe.?;
     var files: dump_probe.DumpFiles = undefined;
     try files.create(testing.io, arena, dir, "dump");
     var routes: dump_probe.RoutesFile = undefined;
     try routes.create(testing.io, arena, dir, "routes.bin", moe.experts, moe.experts_used);
-    var dump: InklingDump.StepDump = .init(testing.allocator, .all, moe.experts_used);
+    var dump: D.StepDump = .init(testing.allocator, .all, moe.experts_used);
     defer dump.deinit();
     dump.routes = &routes;
-    _ = try dumpTurn(InklingDump, runner, turn, &dump, &files, fed);
+    _ = try dumpTurn(D, runner, turn, &dump, &files, fed);
     try files.flush();
     try routes.flush();
     files.close(testing.io);
@@ -1455,7 +1535,7 @@ test "dumpTurn: the GPU dump has the CPU checkpoints except the listed ones, and
             };
         defer ctx.deinit();
         const runner = try GpuRunner.initOptions(testing.allocator, &ctx, &loaded, .{
-            .plan = try gpuPlan(testing.io, &loaded, &ctx, .f32, total),
+            .plan = try gpuPlan(GpuRunner, testing.io, &loaded, &ctx, .f32, total),
             .kv_dtype = .f32,
             .max_rows = turn.prefill_chunk,
         });
@@ -1556,7 +1636,7 @@ test "dumpTurn: a GPU dump with expert frames writes the bytes of a dump with fr
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
         const runner = try GpuRunner.initOptions(testing.allocator, &ctx, &loaded, .{
-            .plan = try gpuPlan(testing.io, &loaded, &ctx, .f32, total),
+            .plan = try gpuPlan(GpuRunner, testing.io, &loaded, &ctx, .f32, total),
             .kv_dtype = .f32,
             .max_rows = turn.prefill_chunk,
             .frames = if (count) |n| .{ .budget = .{ .device_frames = n } } else null,
@@ -1854,4 +1934,138 @@ fn findStepItem(items: []const StepItem, step: u32, name: []const u8) ?StepItem 
     }
 
     return null;
+}
+
+test "gpuPlace: a GPU dump of a Qwen4 file boots through the placement at each frame count" {
+    if (comptime !fused_build) return error.SkipZigTest;
+
+    const Qwen4 = family.Of(.qwen4exp);
+    const Qwen4Dump = dump_probe.Dump(Qwen4.Cpu.Checkpoint);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const files = try test_gguf.buildQwen4Device(arena, .{ .shards = 1 });
+    const loaded = try loadedOf(arena, files[0], "qwen4-device.gguf");
+    const experts = loaded.card.moe.?.experts;
+
+    const prompt = [_]u32{ 1, 4, 2, 7, 0, 3, 5 };
+    const forced = [_]u32{ 3, 6 };
+    const total: u32 = prompt.len + forced.len;
+    const targets = [_]u32{total - 1};
+    const turn: Turn = .{
+        .prompt = &prompt,
+        .forced = &forced,
+        .fed = forced.len,
+        .prefill_chunk = 4,
+        .targets = &targets,
+    };
+
+    var cpu_tmp = testing.tmpDir(.{});
+    defer cpu_tmp.cleanup();
+    {
+        var pool: Pool = undefined;
+        try pool.init(testing.io, 1, 0);
+        defer pool.deinit();
+        var runner = try Qwen4.Cpu.init(arena, &loaded, .{
+            .plan = kv_budget.pinned(1, total),
+            .max_rows = turn.prefill_chunk,
+            .pool = &pool,
+            .policy = .{ .n_threads = 1, .min_parallel_flops = 0 },
+            .kv_dtype = .f32,
+        });
+        var fed: [forced.len]u32 = undefined;
+        try writeDumpOf(Qwen4Dump, arena, cpu_tmp.dir, &runner, turn, &fed);
+    }
+    const cpu_items = try loadDump(arena, cpu_tmp.dir);
+
+    const options = try testDeviceOptions();
+    var ctx = zigferencer.vulkan_ctx.Context.init(testing.allocator, options) catch |e| switch (e) {
+        error.NoVulkanDevice,
+        error.NoComputeQueue,
+        error.InitializationFailed,
+        error.IncompatibleDriver,
+        error.FeatureNotPresent,
+        => return error.SkipZigTest,
+        else => return e,
+    };
+    defer ctx.deinit();
+    var out_buf: [64]u8 = undefined;
+    var stdout: Io.File.Writer = .initStreaming(.stdout(), testing.io, &out_buf);
+    const cmd: context.Context = .{
+        .io = testing.io,
+        .arena = arena,
+        .gpa = testing.allocator,
+        .args = &.{},
+        .stdout = &stdout,
+        .models_root = "",
+        .cache_dir = "",
+        .vk_options = options,
+        .color = false,
+        .color_err = false,
+    };
+    const entry: resolve_mod.Entry = .{
+        .pub_name = "qwen4-device",
+        .chat_template_kind = .llama3,
+        .kv_dtype_default = .f32,
+        .context_limit = null,
+    };
+
+    // The file fits the software device, so the default and `auto` keep every expert there.
+    const Case = struct { flag: ?[]const u8, dev: u32 };
+    const cases = [_]Case{
+        .{ .flag = null, .dev = experts },
+        .{ .flag = "auto", .dev = experts },
+        .{ .flag = "4", .dev = 4 },
+        .{ .flag = "0", .dev = 0 },
+    };
+    var first_routes: ?[]const u8 = null;
+    for (cases) |case| {
+        const flags: Flags = .{ .frames = .{ .expert_frames = case.flag } };
+        const budget = try frames_flags.budgetOf(testing.io, flags.frames);
+        const placed = try gpuPlace(Qwen4.Fused, cmd, flags, entry, &loaded, &ctx, budget, total);
+        try testing.expectEqual(total, placed.plan.window);
+        const runner = try Qwen4.Fused.initOptions(testing.allocator, &ctx, &loaded, .{
+            .plan = placed.plan,
+            .kv_dtype = .f32,
+            .max_rows = turn.prefill_chunk,
+            .frames = placed.frames,
+        });
+        defer runner.deinit();
+        try testing.expectEqual(case.dev, runner.frames.tables[0].config.dev);
+        // The fill copied every expert of the file into a frame.
+        const needs = try Qwen4.Fused.frameNeeds(&loaded);
+        try testing.expectEqual(experts * needs.rowBytes(), runner.framesFill().bytes);
+
+        var gpu_tmp = testing.tmpDir(.{});
+        defer gpu_tmp.cleanup();
+        var fed: [forced.len]u32 = undefined;
+        try writeDumpOf(Qwen4Dump, arena, gpu_tmp.dir, runner, turn, &fed);
+        try testing.expectEqualSlices(u32, &forced, &fed);
+
+        // Every checkpoint of the CPU dump is in the GPU dump: equal ids, and values in the bound
+        // of the GPU runner test.
+        const gpu_items = try loadDump(arena, gpu_tmp.dir);
+        try testing.expectEqual(cpu_items.len, gpu_items.len);
+        for (cpu_items) |want| {
+            const got = findItem(gpu_items, want.name) orelse {
+                std.debug.print("the GPU dump lacks {s}\n", .{want.name});
+                return error.TestUnexpectedResult;
+            };
+            try testing.expectEqual(want.is_ids, got.is_ids);
+            if (want.is_ids) {
+                try testing.expectEqualSlices(u8, want.bytes, got.bytes);
+            } else {
+                try expectNear(want.bytes, got.bytes, 2e-4);
+            }
+        }
+
+        // The routes file has equal bytes at every frame count.
+        const limit: Io.Limit = .limited(1 << 22);
+        const routes = try gpu_tmp.dir.readFileAlloc(testing.io, "routes.bin", arena, limit);
+        if (first_routes) |want| {
+            try testing.expectEqualSlices(u8, want, routes);
+        } else {
+            first_routes = routes;
+        }
+    }
 }

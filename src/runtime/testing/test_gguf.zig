@@ -788,6 +788,8 @@ pub fn qwen4DeviceCard() loader.ModelCard {
     attention.set(5);
     c.n_layers = 6;
     c.nextn_layers = 0;
+    // The context holds a row past one attention split, up to the dense bound of the card.
+    c.context_length = 512;
     c.n_heads = 2;
     c.n_kv_heads = 1;
     c.head_dim = 256;
@@ -810,7 +812,7 @@ pub fn qwen4DeviceCard() loader.ModelCard {
     c.qwen4.?.mix_rank = 256;
     c.qwen4.?.rope_sections = .{ 12, 10, 10, 0 };
     c.qwen4.?.attention_layers = attention;
-    c.qwen4.?.indexer = .{ .heads = 2, .key_width = 128, .budget = 8, .group = 4 };
+    c.qwen4.?.indexer = .{ .heads = 2, .key_width = 128, .budget = 508, .group = 4 };
     c.qwen4.?.engram.entry_width = 64;
     return c;
 }
@@ -1656,7 +1658,7 @@ fn hash(seed: usize, i: usize) u64 {
 const testing = std.testing;
 
 /// The greedy tokens of the device-shaped file on the CPU runner: a prompt, then the argmax of each
-/// step, up to the dense bound of the card. Every CPU backend gives this hash.
+/// step, over 11 positions. Every CPU backend gives this hash.
 const qwen4_device_tokens_hash: u64 = 0x099dd146e515ec53;
 
 test "buildQwen4Device: two shards load, the weight table takes them, and the CPU runner steps" {
@@ -1708,7 +1710,7 @@ test "buildQwen4Device: two shards load, the weight table takes them, and the CP
         try testing.expectEqual(types[1], tensor_lookup.find(loaded.tensors, down).?.dtype);
     }
 
-    // A greedy run up to the dense bound of the card.
+    // A greedy run of 11 positions.
     const window = 11;
     var pool: Pool = undefined;
     try pool.init(testing.io, 1, 0);

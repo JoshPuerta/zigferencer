@@ -48,10 +48,7 @@ const fused_build = build_options.use_vulkan_fused_ops;
 const fused_runner = if (fused_build) @import("../runtime/gpu/fused_runner.zig") else void;
 const inkling_fused = if (fused_build) @import("../runtime/inkling/fused_runner.zig") else void;
 const hybrid_runner = if (fused_build) @import("../runtime/hybrid_runner.zig") else void;
-
-// The Qwen4 runner runs on each CPU backend. A GPU build holds no Qwen4 runner, so it refuses the
-// file.
-const qwen4_cpu = !fused_build;
+const qwen4_fused = if (fused_build) @import("../runtime/qwen4/fused_runner.zig") else void;
 
 const log = std.log.scoped(.family);
 
@@ -359,20 +356,19 @@ const Inkling = struct {
 
 const Qwen4 = struct {
     pub const name = "qwen4";
-    pub const Cpu = if (qwen4_cpu) Qwen4Runner else void;
-    pub const Fused = void;
+    pub const Cpu = Qwen4Runner;
+    pub const Fused = if (fused_build) qwen4_fused.Qwen4FusedRunner else void;
+    // Each runner of the family is an own runner with no layer range, so no split exists.
     pub const Hybrid = void;
     pub const profile_family: cpu_profile.Family = .qwen;
 
-    /// The line of the refusal of a build without the runner.
-    pub const runner_builds = "the qwen4exp runner runs on a CPU build alone. " ++
-        "Build with -Dops-backend=simd_pf, simd, or naive to run the file";
-
-    // A build that names the entry checks its runner. The runner holds the recurrent states.
+    // A build that names the entry checks its runners. The runners hold the recurrent states.
     comptime {
-        if (Cpu != void) {
-            runner_surface.requireSurface(Cpu, kv_budget.KvPlan);
-            runner_surface.requireRecurrentState(Cpu);
+        runner_surface.requireSurface(Cpu, kv_budget.KvPlan);
+        runner_surface.requireRecurrentState(Cpu);
+        if (fused_build) {
+            runner_surface.requireSurface(Fused, kv_budget.KvPlan);
+            runner_surface.requireRecurrentState(Fused);
         }
     }
 
@@ -533,18 +529,13 @@ test "wholeModelLayers: a looped family takes every layer or none, and a split r
 }
 
 test "no runner: a family with a card and no runner refuses every boot, and the others pass" {
-    // The Qwen4 runner exists on every CPU build, and no build holds its GPU runner.
-    try std.testing.expectEqual(qwen4_cpu, hasCpuRunner(Of(.qwen4exp)));
-    try std.testing.expect(!hasGpuRunner(Of(.qwen4exp)));
-    if (qwen4_cpu) {
-        try checkCpuRunner(.qwen4exp);
-    } else {
-        try std.testing.expectError(error.UnsupportedArchitecture, checkCpuRunner(.qwen4exp));
-    }
-    inline for (.{ loader.Arch.llama, loader.Arch.qwen35, loader.Arch.inkling2_loop }) |arch| {
+    // Every family holds a CPU runner in every build, and a GPU build holds the GPU runner of each.
+    inline for (comptime std.enums.values(loader.Arch)) |arch| {
         try std.testing.expect(hasCpuRunner(Of(arch)));
         try checkCpuRunner(arch);
+        try std.testing.expectEqual(fused_build, hasGpuRunner(Of(arch)));
     }
+    try std.testing.expect(!hasHybridRunner(Of(.qwen4exp)));
 }
 
 test "gpu runner: a CPU build holds no GPU runner in any family" {

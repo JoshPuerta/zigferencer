@@ -5,7 +5,8 @@
 //! `roof` measures the memory rates of the device and the rate of the Q8_0 decode matvec
 //! against them. `span` checks the Q2_0 span matvec of a step of 1 to 8 rows against the f64 sum
 //! and against a one-row dispatch, and it measures its rate. `moe` checks the grouped expert
-//! linears, the router, and the picks of Inkling-2-Mini, and it measures the rates.
+//! linears of Inkling-2-Mini and of Qwen4-35B-A3B, the router, and the picks, and it measures the
+//! rates.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -42,9 +43,10 @@ const Flags = struct {
         \\attention kernel set, matmul the Q8_0 prefill matmuls. Exits non-zero on a
         \\numeric mismatch. roof prints the copy, read, and Q8_0 matvec rates of
         \\device memory. span checks the Q2_0 span matvec of 1 to 8 rows and prints
-        \\its rate. moe checks the grouped expert linears of Inkling-2-Mini at a
-        \\decode step and a prefill chunk, the router forms, and the router picks,
-        \\and prints their rates. Only roof, span, and moe read the flags.
+        \\its rate. moe checks the grouped expert linears of Inkling-2-Mini and
+        \\the K-quant expert linears of Qwen4-35B-A3B at a decode step and a
+        \\prefill chunk, the router forms, and the router picks, and prints their
+        \\rates. Only roof, span, and moe read the flags.
         \\
         ,
     };

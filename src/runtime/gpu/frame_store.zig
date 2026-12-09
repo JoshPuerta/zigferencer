@@ -831,16 +831,8 @@ pub fn fillRange(covered: u64, stride: u64, offset: u64, len: u64) FillError!u64
     return next;
 }
 
-/// The bytes between the frame tables of two layers: the words of one table, up to a multiple of
-/// the storage offset alignment.
-pub fn tableStride(experts: u32, offset_alignment: u64) u64 {
-    assert(experts >= 1);
-    assert(std.math.isPowerOfTwo(offset_alignment));
-    const words = @as(u64, @sizeOf(u32)) * (1 + experts);
-    const stride = std.mem.alignForward(u64, words, @max(offset_alignment, @sizeOf(u32)));
-    assert(stride >= words);
-    return stride;
-}
+/// The bytes between the frame tables of two layers, the figure of the boot preflight.
+pub const tableStride = expert_frames.tableStride;
 
 // -- helpers ----------------------------------------------------------------
 

@@ -46,6 +46,7 @@ pub const GpuRunner = enum(u8) {
     qwen_hybrid,
     staging,
     inkling_fused,
+    qwen4_fused,
 };
 
 /// What a GPU command buffer did. The last four are the labels of `kernels.SubmitLabel`.

@@ -280,6 +280,12 @@ How the kernels use this:
   loop walks the pairs of that expert, so one dispatch serves all the experts of a step.
   `linear_iq2_xxs_group` keeps the 512 vec4 level grid in 8 KiB of LDS. `linear_iq4_nl_group`
   keeps its 16 levels in 64 bytes of LDS.
+- The expert linears of Qwen4 are grouped K-quant kernels on the same body, in the frame form
+  alone. A Q4_K block (144 bytes) and a Q5_K block (176 bytes) are whole 32-bit words, so the
+  block stays whole on the device, and a lane decodes a vec4 from one code word of its output.
+  A Q6_K block splits into its planes, as for the head. `linear_q4_k_group` and
+  `linear_q5_k_group` read the gate rows and then the up rows of an expert as one matrix and
+  store `silu(gate) * up`, so the routed experts need no SwiGLU dispatch.
 - `linear_iq2_xxs_q8`, the gate-up of `-Dmatmul-input=q8`, gives lane `L` the grid entries `L`,
   `L + 32`, and so on, of an output row at one segment. So a wave reads 256 adjacent bytes of
   8-bit input, a quarter of the bytes of the f32 form. The grid sits in 2 KiB of LDS as 8
@@ -304,6 +310,14 @@ How the kernels use this:
   `inkling_prep`, `inkling_conv_res`, and `moe_sum_conv`) give one workgroup to a row, or to a
   row and a head. They take every row of a step in one dispatch, and no kernel reads the order
   or the count of the rows.
+- The row kernels of a Qwen4 unit give one workgroup of 256 lanes to a row, and lane `L` owns
+  the entries `L`, `L + 256`, and so on, of each residual stream. `gated_residual_epilogue`
+  writes the unit output back into the streams and norms them for the next unit in one
+  dispatch. With `FFN_SUM` it first sums the experts and adds the gated shared expert.
+  `gated_residual_rank` mixes the down outputs of the streams. `gated_residual_mix` gives one
+  workgroup to an output of the up linear: 4 streams of 8 Q8_0 blocks fill its 32 lanes, and the
+  store adds the streams. `engram_gate` gives one workgroup to a stream and runs the rows of one
+  slot in order, because its conv state steps once a row.
 - One counter-example stays on purpose. The resident decode attention gives each
   lane its own K row, so the K reads do not coalesce across the wave. Its V pass
   gives each lane one dimension, and those reads do coalesce.
@@ -406,6 +420,13 @@ synchronization alone. The fused runners record the whole step instead:
 - `InklingFusedRunner` records an Inkling-2 step the same way. It walks the 48 visits of the
   visit plan in one command buffer, and every op runs over all the rows of the step. The KV
   regions, the window rings, and the conv states stay in VRAM.
+- `Qwen4FusedRunner` records a Qwen4 step the same way, in the layer order of its CPU runner. A
+  unit of a layer is three dispatches before its token mixer or its experts and one after them.
+  The GDN step and the engram gate take one dispatch for each run of rows of one slot. The KV
+  regions, the GDN states, the engram conv states, and the device frames of the experts stay in
+  VRAM. The host frames stay in host-visible memory, and a kernel reads an expert from the tier
+  that the frame table of its layer names. The step ends with one copy of the route ids to a
+  host stage, which the host reads after the fence.
 - The decode ring (`runtime/gpu/decode_ring.zig`) holds two command buffers. While the
   GPU runs step N, the host records the predicted step N + 1 into the other buffer.
   When the prediction misses, the next step records its own buffer before it submits.

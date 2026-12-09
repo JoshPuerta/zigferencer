@@ -262,6 +262,11 @@ The GGUF header identifies the model architecture at load time, so one binary ha
    - **Attention:** no RoPE. A relative bias table with a sink logit (`ops/inkling.zig`, `biasTable` and `relBiasAttention`). K and V pass a short convolution of 4 taps. A window layer attends to the last `sliding_window` positions, and a global layer attends to all of them.
    - **Depth mix:** the inputs of the attention, of the FFN, and of the head mix earlier visit outputs with learned queries (`depthMix`). A lap past the first also reads messages from the lap before (`loopGate`, `loopControl`).
    - **Mixture of experts:** a sigmoid router with a selection bias picks the top `experts_used` of `experts` experts (`ops/moe.zig`, `routeTopK`). Each expert runs a fused gate-up matrix, the SiTU activation, and a down matrix.
+4. **Qwen4 gated residual family (`runtime/qwen4/`)**: Runs Qwen4-35B-A3B (`qwen4exp`) on the CPU backends `naive`, `simd`, and `simd_pf` (`Qwen4Runner`), and on the fused GPU runner (`Qwen4FusedRunner`). A layer holds two units: the token mixer (a GDN layer or a full-attention layer) and a mixture of experts.
+   - **Gated residual:** a row carries `streams` residual streams of the model width. Each unit reads a mix of the normed streams (the prologue: a down-inject linear, the rank mix, and an up linear with the stream mix) and writes its output back into each stream with its own inject weight (the epilogue). No plain residual add exists (`ops/gated_residual.zig`).
+   - **Engram:** one layer adds a gated n-gram value to every stream before its first prologue. The host hashes the last tokens of a slot into the rows of a table (`ops/engram.zig`).
+   - **Attention:** the dense form of the gated attention. It equals the sparse form of the model up to `gated_attention.denseMaxPositions` positions, and each runner refuses a window past that bound.
+   - **Mixture of experts:** a softmax router picks the top `experts_used` experts (`ops/moe.zig`, `routeTopKSoftmax`). Each expert runs K-quant gate, up, and down matrices, and a gated shared expert adds to the expert sum.
 
 ### The Layer Kernel Set Abstraction
 
@@ -298,6 +303,8 @@ Using `LogKernels` to execute `Family.forward` lists the ops that a family calls
 The Inkling-2 family does not use the kernel set. A family `forward` calls each op of a layer once through the kernel set, and a layer reads only the residual of the layer before. An Inkling-2 token visits its layers more than once and mixes the outputs of earlier visits. So `InklingRunner` (`runtime/inkling/runner.zig`) calls the ops of `ops/inkling.zig` and `ops/moe.zig` and the linears itself, in the order of a visit plan (`runtime/inkling/visits.zig`). The plan is a table that `visitPlan` builds once from the card. For each visit it names the layer, the lap, the KV region, and every source of each depth mix, so the step keeps no list state across laps.
 
 `InklingFusedRunner` (`runtime/inkling/fused_runner.zig`) is a runner beside `FusedRunner`, not a kernel set of it, because it walks the same visit plan. `fused_visit.zig` records the 48 visits into one command buffer, and every op runs over all the rows of the step. `fused_upload.zig` walks the device weights once, and the planner, the arena dry run, and the upload read that one walk. The dev command `dump` runs either runner: `--backend cpu` (the default) or `--backend gpu` on a fused build. On a file of a layer family, `dump` runs `CpuRunner` and writes `embed`, the two residuals of each layer (`attn_residual` or `mixer_residual`, then `ffn_residual`), `final_norm`, and `logits`. `--routes-out FILE` writes the router logits and the chosen experts of every row of every step, on either backend.
+
+The Qwen4 family does not use the kernel set either, because a unit reads and writes every residual stream. `Qwen4Runner` (`runtime/qwen4/runner.zig`) is the definition of the family: it calls the ops in the order of the model. `Qwen4FusedRunner` (`runtime/qwen4/fused_runner.zig`) is a runner beside `FusedRunner` in the shape of the Inkling-2 one. `fused_layers.zig` records the layers into one command buffer in the order of the CPU runner. A unit is five dispatches around its token mixer or its experts: the down-inject matmul, the rank mix, the stream mix, and one epilogue that writes the unit output back and norms the streams for the next unit. The GDN step and the engram gate carry a state from row to row of a slot, so each takes one dispatch for each run of rows of one slot. The host writes the input row of each step row: the embedding, then the engram entries. `fused_upload.zig` walks the device weights once, and the boot figures, the arena dry run, and the upload read that one walk. Every routed expert lives in an expert frame (see [Expert Frames](#expert-frames)). `dump --backend gpu` runs this runner with the checkpoints of the CPU runner.
 
 For a Hadamard-folded file, both runners also turn each embedding row into the primal basis on the host and rotate the input of `lm_head`. The fused runner rotates on the device, in the op that writes the input of a folded weight: one `hadamard_rotate` pass after the op. A norm rotates `x_norm` into `x_norm_rotated`, because the unfolded GDN gates read `x_norm`. The SwiGLU, the attention gate, and the GDN rotate their output in place, and the GDN then writes its value heads in the grouped order of the folded `ssm_out`. `runtime/gpu/rotation_plan.zig` names the rotating ops of each layer from the `forward` of the family and refuses a rotation that these kernels cannot apply.
 
@@ -526,6 +533,8 @@ The host budget of the frames depends on the driver entry (`limits.host_frames_m
 
 The Inkling-2 fused runner declares no frame needs. It takes `--expert-frames N` and the byte budgets, plans its own frames at init, and refuses `auto`.
 
+The Qwen4 fused runner declares its frame needs, and its expert kernels have the frame form alone. A file that fits the plan line gets a device frame for each expert. A frame holds the gate bytes and then the up bytes of its expert in one part, and the down bytes in the parts after it: a K-quant block of whole 32-bit words stays whole, and a Q6_K block splits into its planes. `runtime/gpu/frame_plans.zig` holds the sequence of the pending plans for both runners with experts: a step records the exchanges of the queued plans before its first dispatch, copies the route ids of each layer to a host stage at its end, and the host then queues the plan of each layer. After the fill the boot prints `expert frames: boot fill bytes= seconds=`. The runner holds at most `limits.max_batch` slots.
+
 ### Why Fixed Slots (No Paged Attention Yet)
 
 Each slot reserves its full `window` upfront, even for short conversations. Production engines like vLLM use **PagedAttention** (fixed-size memory blocks mapped through a per-session block table) to eliminate internal fragmentation and share prefix blocks across sessions without copying.
@@ -680,7 +689,7 @@ This section follows one prompt through `run` and many prompts through `serve`.
 | Read the model file | `loader.load` maps the GGUF file and returns a `Loaded`: the `ModelCard` and the tensor table | `io/gguf/` |
 | Turn text into tokens and back | the BPE tokenizer and the chat templates | `core/tokenizer/`, `core/chat.zig` |
 | Plan the run | `resolve` picks the window, the KV type, the threads, and where the layers run | `resolve/` |
-| Run the model | a runner: `CpuRunner`, `FusedRunner`, `HybridRunner`, `InklingRunner`, or `InklingFusedRunner` | `runtime/`, `runtime/gpu/`, `runtime/inkling/` |
+| Run the model | a runner: `CpuRunner`, `FusedRunner`, `HybridRunner`, or an own runner of the Inkling-2 or Qwen4 family | `runtime/`, `runtime/gpu/`, `runtime/inkling/`, `runtime/qwen4/` |
 | Compute one op | the kernels | `ops/` (CPU), `ops_vulkan/` (GPU) |
 | Hold the KV cache | the runner. Each session gets one fixed slot (section 6). A Qwen3.5 GDN layer keeps a fixed state matrix in place of KV rows. An Inkling-2 window visit keeps a ring of KV rows. | `runtime/` |
 | Pick the next token | the sampler | `runtime/sampler.zig` |
@@ -701,7 +710,7 @@ The build option `-Dops-backend` and the flag `--gpu-layers` select the runner.
 
 The model family (Llama or Qwen3.5) sets the layer code. One layer file runs on the CPU kernels and
 on the GPU kernels (section 4). The Inkling-2 family has its own runners and visit plan in
-`runtime/inkling/`.
+`runtime/inkling/`, and the Qwen4 family has its own runners in `runtime/qwen4/`.
 
 ### The boot
 
@@ -788,8 +797,8 @@ the time of the draft steps.
   `io/gguf/loader.zig`. Params of its own go in a card file in `io/gguf/card/`, with its key read
   and its checks. It also needs a layer file in `runtime/` such as
   `llama_layer.zig`, and one entry in `family.Of` of `resolve/family.zig`. A family that the
-  kernel set cannot express gets a runner of its own, as `runtime/inkling/` does, and its entry
-  sets `Fused` and `Hybrid` to `void` when it has no GPU runner.
+  kernel set cannot express gets a runner of its own, as `runtime/inkling/` and `runtime/qwen4/`
+  do, and its entry sets `Fused` and `Hybrid` to `void` when it has no GPU runner.
 - A new op in a layer: its name in `LayerOp` of `core/layer_op.zig`, and its call in
   `runtime/cpu_layer_kernels.zig` and `runtime/gpu/fused_layer_kernels.zig`, and its bind method in
   `runtime/gpu/fused_layer_bind.zig`.

@@ -29,6 +29,8 @@ const vk = @import("vulkan");
 const kernels = @import("../../ops_vulkan/kernels.zig");
 const vulkan_ctx = @import("../../ops_vulkan/vulkan_ctx.zig");
 const dtype = @import("../../core/dtype.zig");
+const core_log = @import("../../core/utils/log.zig");
+const time = @import("../../core/utils/time.zig");
 const limits = @import("../../core/limits.zig");
 const Tensor = @import("../../core/tensor.zig").Tensor;
 const loader = @import("../../io/gguf/loader.zig");
@@ -130,7 +132,8 @@ pub const Site = union(enum) {
     head,
 };
 
-/// A K-quant format of the experts.
+/// A K-quant format of the experts. `kernels.PlaneForm` holds the one description of its block:
+/// the bytes, the parts, and whether the block stays whole.
 pub const KQuant = enum {
     q4_k,
     q5_k,
@@ -151,33 +154,32 @@ pub const KQuant = enum {
         };
     }
 
+    /// The block form that the frame kernels and the plane split read.
+    pub fn planeForm(self: KQuant) kernels.PlaneForm {
+        return switch (self) {
+            inline else => |q| @field(kernels.PlaneForm, @tagName(q)),
+        };
+    }
+
     pub fn blockBytes(self: KQuant) u64 {
-        return dtype.bytesPerBlock(self.ggml());
+        return self.planeForm().blockBytes();
     }
 
     /// A block of whole 32-bit words stays whole in one part. Any other block splits into planes.
     pub fn isWhole(self: KQuant) bool {
-        return self.blockBytes() % @sizeOf(u32) == 0;
+        return self.planeForm().isWhole();
     }
 
     /// The bytes of each part of one block: the block, or its planes.
     pub fn partBytes(self: KQuant) []const usize {
-        return switch (self) {
-            .q4_k => &.{144},
-            .q5_k => &.{176},
-            .q6_k => kernels.PlaneForm.q6_k.planeBytes(),
-        };
+        return self.planeForm().planeBytes();
     }
 };
 
 comptime {
     for (std.enums.values(KQuant)) |q| {
-        var total: usize = 0;
-        for (q.partBytes()) |b| {
-            total += b;
-        }
-        assert(total == q.blockBytes());
-        assert(q.isWhole() == (q.partBytes().len == 1));
+        assert(q.blockBytes() == dtype.bytesPerBlock(q.ggml()));
+        assert(q.planeForm().blockValues() == kquant_block_values);
         assert(dtype.blockSize(q.ggml()) == kquant_block_values);
     }
 }
@@ -360,6 +362,9 @@ pub const UploadSink = struct {
     widened: std.ArrayList(f32) = .empty,
     /// The count of weight views past the storage range that the device reports.
     past_range: u32 = 0,
+    /// The file bytes that went into the expert frames, and the time of their fill.
+    fill_bytes: u64 = 0,
+    fill_ns: u64 = 0,
 
     pub fn deinit(self: *UploadSink) void {
         self.scratch.deinit(self.gpa);
@@ -368,7 +373,13 @@ pub const UploadSink = struct {
 
     pub fn put(self: *UploadSink, site: Site, item: Item) !void {
         switch (item.form) {
-            .expert => |e| return self.putExpert(site.layer.index, site.layer.field, e, item),
+            .expert => |e| {
+                const t0 = core_log.now();
+                try self.putExpert(site.layer.index, site.layer.field, e, item);
+                self.fill_ns += time.rawElapsedNs(t0, core_log.now());
+                self.fill_bytes += item.source.bytes.len;
+                return;
+            },
             else => {},
         }
 
@@ -438,7 +449,7 @@ pub const UploadSink = struct {
                 continue;
             }
 
-            kernels.splitPlanes(.q6_k, src, outs[0..part_bytes.len]);
+            kernels.splitPlanes(form.quant.planeForm(), src, outs[0..part_bytes.len]);
             for (outs[0..part_bytes.len], 0..) |bytes, i| {
                 try store.fill(layer, table, form.part + @as(u32, @intCast(i)), expert, bytes);
             }

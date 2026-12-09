@@ -103,6 +103,11 @@ pub const inkling_upload = if (build_options.use_vulkan_fused_ops)
 else
     struct {};
 
+pub const qwen4_upload = if (build_options.use_vulkan_fused_ops)
+    @import("runtime/qwen4/fused_upload.zig")
+else
+    struct {};
+
 pub const ops_vulkan = if (build_options.use_vulkan)
     @import("ops_vulkan/kernels.zig")
 else
@@ -515,12 +520,13 @@ test {
         _ = &family.Of(.qwen35).Hybrid.logitRowsMax;
         _ = &family.Of(.llama).Fused.init;
         _ = &family.Of(.qwen35).Fused.init;
-        // The Inkling GPU runner tests are device-free and run only through this pull.
+        // The device-free tests of the own GPU runners run only through this pull.
         _ = @import("runtime/inkling/fused_runner.zig");
         _ = @import("runtime/gpu/frame_plans.zig");
         _ = @import("runtime/gpu/fused_head.zig");
-        _ = @import("runtime/qwen4/fused_upload.zig");
+        _ = @import("runtime/qwen4/fused_runner.zig");
         _ = &family.Of(.inkling2_loop).Fused.init;
+        _ = &family.Of(.qwen4exp).Fused.init;
     }
 }
 
