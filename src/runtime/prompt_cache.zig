@@ -44,6 +44,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const dtype = @import("../core/dtype.zig");
 const prop = @import("../core/utils/prop.zig");
 const prompt_cache_disk = @import("prompt_cache_disk.zig");
 const q8_input = @import("../ops/q8_input.zig");
@@ -458,6 +459,15 @@ pub fn backendFingerprint(model_fp: u64, backend_tag: []const u8) u64 {
     h.update(std.mem.asBytes(&model_fp));
     h.update(backend_tag);
     return h.final();
+}
+
+/// One family tag qualified by the KV dtype, in `buf`. Every writer of a cache namespace builds
+/// its tag here, so the blobs of two KV dtypes never share a namespace.
+pub fn familyTag(buf: []u8, family_name: []const u8, kv_dtype: dtype.KvDtype) []const u8 {
+    std.debug.assert(buf.len >= family_name.len + dtype.kv_tag_suffix_max);
+
+    const suffix = kv_dtype.tagSuffix();
+    return std.fmt.bufPrint(buf, "{s}{s}", .{ family_name, suffix }) catch unreachable;
 }
 
 /// The admission limit: a restore must cost under half of the prefill it replaces.

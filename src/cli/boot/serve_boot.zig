@@ -63,9 +63,11 @@ const kib = 1024;
 
 const mib = 1024 * 1024;
 
-/// Bytes of the widest family tag: the longest family name and the widest KV dtype suffix.
 const cpu_tag = "cpu" ++ cpu_ops.tag_suffix;
 const fused_tag = prompt_cache_mod.fused_tag;
+const familyTag = prompt_cache_mod.familyTag;
+
+/// Bytes of the widest family tag: the longest family name and the widest KV dtype suffix.
 const family_tag_buf_len: usize = @max(fused_tag.len, cpu_tag.len) + dtype.kv_tag_suffix_max;
 
 /// The refusal of a thinking budget that no turn can use. It takes the budget and the window.
@@ -627,14 +629,6 @@ fn familyFp(model: *const registry.Model, loaded: *const loader.Loaded, tag: []c
         prompt_cache_mod.modelFingerprint(model.pub_name, loaded.fileBytes()),
         tag,
     );
-}
-
-/// One family tag qualified by the KV dtype.
-fn familyTag(buf: []u8, family_name: []const u8, kv_dtype: dtype.KvDtype) []const u8 {
-    std.debug.assert(buf.len >= family_name.len + dtype.kv_tag_suffix_max);
-
-    const suffix = kv_dtype.tagSuffix();
-    return std.fmt.bufPrint(buf, "{s}{s}", .{ family_name, suffix }) catch unreachable;
 }
 
 fn samplerRam(vocab_size: u32, sessions: u32) SamplerRam {

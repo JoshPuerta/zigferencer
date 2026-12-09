@@ -561,10 +561,12 @@ fn prefillCachedAndStream(runner: anytype, t: *const Turn) !void {
     var cache: ?PromptCache = null;
     var cache_key: u64 = 0;
     if (b.flags.prompt_cache) {
-        // The blobs share the namespace of the fused placement of serve.
+        // The blobs share the namespace of the fused placement of serve at the same KV dtype.
+        const fused_tag = prompt_cache_mod.fused_tag;
+        var tag_buffer: [fused_tag.len + dtype.kv_tag_suffix_max]u8 = undefined;
         const fp = prompt_cache_mod.backendFingerprint(
             prompt_cache_mod.modelFingerprint(b.model.pub_name, b.loaded.fileBytes()),
-            prompt_cache_mod.fused_tag,
+            prompt_cache_mod.familyTag(&tag_buffer, fused_tag, b.kvDtype()),
         );
         cache_key = prompt_cache_mod.prefixKey(fp, ids);
         cache = PromptCache.init(ctx.gpa, limits.prompt_cache_ram_default);
