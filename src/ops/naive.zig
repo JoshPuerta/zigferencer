@@ -30,7 +30,7 @@
 //!   2-bit code `(qs[j / 4] >> 2 * (j % 4)) & 3`, and it dequantizes as `(code - 1) * d`. Code 3
 //!   gives +2. The format allows it, so a kernel must decode it.
 //! - Q4_K, Q5_K, IQ2_XXS, and IQ4_NL: `quant_decode.zig` holds their index maps, their dequants,
-//!   and their linears. This file re-exports them, and a Q4_K table can embed.
+//!   and their linears. This file re-exports them, and a Q4_K or an IQ4_NL table can embed.
 //!
 //! Batch. A batched linear runs `batch` input rows against one weight. Row b reads
 //! `inputs[b * in ..][0..in]` and writes `outs[b * out_stride ..][0..out]`. `out_stride` lets a
@@ -811,6 +811,14 @@ pub fn embedLookup(weight: Tensor, token_id: u32, dim: usize, dst: []f32) void {
             const embedding_bytes = (dim / block) * dtype.bytesPerBlock(.q4_k);
             const embedding_start = @as(usize, token_id) * embedding_bytes;
             dequantQ4K(weight.data[embedding_start..][0..embedding_bytes], dst[0..dim]);
+        },
+        .iq4_nl => {
+            const block = dtype.blockSize(.iq4_nl);
+            std.debug.assert(dim % block == 0);
+
+            const embedding_bytes = (dim / block) * dtype.bytesPerBlock(.iq4_nl);
+            const embedding_start = @as(usize, token_id) * embedding_bytes;
+            dequantIq4Nl(weight.data[embedding_start..][0..embedding_bytes], dst[0..dim]);
         },
         else => unreachable, // `requireWeights` refuses any other dtype at runner init
     }

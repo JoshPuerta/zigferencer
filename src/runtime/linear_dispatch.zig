@@ -154,7 +154,7 @@ fn linearIn(d: dtype.GgmlType) bool {
 
 fn embedIn(d: dtype.GgmlType) bool {
     return switch (d) {
-        .f32, .q8_0, .q4_0, .q4_1, .q2_0, .q4_k => true,
+        .f32, .q8_0, .q4_0, .q4_1, .q2_0, .q4_k, .iq4_nl => true,
         else => false,
     };
 }

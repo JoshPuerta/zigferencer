@@ -27,6 +27,8 @@ on no backend.
 | `quant_decode.zig` | The index maps and the dequants of Q4_K, IQ2_XXS, and IQ4_NL, and the scalar IQ2_XXS and IQ4_NL linears. |
 | `moe.zig` | The mixture-of-experts math of Inkling-2 and Qwen4: the sigmoid and the softmax router top-k, the route weights, the expert groups of a step, SiTU, the expert sum, and the gated shared expert. |
 | `gated_residual.zig` | The gated residual of Qwen4: the mix of the residual streams before a unit and the weighted write back after it. |
+| `gated_attention.zig` | The gated attention of the Qwen families: the parameter set, the split of the fused q and gate output, and the prologue with the norms and the RoPE. The attention and the gate are the ops of `naive.zig`. |
+| `engram.zig` | The engram of Qwen4: the n-gram ids, the hash of the table entries, the gate of the values, and the dilated short convolution. |
 | `inkling.zig` | The Inkling-2 math: the depth mix, the loop control, the short convolution, the norm clip, the log scale, the bias table, the attention with a relative bias and a sink (a scalar fold and a vector fold over tiles of `limits.attn_cpu_tile` positions), and the softcap. |
 
 ## How the pieces fit
@@ -70,6 +72,8 @@ lists the same names.
 | The Q4_K, IQ2_XXS, and IQ4_NL decodes | `quant_decode.zig` | `dequantQ4K`, `dequantIq2Xxs`, `dequantIq4Nl`, and `linearF32Iq2Xxs` and `linearF32Iq4Nl` with their batch forms. A batch decodes each block once for a tile of rows | the file itself | `naive`, which re-exports them |
 | The MoE math | `moe.zig` | `routeTopK`, `routeTopKSoftmax`, `routeWeights`, `ExpertGroups`, `situ`, `sumExperts`, and `addSharedExpert` | the file itself | `runtime/inkling/runner`, the tests |
 | The gated residual | `gated_residual.zig` | `splitDownInject`, `mixRank`, `mixStreams`, `injectWeights`, and `writeBack` | the file itself | the tests |
+| The gated attention | `gated_attention.zig` | `Dims`, `denseMaxPositions`, `splitQGate`, and `prologue` | the file itself | the tests |
+| The engram | `engram.zig` | `Hash`, `ngramIds`, `advanceHistory`, `entryIndexes`, `entryBytes`, `entryByteOffset`, `gatedValues`, and `addShortConv` | the file itself | the tests |
 | The Inkling-2 math | `inkling.zig` | `depthMix`, `loopGate`, `loopControl`, `shortConv`, `normClip`, `logScale`, `biasTable`, `relBiasAttention`, `relBiasAttentionVec`, and `softcap` | the file itself | `naive` (scalar form), `simd` and `simd_pf` (vector form), `runtime/inkling/runner`, the tests |
 
 A runner picks the backend once, at compile time. The `ops` constant of `runtime/cpu_runner`,
