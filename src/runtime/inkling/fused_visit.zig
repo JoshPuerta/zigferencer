@@ -56,6 +56,7 @@ const inkling = @import("../../ops/inkling.zig");
 const q8_input = @import("../../ops/q8_input.zig");
 const layer_kernels = @import("../layer_kernels.zig");
 const fused_commands = @import("../gpu/fused_commands.zig");
+const fused_head = @import("../gpu/fused_head.zig");
 const fused_layer_kernels = @import("../gpu/fused_layer_kernels.zig");
 const fused_pipelines = @import("../gpu/fused_pipelines.zig");
 const matmul_kernel = @import("../gpu/matmul_kernel.zig");
@@ -1416,37 +1417,17 @@ pub const Program = struct {
         barrierTransferToShader(vkd, cb);
         prof.mark(cb, .initOne(.final_norm), null);
 
-        const vocab_bytes = 4 * @as(u64, l.vocab);
-        var done: u32 = 0;
-        var chunk: u32 = 0;
-        while (done < m) : (chunk += 1) {
-            assert(chunk < head_chunks_max);
-            // The sets bind chunk c at row c * head_rows_max, so a second chunk needs full chunks.
-            if (chunk > 0) assert(l.head_rows == head_rows_max);
-            const rows = @min(m - done, l.head_rows);
-            self.kernels.head.recordInto(cb, self.shared.head[chunk], .{
-                .k = l.d,
-                .n = l.vocab,
-                .weight_rows = l.vocab_rows,
-                .rows = rows,
-                .cap = self.params.softcap,
-            });
-            barrierShaderToTransfer(vkd, cb);
-            fused_commands.copyDeviceToDevice(
-                vkd,
-                cb,
-                s.buffer(.logits),
-                0,
-                self.stage_out,
-                done * vocab_bytes,
-                rows * vocab_bytes,
-            );
-            done += rows;
-            // The next chunk writes the logits buffer that this copy reads.
-            if (done < m) {
-                barrierTransferToShader(vkd, cb);
-            }
-        }
+        fused_head.recordPlaneHead(vkd, cb, .{
+            .head = &self.kernels.head,
+            .sets = &self.shared.head,
+            .logits = s.buffer(.logits),
+            .stage_out = self.stage_out,
+            .k = l.d,
+            .vocab = l.vocab,
+            .weight_rows = l.vocab_rows,
+            .chunk_rows = l.head_rows,
+            .cap = self.params.softcap,
+        }, m);
 
         prof.mark(cb, .initOne(.lm_head), null);
     }
