@@ -328,6 +328,103 @@ pub fn modelNeeds(loaded: *const loader.Loaded, wants_device: bool) !resolve_mod
     return m;
 }
 
+/// True when the fused runner `Runner` states its expert frames for the boot preflight: the
+/// device bytes outside the frames (`residentVramBytes`) and the frame shape (`frameNeeds`). The
+/// boot plans the frames of such a runner, and passes the plan to `initOptions`.
+pub fn hasFrameNeeds(comptime Runner: type) bool {
+    const resident = @hasDecl(Runner, "residentVramBytes");
+    const needs = @hasDecl(Runner, "frameNeeds");
+    comptime std.debug.assert(resident == needs);
+    if (needs) {
+        comptime std.debug.assert(@hasDecl(Runner, "FramesOption"));
+    }
+    return needs;
+}
+
+/// The help entry of `--expert-frames`, which `run`, `bench-model`, and `dump` share.
+pub const expert_frames_doc: args.Doc = .{
+    .group = "expert frames (fused GPU runners with experts)",
+    .text = "the device frames of each layer. auto plans them from the free VRAM and\n" ++
+        "RAM. N gives N device frames and a host frame for each other expert.\n" ++
+        "all keeps every expert on the device",
+    .value = "auto|all|N",
+    .default = "all",
+};
+
+/// The value of `--expert-frames`, or a usage line for a bad value.
+pub fn framesFlag(io: Io, text: ?[]const u8) error{UsageError}!?resolve_mod.FramesFlag {
+    const t = text orelse return null;
+    return resolve_mod.FramesFlag.parse(t) catch
+        args.fail(io, "--expert-frames takes auto, all, or a count, not '{s}'", .{t});
+}
+
+/// The expert frames option of the fused runner `Runner`, or null for none. A runner with frame
+/// needs takes the device frames of the placement. A runner without them takes a count of the
+/// flag. Every other runner refuses a flag that asks for frames.
+pub fn framesOption(
+    comptime Runner: type,
+    io: Io,
+    frames: ?device_placement.Frames,
+    flag: ?resolve_mod.FramesFlag,
+) error{UsageError}!?FramesOptionOf(Runner) {
+    if (comptime hasFrameNeeds(Runner)) {
+        const f = frames.?;
+        return .{ .budget = .{ .device_frames = f.plan.dev } };
+    }
+
+    std.debug.assert(frames == null);
+    const asked = flag orelse return null;
+    switch (asked) {
+        .all => return null,
+        .auto => return args.fail(
+            io,
+            "--expert-frames auto plans the frames from the byte figures of a runner, and " ++
+                "this runner states none. Pass a count or all",
+            .{},
+        ),
+        .count => |n| {
+            if (comptime FramesOptionOf(Runner) == void) {
+                return args.fail(io, "--expert-frames: this runner has no expert frames", .{});
+            } else {
+                return .{ .budget = .{ .device_frames = n } };
+            }
+        },
+    }
+}
+
+/// The fused runner of a whole-model placement: with the expert frames of `frames`, else with
+/// `draft_rows` draft rows on a runner with draft entries. A runner with frames decodes plain.
+pub fn initFused(
+    comptime Runner: type,
+    gpa: std.mem.Allocator,
+    ctxp: anytype,
+    loaded: *const loader.Loaded,
+    plan: kv_budget.KvPlan,
+    kv_dtype: dtype.KvDtype,
+    draft_rows: u32,
+    frames: ?FramesOptionOf(Runner),
+) !*Runner {
+    if (comptime FramesOptionOf(Runner) != void) {
+        if (frames) |option| {
+            return Runner.initOptions(gpa, ctxp, loaded, .{
+                .plan = plan,
+                .kv_dtype = kv_dtype,
+                .frames = option,
+            });
+        }
+    }
+
+    if (comptime runner_surface.hasDraftEntries(Runner)) {
+        return Runner.initDrafts(gpa, ctxp, loaded, plan, kv_dtype, draft_rows);
+    }
+    return Runner.init(gpa, ctxp, loaded, plan, kv_dtype);
+}
+
+/// The type of the expert frames option of `Runner`, or `void` for a runner without frames.
+pub fn FramesOptionOf(comptime Runner: type) type {
+    return if (@hasDecl(Runner, "FramesOption")) Runner.FramesOption else void;
+}
+
 /// The available RAM at boot: the free RAM that every RAM plan checks against.
 pub fn hostRamFree(io: Io) ?u64 {
     const free = host_memory.availableBytes(io);
@@ -400,6 +497,11 @@ fn measureFused(
     const card = loaded.card;
     m.weights = try figure(Family.Fused.weightsVramBytes(loaded));
     m.logits_row = Family.Fused.logitsVramBytes(card.vocab_size, 1);
+    if (comptime hasFrameNeeds(Family.Fused)) {
+        m.resident = try figure(Family.Fused.residentVramBytes(loaded));
+        m.experts = try figure(Family.Fused.frameNeeds(loaded));
+        std.debug.assert(m.resident <= m.weights);
+    }
 
     const ceiling = @min(card.context_length, limits.max_model_ctx);
     for (std.enums.values(dtype.KvDtype)) |d| {

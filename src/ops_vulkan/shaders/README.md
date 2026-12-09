@@ -119,12 +119,20 @@ rows share one cache and differ by causal `t_len`. In `attention_multi_stream` t
 - **The q8 input form has a table of its own.** The `q8_shaders` table of `build.zig` holds the q8
   gate-up and the `Q8` forms of the mix and the control. Only `-Dmatmul-input=q8` embeds them, and
   `lint-shaders` compiles them in every build. Their blobs live in `../kernels/spirv_q8.zig`.
+- **Two kernel groups have table files.** `table_experts.zig` holds the rows of the expert
+  kernels, and `table_gated.zig` holds the rows of the gated residual kernels. Each file holds a
+  `rows` list of `ShaderRow` values (`shader_rows.zig`), and `build.zig` appends both lists to
+  `vulkan_shaders`. The blobs of each file live in its own blob file,
+  `../kernels/spirv_experts.zig` and `../kernels/spirv_gated.zig`, each with its own
+  `ordered_blobs` list. A blob name must be unique over the three tables, because it is the
+  import name of the blob. So a new kernel gets one row in the table of its group and one embed
+  and name in the blob file of that table.
 - **A loop of float operations unrolls in the source.** The `spirv-opt` loop unroller of `glslc -O`
   drops NoContraction from the copies that it makes of an `[[unroll]]` loop. So a kernel whose bits
   follow from the add order unrolls such a loop with a macro that calls `precise` helpers, as
   `linear_q8_0_reduce` and `inkling_mix` do. A loop that holds only loads can keep
-  `[[unroll]]`. The `ordered_blobs` list of `../kernels/spirv.zig` names the blobs that must mark
-  every float add, subtract, and multiply, and its test fails on a blob with an open one.
+  `[[unroll]]`. The `ordered_blobs` list of each blob file names the blobs that must mark every
+  float add, subtract, and multiply, and its test fails on a blob with an open one.
 - **An include file holds a body that kernels share.** `hadamard_block.glsl` is the rotation of one
   block, so one source fixes the order of its operations. `span_body.glsl` is the span skeleton of
   the Q2_0, Q6_K, and grouped linears. A kernel gives it four hooks, `SPAN_SETUP`, `SPAN_UNITS`,

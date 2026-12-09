@@ -39,6 +39,7 @@ const dtype = @import("../core/dtype.zig");
 const chat = @import("../core/chat.zig");
 const kv_budget = @import("../core/kv_budget.zig");
 const kv_index = @import("../core/kv_index.zig");
+const expert_frames = @import("../core/expert_frames.zig");
 const loader = @import("../io/gguf/loader.zig");
 const kv_cost = @import("../runtime/kv_cost.zig");
 const parallel = @import("../runtime/parallel.zig");
@@ -88,6 +89,27 @@ pub const Input = struct {
     prompt_cache: bool = false,
     /// `--draft-max`, the drafts of each draft round. Null takes the default of the file.
     draft_max: ?u32 = null,
+    /// `--expert-frames` of `run` and `bench-model`. Null is the default, every expert on the
+    /// device. A runner without frame needs ignores it here.
+    expert_frames: ?FramesFlag = null,
+};
+
+/// The value of `--expert-frames`.
+pub const FramesFlag = union(enum) {
+    /// Plan the device frames from the usable VRAM and the host budget.
+    auto,
+    /// Keep every expert on the device: the default.
+    all,
+    /// Exactly this many device frames per layer.
+    count: u32,
+
+    /// The flag of `text`: `auto`, `all`, or a count.
+    pub fn parse(text: []const u8) error{InvalidCharacter}!FramesFlag {
+        if (std.mem.eql(u8, text, "auto")) return .auto;
+        if (std.mem.eql(u8, text, "all")) return .all;
+        const n = std.fmt.parseInt(u32, text, 10) catch return error.InvalidCharacter;
+        return .{ .count = n };
+    }
 };
 
 /// What the CLI measures once per boot.
@@ -194,6 +216,13 @@ pub const Refusal = union(enum) {
         window: u32,
         clamp: ?device_placement.Clamp,
     },
+    /// A model with expert frames whose experts do not all fit the plan line, and no
+    /// `--expert-frames` value that keeps a part of them in host memory.
+    expert_frames_needed: struct { kind: Kind, need_all: u64, usable: u64 },
+    /// The `--expert-frames auto` plan that a budget cannot hold. Never the `plan` tag.
+    expert_frames_short: expert_frames.FrameBudget,
+    /// A `--expert-frames` count past the experts of a layer.
+    expert_frames_past_experts: struct { n: u32, experts: u32 },
 };
 
 pub fn Result(comptime T: type) type {
@@ -1697,4 +1726,71 @@ test "choosePlacement: an auto split of a model with folded weights takes the ho
 
 test {
     _ = device_placement;
+}
+
+test "choosePlacement: a model with frame needs plans its frames beside the KV plan" {
+    // 24 layers of 256 experts in frames of 4 MiB: 24 GiB of experts beside 2 GiB of the rest.
+    var m = qwenModel();
+    var x: expert_frames.FrameNeeds = .{
+        .n_layers = 24,
+        .frame_bytes = @splat(0),
+        .experts = 256,
+        .row_picks = 8,
+        .spare_frames = 8,
+    };
+    @memset(x.frame_bytes[0..24], 4 * mib);
+    m.resident = m.weights;
+    m.weights += 256 * x.rowBytes();
+    m.experts = x;
+    var device = capture_device;
+    device.vram = 16 << 30;
+    const resources: Resources = .{ .ram_free = 32 << 30, .model = m, .device = device };
+    const card = qwenCard();
+
+    const FramesCase = struct { kind: Kind, flag: ?FramesFlag };
+    const cases = [_]FramesCase{
+        .{ .kind = .run, .flag = null },
+        .{ .kind = .run, .flag = .all },
+        .{ .kind = .serve, .flag = null },
+        .{ .kind = .bench, .flag = .auto },
+        .{ .kind = .run, .flag = .{ .count = 16 } },
+    };
+    for (cases) |case| {
+        const input: Input = .{ .expert_frames = case.flag };
+        const boot = resolve(case.kind, input, qwen_entry, card, .{ .ram_free = 32 << 30 }).ok;
+        const dev = device_placement.choosePlacement(
+            case.kind,
+            input,
+            card,
+            boot.early.kv_dtype,
+            boot.window,
+            resources,
+        );
+        const flag = case.flag orelse .all;
+        if (flag == .all) {
+            const refusal = dev.placement.refused.expert_frames_needed;
+            try std.testing.expectEqual(case.kind, refusal.kind);
+            try std.testing.expect(refusal.need_all > 24 << 30);
+            try std.testing.expectEqual(limits.vramUsable(.other, 16 << 30), refusal.usable);
+            continue;
+        }
+
+        // The weights of the plan are the resident weights, the tables, and the frames.
+        const f = dev.placement.ok.fused;
+        const frames = f.frames.?;
+        const tables = x.tableBytes(16);
+        const weights = m.resident + tables + frames.plan.device_bytes;
+        try std.testing.expectEqual(weights, f.plan.vram.weights);
+        try std.testing.expect(kv_budget.planFits(f.caps, f.plan));
+        try std.testing.expectEqual(@as(u32, 256), frames.plan.dev + frames.plan.host);
+        if (flag == .count) {
+            try std.testing.expectEqual(@as(u32, 16), frames.plan.dev);
+        }
+        if (flag == .auto) {
+            // One more device frame of each layer does not fit beside the plan.
+            const used = f.plan.vram.weights + f.plan.vram.kv + f.plan.vram.logits +
+                f.plan.vram.scratch;
+            try std.testing.expect(used + x.rowBytes() > limits.vramUsable(.other, 16 << 30));
+        }
+    }
 }

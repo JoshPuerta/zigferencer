@@ -80,7 +80,8 @@ pub const Options = struct {
     force_tokens: ?[]const u8 = null,
     /// Null takes the default of the file.
     draft_max: ?u32 = null,
-    /// The expert frames of the Inkling-2 fused runner. The default keeps every expert resident.
+    /// The expert frames of a fused runner with experts. The default keeps every expert on the
+    /// device.
     frames: frames_flags.Flags = .{},
 
     pub const docs_from = flags_mod.EngineDocs;

@@ -9,7 +9,10 @@ plain slice goes in, a caller-owned `[]f32` comes out, and no device handle esca
 | File | Holds |
 | --- | --- |
 | `kernels.zig` | The table of contents of `kernels/`: it re-exports the names that callers outside `kernels/` use. |
-| `kernels/spirv.zig` | The SPIR-V blob of each shader, and `spv_names`. |
+| `kernels/spirv.zig` | The SPIR-V blob of each row of `vulkan_shaders` in `build.zig`, and `spv_names`, which joins the names of every blob file. |
+| `kernels/spirv_q8.zig` | The blobs of the `q8_shaders` table of `build.zig`: the q8 input form. |
+| `kernels/spirv_experts.zig` | The blobs of `shaders/table_experts.zig`: the expert kernels. |
+| `kernels/spirv_gated.zig` | The blobs of `shaders/table_gated.zig`: the gated residual kernels. |
 | `kernels/pipeline.zig` | `Pipeline`, and the descriptor and command-buffer helpers. |
 | `kernels/memory.zig` | `HostBuffer`, `DeviceBuffer`, `KvStore`, `VramArena`, and `HostArena`. |
 | `kernels/submit.zig` | `OneShot`, `submitOnce`, the staging copies, and `walkStage`. |

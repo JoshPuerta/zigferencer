@@ -37,7 +37,6 @@ const vocab_mod = @import("../core/tokenizer/vocab.zig");
 const loader = @import("../io/gguf/loader.zig");
 const q8_input = @import("../ops/q8_input.zig");
 const generate = @import("../runtime/generate.zig");
-const runner_surface = @import("../runtime/runner_surface.zig");
 const thread_policy = @import("../runtime/thread_policy.zig");
 const Pool = @import("../runtime/pool.zig").Pool;
 const prompt_cache_mod = @import("../runtime/prompt_cache.zig");
@@ -96,6 +95,8 @@ const Flags = struct {
     prompt_cache: bool = false,
     /// Null takes the default of the file.
     draft_max: ?u32 = null,
+    /// Null keeps every expert on the device.
+    expert_frames: ?[]const u8 = null,
     engine: flags_mod.EngineFlags = .{},
 
     pub const docs_from = flags_mod.EngineDocs;
@@ -122,6 +123,7 @@ const Flags = struct {
                 "Cache dir $ZIGFERENCER_CACHE_DIR)",
         },
         .draft_max = flags_mod.draft_max_doc,
+        .expert_frames = boot_resources.expert_frames_doc,
         .thinking = args.Doc{
             .group = "thinking (qwen35)",
             .text = "thinking mode under --chat",
@@ -139,6 +141,7 @@ const Boot = struct {
     loaded: *const loader.Loaded,
     plan: *const resolve_mod.BootPlan,
     device_input: boot_resources.PendingDeviceResolve,
+    frames_flag: ?resolve_mod.FramesFlag,
 
     fn kvDtype(self: *const Boot) dtype.KvDtype {
         return self.plan.early.kv_dtype;
@@ -164,11 +167,21 @@ pub fn run(ctx: context.Context) !void {
     if (flags.engine.thinking != .auto and !flags.chat) {
         return args.fail(ctx.io, "--thinking requires --chat", .{});
     }
+    const frames_flag = try boot_resources.framesFlag(ctx.io, flags.expert_frames);
+    if (frames_flag != null and frames_flag.? != .all) {
+        if (!fused_build) {
+            return args.fail(ctx.io, "--expert-frames requires -Dops-backend=vulkan_fused", .{});
+        }
+        if (flags.engine.gpu_layers != null) {
+            return args.fail(ctx.io, "--expert-frames does not combine with --gpu-layers", .{});
+        }
+    }
 
     const input: resolve_mod.Input = .{
         .engine = flags.engine,
         .prompt_cache = flags.prompt_cache,
         .draft_max = flags.draft_max,
+        .expert_frames = frames_flag,
     };
     var opened = try boot_resources.openModel(ctx, flags.pub_name, .run, input);
     defer opened.loaded.close();
@@ -182,6 +195,7 @@ pub fn run(ctx: context.Context) !void {
         .loaded = &opened.loaded,
         .plan = &opened.boot.plan,
         .device_input = opened.boot.device_input,
+        .frames_flag = frames_flag,
     };
 
     switch (opened.loaded.card.arch) {
@@ -369,10 +383,17 @@ fn runFusedOn(
         ctxp,
         cached,
     );
-    const runner = if (comptime runner_surface.hasDraftEntries(Family.Fused))
-        try Family.Fused.initDrafts(ctx.gpa, ctxp, b.loaded, f.plan, kv_dtype, draft_rows)
-    else
-        try Family.Fused.init(ctx.gpa, ctxp, b.loaded, f.plan, kv_dtype);
+    const frames = try boot_resources.framesOption(Family.Fused, ctx.io, f.frames, b.frames_flag);
+    const runner = try boot_resources.initFused(
+        Family.Fused,
+        ctx.gpa,
+        ctxp,
+        b.loaded,
+        f.plan,
+        kv_dtype,
+        draft_rows,
+        frames,
+    );
     defer runner.deinit();
 
     log.info("{s} gpu runner ready in {d:.0} ms", .{ Family.name, time.msSince(ctx.io, t_init) });
@@ -874,6 +895,7 @@ fn testTurn(
         .loaded = undefined,
         .plan = undefined,
         .device_input = undefined,
+        .frames_flag = null,
     };
     tt.turn = .{
         .boot = &tt.boot,

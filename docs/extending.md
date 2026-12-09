@@ -1,10 +1,11 @@
 # Extending zigferencer
 
 This page teaches you how to add CPU kernels to the engine. It covers two tasks: a kernel for a
-new weight format, and a new CPU backend. It also states the surface that the engine promises to
-keep for this work. A surface is the set of declarations that you must or can provide, with their
-exact types. [`architecture.md`](architecture.md) explains the whole engine. Read its sections 3,
-4, and 8 before this page.
+new weight format, and a new CPU backend. Two short sections show where a GPU kernel registers,
+and what a GPU runner with expert frames gives the boot. The page also states the surface that
+the engine promises to keep for the CPU work. A surface is the set of declarations that you must or
+can provide, with their exact types. [`architecture.md`](architecture.md) explains the whole
+engine. Read its sections 3, 4, and 8 before this page.
 
 ## What a CPU backend is
 
@@ -129,6 +130,67 @@ for example `zig build test-unit -Dtest-filter="Q6_K"`.
   against the tolerance of its backend.
 - `make gate ARGS=backends` checks that the three backends emit one token stream on a real model.
 - The tidy test checks that this page lists the surface that `cpu_ops.zig` states.
+
+## Register a GPU kernel
+
+A GPU kernel is a compute shader and a Zig wrapper. The build compiles each shader to a SPIR-V
+blob, and the wrapper embeds the blob. A shader table lists the blobs. Each row of a table names a
+blob, its source file, its defines, and the files that the source includes. One source can give
+several blobs with different defines.
+
+The engine has four shader tables. Each table has one blob file:
+
+| Shader table | Blob file | Kernels |
+| --- | --- | --- |
+| `vulkan_shaders` in `build.zig` | `src/ops_vulkan/kernels/spirv.zig` | most kernels |
+| `q8_shaders` in `build.zig` | `src/ops_vulkan/kernels/spirv_q8.zig` | the q8 input form |
+| `src/ops_vulkan/shaders/table_experts.zig` | `src/ops_vulkan/kernels/spirv_experts.zig` | the expert kernels |
+| `src/ops_vulkan/shaders/table_gated.zig` | `src/ops_vulkan/kernels/spirv_gated.zig` | the gated residual kernels |
+
+To register a kernel:
+
+1. Put the shader in `src/ops_vulkan/shaders/<source>.comp`.
+2. Add a row to the table of its group. A row of a table file is a `ShaderRow` value of
+   `src/ops_vulkan/shaders/shader_rows.zig`.
+3. In the blob file of that table, add a `pub` embed of the blob and its entry in
+   `spv_name_list`.
+4. If the bits of the kernel depend on the order of its float sums, add the blob name to
+   `ordered_blobs` of the blob file.
+5. Write the wrapper in `src/ops_vulkan/kernels/`.
+6. Run `zig build check -Druntime=vulkan -Dops-backend=vulkan_fused`.
+7. Run `zig build lint-shaders -Druntime=vulkan`.
+
+A blob name must be unique over all tables, because the build imports each blob by its name. The
+test "spv_names holds an entry for every SPIR-V blob of this file" of each blob file fails when an
+embed has no entry. The GPU kernels are not part of the promise of this page.
+
+## A GPU runner with expert frames
+
+A mixture-of-experts model can hold more expert bytes than the card holds. Expert frames keep a
+part of the experts in host-visible memory, and a kernel reads an expert from either memory.
+`architecture.md` explains the frames in section 6.
+
+A fused runner gives the boot two static functions, beside `weightsVramBytes`:
+
+- `residentVramBytes(loaded)` gives the device bytes of the weights outside the frames.
+- `frameNeeds(loaded)` gives a `FrameNeeds` value of `src/core/expert_frames.zig`: the bytes of
+  one frame of each layer, the experts of a layer, the picks of one row, and the spare frames of
+  each size class.
+
+`hasFrameNeeds` in `src/cli/boot/boot_resources.zig` finds the two functions. The boot reads them
+before it opens a device. Then `framesPreflight` in `src/resolve/device_placement.zig` plans the
+frames from byte figures alone, with no device. The flag `--expert-frames` picks the case:
+
+| Value | Result |
+| --- | --- |
+| none, or `all` | Every expert stays on the device. A model that does not fit refuses with one line. |
+| `auto` | The device frames take the VRAM that the rest of the plan leaves. The other experts get host frames. |
+| `N` | Each layer gets exactly `N` device frames. |
+
+The host frames must fit a host budget. On the `other` driver entry the budget is 7/8 of the free
+RAM less the RAM plan of the boot. On the `vulkan_on_d3d12` entry the budget is the lower of that
+figure and 7 GiB, because a failed allocation of host-visible memory removes the device there.
+The runner gets the plan as its frames option, so it allocates the planned bytes and no more.
 
 ## The promise
 

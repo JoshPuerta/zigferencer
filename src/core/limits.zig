@@ -486,6 +486,19 @@ pub const frame_view_past_range: std.EnumArray(Driver, PastRange) = .init(.{
     .other = .refuse,
 });
 
+/// The host-visible bytes of the expert frames on the `vulkan_on_d3d12` entry. On the reference
+/// setup a probe placed 7936 MiB of host-visible memory, and the allocation at 8192 MiB removed
+/// the device. So the boot cannot probe there, and the cap keeps a margin under that reading.
+pub const host_frames_max_vulkan_on_d3d12: u64 = 7 << 30;
+
+/// The cap of each driver on the host-visible bytes of the expert frames. The boot takes the lower
+/// of this cap and the usable share of the free RAM. The `other` entry has no cap of its own,
+/// because a native allocation ends at the free RAM with an error and keeps the device.
+pub const host_frames_max: std.EnumArray(Driver, u64) = .init(.{
+    .vulkan_on_d3d12 = host_frames_max_vulkan_on_d3d12,
+    .other = std.math.maxInt(u64),
+});
+
 /// The most rows of a fused step that take one Q8_0 matvec per row, or one dispatch of the Q2_0
 /// span matvec. A wider step keeps the batch kernel. All stay within their declared tolerance of
 /// the CPU reference, and a row under the bound gets the bits of a one-row step. Every driver

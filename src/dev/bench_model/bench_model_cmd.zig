@@ -20,6 +20,7 @@ const context = zigferencer.cli.context;
 const args = zigferencer.cli.args;
 const common = @import("bench_model_common.zig");
 const host = @import("bench_model_host.zig");
+const frames_flags = @import("../expert_frames_flags.zig");
 const resolve_mod = zigferencer.resolve;
 const family = zigferencer.family;
 
@@ -35,7 +36,12 @@ pub fn run(ctx: context.Context) !void {
     const opt = try args.parseInto(common.Options, ctx) orelse return;
     try common.refuseBadFlags(ctx.io, opt);
 
-    const input: resolve_mod.Input = .{ .engine = opt.engine, .draft_max = opt.draft_max };
+    const frames = try frames_flags.budgetOf(ctx.io, opt.frames);
+    const input: resolve_mod.Input = .{
+        .engine = opt.engine,
+        .draft_max = opt.draft_max,
+        .expert_frames = frames_flags.inputFlag(frames),
+    };
     return common.loadAndRun(ctx, opt, .bench, input, benchFamily, {});
 }
 

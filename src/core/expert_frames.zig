@@ -765,6 +765,69 @@ pub const FrameBudget = union(enum) {
     host_short: Shortfall,
 };
 
+/// The frame shape of a runner with expert frames: the inputs of `planFrames` that come from the
+/// file and the runner, not from a budget. The boot reads this value before it opens a device.
+/// The tables and the frames hold read-through, so `budgetInput` names that protocol.
+pub const FrameNeeds = struct {
+    /// The layers with expert frames.
+    n_layers: u32,
+    /// The bytes of one frame of each layer with frames. The first `n_layers` entries hold.
+    frame_bytes: [limits.max_layers]u64,
+    experts: u32,
+    /// The picks of one row.
+    row_picks: u32,
+    /// The spare frames of each size class.
+    spare_frames: u32,
+
+    pub fn frames(self: *const FrameNeeds) []const u64 {
+        assert(self.n_layers >= 1);
+        assert(self.n_layers <= limits.max_layers);
+        return self.frame_bytes[0..self.n_layers];
+    }
+
+    /// The bytes of one frame of every layer.
+    pub fn rowBytes(self: *const FrameNeeds) u64 {
+        var sum: u64 = 0;
+        for (self.frames()) |b| {
+            assert(b > 0);
+            assert(b <= frame_bytes_max);
+            sum += b;
+        }
+
+        return sum;
+    }
+
+    /// The bytes of the spare frames: `spare_frames` frames of each size class.
+    pub fn spareBytes(self: *const FrameNeeds) u64 {
+        assert(self.spare_frames <= limits.moe_experts_max);
+        return self.spare_frames * distinctSum(self.frames());
+    }
+
+    /// The device bytes of the frame tables of every layer: `1 + experts` words of each layer, up
+    /// to a multiple of the storage offset alignment.
+    pub fn tableBytes(self: *const FrameNeeds, offset_alignment: u64) u64 {
+        assert(self.experts >= 1);
+        assert(std.math.isPowerOfTwo(offset_alignment));
+        const words = @as(u64, @sizeOf(u32)) * (1 + self.experts);
+        const stride = std.mem.alignForward(u64, words, @max(offset_alignment, @sizeOf(u32)));
+        assert(stride >= words);
+        return self.n_layers * stride;
+    }
+
+    /// The input of `planFrames` at two byte budgets.
+    pub fn budgetInput(self: *const FrameNeeds, device: u64, host: u64) FrameBudgetInput {
+        return .{
+            .frame_bytes = self.frames(),
+            .experts = self.experts,
+            .device_bytes = device,
+            .host_bytes = host,
+            .spare_frames = self.spare_frames,
+            .protocol = .read_through,
+            .row_picks = self.row_picks,
+        };
+    }
+};
+
 // -- api --------------------------------------------------------------------
 
 /// Refuse a table shape that a protocol cannot run.

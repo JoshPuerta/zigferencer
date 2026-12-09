@@ -45,7 +45,8 @@ This driver path sets most of the limits that the kernels and the planners respe
 | A device loss under memory pressure, which stays until the virtual machine restarts | Run one large GPU job at a time, with time between runs. `pkill -x 'zigferencer\|zigferencer-dev'` ends a process that stays. |
 | Windows stops a GPU submit that runs longer than its timeout (2 s by default) | A large-model prefill needs a longer `TdrDelay` in the Windows registry. |
 | A GPU timestamp counter that is not a stable clock across submits | The trace maps each GPU record by its own host window ([profiling.md](profiling.md)). |
-| Host-visible memory at about 30 GB/s over the bus of the virtual machine | The weights, the KV, and the scratch live in device-local memory. |
+| Host-visible memory at about 30 GB/s over the bus of the virtual machine | The weights, the KV, and the scratch live in device-local memory. Only the host frames of the expert frames live in host-visible memory. |
+| A failed allocation of host-visible memory removes the device | The host frames of this driver stay under a fixed cap (next section). |
 | No view of the shader ISA, the registers, or the occupancy, and no hardware counters | Tuning uses measured time only. |
 
 ### Device loss during the weight upload
@@ -79,6 +80,17 @@ of shared memory and the real storage range, and the vendor profilers work with 
 The engine reads each limit from the driver at start, except the 32 KiB of shared
 memory. That bound is a constant in `core/limits.zig`, and every AMD driver allows
 at least 32 KiB.
+
+### Host-visible memory of the expert frames
+
+Expert frames keep a part of the experts of a mixture-of-experts model in host-visible memory
+([architecture.md](architecture.md), section 6). On this driver a probe placed 7936 MiB of
+host-visible memory, and its allocation at 8192 MiB removed the device. So the boot does not
+probe for the capacity. `--expert-frames auto` plans the host frames under a fixed cap,
+`limits.host_frames_max_vulkan_on_d3d12` of 7 GiB, and under 7/8 of the free RAM less the RAM
+plan of the boot. A plan past the lower figure refuses with the need and the budget before any
+allocation. The cap is part of the Vulkan-on-D3D12 entry of `limits.host_frames_max`. The
+default entry has no cap of its own, and the free RAM sets its budget.
 
 ### Native Windows driver
 
@@ -373,7 +385,8 @@ The kernels respect these limits of the driver:
 - **Two kinds of memory.** A shader reads device-local memory at about 500 GB/s. It
   reads host-visible memory over the bus to the host at about 30 GB/s. The
   weights, the KV, and the scratch therefore live in device-local memory, and uploads
-  pass through a host-visible staging buffer.
+  pass through a host-visible staging buffer. The host frames of the expert frames are
+  the one exception: a kernel reads such an expert from host-visible memory.
 
 ## 11. One command buffer for each token
 

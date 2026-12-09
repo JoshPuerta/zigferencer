@@ -96,7 +96,7 @@ const Flags = struct {
     prefill_chunk: u32 = limits.max_prefill_chunk,
     kv_dtype: dtype.KvDtype = .f32,
     threads: ?u32 = null,
-    /// The expert frames of the GPU runner. The default keeps every expert resident.
+    /// The expert frames of the GPU runner. The default keeps every expert on the device.
     frames: frames_flags.Flags = .{},
 
     pub const positional = "model";
@@ -572,14 +572,15 @@ fn runGpu(
         const ctxp = try boot_resources.openDevice(ctx);
         defer ctxp.deinit();
         const total: u32 = @intCast(turn.prompt.len + turn.fed);
-        const frames = try frames_flags.budgetOf(ctx.io, flags.frames);
+        // The dump plans no placement, so a runner with frame needs has no frame plan here.
+        comptime assert(!boot_resources.hasFrameNeeds(GpuRunner));
+        const budget = try frames_flags.budgetOf(ctx.io, flags.frames);
+        const frames = try frames_flags.runnerOption(GpuRunner, ctx.io, null, budget);
         const runner = try GpuRunner.initOptions(ctx.gpa, ctxp, loaded, .{
             .plan = try gpuPlan(ctx.io, loaded, ctxp, flags.kv_dtype, total),
             .kv_dtype = flags.kv_dtype,
             .max_rows = turn.prefill_chunk,
-            .frames = if (frames) |budget| .{
-                .budget = frames_flags.runnerBudget(GpuRunner.FramesBudget, budget),
-            } else null,
+            .frames = frames,
         });
         defer runner.deinit();
         try dumpRun(D, ctx, flags, path, loaded, selection, turn, runner, 0);

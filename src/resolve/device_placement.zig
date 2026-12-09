@@ -36,6 +36,20 @@
 //! model on both refuses here, before the load of the runner, and so does an auto split of a bench.
 //! The refusal names the placements that run the model.
 //!
+//! Expert frames. A fused runner with frame needs gets a frame plan beside its KV plan. Each value
+//! of `--expert-frames` maps to the byte budgets of `planFrames`:
+//!
+//!   flag   device budget            host budget          refusal
+//!   none   spare + experts * row    0                    expert_frames_needed
+//!   all    the same as none
+//!   auto   usable - fixed           `hostFramesBudget`   expert_frames_short
+//!   N      spare + N * row          (experts - N) * row  expert_frames_past_experts
+//!
+//! `fixed` holds the resident weights, the tables, the KV, the logits, and the scratch. The need
+//! with every expert on the device counts the spare frames, because the runner allocates them at
+//! every frame count. The KV plan reserves the frames that the flag fixes, so `auto` alone sizes
+//! its device frames from the VRAM that the KV plan leaves. `serve` takes no flag.
+//!
 //! Per-kind rules.
 //!
 //!   rule                          run               serve                     bench
@@ -53,6 +67,7 @@ const limits = @import("../core/limits.zig");
 const dtype = @import("../core/dtype.zig");
 const kv_budget = @import("../core/kv_budget.zig");
 const kv_index = @import("../core/kv_index.zig");
+const expert_frames = @import("../core/expert_frames.zig");
 const loader = @import("../io/gguf/loader.zig");
 const kv_cost = @import("../runtime/kv_cost.zig");
 const family = @import("family.zig");
@@ -90,6 +105,12 @@ pub const ModelNeeds = struct {
     scratch: std.EnumArray(dtype.KvDtype, u64) = .initFill(0),
     /// One logits row: `logitsVramBytes(vocab_size, 1)` of the fused runner.
     logits_row: u64 = 0,
+    /// The device bytes outside the expert frames: `residentVramBytes` of a fused runner with
+    /// expert frames. Zero for every other runner.
+    resident: u64 = 0,
+    /// `frameNeeds` of a fused runner with expert frames. Null for every other runner, and then
+    /// the boot runs no frame preflight.
+    experts: ?expert_frames.FrameNeeds = null,
 
     pub fn layers(self: *const ModelNeeds) []const u64 {
         std.debug.assert(self.n_layers >= 1);
@@ -157,6 +178,31 @@ pub const Fused = struct {
     ram_plan: Result(kv_budget.RamPlan),
     /// The all-device split that `run` states for a llama model.
     report: ?kv_budget.LayerSplit = null,
+    /// The expert frames of a runner with frame needs. `plan.vram.weights` holds their device
+    /// bytes. Null for every other runner.
+    frames: ?Frames = null,
+};
+
+/// The frame plan of a fused placement, with the figures of its log line.
+pub const Frames = struct {
+    plan: expert_frames.FramePlan,
+    /// The bytes of one frame of every layer.
+    row_bytes: u64,
+};
+
+/// The values of the frame preflight. Every field is a byte figure or a count, so a test runs
+/// each case with no device.
+pub const FramesInput = struct {
+    kind: Kind,
+    needs: expert_frames.FrameNeeds,
+    flag: ?resolve.FramesFlag,
+    /// The device bytes outside the frames and the spare frames: the resident weights, the frame
+    /// tables, the KV, the logits, and the scratch.
+    fixed: u64,
+    /// The usable share of the VRAM figure: the plan line.
+    usable: u64,
+    /// The host-visible bytes that the host frames can take (`hostFramesBudget`).
+    host: u64,
 };
 
 /// The hybrid placement: a split with layers on both tiers.
@@ -359,6 +405,68 @@ pub fn fitDefault(
     return .{ .window = fit, .cut = .{ .n_slots = n_slots, .base = base, .window = fit } };
 }
 
+/// The frame plan of a runner with frame needs, or the refusal with its numbers. Each value of
+/// `--expert-frames` maps to the byte budgets of `planFrames`.
+pub fn framesPreflight(in: FramesInput) Result(Frames) {
+    const x = &in.needs;
+    const row = x.rowBytes();
+    const spare = x.spareBytes();
+    std.debug.assert(row > 0);
+    std.debug.assert(x.experts >= 1);
+
+    const budget = switch (in.flag orelse .all) {
+        .all => blk: {
+            const need_all = in.fixed +| spare +| x.experts * row;
+            if (need_all > in.usable) {
+                return .{ .refused = .{ .expert_frames_needed = .{
+                    .kind = in.kind,
+                    .need_all = need_all,
+                    .usable = in.usable,
+                } } };
+            }
+            break :blk expert_frames.planFrames(x.budgetInput(spare + x.experts * row, 0));
+        },
+        .auto => expert_frames.planFrames(x.budgetInput(in.usable -| in.fixed, in.host)),
+        .count => |n| blk: {
+            if (n > x.experts) {
+                return .{ .refused = .{
+                    .expert_frames_past_experts = .{ .n = n, .experts = x.experts },
+                } };
+            }
+            // A count fixes the device frames, not the host bytes: the host frames still take
+            // the host budget, because a failed host-visible allocation can remove the device.
+            const host_need = (x.experts - n) * row;
+            break :blk expert_frames.planFrames(
+                x.budgetInput(spare + n * row, @min(host_need, in.host)),
+            );
+        },
+    };
+    const plan = switch (budget) {
+        .plan => |p| p,
+        .device_short, .host_short => return .{ .refused = .{ .expert_frames_short = budget } },
+    };
+
+    std.debug.assert(plan.unframed == 0);
+    std.debug.assert(plan.dev + plan.host == x.experts);
+    switch (in.flag orelse .all) {
+        .all => std.debug.assert(plan.dev == x.experts),
+        .auto => std.debug.assert(in.fixed + plan.device_bytes <= in.usable),
+        .count => |n| std.debug.assert(plan.dev == n),
+    }
+    return .{ .ok = .{ .plan = plan, .row_bytes = row } };
+}
+
+/// The host-visible bytes that the host frames of a boot can take: the usable share of the free
+/// RAM less the RAM plan of the boot, under the cap of the driver entry. An unknown free RAM leaves
+/// the cap of the driver alone, as the RAM check is off then.
+pub fn hostFramesBudget(driver: limits.Driver, ram_free: ?u64, ram_plan_bytes: u64) u64 {
+    const ram = if (ram_free) |free|
+        limits.ramUsable(free) -| ram_plan_bytes
+    else
+        std.math.maxInt(u64);
+    return @min(ram, limits.host_frames_max.get(driver));
+}
+
 /// The slots a hybrid placement can hold.
 pub fn hybridSlots(structural: u32, pinned: bool) error{HybridSlotsPinned}!u32 {
     std.debug.assert(structural >= 1);
@@ -545,7 +653,7 @@ fn serveFused(
         // Plan a VRAM budget. `--kv-vram` states X, and X sets the slot count. `--vram-slots`
         // pins the count, and the VRAM left after the other reservations sets the window.
         const req_batch: u32 = @max(min_slots, @as(u32, shape.batch));
-        const c = caps(card, m, d.vram, d.driver, window.ceiling, req_batch + 1, kv_dtype);
+        const c = fusedCaps(card, m, d, window.ceiling, req_batch + 1, kv_dtype, null);
         const slots: ?u32 = if (shape.slots_req) |s| @max(min_slots, @as(u32, s)) else null;
 
         const budgeted = switch (planBudgetOnDevice(c, cost, .{
@@ -572,7 +680,7 @@ fn serveFused(
         // Plan one slot per session at the base window.
         const n_slots: u32 = @max(min_slots, @as(u32, shape.structural_slots));
 
-        const c = caps(card, m, d.vram, d.driver, window.ceiling, n_slots, kv_dtype);
+        const c = fusedCaps(card, m, d, window.ceiling, n_slots, kv_dtype, null);
         const clamped = clampDefault(
             n_slots,
             kv_row_elems,
@@ -613,6 +721,11 @@ fn serveFused(
         shape.kv_ram_bytes != null,
         resources.ram_free,
     );
+    // Serve takes no `--expert-frames`, so a model with frame needs keeps every expert on the
+    // device or refuses.
+    if (m.experts != null) {
+        if (withFrames(&out, .serve, null, m, d, resources.ram_free)) |r| return .{ .refused = r };
+    }
     return .{ .ok = out };
 }
 
@@ -629,9 +742,7 @@ fn sessionPlacement(
     std.debug.assert(kind != .serve);
 
     const flag = input.engine.gpu_layers orelse return .{
-        .placement = .{
-            .ok = .{ .fused = sessionFused(kind, input, card, kv_dtype, window, resources) },
-        },
+        .placement = fusedOk(sessionFused(kind, input, card, kv_dtype, window, resources)),
     };
     // A zero count of `run` takes the host placement. The bench sizes it, and the whole-model
     // refusal stops it.
@@ -724,18 +835,14 @@ fn sessionPlacement(
             // The clamped window clamps again to itself.
             .fused => return .{
                 .layer_choice = layer_choice,
-                .placement = .{
-                    .ok = .{
-                        .fused = sessionFused(
-                            kind,
-                            input,
-                            card,
-                            kv_dtype,
-                            clamped.window,
-                            resources,
-                        ),
-                    },
-                },
+                .placement = fusedOk(sessionFused(
+                    kind,
+                    input,
+                    card,
+                    kv_dtype,
+                    clamped.window,
+                    resources,
+                )),
             },
             .hybrid => {},
         }
@@ -769,10 +876,10 @@ fn sessionFused(
     kv_dtype: dtype.KvDtype,
     window: Window,
     resources: resolve.Resources,
-) Fused {
+) Result(Fused) {
     const m = resources.model.?;
     const d = resources.device.?;
-    const c = caps(card, m, d.vram, d.driver, window.ceiling, 1, kv_dtype);
+    const c = fusedCaps(card, m, d, window.ceiling, 1, kv_dtype, input.expert_frames);
     const cost = kv_budget.costModel(card.kvShape(), kv_dtype);
     const clamped = clampSession(window, card, kv_dtype, d.buffer_limits);
     std.debug.assert(kv_budget.windowCeil(c) == window.ceiling);
@@ -798,7 +905,7 @@ fn sessionFused(
     };
 
     // Assemble the placement.
-    return .{
+    var out: Fused = .{
         .caps = c,
         .clamp = clamped.clamp,
         .window = clamped.window,
@@ -820,6 +927,84 @@ fn sessionFused(
             plan,
         ) else null,
     };
+    if (m.experts != null) {
+        if (withFrames(&out, kind, input.expert_frames, m, d, resources.ram_free)) |r| {
+            return .{ .refused = r };
+        }
+    }
+    return .{ .ok = out };
+}
+
+/// The caps of a whole-model fused placement. A runner with frame needs reserves the weights of
+/// `framesWeights` in place of every expert.
+fn fusedCaps(
+    card: loader.ModelCard,
+    m: ModelNeeds,
+    d: DeviceCapacity,
+    ceiling: u32,
+    logit_rows: u32,
+    kv_dtype: dtype.KvDtype,
+    flag: ?resolve.FramesFlag,
+) kv_budget.Caps {
+    var c = caps(card, m, d.vram, d.driver, ceiling, logit_rows, kv_dtype);
+    if (m.experts) |x| {
+        c.weights = framesWeights(m, x, flag, d.buffer_limits.offset_alignment);
+    }
+    return c;
+}
+
+/// Plan the expert frames of `out` beside its KV plan, or return the refusal. The plan replaces
+/// the weights of the KV plan with the resident weights, the tables, and the frames.
+fn withFrames(
+    out: *Fused,
+    kind: Kind,
+    flag: ?resolve.FramesFlag,
+    m: ModelNeeds,
+    d: DeviceCapacity,
+    ram_free: ?u64,
+) ?Refusal {
+    const x = m.experts.?;
+    const tables = x.tableBytes(d.buffer_limits.offset_alignment);
+    const vram = out.plan.vram;
+    std.debug.assert(vram.weights == framesWeights(m, x, flag, d.buffer_limits.offset_alignment));
+    const ram_plan = switch (out.ram_plan) {
+        .ok => |q| q.ram.hostBytes(),
+        // The RAM refusal of the placement stops the boot after the placement lines.
+        .refused => return null,
+    };
+    const frames = switch (framesPreflight(.{
+        .kind = kind,
+        .needs = x,
+        .flag = flag,
+        .fixed = m.resident +| tables +| vram.kv +| vram.logits +| vram.scratch,
+        .usable = limits.vramUsable(d.driver, d.vram),
+        .host = hostFramesBudget(d.driver, ram_free, ram_plan),
+    })) {
+        .ok => |f| f,
+        .refused => |r| return r,
+    };
+
+    out.frames = frames;
+    out.plan.vram.weights = m.resident + tables + frames.plan.device_bytes;
+    out.caps.weights = out.plan.vram.weights;
+    return null;
+}
+
+/// The weights that the KV plan of a runner with frame needs reserves: the resident weights, the
+/// tables, the spare frames, and the device frames that the flag fixes. `auto` sizes the device
+/// frames from the VRAM that the KV plan leaves, so the KV plan reserves none for it.
+fn framesWeights(
+    m: ModelNeeds,
+    x: expert_frames.FrameNeeds,
+    flag: ?resolve.FramesFlag,
+    offset_alignment: u64,
+) u64 {
+    const dev: u64 = switch (flag orelse .all) {
+        .auto => 0,
+        .all => x.experts,
+        .count => |n| @min(n, x.experts),
+    };
+    return m.resident +| x.tableBytes(offset_alignment) +| x.spareBytes() +| dev * x.rowBytes();
 }
 
 /// `clampDefault` for one stream. The result records the cut, and a second call cuts nothing.
@@ -1434,4 +1619,135 @@ test "hybridSlots: the qwen placement inherits the eight-slot ceiling" {
     try std.testing.expectError(error.HybridSlotsPinned, hybridSlots(16, true));
     try std.testing.expectEqual(@as(u32, 8), try hybridSlots(16, false));
     try std.testing.expectEqual(@as(u32, 8), try hybridSlots(8, true));
+}
+
+/// The frame needs of the real Qwen4-35B-A3B UD-Q4_K_XL file: 40 layers in three frame classes,
+/// 256 experts, 8 picks, and 8 spare frames of each class.
+fn qwen4FrameNeeds(experts: u32) expert_frames.FrameNeeds {
+    var x: expert_frames.FrameNeeds = .{
+        .n_layers = 40,
+        .frame_bytes = @splat(0),
+        .experts = experts,
+        .row_picks = 8,
+        .spare_frames = 8,
+    };
+    @memset(x.frame_bytes[0..16], 1_900_544);
+    @memset(x.frame_bytes[16..24], 2_039_808);
+    @memset(x.frame_bytes[24..40], 2_301_952);
+    return x;
+}
+
+/// The device bytes of the real file outside its frames, one slot at 2051 positions with f32 KV
+/// and 128 rows a step: the resident weights, the tables at 16-byte offsets, the KV, the logits,
+/// and the GDN, engram, and step scratch.
+const qwen4_fixed: u64 = 2_452_982_272 + 41_600 + 84_008_960 + 1_986_560 +
+    66_158_592 + 47_104_000;
+
+fn qwen4Frames(
+    flag: ?resolve.FramesFlag,
+    experts: u32,
+    driver: limits.Driver,
+    vram_mib: u64,
+) Result(Frames) {
+    return framesPreflight(.{
+        .kind = .run,
+        .needs = qwen4FrameNeeds(experts),
+        .flag = flag,
+        .fixed = qwen4_fixed,
+        .usable = limits.vramUsable(driver, vram_mib << 20),
+        .host = hostFramesBudget(driver, 24 << 30, 0),
+    });
+}
+
+test "framesPreflight: the real Qwen4 file on 16 GB refuses with no flag and plans with auto" {
+    const x = qwen4FrameNeeds(256);
+    const row = x.rowBytes();
+    try std.testing.expectEqual(@as(u64, 83_558_400), row);
+    try std.testing.expectEqual(@as(u64, 41_600), x.tableBytes(16));
+
+    // No flag and `all` keep every expert on the device: 22.44 GiB over a plan line of 13.3 GiB.
+    for ([_]?resolve.FramesFlag{ null, .all }) |flag| {
+        const refusal = qwen4Frames(flag, 256, .other, 15_568).refused.expert_frames_needed;
+        try std.testing.expectEqual(qwen4_fixed + x.spareBytes() + 256 * row, refusal.need_all);
+        try std.testing.expectEqual(@as(u64, 24_093_170_816), refusal.need_all);
+        try std.testing.expectEqual(limits.vramUsable(.other, 15_568 << 20), refusal.usable);
+    }
+
+    // Auto on the `other` entry: the idle figure under WSL, then the heap of the native driver.
+    const wsl = qwen4Frames(.auto, 256, .other, 15_568).ok;
+    try std.testing.expectEqual(@as(u32, 138), wsl.plan.dev);
+    try std.testing.expectEqual(@as(u32, 118), wsl.plan.host);
+    try std.testing.expectEqual(row, wsl.row_bytes);
+    try std.testing.expectEqual(x.spareBytes() + 138 * row, wsl.plan.device_bytes);
+    const native = qwen4Frames(.auto, 256, .other, 16_112).ok;
+    try std.testing.expectEqual(@as(u32, 144), native.plan.dev);
+    try std.testing.expectEqual(@as(u32, 112), native.plan.host);
+
+    // Auto on the vulkan_on_d3d12 entry: 142 host frames need 11.05 GiB, over its 7 GiB cap.
+    const short = qwen4Frames(.auto, 256, .vulkan_on_d3d12, 15_568).refused.expert_frames_short;
+    try std.testing.expectEqual(
+        expert_frames.Shortfall{ .need = 142 * row, .budget = 7 << 30 },
+        short.host_short,
+    );
+
+    // A count gives exactly that count, and a count past the experts refuses.
+    for ([_]u32{ 0, 8, 138, 256 }) |n| {
+        const counted = qwen4Frames(.{ .count = n }, 256, .other, 15_568).ok;
+        try std.testing.expectEqual(n, counted.plan.dev);
+        try std.testing.expectEqual(256 - n, counted.plan.host);
+    }
+    const past = qwen4Frames(.{ .count = 257 }, 256, .other, 15_568).refused;
+    try std.testing.expectEqual(@as(u32, 257), past.expert_frames_past_experts.n);
+
+    // A count keeps the host budget of the driver entry: 248 host frames need 19.3 GiB, over the
+    // 7 GiB cap of the vulkan_on_d3d12 entry, and 56 host frames fit it.
+    const low = qwen4Frames(.{ .count = 8 }, 256, .vulkan_on_d3d12, 15_568).refused;
+    try std.testing.expectEqual(
+        expert_frames.Shortfall{ .need = 248 * row, .budget = 7 << 30 },
+        low.expert_frames_short.host_short,
+    );
+    const high = qwen4Frames(.{ .count = 200 }, 256, .vulkan_on_d3d12, 15_568).ok;
+    try std.testing.expectEqual(@as(u32, 200), high.plan.dev);
+    try std.testing.expectEqual(@as(u32, 56), high.plan.host);
+}
+
+test "framesPreflight: a file that fits keeps every expert on the device, spare frames counted" {
+    // 64 experts of the same shape need 7.8 GiB with every expert on the device.
+    const x = qwen4FrameNeeds(64);
+    const need_all = qwen4_fixed + x.spareBytes() + 64 * x.rowBytes();
+    const fits = qwen4Frames(null, 64, .other, 15_568).ok;
+    try std.testing.expectEqual(@as(u32, 64), fits.plan.dev);
+    try std.testing.expectEqual(@as(u32, 0), fits.plan.host);
+    try std.testing.expectEqual(@as(u64, 0), fits.plan.host_bytes);
+
+    // The need holds the spare frames: a plan line one byte under the need refuses.
+    var in: FramesInput = .{
+        .kind = .bench,
+        .needs = x,
+        .flag = null,
+        .fixed = qwen4_fixed,
+        .usable = need_all,
+        .host = 0,
+    };
+    try std.testing.expectEqual(@as(u32, 64), framesPreflight(in).ok.plan.dev);
+    in.usable = need_all - 1;
+    const refusal = framesPreflight(in).refused.expert_frames_needed;
+    try std.testing.expectEqual(need_all, refusal.need_all);
+    try std.testing.expectEqual(Kind.bench, refusal.kind);
+
+    // Auto on a file that fits gives the same plan as no flag.
+    in.flag = .auto;
+    in.usable = need_all;
+    try std.testing.expectEqual(@as(u32, 64), framesPreflight(in).ok.plan.dev);
+}
+
+test "hostFramesBudget: the usable RAM less the RAM plan, under the cap of the driver entry" {
+    const free: u64 = 16 << 30;
+    try std.testing.expectEqual(@as(u64, 14 << 30), hostFramesBudget(.other, free, 0));
+    try std.testing.expectEqual(@as(u64, 13 << 30), hostFramesBudget(.other, free, 1 << 30));
+    try std.testing.expectEqual(@as(u64, 7 << 30), hostFramesBudget(.vulkan_on_d3d12, free, 0));
+    const tight = hostFramesBudget(.vulkan_on_d3d12, 8 << 30, 1 << 30);
+    try std.testing.expectEqual(@as(u64, 6 << 30), tight);
+    try std.testing.expectEqual(@as(u64, 0), hostFramesBudget(.other, free, 15 << 30));
+    try std.testing.expectEqual(std.math.maxInt(u64), hostFramesBudget(.other, null, 0));
 }

@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const Io = std.Io;
+const build_options = @import("build_options");
 
 const args = @import("../args.zig");
 const resolve_mod = @import("../../resolve/resolve.zig");
@@ -19,6 +20,11 @@ const loader = @import("../../io/gguf/loader.zig");
 const rotation_plan = @import("../../runtime/gpu/rotation_plan.zig");
 const tensor_lookup = @import("../../runtime/tensor_lookup.zig");
 const kv_cost = @import("../../runtime/kv_cost.zig");
+// The frame store resolves to `void` on a CPU build, where no runner has expert frames.
+const frame_store = if (build_options.use_vulkan_fused_ops)
+    @import("../../runtime/gpu/frame_store.zig")
+else
+    void;
 
 const log = std.log.scoped(.serve);
 const assert = std.debug.assert;
@@ -27,6 +33,10 @@ const device_placement = resolve_mod.device_placement;
 // -- constants --------------------------------------------------------------
 
 const mib = 1024 * 1024;
+const gib: f64 = 1024 * 1024 * 1024;
+
+/// The longest line of an expert frames refusal or plan, past the model name.
+pub const frames_line_max = 512;
 
 /// The refusal of a slot count below the session count on the CPU runner.
 pub const cpu_slots_fmt = "the CPU runner holds one slot per session, " ++
@@ -169,7 +179,73 @@ pub fn refuse(io: Io, name: []const u8, r: resolve_mod.Refusal) anyerror {
             logKvVramSmall(k);
             return error.KvVramBudgetTooSmall;
         },
+
+        // Refuse the expert frames.
+        .expert_frames_needed => |n| {
+            var buf: [frames_line_max]u8 = undefined;
+            log.err("{s}: {s}", .{ name, framesNeededLine(&buf, n) });
+            return error.VramBudgetExceeded;
+        },
+        .expert_frames_short => |budget| {
+            // Only a fused build plans expert frames.
+            if (comptime frame_store == void) {
+                unreachable;
+            } else {
+                var buf: [frames_line_max]u8 = undefined;
+                log.err("{s}: {s}", .{ name, frame_store.refusalLine(&buf, budget).? });
+                return switch (budget) {
+                    .plan => unreachable,
+                    .device_short => error.VramBudgetExceeded,
+                    .host_short => error.HostRamBudgetTooSmall,
+                };
+            }
+        },
+        .expert_frames_past_experts => |p| return args.fail(
+            io,
+            "--expert-frames {d} is past the {d} experts of a layer of {s}. Use 0 to {d}, " ++
+                "all, or auto",
+            .{ p.n, p.experts, name, p.experts },
+        ),
     }
+}
+
+/// The refusal line of a model whose experts do not all fit the plan line. `run` and
+/// `bench-model` name the flag value that plans the frames. `serve` takes no such flag.
+pub fn framesNeededLine(
+    buf: *[frames_line_max]u8,
+    n: @FieldType(resolve_mod.Refusal, "expert_frames_needed"),
+) []const u8 {
+    assert(n.need_all > n.usable);
+    const advice = switch (n.kind) {
+        .run, .bench => "Pass --expert-frames auto to keep a part of the experts in host memory",
+        .serve => "serve keeps every expert on the device. Use run with --expert-frames auto " ++
+            "to keep a part of the experts in host memory",
+    };
+    return std.fmt.bufPrint(
+        buf,
+        "the model needs {d:.1} GiB of VRAM with every expert on the device, and the plan " ++
+            "line is {d:.1} GiB. {s}",
+        .{ gibOf(n.need_all), gibOf(n.usable), advice },
+    ) catch unreachable;
+}
+
+/// The plan line of the expert frames: the frames of each layer in each tier, and the bytes of
+/// the frames of every layer in each tier. The spare frames are not in `device`.
+pub fn framesPlanLine(buf: *[frames_line_max]u8, f: device_placement.Frames) []const u8 {
+    assert(f.row_bytes > 0);
+    assert(f.plan.host_bytes == @as(u64, f.plan.host) * f.row_bytes);
+    return std.fmt.bufPrint(
+        buf,
+        "expert frames: device_frames={d} host_frames={d} device={d:.2} GiB host={d:.2} GiB",
+        .{ f.plan.dev, f.plan.host, gibOf(f.plan.dev * f.row_bytes), gibOf(f.plan.host_bytes) },
+    ) catch unreachable;
+}
+
+/// The boot fill line of the expert frames: the bytes that the runner copied from the file into
+/// every frame, and the seconds of the fill.
+pub fn logFramesFill(bytes: u64, seconds: f64) void {
+    assert(seconds >= 0);
+    log.info("expert frames: boot fill bytes={d} seconds={d:.2}", .{ bytes, seconds });
 }
 
 /// The boot lines of a whole-model fused placement, in boot order, and its RAM plan. `session` is
@@ -222,8 +298,12 @@ pub fn logFused(
         logPrefixDefault();
     }
 
-    // Log the plan, then the RAM plan.
+    // Log the plan, the frames, then the RAM plan.
     logPlan(f.plan, kv_dtype);
+    if (f.frames) |frames| {
+        var buf: [frames_line_max]u8 = undefined;
+        log.info("{s}", .{framesPlanLine(&buf, frames)});
+    }
 
     return switch (f.ram_plan) {
         .ok => |q| blk: {
@@ -532,6 +612,10 @@ fn refuseWholeModelSplit(io: Io, pin: ?u32) anyerror {
     return args.fail(io, "--gpu-layers auto" ++ served, .{});
 }
 
+fn gibOf(bytes: u64) f64 {
+    return @as(f64, @floatFromInt(bytes)) / gib;
+}
+
 fn logKvVramSmall(k: @FieldType(resolve_mod.Refusal, "kv_vram_small")) void {
     if (k.clamp) |c| {
         logClamp(c);
@@ -639,4 +723,37 @@ test "draftChoice: the CPU runner drafts, and every plain boot with asked drafts
     inline for (std.meta.fields(DraftPlace)) |f| {
         try std.testing.expectEqual(DraftChoice.off, draftChoice(off, @enumFromInt(f.value)));
     }
+}
+
+test "framesNeededLine: the line holds the need, the plan line, and the flag value" {
+    var buf: [frames_line_max]u8 = undefined;
+    const line = framesNeededLine(&buf, .{
+        .kind = .run,
+        .need_all = 24_093_170_816,
+        .usable = 14_283_702_272,
+    });
+    try std.testing.expectEqualStrings("the model needs 22.4 GiB of VRAM with every expert on " ++
+        "the device, and the plan line is 13.3 GiB. Pass --expert-frames auto to keep a part " ++
+        "of the experts in host memory", line);
+    const served = framesNeededLine(&buf, .{ .kind = .serve, .need_all = 2, .usable = 1 });
+    try std.testing.expect(std.mem.indexOf(u8, served, "run with --expert-frames auto") != null);
+}
+
+test "framesPlanLine: the frames of each tier and their bytes" {
+    var buf: [frames_line_max]u8 = undefined;
+    const row: u64 = 83_558_400;
+    const line = framesPlanLine(&buf, .{
+        .plan = .{
+            .dev = 138,
+            .host = 118,
+            .unframed = 0,
+            .device_bytes = 49_938_432 + 138 * row,
+            .host_bytes = 118 * row,
+        },
+        .row_bytes = row,
+    });
+    try std.testing.expectEqualStrings(
+        "expert frames: device_frames=138 host_frames=118 device=10.74 GiB host=9.18 GiB",
+        line,
+    );
 }

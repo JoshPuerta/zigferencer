@@ -503,6 +503,29 @@ A CPU runner that drafts holds more state: the draft GDN slabs, the kept GDN inp
 
 A fused runner that drafts holds the same kinds of state on the device: the block weights, the block KV, the draft region of each recurrent layer, the kept GDN inputs, the hidden rows, and the extra logits rows. `fused_drafts.vram` sizes it. The draft state is a term of the VRAM preflight and of its boot line. It is not a reservation of `KvPlan`, so the plan sizes the window without it. When the draft state does not fit beside the plan, the run decodes plain and logs one line that says so.
 
+### Expert Frames
+
+A mixture-of-experts model can hold more expert bytes than the card holds. Expert frames keep each expert of a layer in one frame. A frame in device memory is a device frame, and a frame in host-visible memory is a host frame. A kernel reads an expert from either tier, so the logits do not depend on the frame counts. `core/expert_frames.zig` holds the frame table of each layer and the pure function `planFrames`, which gives the frame counts from two byte budgets. `runtime/gpu/frame_store.zig` holds the bytes. No path learns a capacity from a failed allocation, because a failed host-visible allocation can remove the device.
+
+A fused runner that declares the two static functions `residentVramBytes` and `frameNeeds` gets a frame preflight at boot. `residentVramBytes` gives the device bytes outside the frames. `frameNeeds` gives a `FrameNeeds` value: the bytes of one frame of each layer, the experts, the picks of one row, and the spare frames of each size class. The boot reads both before it opens a device, and `framesPreflight` of `resolve/device_placement.zig` runs on byte figures alone:
+
+| `--expert-frames` | Device budget of the frames | Host budget | Refusal |
+| --- | --- | --- | --- |
+| none or `all` | every expert, plus the spare frames | none | `expert_frames_needed` when the need is past the plan line |
+| `auto` | the plan line less the KV, the logits, the scratch, the resident weights, and the tables | the host budget below | `expert_frames_short`, with the line of `frame_store.refusalLine` |
+| `N` | `N` device frames per layer, plus the spare frames | a host frame for each other expert | `expert_frames_past_experts` for `N` past the experts |
+
+The refusal of a model that does not fit is one line before any allocation. It names the need with every expert on the device, the plan line, and `--expert-frames auto`. A plan prints the line `expert frames: device_frames= host_frames= device= host=`. `run`, `bench-model`, and `dump` take `--expert-frames`. `bench-model` and `dump` also take the developer byte budgets `--expert-device-mib` and `--expert-host-mib`. `serve` does not take it, so `serve` keeps every expert on the device or refuses.
+
+The host budget of the frames depends on the driver entry (`limits.host_frames_max`):
+
+| Driver entry | Host budget |
+| --- | --- |
+| `other` | 7/8 of the free RAM (`limits.ramUsable`) less the RAM plan of the boot |
+| `vulkan_on_d3d12` | the lower of that figure and `limits.host_frames_max_vulkan_on_d3d12` (7 GiB) |
+
+The Inkling-2 fused runner declares no frame needs. It takes `--expert-frames N` and the byte budgets, plans its own frames at init, and refuses `auto`.
+
 ### Why Fixed Slots (No Paged Attention Yet)
 
 Each slot reserves its full `window` upfront, even for short conversations. Production engines like vLLM use **PagedAttention** (fixed-size memory blocks mapped through a per-session block table) to eliminate internal fragmentation and share prefix blocks across sessions without copying.
@@ -782,9 +805,15 @@ the time of the draft steps.
   its split in `core/tokenizer/bpe.zig`. A name that the table does not hold refuses the file.
 - A new CPU kernel: the scalar reference in `ops/naive.zig`. A SIMD form of the same name goes in
   `ops/simd.zig` and `ops/simd_pf.zig`.
-- A new GPU kernel: the shader in `ops_vulkan/shaders/`, one entry in `vulkan_shaders` of
-  `build.zig`, a kernel struct in `ops_vulkan/kernels/`, and its pipeline in
-  `runtime/gpu/fused_pipelines.zig`.
+- A new GPU kernel: the shader in `ops_vulkan/shaders/`, one row in a shader table, the embed
+  and the name of its blob in the blob file of that table, a kernel struct in
+  `ops_vulkan/kernels/`, and its pipeline in `runtime/gpu/fused_pipelines.zig`. The tables are
+  `vulkan_shaders` of `build.zig` with the blob file `ops_vulkan/kernels/spirv.zig`,
+  `q8_shaders` of `build.zig` with `ops_vulkan/kernels/spirv_q8.zig` for the q8 input form,
+  `ops_vulkan/shaders/table_experts.zig` with `ops_vulkan/kernels/spirv_experts.zig` for the
+  expert kernels, and `ops_vulkan/shaders/table_gated.zig` with
+  `ops_vulkan/kernels/spirv_gated.zig` for the gated residual kernels. `build.zig` reads every
+  table.
 - A new boot decision or refusal: a function in `resolve/`, and its message in
   `cli/boot/boot_lines.zig`.
 - A new flag: a field in the flag struct of the command. A flag of every boot goes in
