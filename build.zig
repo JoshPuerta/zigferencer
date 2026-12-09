@@ -30,11 +30,21 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const limits = @import("src/core/limits.zig");
+const shader_rows = @import("src/ops_vulkan/shaders/shader_rows.zig");
+const table_experts = @import("src/ops_vulkan/shaders/table_experts.zig");
+const table_gated = @import("src/ops_vulkan/shaders/table_gated.zig");
 
 const Compile = std.Build.Step.Compile;
 const Module = std.Build.Module;
 const Step = std.Build.Step;
+const ShaderRow = shader_rows.ShaderRow;
 const print = std.fmt.comptimePrint;
+const spanDefines = shader_rows.spanDefines;
+const spanVariant = shader_rows.spanVariant;
+const spanFamily = shader_rows.spanFamily;
+const spanFamilyOf = shader_rows.spanFamilyOf;
+const frames_define = shader_rows.frames_define;
+const moe_topk_defines = shader_rows.moe_topk_defines;
 
 // -- constants: shader defines ----------------------------------------------
 
@@ -117,74 +127,10 @@ const reduce_defines = [_][]const u8{
     print("GRID_X={d}u", .{limits.reduce_grid_x}),
 };
 
-/// The defines of the Q2_0 span matvec at `rows` rows, form A (f32 input). The shader sizes its
-/// arrays by OUTPUTS and ROWS, so those values take no `u` suffix.
-fn spanDefines(comptime rows: u32) [4][]const u8 {
-    return spanDefinesOf(rows, "INPUT_F32");
-}
-
-/// The span defines at `rows` rows with the input form `input`: `INPUT_F32` or `INPUT_Q8`.
-fn spanDefinesOf(comptime rows: u32, comptime input: []const u8) [4][]const u8 {
-    std.debug.assert(rows >= 1);
-    std.debug.assert(rows <= limits.span_rows_max);
-    return .{
-        print("GRID_X={d}u", .{limits.reduce_grid_x}),
-        print("OUTPUTS={d}", .{limits.span_outputs}),
-        print("ROWS={d}", .{rows}),
-        input,
-    };
-}
-
-/// The router bounds of the MoE kernels. They size the LDS arrays, and the wrappers refuse a
-/// larger router or step.
-const moe_topk_defines = [_][]const u8{
-    print("EXPERTS_MAX={d}u", .{limits.moe_experts_max}),
-    print("USED_MAX={d}u", .{limits.moe_used_max}),
-};
 const moe_groups_defines = [_][]const u8{
     print("EXPERTS_MAX={d}u", .{limits.moe_experts_max}),
     print("PAIRS_MAX={d}u", .{limits.moe_group_pairs_max}),
 };
-
-/// The shared main of the span kernels. Each span kernel includes it.
-const span_includes = [_][]const u8{"span_body.glsl"};
-
-/// A span kernel at one row count. `glslc` reports no include, so the entry names the body.
-fn spanVariant(name: []const u8, source: []const u8, defines: []const []const u8) Shader {
-    return .{ .name = name, .source = source, .defines = defines, .includes = &span_includes };
-}
-
-/// A span kernel at each row count, one blob per count from 1 to `limits.span_rows_max`. Blob
-/// `<stem>_rows<R>` compiles `<source>.comp` with the span defines and `extra`.
-fn spanFamily(
-    comptime stem: []const u8,
-    comptime source: []const u8,
-    comptime extra: []const []const u8,
-) [limits.span_rows_max]Shader {
-    return spanFamilyOf(stem, source, extra, "INPUT_F32");
-}
-
-/// `spanFamily` with the input form `input`.
-fn spanFamilyOf(
-    comptime stem: []const u8,
-    comptime source: []const u8,
-    comptime extra: []const []const u8,
-    comptime input: []const u8,
-) [limits.span_rows_max]Shader {
-    // Each blob formats its defines at comptime, which takes more branches than the default quota.
-    @setEvalBranchQuota(100_000);
-    var family: [limits.span_rows_max]Shader = undefined;
-    for (&family, 1..) |*shader, rows| {
-        const defines = spanDefinesOf(rows, input) ++ extra[0..extra.len].*;
-        shader.* = spanVariant(print("{s}_rows{d}", .{ stem, rows }), source, &defines);
-    }
-    return family;
-}
-
-/// The frame form of a grouped span kernel: the kernel finds the weights of an expert through the
-/// frame table of its layer, in the device part or in the host part. `LinearGroup.Quant` binds the
-/// same list.
-const frames_define = "FRAMES";
 
 /// The GDN kernels of a file that folds `ssm_out` in the grouped head order.
 const grouped_heads_define = "GROUPED_HEADS";
@@ -208,8 +154,9 @@ const shader_dir = "src/ops_vulkan/shaders";
 
 /// The shaders that `-Druntime=vulkan` compiles. To add a kernel, add one entry and the `.comp`
 /// file. A variant compiles the source of another shader with other defines. An entry names every
-/// file that its source includes.
-const vulkan_shaders = [_]Shader{
+/// file that its source includes. The expert kernels and the gated residual kernels keep their
+/// rows in table files of `src/ops_vulkan/shaders`, so each kernel area edits a file of its own.
+const vulkan_shaders = [_]ShaderRow{
     .{ .name = "vec_add" },
     .{ .name = "linear_q8_0" },
     .{ .name = "linear_q8_0_reduce", .defines = &q8_reduce_defines },
@@ -297,7 +244,8 @@ const vulkan_shaders = [_]Shader{
     spanFamily("linear_q6_k_softcap", "linear_q6_k_span", &.{"SOFTCAP"}) ++
     spanFamily("linear_q2_0_frames", "linear_q2_0_span", &.{ "GROUPED", frames_define }) ++
     spanFamily("linear_iq4_nl_frames", "linear_iq4_nl_group", &.{frames_define}) ++
-    spanFamily("linear_iq2_xxs_situ_frames", "linear_iq2_xxs_group", &.{ "SITU", frames_define });
+    spanFamily("linear_iq2_xxs_situ_frames", "linear_iq2_xxs_group", &.{ "SITU", frames_define }) ++
+    table_experts.rows ++ table_gated.rows;
 
 /// The quantize epilogue of the q8 input form. The mix and control blobs that write an expert
 /// input include it.
@@ -305,7 +253,7 @@ const q8_quantize_includes = [_][]const u8{"q8_quantize.glsl"};
 
 /// The shaders of the q8 input form. Only `-Dmatmul-input=q8` compiles them into the binary, and
 /// the lint compiles them in every build.
-const q8_shaders = [_]Shader{
+const q8_shaders = [_]ShaderRow{
     .{
         .name = "inkling_mix_q8",
         .source = "inkling_mix",
@@ -364,6 +312,8 @@ const vulkan_integration_tests = [_][]const u8{
     "tests/vulkan_prefill_kernels_test.zig",
     "tests/vulkan_inkling_kernels_test.zig",
     "tests/vulkan_inkling_attention_test.zig",
+    "tests/vulkan_kquant_group_test.zig",
+    "tests/vulkan_gated_residual_test.zig",
 };
 
 /// The tests that reach a fused or a hybrid runner. `src/main.zig` re-exports those runners under
@@ -378,6 +328,8 @@ const fused_integration_tests = [_][]const u8{
     "tests/inkling_vulkan_frames_test.zig",
     "tests/llama_hybrid_residency_test.zig",
     "tests/llama_hybrid_serve_test.zig",
+    "tests/qwen4_vulkan_runner_test.zig",
+    "tests/qwen4_vulkan_frames_test.zig",
 };
 
 /// The tests of the q8 input form. They reference the q8 blobs, so they compile only under
@@ -444,22 +396,6 @@ const OpsBackendResolved = enum { naive, simd, simd_pf, vulkan_fused };
 const RuntimeOption = enum { cpu, vulkan };
 const AttnKernelOption = enum { split };
 const MatmulInputOption = enum { f32, q8 };
-
-/// One entry of `vulkan_shaders`. The import name that source passes to `@embedFile` is
-/// `<name>.spv`, and the file is `src/ops_vulkan/shaders/<source>.comp`.
-const Shader = struct {
-    name: []const u8,
-    /// The `.comp` stem, when it differs from `name`.
-    source: ?[]const u8 = null,
-    defines: []const []const u8 = &.{},
-    /// The files of `src/ops_vulkan/shaders` that the source includes. `glslc` reports no include
-    /// to the build, so an edit of a file that this list lacks leaves a stale blob.
-    includes: []const []const u8 = &.{},
-
-    fn variant(name: []const u8, source: []const u8, defines: []const []const u8) Shader {
-        return .{ .name = name, .source = source, .defines = defines };
-    }
-};
 
 /// The build options, resolved once by `readConfig`.
 const Config = struct {
@@ -1060,7 +996,7 @@ fn wireVulkan(b: *std.Build, config: Config, modules: Modules) void {
     }
 }
 
-fn addShaderImport(b: *std.Build, exe_mod: *Module, shader: Shader) void {
+fn addShaderImport(b: *std.Build, exe_mod: *Module, shader: ShaderRow) void {
     const import_name = b.fmt("{s}.spv", .{shader.name});
     const spv = addGlslc(b, shader, false);
     exe_mod.addAnonymousImport(import_name, .{ .root_source_file = spv });
@@ -1068,7 +1004,7 @@ fn addShaderImport(b: *std.Build, exe_mod: *Module, shader: Shader) void {
 
 /// Compile one shader entry and return the blob. The release build passes `strict = false`, because
 /// a newer `glslc` can add a warning and the build must not depend on that. The lint passes true.
-fn addGlslc(b: *std.Build, shader: Shader, strict: bool) std.Build.LazyPath {
+fn addGlslc(b: *std.Build, shader: ShaderRow, strict: bool) std.Build.LazyPath {
     // `--target-env=vulkan1.2` keeps the output within the version the target driver advertises.
     const glslc = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.2", "-O" });
     if (strict) {

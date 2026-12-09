@@ -35,6 +35,8 @@ const linear_head = @import("kernels/linear_head.zig");
 const inkling_attn = @import("kernels/inkling_attn.zig");
 const memory_roof = @import("kernels/memory_roof.zig");
 const pipeline_stats_mod = @import("kernels/pipeline_stats.zig");
+const gated_residual_mod = @import("kernels/gated_residual.zig");
+const engram_mod = @import("kernels/engram.zig");
 
 comptime {
     if (!build_options.use_vulkan) {
@@ -49,6 +51,8 @@ comptime {
 // The shader blobs and their names.
 pub const spv_names = spirv.spv_names;
 pub const SpvName = spirv.SpvName;
+pub const spirv_experts = spirv.experts;
+pub const spirv_gated = spirv.gated;
 
 // The pipeline chain and the descriptor helpers.
 pub const Pipeline = pipeline.Pipeline;
@@ -164,6 +168,10 @@ pub const InklingAttention = inkling_attn.InklingAttention;
 pub const checkInklingAttention = inkling_attn.check;
 pub const guardInklingHeads = inkling_attn.guardHeads;
 
+// The gated residual kernels and the engram gate of the Qwen4 family, by file.
+pub const gated_residual = gated_residual_mod;
+pub const engram = engram_mod;
+
 // The device timestamps, the memory roof probe, and the pipeline statistics.
 pub const GpuProfile = @import("gpu_profile.zig").GpuProfile;
 pub const MemoryRoof = memory_roof.MemoryRoof;
@@ -190,4 +198,8 @@ test {
     _ = inkling_attn;
     _ = memory_roof;
     _ = pipeline_stats_mod;
+    _ = spirv_experts;
+    _ = spirv_gated;
+    _ = gated_residual_mod;
+    _ = engram_mod;
 }

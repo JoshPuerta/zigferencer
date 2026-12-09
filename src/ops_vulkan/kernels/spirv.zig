@@ -844,10 +844,15 @@ pub const q8 = if (build_options.matmul_input == .q8) @import("spirv_q8.zig") el
     pub const spv_name_list = [_]SpvName{};
 };
 
+/// The blobs of the expert kernels and of the gated residual kernels. Each file holds the embeds,
+/// the names, and the ordered blobs of one shader table file.
+pub const experts = @import("spirv_experts.zig");
+pub const gated = @import("spirv_gated.zig");
+
 /// The name of each SPIR-V blob, keyed by its address. A trace build reads it to name the shader
 /// of a recorded dispatch, and a build without trace holds an empty table.
 pub const spv_names: []const SpvName = if (core_log.hot)
-    &(base_spv_names ++ q8.spv_name_list)
+    &(base_spv_names ++ q8.spv_name_list ++ experts.spv_name_list ++ gated.spv_name_list)
 else
     &.{};
 
@@ -1061,7 +1066,8 @@ test "spv_names holds an entry for every SPIR-V blob of this file" {
 
     try std.testing.expect(declared > 0);
     if (core_log.hot) {
-        try std.testing.expectEqual(declared + q8.spv_name_list.len, spv_names.len);
+        const tables = experts.spv_name_list.len + gated.spv_name_list.len;
+        try std.testing.expectEqual(declared + q8.spv_name_list.len + tables, spv_names.len);
     }
 }
 
@@ -1099,7 +1105,7 @@ test "every blob of ordered_blobs marks each float add and multiply NoContractio
 /// Parse every blob of `namespace`, and check that each blob that `names` lists or that a prefix
 /// of `prefixes` matches marks every float add and multiply NoContraction. Each name and each
 /// prefix must match a blob. Returns the count of the parsed blobs.
-fn checkOrdered(
+pub fn checkOrdered(
     comptime namespace: type,
     comptime names: []const []const u8,
     comptime prefixes: []const []const u8,
@@ -1142,6 +1148,34 @@ fn checkOrdered(
     }
 
     return parsed;
+}
+
+/// Check that `list` names each blob of `namespace` once, by its address and its name, and that
+/// `list` holds no other entry.
+pub fn checkNames(comptime namespace: type, list: []const SpvName) !void {
+    // The loop walks every declaration of the namespace at compile time.
+    @setEvalBranchQuota(200_000);
+    var declared: usize = 0;
+    inline for (@typeInfo(namespace).@"struct".decls) |decl| {
+        if (comptime !std.mem.endsWith(u8, decl.name, "_spv")) continue;
+
+        const name = decl.name[0 .. decl.name.len - "_spv".len];
+        const code: *const anyopaque = &@field(namespace, decl.name);
+        var hits: usize = 0;
+        for (list) |entry| {
+            if (entry.code == code and std.mem.eql(u8, entry.name, name)) {
+                hits += 1;
+            }
+        }
+
+        std.testing.expectEqual(1, hits) catch |err| {
+            std.log.err("spv_name_list holds {d} entries for {s}", .{ hits, name });
+            return err;
+        };
+        declared += 1;
+    }
+
+    try std.testing.expectEqual(declared, list.len);
 }
 
 test "floatOps counts the float operations that lack the mark, and refuses a cut module" {
