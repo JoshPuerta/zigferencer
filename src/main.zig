@@ -49,6 +49,7 @@ pub const op_requires = @import("core/op_requires.zig");
 pub const registry = @import("core/registry.zig");
 pub const slab_arena = @import("core/utils/slab_arena.zig");
 pub const step_stats = @import("core/step_stats.zig");
+pub const surface = @import("core/surface.zig");
 pub const tensor = @import("core/tensor.zig");
 pub const time = @import("core/utils/time.zig");
 pub const vocab = @import("core/tokenizer/vocab.zig");
@@ -110,6 +111,7 @@ pub const resolve = @import("resolve/resolve.zig");
 
 // runtime/: runners, sessions, sampling, caches, thread pool
 pub const attn_record = @import("runtime/gpu/attn_record.zig");
+pub const cpu_ops = @import("runtime/cpu_ops.zig");
 pub const cpu_profile = @import("runtime/cpu_profile.zig");
 const cpu_runner = @import("runtime/cpu_runner.zig");
 pub const draft_round = @import("runtime/draft_round.zig");
@@ -449,6 +451,8 @@ test {
     _ = @import("os/threads.zig");
     _ = kv_cost;
     _ = op_requires;
+    _ = surface;
+    _ = cpu_ops;
     _ = serve_protocol;
     _ = serve_residency;
     _ = serve_scheduler;

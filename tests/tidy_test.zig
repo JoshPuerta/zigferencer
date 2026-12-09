@@ -50,10 +50,16 @@
 //!     stops at `unreachable` when a cancel ends one of its own requests. The
 //!     rule skips each line that names `File`, a trailing comment included,
 //!     because a file reader has the same call names.
+//! 15. `docs/extending.md` lists each promised surface as its table in code
+//!     states it. A fenced block "```text <marker>" holds the lines of one
+//!     surface, and the test prints the lines of the code on a difference.
 
 const std = @import("std");
+const zigferencer = @import("zigferencer");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
+const surface = zigferencer.surface;
+const backend_surface = zigferencer.cpu_ops.backend_surface;
 
 // -- constants --------------------------------------------------------------
 
@@ -70,6 +76,13 @@ const comptime_label = "//! Comptime.";
 const sleep_token = "sleep" ++ "(";
 const testing_token = "std." ++ "testing";
 const print_token = "std.debug." ++ "print(";
+
+/// The page of the promised surfaces, and the marker and the lines of each block on it.
+const surface_page = "docs/extending.md";
+const surface_blocks = [_]struct { marker: []const u8, lines: []const u8 }{
+    .{ .marker = "cpu-backend-required", .lines = surface.text(&backend_surface, .required) },
+    .{ .marker = "cpu-backend-optional", .lines = surface.text(&backend_surface, .optional) },
+};
 
 /// Files that import `std.testing` and sleep in production code on purpose.
 const sleep_allowed = [_][]const u8{
@@ -1403,6 +1416,31 @@ test "every script and the Makefile keep the script rules" {
         if (std.mem.endsWith(u8, entry.path, ".pyc")) continue;
 
         breaks += try checkScript(gpa, dir, "tools", entry.path);
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), breaks);
+}
+
+test "docs/extending.md lists each promised surface as the code states it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const page = try cwd.readFileAlloc(io, surface_page, gpa, .limited(max_file_bytes));
+    defer gpa.free(page);
+
+    var breaks: usize = 0;
+    for (surface_blocks) |block| {
+        const body = surface.pageBlock(page, block.marker);
+        if (body != null and std.mem.eql(u8, body.?, block.lines)) continue;
+
+        breaks += 1;
+        const what = if (body == null) "has no block" else "differs from the code in block";
+        std.debug.print("{s}: {s} '```text {s}'. The code states these lines:\n{s}\n", .{
+            surface_page,
+            what,
+            block.marker,
+            block.lines,
+        });
     }
 
     try std.testing.expectEqual(@as(usize, 0), breaks);

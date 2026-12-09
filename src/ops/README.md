@@ -35,8 +35,9 @@ what it does not override. So every backend offers the same names, and a missing
 fallback, never a gap. The decodes of `quant_decode.zig` follow the same rule: `naive` re-exports
 its dequants and its scalar Q4_K, Q5_K, IQ2_XXS, and IQ4_NL linears. The SIMD files take the
 vector Q4_K, Q5_K, IQ2_XXS, IQ4_NL, and Q6_K linears of `linear_simd.zig` and the naive Q4_K
-decode. `runtime/linear_dispatch` reads these names, so a backend without them refuses those
-weight types.
+decode. Every build checks the three backends against `backend_surface` of `runtime/cpu_ops.zig`,
+the names that the engine reads. A backend that lacks one stops the build. `docs/extending.md`
+lists the same names.
 
 | Value | File | Holds | Made by | Read by |
 | --- | --- | --- | --- | --- |
