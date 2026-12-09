@@ -865,7 +865,7 @@ pub fn FusedRunner(comptime Family: type) type {
 
         /// Record the decode command buffer for `pos` and stop: no submit. The profile must stay
         /// at the process level, so the timing is the record cost.
-        pub fn probeRecord(self: *Self, pos: u32) !void {
+        pub fn benchRecord(self: *Self, pos: u32) !void {
             assert(self.commands.prof.level == span.gpuLevel());
             assert(pos < self.max_seq);
 
@@ -876,7 +876,7 @@ pub fn FusedRunner(comptime Family: type) type {
 
         /// Record one `stepBatch` of `rows` and stop: no submit. The `record` mode of
         /// `bench-decode-host --rows` times it as the record cost of a serve step.
-        pub fn probeRecordBatch(self: *Self, rows: []const StepRow) !void {
+        pub fn benchRecordBatch(self: *Self, rows: []const StepRow) !void {
             assert(self.commands.prof.level == span.gpuLevel());
 
             const n_logits = try step_row.validateRows(
@@ -886,7 +886,7 @@ pub fn FusedRunner(comptime Family: type) type {
                 self.max_seq,
             );
             assert(n_logits <= self.logit_rows_max);
-            // The probe submits nothing, so it takes no verify run, which needs a commit.
+            // The bench record submits nothing, so it takes no verify run, which needs a commit.
             _ = try step_row.verifyRun(rows, 0);
 
             try self.commands.checkWait();
@@ -894,9 +894,9 @@ pub fn FusedRunner(comptime Family: type) type {
             self.commands.probe_recorded = false;
         }
 
-        /// Record once without the one-time-submit flag, so `probeSubmitWait` can submit the same
+        /// Record once without the one-time-submit flag, so `benchSubmitWait` can submit the same
         /// buffer again. A resubmit repeats the KV and state writes, so its output has no meaning.
-        pub fn probeRecordReusable(self: *Self, pos: u32) !void {
+        pub fn benchRecordReusable(self: *Self, pos: u32) !void {
             assert(self.commands.prof.level == span.gpuLevel());
             assert(pos < self.max_seq);
 
@@ -906,8 +906,8 @@ pub fn FusedRunner(comptime Family: type) type {
             self.commands.probe_recorded = true;
         }
 
-        /// Submit the buffer that `probeRecordReusable` recorded, and wait on its fence.
-        pub fn probeSubmitWait(self: *Self) !void {
+        /// Submit the buffer that `benchRecordReusable` recorded, and wait on its fence.
+        pub fn benchSubmitWait(self: *Self) !void {
             assert(self.commands.probe_recorded);
 
             try self.commands.submitWaitUntimed();

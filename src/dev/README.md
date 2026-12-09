@@ -1,7 +1,7 @@
 # Developer commands
 
 `zigferencer-dev` is the release binary plus the commands of this directory: the benches, the kernel
-checks, the demo, the tokenizer dump, and the Inkling-2 dump. `dev_main.zig` roots a module of its
+checks, the demo, the tokenizer dump, and the checkpoint dump. `dev_main.zig` roots a module of its
 own, and `build.zig` gives that module the `zigferencer` module as an import. The `zigferencer`
 module holds no path back, so the release binary cannot hold a file of this directory.
 
@@ -18,8 +18,8 @@ module holds no path back, so the release binary cannot hold a file of this dire
 | `bench_decode_host_cmd.zig` | `bench-decode-host`: the host steps of one decode step. |
 | `dispatch_list_cmd.zig` | `dispatch-list`: the Vulkan commands of seven runner sections. |
 | `compare_logits_cmd.zig` | `compare-logits REF CAND`: the entry-by-entry distance of the logits files of a reference run and a candidate run. |
-| `inkling_dump/inkling_dump_cmd.zig` | `inkling-dump`: the flags, the step plan, and the run of an Inkling-2 file with a file probe. |
-| `inkling_dump/inkling_dump_probe.zig` | The file probe, the selection of `--checkpoints` and `--visits`, and the dump files: `data.bin` and `index.tsv`. |
+| `dump/dump_cmd.zig` | `dump`: the flags, the step plan, and the run of the CPU runner of the architecture of a file with a file probe, through the probe entry of the runner surface. `--backend gpu` runs the Inkling-2 GPU runner. |
+| `dump/dump_probe.zig` | The file probe and the selection of `--checkpoints` and `--visits` for the checkpoint enum of a runner, the dump files `data.bin` and `index.tsv`, and the routes file. |
 | `bench_model/bench_model_cmd.zig` | `bench-model`: the flags, the load, and the choice of path. |
 | `bench_model/bench_model_common.zig` | `Options`, `Bench`, `loadAndRun`, and the other shared values. |
 | `bench_model/bench_model_host.zig` | The path of the CPU backends. |

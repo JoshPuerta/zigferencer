@@ -29,8 +29,8 @@
 //! pair. The expert sum then adds the down rows of a row in rank order. Gather and scatter copy,
 //! so each row keeps its solo bits.
 //!
-//! Probe. The forward takes a probe type at comptime (`probe.zig`). `stepBatch` takes `NoProbe`,
-//! so the product step holds no probe code.
+//! Probe. The forward takes a probe type at comptime (`../probe.zig`). The checkpoints are the
+//! enum of `checkpoint.zig`. `stepBatch` takes `NoProbe`, so the product step holds no probe code.
 //!
 //! Comptime. `AttendUnits` builds the pool unit of the attention for the KV element type, and
 //! the probe type selects the probe calls at build time.
@@ -55,7 +55,7 @@ const inkling = @import("../../ops/inkling.zig");
 const moe = @import("../../ops/moe.zig");
 const visits = @import("visits.zig");
 const weights_mod = @import("weights.zig");
-const probe_mod = @import("probe.zig");
+const probe_mod = @import("../probe.zig");
 
 const ops = @import("../cpu_ops.zig").ops;
 
@@ -63,7 +63,6 @@ const Allocator = std.mem.Allocator;
 const StepRow = step_row.StepRow;
 const Visit = visits.Visit;
 const Weights = weights_mod.Weights;
-const Checkpoint = probe_mod.Checkpoint;
 const assert = std.debug.assert;
 
 const log = std.log.scoped(.runner);
@@ -297,6 +296,9 @@ pub const InklingRunner = struct {
 
     pub const Error = step_row.Error || weights_mod.Error || error{PositionNotNext};
 
+    /// The checkpoints of the probe entry.
+    pub const Checkpoint = @import("checkpoint.zig").Checkpoint;
+
     /// What `init` takes beside the arena and the model.
     pub const Options = struct {
         /// The slot count and the window.
@@ -437,11 +439,12 @@ pub const InklingRunner = struct {
 
     /// Advance every row one position. The header states the step.
     pub fn stepBatch(self: *Self, rows: []const StepRow) Error!void {
-        return self.stepBatchProbed(rows, probe_mod.NoProbe{});
+        return self.stepBatchProbed(rows, probe_mod.NoProbe(Checkpoint){});
     }
 
     /// `stepBatch` with a probe that sees each checkpoint of each row.
     pub fn stepBatchProbed(self: *Self, rows: []const StepRow, probe: anytype) Error!void {
+        comptime probe_mod.assertProbe(@TypeOf(probe), Checkpoint);
         const n_logits = try step_row.validateRows(rows, self.n_slots, self.max_rows, self.max_seq);
         // The runner holds no draft state, so a draft row is a typed refusal.
         const run = try step_row.verifyRun(rows, 0);
@@ -1182,12 +1185,25 @@ fn store(comptime E: type, dst: []E, src: []const f32) void {
     }
 }
 
-fn note(probe: anytype, cp: Checkpoint, v: ?u32, r: StepRow, part: u32, values: []const f32) void {
+fn note(
+    probe: anytype,
+    cp: InklingRunner.Checkpoint,
+    v: ?u32,
+    r: StepRow,
+    part: u32,
+    values: []const f32,
+) void {
     if (comptime !probe_mod.isActive(@TypeOf(probe))) return;
     probe.floats(cp, v, r, part, values);
 }
 
-fn noteIds(probe: anytype, cp: Checkpoint, v: ?u32, r: StepRow, values: []const u32) void {
+fn noteIds(
+    probe: anytype,
+    cp: InklingRunner.Checkpoint,
+    v: ?u32,
+    r: StepRow,
+    values: []const u32,
+) void {
     if (comptime !probe_mod.isActive(@TypeOf(probe))) return;
     probe.ids(cp, v, r, 0, values);
 }
@@ -1324,6 +1340,8 @@ fn expectSameBits(want: []const f32, got: []const f32) !void {
 const RecordProbe = struct {
     pub const active = true;
 
+    const Checkpoint = InklingRunner.Checkpoint;
+
     const Key = struct { pos: u32, visit: u32, cp: Checkpoint, part: u32 };
     const Map = std.AutoHashMap(Key, u64);
 
@@ -1420,13 +1438,15 @@ test {
     _ = visits;
     _ = weights_mod;
     _ = probe_mod;
+    _ = @import("checkpoint.zig");
     _ = @import("reference_test.zig");
 }
 
 test "InklingRunner: the surface of a runner with recurrent state" {
     comptime runner_surface.requireSurface(InklingRunner, kv_budget.KvPlan);
     comptime runner_surface.requireRecurrentState(InklingRunner);
-    comptime probe_mod.assertProbe(RecordProbe);
+    comptime probe_mod.assertProbe(RecordProbe, InklingRunner.Checkpoint);
+    comptime std.debug.assert(runner_surface.hasProbeEntry(InklingRunner));
 }
 
 test "InklingRunner: the visit plan of the tiny file" {

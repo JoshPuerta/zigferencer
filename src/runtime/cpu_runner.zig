@@ -4,7 +4,8 @@
 //! bookkeeping of each step. Every numerical op writes into a slice that the runner owns.
 //!
 //! Comptime. `assertFamily` checks `Family`, `findRole` names each weight role, and
-//! `core_log.hot` removes the trace code.
+//! `core_log.hot` removes the trace code. `ProbeKernels` builds the kernel set of a probed step
+//! for its probe type, and a product step never builds it.
 //!
 //! Family. What differs between two families comes from `Family`: the weight roles and their GGUF
 //! names, the width of each activation, the KV index of each layer, the size of the recurrent
@@ -81,6 +82,12 @@
 //! draft logits in their own row. A runner with drafting off allocates none of this, and its steps
 //! run the ops of a runner without a block.
 //!
+//! Probe. `stepBatchProbed` is the probe entry (`probe.zig`). It hands the probe `embed` for each
+//! row, then for each layer the first residual and `ffn_residual`, then `final_norm` and `logits`
+//! for each logits row. The visit of a layer checkpoint is the layer index. The first residual is
+//! `attn_residual` on a KV layer and `mixer_residual` on a recurrent layer, because a recurrent
+//! layer has no attention. `stepBatch` takes `NoProbe`, so the product step holds no probe code.
+//!
 //! Blobs. A prefix snapshot moves the state of a slot to and from a host blob by memcpy. The blob
 //! walks the layers in model order: the K rows, then the V rows of a KV layer, and the recurrent
 //! slab, then the conv slab of a recurrent layer. A fused runner walks the same regions in the same
@@ -110,6 +117,7 @@ const tensor_lookup = @import("tensor_lookup.zig");
 const layer_kernels = @import("layer_kernels.zig");
 const cpu_layer_kernels = @import("cpu_layer_kernels.zig");
 const CpuLayerKernels = cpu_layer_kernels.CpuLayerKernels;
+const probe_mod = @import("probe.zig");
 
 const Allocator = std.mem.Allocator;
 const Activation = layer_kernels.Activation;
@@ -133,6 +141,17 @@ const log_layer = std.log.scoped(.layer);
 const LayerTensors = std.EnumArray(Weight, ?*const Tensor);
 
 const DraftCommit = step_row.DraftCommit;
+
+/// The checkpoints of a layer runner, in forward order. The tag is the name in a dump. A layer
+/// writes one of `attn_residual` and `mixer_residual`, by the kind of its mixer.
+pub const LayerCheckpoint = enum {
+    embed,
+    attn_residual,
+    mixer_residual,
+    ffn_residual,
+    final_norm,
+    logits,
+};
 
 /// The forward-pass state of the family `Family` over `n_slots` independent KV slots. One slot is
 /// the CLI shape.
@@ -252,6 +271,9 @@ pub fn CpuRunner(comptime Family: type) type {
         /// A reused slot inherits the previous conversation unless it is scrubbed. The session
         /// surface reads this marker and then needs `resetSlotState` and `cloneSlotState`.
         pub const has_recurrent_state: bool = Family.has_recurrent_state;
+
+        /// The checkpoints of the probe entry.
+        pub const Checkpoint = LayerCheckpoint;
 
         comptime {
             layer_kernels.assertFamily(Family);
@@ -487,6 +509,15 @@ pub fn CpuRunner(comptime Family: type) type {
         /// Advance every row one position: embed, all layers, then the final norm and the lm_head
         /// for the `want_logits` suffix only. The header describes the compact logits.
         pub fn stepBatch(self: *Self, rows: []const StepRow) Error!void {
+            // The inline call keeps the product step the same code as a step with no probe entry.
+            const silent: probe_mod.NoProbe(Checkpoint) = .{};
+            return @call(.always_inline, stepBatchProbed, .{ self, rows, silent });
+        }
+
+        /// `stepBatch` with a probe that sees each checkpoint of each row. The header names them.
+        pub fn stepBatchProbed(self: *Self, rows: []const StepRow, probe: anytype) Error!void {
+            comptime probe_mod.assertProbe(@TypeOf(probe), Checkpoint);
+            const probed = comptime probe_mod.isActive(@TypeOf(probe));
             _ = try step_row.validateRows(rows, self.n_slots, self.max_rows, self.max_seq);
             try self.noteVerifyRun(rows);
             log.debug(
@@ -495,6 +526,9 @@ pub fn CpuRunner(comptime Family: type) type {
             );
 
             self.embedRows(rows);
+            if (probed) {
+                self.noteX(probe, .embed, null, rows);
+            }
 
             // Run all layers through one kernel set.
             const live = (comptime core_log.hot) and core_log.enabled(.layer, .debug);
@@ -506,7 +540,17 @@ pub fn CpuRunner(comptime Family: type) type {
                     t_layer = core_log.now();
                 }
 
-                runLayer(&kernels, layer);
+                if (probed) {
+                    var probe_kernels: ProbeKernels(@TypeOf(probe)) = .{
+                        .cpu = &kernels,
+                        .card = kernels.card,
+                        .probe = probe,
+                    };
+                    Family.forward(ProbeKernels(@TypeOf(probe)), &probe_kernels, layer);
+                    self.noteX(probe, .ffn_residual, layer, rows);
+                } else {
+                    runLayer(&kernels, layer);
+                }
                 if (live) {
                     const kv = self.kv_index[layer] != null;
                     const kind: []const u8 = if (kv) "kv" else "recurrent";
@@ -516,9 +560,100 @@ pub fn CpuRunner(comptime Family: type) type {
             }
 
             self.head(rows);
+            if (probed) {
+                self.noteHead(probe, rows);
+            }
             if (self.block_layers.len > 0) {
                 self.nextTokenKeys(rows);
             }
+        }
+
+        /// Hand `probe` the hidden row `x` of each row as `cp` at `visit`.
+        fn noteX(
+            self: *Self,
+            probe: anytype,
+            cp: Checkpoint,
+            visit: ?u32,
+            rows: []const StepRow,
+        ) void {
+            noteRows(probe, cp, visit, rows, self.scratch.get(.x), self.card.embedding_length);
+        }
+
+        /// Hand `probe` the final norm and the logits of each logits row of the last step.
+        fn noteHead(self: *Self, probe: anytype, rows: []const StepRow) void {
+            const first = step_row.wantLogitsFirst(rows);
+            const d = self.card.embedding_length;
+            const vocab = self.card.vocab_size;
+            const x_norm = self.scratch.get(.x_norm);
+            for (rows[first..], first..) |r, i| {
+                probe.floats(.final_norm, null, r, 0, x_norm[i * d ..][0..d]);
+                probe.floats(.logits, null, r, 0, self.logits[(i - first) * vocab ..][0..vocab]);
+            }
+        }
+
+        /// The CPU kernel set of a probed step. It hands the probe the first residual of each
+        /// layer, and it forwards every op to the CPU kernel set unchanged. The header names
+        /// the checkpoints.
+        fn ProbeKernels(comptime P: type) type {
+            return struct {
+                cpu: *CpuLayerKernels,
+                card: *const loader.ModelCard,
+                probe: P,
+
+                const K = @This();
+
+                pub fn norm(k: *K, layer: u32, op: LayerOp, weight: Weight) void {
+                    k.cpu.norm(layer, op, weight);
+                }
+
+                pub fn project(
+                    k: *K,
+                    layer: u32,
+                    op: LayerOp,
+                    src: Activation,
+                    outs: []const layer_kernels.Projection,
+                ) void {
+                    k.cpu.project(layer, op, src, outs);
+                }
+
+                pub fn qkNorm(k: *K, layer: u32) void {
+                    k.cpu.qkNorm(layer);
+                }
+
+                pub fn rope(k: *K, layer: u32, style: naive.RopeStyle) void {
+                    k.cpu.rope(layer, style);
+                }
+
+                pub fn kvCommit(k: *K, layer: u32) void {
+                    k.cpu.kvCommit(layer);
+                }
+
+                pub fn attention(k: *K, layer: u32) void {
+                    k.cpu.attention(layer);
+                }
+
+                pub fn gate(k: *K, layer: u32) void {
+                    k.cpu.gate(layer);
+                }
+
+                pub fn residual(k: *K, layer: u32, op: LayerOp, src: Activation) void {
+                    k.cpu.residual(layer, op, src);
+                    if (op != .mixer_residual) return;
+
+                    const attends = k.cpu.kv_index[layer] != null;
+                    const cp: Checkpoint = if (attends) .attn_residual else .mixer_residual;
+                    const x = k.cpu.scratch.get(.x);
+                    noteRows(k.probe, cp, layer, k.cpu.rows, x, k.card.embedding_length);
+                }
+
+                pub fn swiglu(k: *K, layer: u32) void {
+                    k.cpu.swiglu(layer);
+                }
+
+                pub fn gdn(k: *K, layer: u32) void {
+                    k.cpu.gdn(layer);
+                }
+            };
         }
 
         /// One decoder layer over all rows. It writes the KV of every row before any row attends,
@@ -1261,6 +1396,23 @@ pub fn CpuRunner(comptime Family: type) type {
 
 // -- helpers ----------------------------------------------------------------
 
+/// Hand `probe` the stripe of each row in the scratch `x`, `width` values per row.
+fn noteRows(
+    probe: anytype,
+    cp: LayerCheckpoint,
+    visit: ?u32,
+    rows: []const StepRow,
+    x: []const f32,
+    width: usize,
+) void {
+    assert(rows.len >= 1);
+    assert(x.len >= rows.len * width);
+
+    for (rows, 0..) |r, i| {
+        probe.floats(cp, visit, r, 0, x[i * width ..][0..width]);
+    }
+}
+
 /// The elements of the rotated input rows: `rows` rows of the widest rotated input. Zero for a card
 /// without a rotation.
 fn rotatedLen(card: *const loader.ModelCard, rows: u32) usize {
@@ -1311,6 +1463,21 @@ fn testFixture(comptime Family: type) []const u8 {
 test {
     // The shared timer module has no other test reference in a CPU build.
     _ = cpu_profile;
+}
+
+test "probe entry: each layer runner declares it, and a probe of its checkpoints passes" {
+    const runner_surface = @import("runner_surface.zig");
+    inline for (test_families) |Family| {
+        const Runner = CpuRunner(Family);
+        comptime std.debug.assert(runner_surface.hasProbeEntry(Runner));
+        comptime std.debug.assert(Runner.Checkpoint == LayerCheckpoint);
+        comptime probe_mod.assertProbe(probe_mod.NoProbe(Runner.Checkpoint), Runner.Checkpoint);
+        try std.testing.expect(!probe_mod.isActive(probe_mod.NoProbe(Runner.Checkpoint)));
+    }
+
+    const all = std.enums.values(LayerCheckpoint);
+    try std.testing.expectEqual(LayerCheckpoint.embed, all[0]);
+    try std.testing.expectEqual(LayerCheckpoint.logits, all[all.len - 1]);
 }
 
 test "cpu profile: the ops of each family partition one decode step" {

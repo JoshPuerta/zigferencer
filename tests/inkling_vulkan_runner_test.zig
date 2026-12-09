@@ -601,7 +601,7 @@ const CountProbe = struct {
     bad_ids: *u32,
     ffn_residuals: *u32,
 
-    const Checkpoint = zigferencer.inkling_probe.Checkpoint;
+    const Checkpoint = zigferencer.family.Of(.inkling2_loop).Cpu.Checkpoint;
 
     pub fn floats(
         self: CountProbe,
@@ -646,7 +646,7 @@ const RouteProbe = struct {
     experts: u32,
     used: u32,
 
-    const Checkpoint = zigferencer.inkling_probe.Checkpoint;
+    const Checkpoint = zigferencer.family.Of(.inkling2_loop).Cpu.Checkpoint;
 
     fn init(arena: Allocator, card: *const loader.ModelCard) !RouteProbe {
         const k = card.inkling.?;

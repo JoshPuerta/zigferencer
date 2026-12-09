@@ -64,7 +64,8 @@ const fused_commands = @import("../gpu/fused_commands.zig");
 const gpu_weights = @import("../gpu/fused_weights.zig");
 const visits = @import("visits.zig");
 const weights_mod = @import("weights.zig");
-const probe_mod = @import("probe.zig");
+const probe_mod = @import("../probe.zig");
+const Checkpoint = @import("checkpoint.zig").Checkpoint;
 const fused_visit = @import("fused_visit.zig");
 const upload = @import("fused_upload.zig");
 
@@ -462,12 +463,13 @@ pub const InklingFusedRunner = struct {
 
     /// Advance every row one position. The header states the step.
     pub fn stepBatch(self: *Self, rows: []const StepRow) !void {
-        return self.stepBatchProbed(rows, probe_mod.NoProbe{});
+        return self.stepBatchProbed(rows, probe_mod.NoProbe(Checkpoint){});
     }
 
     /// `stepBatch` with a probe that sees the checkpoints of the last row and the routes of every
     /// row, after the fence.
     pub fn stepBatchProbed(self: *Self, rows: []const StepRow, probe: anytype) !void {
+        comptime probe_mod.assertProbe(@TypeOf(probe), Checkpoint);
         const n_logits = try self.checkStep(rows);
         log.debug("step: {d} rows, slot {d} pos {d}..{d}", .{
             rows.len, rows[0].slot, rows[0].pos, rows[rows.len - 1].pos,

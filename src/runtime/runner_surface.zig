@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const StepRow = @import("step_row.zig").StepRow;
+const probe = @import("probe.zig");
 
 // -- api --------------------------------------------------------------------
 
@@ -17,6 +18,7 @@ pub fn requireSurface(comptime T: type, comptime Plan: type) void {
         requireSwapSurface(T);
     }
 
+    requireProbeEntry(T);
     requirePlanValue(T, Plan);
 }
 
@@ -42,6 +44,12 @@ pub fn requireNoRecurrentState(comptime T: type) void {
 /// `@hasDecl` sees only public declarations of another file, so both entries must be `pub`.
 pub fn hasDraftEntries(comptime T: type) bool {
     return @hasDecl(T, "draftStep") and @hasDecl(T, "commitDrafts");
+}
+
+/// True when the runner type `T` declares the probe entry: the checkpoint enum `Checkpoint` and
+/// `stepBatchProbed`. The dev command `dump` steps such a runner with a file probe.
+pub fn hasProbeEntry(comptime T: type) bool {
+    return @hasDecl(T, "Checkpoint") and @hasDecl(T, "stepBatchProbed");
 }
 
 /// The surface `Sessions` reads. The optional entries can be absent. `evictSlot` brings the swap
@@ -186,6 +194,46 @@ fn requireDraftHooks(comptime T: type) void {
 
     checkFn(T, "commitDrafts", &.{ u32, u32 }, void);
     requireField(T, "draft_rows_max", u32);
+}
+
+/// The probe entry: `stepBatchProbed(rows, probe)` and `Checkpoint`. The probe argument is
+/// generic, so `checkFn` cannot read it, and the check calls the step with `NoProbe(Checkpoint)`.
+/// A `Checkpoint` without the step names nothing that a dump can run, so the check refuses it.
+fn requireProbeEntry(comptime T: type) void {
+    const where = "runner surface: " ++ @typeName(T);
+    if (@hasDecl(T, "Checkpoint") and !@hasDecl(T, "stepBatchProbed")) {
+        @compileError(where ++ " declares 'Checkpoint', so it must declare 'stepBatchProbed'");
+    }
+    if (!hasProbeEntry(T)) return;
+
+    if (@TypeOf(T.Checkpoint) != type or @typeInfo(T.Checkpoint) != .@"enum") {
+        @compileError(where ++ ".Checkpoint is not an enum type");
+    }
+
+    const info = @typeInfo(@TypeOf(@field(T, "stepBatchProbed")));
+    if (info != .@"fn") @compileError(where ++ ".stepBatchProbed is not a function");
+    const f = info.@"fn";
+    if (f.params.len != 3) {
+        @compileError(where ++ ".stepBatchProbed takes " ++
+            std.fmt.comptimePrint("{d}", .{f.params.len}) ++ " arguments, the surface states 3");
+    }
+    if (f.params[0].type != *T) {
+        @compileError(where ++ ".stepBatchProbed does not take a pointer to its own runner");
+    }
+    if (f.params[1].type != []const StepRow) {
+        @compileError(where ++ ".stepBatchProbed argument 1 is not " ++ @typeName([]const StepRow));
+    }
+
+    const runner: *T = undefined;
+    const Ret = @TypeOf(runner.stepBatchProbed(&.{}, probe.NoProbe(T.Checkpoint){}));
+    const payload = switch (@typeInfo(Ret)) {
+        .error_union => |eu| eu.payload,
+        else => Ret,
+    };
+    if (payload != void) {
+        @compileError(where ++ ".stepBatchProbed yields " ++ @typeName(payload) ++
+            ", the surface states void");
+    }
 }
 
 /// The pool surface plus the single-row `step` that `generate.decode` and `run` call.

@@ -330,13 +330,13 @@ fn recordMode(comptime RunnerT: type, runner: *RunnerT, b: *const Bench, token: 
 /// Record the decode buffer `reps` times with the profiler off and no submit.
 fn recordCost(comptime RunnerT: type, runner: *RunnerT, io: Io, opt: Opt, w: *Io.Writer) !void {
     for (0..warm_reps) |_| {
-        try runner.probeRecord(opt.pos);
+        try runner.benchRecord(opt.pos);
     }
 
     var stat: step_stats.Stat = .{};
     for (0..opt.reps) |_| {
         const t0 = Io.Clock.Timestamp.now(io, .awake);
-        try runner.probeRecord(opt.pos);
+        try runner.benchRecord(opt.pos);
         stat.add(time.elapsedNs(t0, Io.Clock.Timestamp.now(io, .awake)));
     }
 
@@ -360,13 +360,13 @@ fn recordBatchCost(
     std.debug.assert(rows.len >= 2);
 
     for (0..warm_reps) |_| {
-        try runner.probeRecordBatch(rows);
+        try runner.benchRecordBatch(rows);
     }
 
     var stat: step_stats.Stat = .{};
     for (0..opt.reps) |_| {
         const t0 = Io.Clock.Timestamp.now(io, .awake);
-        try runner.probeRecordBatch(rows);
+        try runner.benchRecordBatch(rows);
         stat.add(time.elapsedNs(t0, Io.Clock.Timestamp.now(io, .awake)));
     }
 
@@ -401,15 +401,15 @@ fn refuseRows(io: Io, rows: u32, caps: RowCaps, problem: RowsProblem) error{Usag
 
 /// Record once without the one-time flag, then submit and wait `reps` times.
 fn resubmit(comptime RunnerT: type, runner: *RunnerT, io: Io, opt: Opt, w: *Io.Writer) !void {
-    try runner.probeRecordReusable(opt.pos);
+    try runner.benchRecordReusable(opt.pos);
     for (0..warm_reps) |_| {
-        try runner.probeSubmitWait();
+        try runner.benchSubmitWait();
     }
 
     var stat: step_stats.Stat = .{};
     for (0..opt.reps) |_| {
         const t0 = Io.Clock.Timestamp.now(io, .awake);
-        try runner.probeSubmitWait();
+        try runner.benchSubmitWait();
         stat.add(time.elapsedNs(t0, Io.Clock.Timestamp.now(io, .awake)));
     }
 

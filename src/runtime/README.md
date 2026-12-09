@@ -18,6 +18,7 @@ comes in, and token ids go out.
 | `cpu_runner.zig` | `CpuRunner(Family)`, the CPU forward pass of one family, and the coherence reference. |
 | `hybrid_runner.zig` | `HybridRunner(Family)`, the CPU runner of a family over the host layers and its fused runner over the GPU layers. |
 | `step_row.zig` | `StepRow`, the batch row every runner steps. |
+| `probe.zig` | The comptime dump hook of a runner step. Every product build takes `NoProbe`. |
 | `kv_cache.zig` | `KvCache`, the static KV slab of a CPU runner. |
 
 ### The Inkling-2 runner
@@ -27,7 +28,7 @@ comes in, and token ids go out.
 | `inkling/runner.zig` | `InklingRunner`, the CPU forward pass of an Inkling-2 file: the visits, the KV regions and rings, the conv states, the experts, and the head. |
 | `inkling/visits.zig` | `visitPlan`, the table of the visits of a card that the step walks, with the depth sources of each mix. |
 | `inkling/weights.zig` | The check of the weights against the card, the binding, and the zero-copy expert views. |
-| `inkling/probe.zig` | The comptime dump hook of the step. Every product build takes `NoProbe`. |
+| `inkling/checkpoint.zig` | `Checkpoint`, the checkpoints of the Inkling-2 step on the CPU and on the GPU. |
 | `inkling/fused_runner.zig` | `InklingFusedRunner`, the GPU forward pass of an Inkling-2 file: the device weights, the KV regions, rings, and conv states, and one command buffer per step. A runner beside `FusedRunner`, because it walks the visit plan. |
 | `inkling/fused_visit.zig` | The device step: the scratch, the descriptor sets of each visit, and `recordStep`, which records the 48 visits in the order of the plan. |
 | `inkling/fused_upload.zig` | The walk over the device weights. The byte sum of the planner, the arena dry run, and the upload read the one walk. |
@@ -102,11 +103,11 @@ The runtime owns the middle of that chain.
 | `StepRow` | `step_row.zig` | One `(slot, token, pos)` row of a batch | `Sessions`, `generate` | Every runner `stepBatch` |
 | Decoder layer | `llama_layer.zig`, `qwen_layer.zig` | `forward`, which calls the ops of one layer on a kernel set, and the weight roles of the family | The files, as the `Family` of a runner | `CpuRunner`, `FusedRunner`, and their kernel sets |
 | Layer kernel set | `cpu_layer_kernels.zig`, `gpu/fused_layer_kernels.zig` | One method for each kind of layer op, over the step rows | `CpuRunner`, once per step. `FusedRunner`, once per record call | `forward` of the decoder layer |
-| `CpuRunner(Family)` | `cpu_runner.zig` | The weights, the KV slots, the recurrent slabs, and the scratch of the CPU | The `resolve/family` entry | `Sessions`, `HybridRunner` |
+| `CpuRunner(Family)` | `cpu_runner.zig` | The weights, the KV slots, the recurrent slabs, and the scratch of the CPU | The `resolve/family` entry | `Sessions`, `HybridRunner`, `dev/dump` |
 | `FusedRunner(Family)` | `gpu/fused_runner.zig` | The pipelines, the device buffers, the descriptor sets, and a `FusedCommands` | The `resolve/family` entry | `Sessions`, `HybridRunner` |
 | `HybridRunner(Family)` | `hybrid_runner.zig` | A CPU prefix runner and a fused suffix runner | The `resolve/family` entry | `Sessions` |
-| `InklingRunner` | `inkling/runner.zig` | The bound weights, the visit plan, the KV regions, the conv states, and the scratch | The `resolve/family` entry | `Sessions`, `generate`, `dev/inkling_dump` |
-| `InklingFusedRunner` | `inkling/fused_runner.zig` | The device weights, the KV regions, the rings, the conv states, and the scratch of every visit | The `resolve/family` entry | `Sessions`, `generate`, `dev/inkling_dump` |
+| `InklingRunner` | `inkling/runner.zig` | The bound weights, the visit plan, the KV regions, the conv states, and the scratch | The `resolve/family` entry | `Sessions`, `generate`, `dev/dump` |
+| `InklingFusedRunner` | `inkling/fused_runner.zig` | The device weights, the KV regions, the rings, the conv states, and the scratch of every visit | The `resolve/family` entry | `Sessions`, `generate`, `dev/dump` |
 | `VisitPlan` | `inkling/visits.zig` | For each visit: the layer, the lap, the KV region, and the depth sources of each mix | `visitPlan`, once at init | `InklingRunner` |
 | `KvCache` | `kv_cache.zig` | One flat K and V slab per slot | `CpuRunner` | `CpuLayerKernels` |
 | `Sessions` | `session.zig` | The slots, the positions, the RNG, and the sampling params | `cli/boot/serve_boot`, `dev/` tools | `serve/residency`, `serve/scheduler` |
@@ -208,13 +209,19 @@ serve residency, and the CLI decode loop with no further work.
 | `commitDrafts` | `fn (*Self, u32, u32) !void` | the draft loop of `generate.decode`, after each verify run | a runner that takes draft rows. It brings `draft_rows_max` with it |
 | `draftStep` | `fn (*Self, u32, u32, u32, DraftFrom) ![]f32` | the draft loop of `generate.decode`, once for each draft of a draft round | a runner that takes draft rows. Its presence and `commitDrafts` select the draft loop. A file with no next-token block gives a typed error |
 | `draft_rows_max` | `u32` | the draft loop of `generate.decode`, as the most drafts of one draft round. Zero selects the plain loop | a runner that takes draft rows |
+| `Checkpoint` | an exhaustive enum | the dev command `dump`, as the names of a dump | a runner with the probe entry: `CpuRunner`, `InklingRunner` |
+| `stepBatchProbed` | `fn (*Self, []const StepRow, probe: anytype) !void` | the dev command `dump`, with a file probe of `Checkpoint` | a runner with the probe entry. `stepBatch` is this step with `NoProbe(Checkpoint)` |
 
 `Self` is the runner's own type, and every method takes a pointer to it. Each runner family declares
 its own error set, so the table states the payload a method yields and never the set. The three
 swap entries `evictSlotBytesFor`, `evictSlot`, and `restoreSlot` are one unit: the pools test for
 `evictSlot` alone, so the sizing hook and the restore hook must arrive with it. The three draft
 entries are one unit too: a runner that declares `draftStep` or `commitDrafts` must declare both
-and `draft_rows_max` (`runner_surface.requireDraftHooks`).
+and `draft_rows_max` (`runner_surface.requireDraftHooks`). The two probe entries are one unit too:
+`hasProbeEntry` needs both, and a `Checkpoint` without `stepBatchProbed` fails the build. The check
+calls `stepBatchProbed` with `NoProbe(Checkpoint)`, because the probe argument is generic.
+`InklingFusedRunner` declares `stepBatchProbed` with the Inkling-2 checkpoints and no `Checkpoint`.
+So it is not a runner with the probe entry, and `dump --backend gpu` names it directly.
 
 `Sessions(RunnerT)` checks the entries it reads when a pool type is built. Every build that names a
 pool, test fakes included, fails to compile on a drifted runner. Each entry of `resolve/family.zig`
