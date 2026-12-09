@@ -471,6 +471,25 @@ pub const UploadStage = struct {
     }
 };
 
+// -- api --------------------------------------------------------------------
+
+/// The scales and the interleaved code words of Q2_0 outputs, as `Q80Weight.initInArenasQ20`
+/// uploads them. Each output is repacked alone, so the outputs of one expert give the bytes that
+/// the same outputs hold in a repack of the whole tensor.
+pub fn splitQ20(
+    weight_data: []const u8,
+    in_features: usize,
+    out_features: usize,
+    scales_out: []u8,
+    quants_out: []u8,
+) void {
+    const blocks = in_features / q2_0_block_elems;
+    std.debug.assert(weight_data.len == out_features * blocks * q2_0_block_bytes);
+    std.debug.assert(scales_out.len == out_features * blocks * 2);
+    std.debug.assert(quants_out.len == out_features * blocks * q2_0_packed_bytes);
+    repackQ20ToScalesQuants(weight_data, in_features, out_features, scales_out, quants_out);
+}
+
 // -- helpers ----------------------------------------------------------------
 
 /// Repack a Q8_0 weight matrix from the interleaved GGUF layout into two flat arrays. See

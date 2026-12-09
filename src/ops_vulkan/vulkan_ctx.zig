@@ -790,6 +790,24 @@ pub fn pickHostType(mem_props: vk.PhysicalDeviceMemoryProperties, type_bits: u32
         findMemoryType(mem_props, type_bits, host_coherent_flags);
 }
 
+/// Pick the memory type of the host frames: host-visible, coherent, and not device-local, cached
+/// first. A host frame in a type that is device-local and host-visible takes VRAM. A device with
+/// no such type outside its device-local types takes the type of `pickHostType`.
+pub fn pickHostFrameType(mem_props: vk.PhysicalDeviceMemoryProperties, type_bits: u32) ?u32 {
+    var uncached: ?u32 = null;
+    for (mem_props.memory_types[0..mem_props.memory_type_count], 0..) |t, i| {
+        if (type_bits & (@as(u32, 1) << @intCast(i)) == 0) continue;
+
+        const flags = t.property_flags;
+        if (!flags.contains(host_coherent_flags) or flags.device_local_bit) continue;
+        if (flags.host_cached_bit) return @intCast(i);
+
+        uncached = uncached orelse @intCast(i);
+    }
+
+    return uncached orelse pickHostType(mem_props, type_bits);
+}
+
 // -- helpers ----------------------------------------------------------------
 
 /// True when a device reports Vulkan 1.2 or later, where `VK_KHR_driver_properties` is core.
@@ -1027,6 +1045,22 @@ test "pickHostType: the cached type wins before and after a coherent-only type" 
     try std.testing.expectEqual(@as(?u32, 0), pickHostType(cached_first, all_types));
     const cached_last = fakeMemProps(&.{ 0x6, 0xe });
     try std.testing.expectEqual(@as(?u32, 1), pickHostType(cached_last, all_types));
+}
+
+test "pickHostFrameType: a host type outside the device-local types wins, cached first" {
+    // A device-local type that is also host-visible comes first in the table.
+    const bar = fakeMemProps(&.{ 0x1, 0xf, 0x6, 0xe });
+    try std.testing.expectEqual(@as(?u32, 3), pickHostFrameType(bar, all_types));
+    try std.testing.expectEqual(@as(?u32, 1), pickHostType(bar, all_types));
+    const uncached = fakeMemProps(&.{ 0x1, 0x7, 0x6 });
+    try std.testing.expectEqual(@as(?u32, 2), pickHostFrameType(uncached, all_types));
+}
+
+test "pickHostFrameType: a device with one memory type takes that type" {
+    const one = fakeMemProps(&.{0xf});
+    try std.testing.expectEqual(@as(?u32, 0), pickHostFrameType(one, all_types));
+    const none = fakeMemProps(&.{ 0x0, 0x1 });
+    try std.testing.expectEqual(@as(?u32, null), pickHostFrameType(none, all_types));
 }
 
 test "driverEntry: only the translation-layer driver id takes its entry" {

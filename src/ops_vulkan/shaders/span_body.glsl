@@ -19,6 +19,12 @@
 //   run in chunks of ROWS, and chunk row r takes pair `order[offsets[e] + ROWS * c + r]`. Each
 //   chunk row runs the sum of one row, so a pair gets the bits of the row alone.
 //
+//   Under FRAMES the weights of expert e sit in frame f = frames[1 + e] of its layer, and
+//   frames[0] = D is the count of device frames. Frame f < D is index f of the device part, and
+//   frame f >= D is index f - D of the host part. SPAN_FRAME is that index, and the expert else.
+//   Each part holds the bytes of one expert at index * stride, so a unit reads the same bytes
+//   from either part and adds them in the same order.
+//
 // Schedule
 //   grid       (min(G, GRID_X), ceil(G / GRID_X), 1), with G = ceil(n / (4 / segments * OUTPUTS)).
 //              Under GROUPED: (ceil(G / sets), slots, 1), and G must fit GRID_X.
@@ -53,6 +59,9 @@
 //   Under GROUPED a slot past the used count exits after the setup. The exit depends on the
 //   workgroup alone, so every lane of the workgroup takes it. The slot, the offsets, and the
 //   setup tables load in one step, so a workgroup waits for two loads before the pairs.
+//   Under FRAMES the two table words load with the offsets. Pass 1 has one loop for each tier
+//   behind one branch, and a workgroup has one expert, so every lane takes the same loop. Each
+//   loop issues the loads of the default form in the same order.
 //
 // Numerics
 //   Every add of pass 2 is `precise`. With the segments from the shape alone, no blob reorders an
@@ -62,10 +71,12 @@
 // Defines
 //   SPAN_SETUP       the declarations that the decode reads, after the lane map
 //   SPAN_UNITS       the units of one output row
-//   SPAN_UNIT(u)     the terms of unit u for each row and output, into partial[r][o]
+//   SPAN_UNIT(u, TIER)  the terms of unit u for each row and output, into partial[r][o]
 //   SPAN_STORE(g, r, o)  the write of line `local`: group g, chunk row r, output o
 //   GROUPED     the grouped form: the grid y axis walks the group slots of a step, and the push
 //               constants hold `sets` after `pair_div`
+//   FRAMES      the frame form of GROUPED: TIER names the weight bindings, `<part>_buf` for the
+//               device part and `<part>_host` for the host part, and `frames_buf` holds the table
 
 // -- configuration ----------------------------------------------------------
 #if !defined(GRID_X) || !defined(OUTPUTS) || !defined(ROWS)
@@ -78,6 +89,10 @@
 
 #if !defined(SPAN_SETUP) || !defined(SPAN_UNITS) || !defined(SPAN_UNIT) || !defined(SPAN_STORE)
 #error "the kernel must define the four span hooks before it includes span_body.glsl"
+#endif
+
+#if defined(FRAMES) && !defined(GROUPED)
+#error "FRAMES needs GROUPED: a frame holds the weights of one expert"
 #endif
 
 // Pass 2 gives one thread to each output of each row of each group, and the widest case has 4
@@ -140,18 +155,36 @@ shared uint lds_pairs[ROWS];
 #endif
 
 #if UNITS_AHEAD == 4
-#define SPAN_AHEAD(u) \
-    { uint u_0 = u; SPAN_UNIT(u_0) } \
-    { uint u_1 = u + LANES; SPAN_UNIT(u_1) } \
-    { uint u_2 = u + 2u * LANES; SPAN_UNIT(u_2) } \
-    { uint u_3 = u + 3u * LANES; SPAN_UNIT(u_3) }
+#define SPAN_AHEAD(u, TIER) \
+    { uint u_0 = u; SPAN_UNIT(u_0, TIER) } \
+    { uint u_1 = u + LANES; SPAN_UNIT(u_1, TIER) } \
+    { uint u_2 = u + 2u * LANES; SPAN_UNIT(u_2, TIER) } \
+    { uint u_3 = u + 3u * LANES; SPAN_UNIT(u_3, TIER) }
 #elif UNITS_AHEAD == 2
-#define SPAN_AHEAD(u) \
-    { uint u_0 = u; SPAN_UNIT(u_0) } \
-    { uint u_1 = u + LANES; SPAN_UNIT(u_1) }
+#define SPAN_AHEAD(u, TIER) \
+    { uint u_0 = u; SPAN_UNIT(u_0, TIER) } \
+    { uint u_1 = u + LANES; SPAN_UNIT(u_1, TIER) }
 #else
-#define SPAN_AHEAD(u) \
-    { uint u_0 = u; SPAN_UNIT(u_0) }
+#define SPAN_AHEAD(u, TIER) \
+    { uint u_0 = u; SPAN_UNIT(u_0, TIER) }
+#endif
+
+// Pass 1 over the weights of one tier: the terms of the units of this lane, UNITS_AHEAD units for
+// each step of the loop.
+#define SPAN_PASS1(TIER) \
+    uint u = unit_begin + lane; \
+    for (; u + uint(UNITS_AHEAD - 1) * LANES < unit_end; u += uint(UNITS_AHEAD) * LANES) { \
+        SPAN_AHEAD(u, TIER) \
+    } \
+    for (; u < unit_end; u += LANES) { \
+        SPAN_UNIT(u, TIER) \
+    }
+
+// The index of the weights of the slot in their part.
+#ifdef FRAMES
+#define SPAN_FRAME frame_at
+#else
+#define SPAN_FRAME expert
 #endif
 
 void main() {
@@ -171,6 +204,13 @@ void main() {
     uint expert = slot < used_count ? slot_expert : 0u;
     uint pair_first = offsets_buf.data[expert];
     uint pair_count = offsets_buf.data[expert + 1u] - pair_first;
+#ifdef FRAMES
+    // The frame of the expert, and its tier and its index in the part of that tier.
+    uint frames_dev = frames_buf.data[0];
+    uint frame = frames_buf.data[1u + expert];
+    bool host_tier = frame >= frames_dev;
+    uint frame_at = host_tier ? frame - frames_dev : frame;
+#endif
 
     // The host passes a k of whole blocks, so the segments split the units evenly.
     SPAN_SETUP
@@ -204,15 +244,15 @@ void main() {
                 }
             }
 
-            // The terms of the units of this lane, UNITS_AHEAD units for each step of the loop.
-            uint u = unit_begin + lane;
-            for (; u + uint(UNITS_AHEAD - 1) * LANES < unit_end; u += uint(UNITS_AHEAD) * LANES) {
-                SPAN_AHEAD(u)
+#ifdef FRAMES
+            if (host_tier) {
+                SPAN_PASS1(host)
+            } else {
+                SPAN_PASS1(buf)
             }
-
-            for (; u < unit_end; u += LANES) {
-                SPAN_UNIT(u)
-            }
+#else
+            SPAN_PASS1(buf)
+#endif
 
             SPAN_REDUCE
 
@@ -248,7 +288,7 @@ void main() {
 
     // Pass 1: add the terms of the units of this lane.
     for (uint u = unit_begin + lane; u < unit_end; u += LANES) {
-        SPAN_UNIT(u)
+        SPAN_UNIT(u, buf)
     }
 
     SPAN_REDUCE

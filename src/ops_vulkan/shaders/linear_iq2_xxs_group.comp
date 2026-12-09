@@ -58,11 +58,16 @@
 //   6     readonly   u32   order[pairs]
 //   7     readonly   u32   used[1 + experts]
 //   8     readonly   vec4  grid[512], the magnitudes of the 256 grid entries
+//   9     readonly   f16   FRAMES: the d plane of the host frames
+//   10    readonly   uint  FRAMES: the index plane of the host frames
+//   11    readonly   uint  FRAMES: the sign plane of the host frames
+//   12    readonly   u32   FRAMES: frames[1 + experts], the frame table of the layer
 //   push  uint k, uint n, uint segments, uint pair_div, uint sets, float beta, float linear_beta
 //
 // Defines
 //   GRID_X, OUTPUTS, ROWS, INPUT_F32  as `linear_q2_0_span.comp`, OUTPUTS must be 4
 //   SITU       the store applies SiTU to the gate and up pair of each output
+//   FRAMES     the frame form of `span_body.glsl`: bindings 1 to 3 hold the device frames
 
 #version 450
 #extension GL_EXT_shader_16bit_storage : require
@@ -116,6 +121,24 @@ layout(std430, set = 0, binding = 8) readonly buffer GridBuf {
     vec4 data[];
 } grid_buf;
 
+#ifdef FRAMES
+layout(std430, set = 0, binding = 9) readonly buffer ScalesHost {
+    float16_t data[];
+} scales_host;
+
+layout(std430, set = 0, binding = 10) readonly buffer IndexHost {
+    uint data[];
+} index_host;
+
+layout(std430, set = 0, binding = 11) readonly buffer SignsHost {
+    uint data[];
+} signs_host;
+
+layout(std430, set = 0, binding = 12) readonly buffer FramesBuf {
+    uint data[];
+} frames_buf;
+
+#endif
 layout(push_constant) uniform Params {
     uint k;
     uint n;
@@ -184,21 +207,21 @@ float situ(float gate, float up) {
 #define SPAN_UNITS vecs
 
 // The decode of input vec4 v for each output, then the terms of each chunk row.
-#define SPAN_UNIT(v) \
+#define SPAN_UNIT(v, TIER) \
     uint side = v % 2u; \
     uint index_byte = v / 2u; \
     int field = int(7u * ((v % 8u) / 2u)); \
     vec4 weights[OUTPUTS]; \
     float scale[OUTPUTS]; \
     for (uint o = 0u; o < OUTPUTS; ++o) { \
-        uint row = expert * params.n + paired_row(min(j0 + o, params.n - 1u)); \
-        uint index_word = index_buf.data[row * (params.k / 32u) + index_byte / 4u]; \
+        uint row = SPAN_FRAME * params.n + paired_row(min(j0 + o, params.n - 1u)); \
+        uint index_word = index_##TIER.data[row * (params.k / 32u) + index_byte / 4u]; \
         uint index = bitfieldExtract(index_word, int(8u * (index_byte % 4u)), 8); \
-        uint sign_word = signs_buf.data[row * (params.k / 32u) + v / 8u]; \
+        uint sign_word = signs_##TIER.data[row * (params.k / 32u) + v / 8u]; \
         uint s7 = bitfieldExtract(sign_word, field, 7); \
         uint signs = s7 | ((uint(bitCount(s7)) & 1u) << 7u); \
         weights[o] = signed_half(index, side, signs); \
-        precise float d_odd = float(scales_buf.data[row * blocks + v / 64u]) * \
+        precise float d_odd = float(scales_##TIER.data[row * blocks + v / 64u]) * \
             float(2u * (sign_word >> 28u) + 1u); \
         scale[o] = d_odd * 0.125; \
     } \

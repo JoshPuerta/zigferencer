@@ -55,12 +55,15 @@ pub const Pipeline = pipeline.Pipeline;
 pub const createStorageBufferLayout = pipeline.createStorageBufferLayout;
 pub const allocateOnePrimaryCmdBuffer = pipeline.allocateOnePrimaryCmdBuffer;
 pub const updateStorageBindings = pipeline.updateStorageBindings;
+pub const createSingleSetPool = pipeline.createSingleSetPool;
+pub const allocateOneSet = pipeline.allocateOneSet;
 
-// The host buffers, the device buffers, the KV store, and the VRAM arena.
+// The host buffers, the device buffers, the KV store, the VRAM arena, and the host arena.
 pub const HostBuffer = memory.HostBuffer;
 pub const DeviceBuffer = memory.DeviceBuffer;
 pub const KvStore = memory.KvStore;
 pub const VramArena = memory.VramArena;
+pub const HostArena = memory.HostArena;
 pub const hostBufferCount = memory.hostBufferCount;
 
 // The one-shot submits and the staged swaps.
@@ -88,6 +91,7 @@ pub const q8_0_block_elems = weights.q8_0_block_elems;
 pub const q8_0_block_bytes = weights.q8_0_block_bytes;
 pub const Q80Weight = weights.Q80Weight;
 pub const UploadStage = weights.UploadStage;
+pub const splitQ20 = weights.splitQ20;
 
 // The element-wise and per-row kernels.
 pub const VecAdd = elementwise.VecAdd;
@@ -134,6 +138,8 @@ pub const LinearGroup = linear_group.LinearGroup;
 pub const checkGroupArrays = linear_group.checkGroupArrays;
 pub const PlaneWeight = planes.PlaneWeight;
 pub const PlaneForm = planes.PlaneForm;
+pub const planes_max = planes.planes_max;
+pub const splitPlanes = planes.splitPlanes;
 
 // The Gated DeltaNet kernels.
 pub const GdnHeadOrder = gdn.GdnHeadOrder;

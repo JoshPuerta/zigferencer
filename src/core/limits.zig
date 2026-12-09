@@ -478,6 +478,14 @@ pub const vram_shares: std.EnumArray(Driver, VramShare) = .init(.{
     .other = vram_share_default,
 });
 
+/// What the frame store does with a frame part view past the storage range of the device. The
+/// `vulkan_on_d3d12` entry logs the view and goes on, as a resident weight view does: that driver
+/// reads past the range that it reports. Every other driver refuses before the first allocation.
+pub const frame_view_past_range: std.EnumArray(Driver, PastRange) = .init(.{
+    .vulkan_on_d3d12 = .log,
+    .other = .refuse,
+});
+
 /// The most rows of a fused step that take one Q8_0 matvec per row, or one dispatch of the Q2_0
 /// span matvec. A wider step keeps the batch kernel. All stay within their declared tolerance of
 /// the CPU reference, and a row under the bound gets the bits of a one-row step. Every driver
@@ -546,6 +554,9 @@ pub const ReduceGrid = struct {
     x: u32,
     y: u32,
 };
+
+/// The answer to a view past the storage range that a device reports.
+pub const PastRange = enum { refuse, log };
 
 /// A share of a budget: `num / den`, with a reserve that never empties.
 pub const VramShare = struct {

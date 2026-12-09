@@ -31,7 +31,7 @@ comes in, and token ids go out.
 | `inkling/checkpoint.zig` | `Checkpoint`, the checkpoints of the Inkling-2 step on the CPU and on the GPU. |
 | `inkling/fused_runner.zig` | `InklingFusedRunner`, the GPU forward pass of an Inkling-2 file: the device weights, the KV regions, rings, and conv states, and one command buffer per step. A runner beside `FusedRunner`, because it walks the visit plan. |
 | `inkling/fused_visit.zig` | The device step: the scratch, the descriptor sets of each visit, and `recordStep`, which records the 48 visits in the order of the plan. |
-| `inkling/fused_upload.zig` | The walk over the device weights. The byte sum of the planner, the arena dry run, and the upload read the one walk. |
+| `inkling/fused_upload.zig` | The walk over the device weights. The byte sum of the planner, the arena dry run, and the upload read the one walk. With the expert home `on_demand`, the expert matrices fill the frame store. |
 
 ### CPU threads
 
@@ -53,6 +53,7 @@ comes in, and token ids go out.
 | `gpu/fused_layer_bind.zig` | The bind pass: it makes the descriptor sets of every layer op at init. Each bind method pairs with the record method of the same name in `gpu/fused_layer_kernels.zig`. |
 | `gpu/fused_commands.zig` | `FusedCommands`, the command buffers, stages, and barriers of a fused runner. |
 | `gpu/fused_weights.zig` | `WeightMemory`, the weight arenas of a fused runner and their upload through one host stage. |
+| `gpu/frame_store.zig` | `FrameStore`, the bytes of the expert frames of `core/expert_frames.zig`: the device frames, the host frames, the spare frames, the frame tables, the boot fill, and the record of the exchanges of a step. |
 | `gpu/fused_pipelines.zig` | `Pipelines`, the kernels of a fused runner with their pipelines. |
 | `gpu/decode_ring.zig` | `DecodeRing`, the two decode command buffers of a GPU runner. |
 | `gpu/attn_record.zig` | The attention recorder of the fused and hybrid runners. |

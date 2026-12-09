@@ -22,8 +22,8 @@ const Recorded = submit.Recorded;
 
 // -- constants --------------------------------------------------------------
 
-/// The most bindings of one staged dispatch.
-const staged_bindings_max = 9;
+/// The most bindings of one staged dispatch: the frame form of the IQ2_XXS grouped linear.
+pub const staged_bindings_max = 13;
 
 // -- types ------------------------------------------------------------------
 

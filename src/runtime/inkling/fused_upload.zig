@@ -17,6 +17,12 @@
 //! (`kernels.PlaneWeight`). Every byte keeps its value. Each plane binds one view.
 //!
 //! Host weights. The Q4_K token table stays on the host. The runner reads one row per token.
+//!
+//! Expert home. The expert matrices are `resident` by default: they upload whole into the weight
+//! arenas. With the home `on_demand` they go to the expert frames instead. The frame of an expert
+//! holds its gate-up parts and then its down parts, each part the bytes of that expert in one
+//! weight view of the resident form. So a device part with every expert in boot order holds the
+//! bytes of the resident view. The sums and the dry run then leave the expert matrices out.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -31,6 +37,8 @@ const loader = @import("../../io/gguf/loader.zig");
 const tensor_lookup = @import("../tensor_lookup.zig");
 const linear_dispatch = @import("../linear_dispatch.zig");
 const gpu_weights = @import("../gpu/fused_weights.zig");
+const frame_store = @import("../gpu/frame_store.zig");
+const expert_frames = @import("../../core/expert_frames.zig");
 const layer_kernels = @import("../layer_kernels.zig");
 const weights_mod = @import("weights.zig");
 
@@ -57,6 +65,9 @@ comptime {
         assert(form.planeBytes().len - 1 <= quants_views_max);
     }
 }
+
+/// The most parts of one frame: the weight views of the gate-up matrix and of the down matrix.
+pub const frame_parts_max = 2 * kernels.planes_max;
 
 /// The test runner fails a test that logs an error, and a refusal test expects these lines.
 const refusal_level: std.log.Level = if (builtin.is_test) .debug else .err;
@@ -120,6 +131,55 @@ pub const ExpertDown = union(enum) {
     q2_0: kernels.Q80Weight,
 };
 
+/// Where the expert matrices live while the runner steps.
+pub const ExpertHome = enum {
+    /// A step can read all of them: they upload whole into the weight arenas.
+    resident,
+    /// A step reads the experts that it picks: they live in the expert frames.
+    on_demand,
+};
+
+/// The quant of the down matrices of one layer.
+pub const DownQuant = enum { iq4_nl, q2_0 };
+
+/// The expert matrices of one layer in the expert frames: the views that the frame form of each
+/// grouped linear binds.
+pub const LayerFrames = struct {
+    gate_up: kernels.LinearGroup.FrameWeight,
+    down: kernels.LinearGroup.FrameWeight,
+    down_quant: DownQuant,
+};
+
+/// The part strides of one frame of a layer, in part order: the gate-up parts, then the down
+/// parts.
+pub const FrameShape = struct {
+    strides: [frame_parts_max]u64 = @splat(0),
+    n: u32 = 0,
+    /// The parts of the gate-up matrix. The down parts follow them.
+    gate_up_parts: u32 = 0,
+
+    pub fn parts(self: *const FrameShape) []const u64 {
+        return self.strides[0..self.n];
+    }
+
+    /// The bytes of one frame.
+    pub fn frameBytes(self: *const FrameShape) u64 {
+        var total: u64 = 0;
+        for (self.parts()) |stride| {
+            total += stride;
+        }
+
+        return total;
+    }
+};
+
+/// The expert frames that take the `on_demand` expert matrices of an upload.
+pub const OnDemand = struct {
+    store: *frame_store.FrameStore,
+    /// The frame table of each layer, in its boot state.
+    tables: []const expert_frames.ExpertFrames,
+};
+
 /// The device weights of one physical layer. A view of a core layer serves each of its visits.
 pub const LayerWeights = struct {
     global: bool,
@@ -146,8 +206,11 @@ pub const LayerWeights = struct {
     /// The message query and the controllers Q, K, V, FFN of a core layer. Null elsewhere.
     msg_query: ?View,
     controllers: ?[4]Controller,
+    /// The resident expert matrices. Not set when `frames` holds the experts.
     gate_up: kernels.PlaneWeight,
     down: ExpertDown,
+    /// The expert matrices in the expert frames. Null: the experts are resident.
+    frames: ?LayerFrames = null,
 
     pub const empty: LayerWeights = .{
         .global = false,
@@ -313,12 +376,18 @@ pub const UploadSink = struct {
     scratch: std.ArrayList(u8) = .empty,
     /// The count of weight views past the storage range that the device reports.
     past_range: u32 = 0,
+    /// The expert frames. Null: the expert matrices are resident.
+    on_demand: ?OnDemand = null,
 
     pub fn deinit(self: *UploadSink) void {
         self.scratch.deinit(self.gpa);
     }
 
     pub fn put(self: *UploadSink, site: Site, item: Item) !void {
+        if (self.on_demand) |frames| {
+            if (expertSite(site)) |at| return self.putOnDemand(frames, at.layer, at.gate_up, item);
+        }
+
         const bytes = try self.gather(item);
         switch (item.form) {
             .vector => {
@@ -354,6 +423,64 @@ pub const UploadSink = struct {
                 }
                 self.keepPlanes(site, weight);
             },
+        }
+    }
+
+    /// Split each expert of an expert item into its parts and fill its frame. The item holds
+    /// the outputs of expert e at `e * out / experts`.
+    fn putOnDemand(
+        self: *UploadSink,
+        frames: OnDemand,
+        layer: u32,
+        gate_up: bool,
+        item: Item,
+    ) !void {
+        const store = frames.store;
+        const experts = store.experts;
+        const strides = onDemandParts(item, experts);
+        const first: u32 = if (gate_up) 0 else store.partCount(layer) - strides.n;
+        const rows = item.out / experts;
+        const tensor = item.source.bytes;
+        const expert_bytes = tensor.len / experts;
+        if (tensor.len % experts != 0 or expert_bytes != expertFileBytes(item, rows)) {
+            return error.WeightSizeMismatch;
+        }
+
+        var part_bytes: u64 = 0;
+        for (strides.parts()) |stride| {
+            part_bytes += stride;
+        }
+
+        try self.scratch.resize(self.gpa, part_bytes);
+        var outs: [kernels.planes_max][]u8 = @splat(&.{});
+        var at: usize = 0;
+        for (strides.parts(), 0..) |stride, i| {
+            outs[i] = self.scratch.items[at..][0..stride];
+            at += stride;
+        }
+
+        const table = &frames.tables[layer];
+        for (0..experts) |e| {
+            const src = tensor[e * expert_bytes ..][0..expert_bytes];
+            switch (item.form) {
+                .planes => |form| kernels.splitPlanes(form, src, outs[0..strides.n]),
+                .q2_0 => kernels.splitQ20(src, item.in, rows, outs[0], outs[1]),
+                else => unreachable, // `expertSite` names the expert matrices alone.
+            }
+            for (outs[0..strides.n], 0..) |bytes, i| {
+                try store.fill(layer, table, first + @as(u32, @intCast(i)), @intCast(e), bytes);
+            }
+        }
+
+        // The down matrix is the last expert item of a layer, so both weights exist here.
+        if (!gate_up) {
+            self.layers[layer].frames = layerFrames(store, layer, item, self.layers[layer].frames);
+        } else {
+            self.layers[layer].frames = .{
+                .gate_up = frameWeight(store, layer, 0, strides.n, item),
+                .down = undefined, // set by the down item of the same layer
+                .down_quant = undefined,
+            };
         }
     }
 
@@ -474,12 +601,46 @@ const DtypeSink = struct {
     pub fn put(_: *DtypeSink, _: Site, _: Item) Error!void {}
 };
 
-/// The sink of `weightBytes`.
-const SizeSink = struct {
-    bytes: u64 = 0,
+/// The device bytes of the weights of a file by home.
+pub const HomeBytes = struct {
+    /// The bytes of the weight arenas.
+    resident: u64 = 0,
+    /// The bytes of every expert matrix in the expert frames: one frame of each layer times the
+    /// experts.
+    on_demand: u64 = 0,
+};
 
-    pub fn put(self: *SizeSink, _: Site, item: Item) Error!void {
-        self.bytes += item.deviceBytes();
+/// The sink of `weightBytes` and `homeBytes`.
+const SizeSink = struct {
+    experts: ExpertHome = .resident,
+    bytes: HomeBytes = .{},
+
+    pub fn put(self: *SizeSink, site: Site, item: Item) Error!void {
+        if (self.experts == .on_demand and expertSite(site) != null) {
+            self.bytes.on_demand += item.deviceBytes();
+        } else {
+            self.bytes.resident += item.deviceBytes();
+        }
+    }
+};
+
+/// The sink of `frameShapes`: the parts of each expert item, gate-up first.
+const ShapeSink = struct {
+    experts: u32,
+    shapes: []FrameShape,
+
+    pub fn put(self: *ShapeSink, site: Site, item: Item) Error!void {
+        const at = expertSite(site) orelse return;
+
+        const shape = &self.shapes[at.layer];
+        const strides = onDemandParts(item, self.experts);
+        // The walk puts the gate-up matrix of a layer before its down matrix.
+        assert(at.gate_up == (shape.n == 0));
+        @memcpy(shape.strides[shape.n..][0..strides.n], strides.parts());
+        shape.n += strides.n;
+        if (at.gate_up) {
+            shape.gate_up_parts = strides.n;
+        }
     }
 };
 
@@ -489,8 +650,11 @@ const PlanSink = struct {
     small: kernels.VramArena.Packing,
     quants: kernels.VramArena.Packing,
     largest: Largest = .{ .small = 0, .quants = 0 },
+    experts: ExpertHome = .resident,
 
-    pub fn put(self: *PlanSink, _: Site, item: Item) (Error || Allocator.Error)!void {
+    pub fn put(self: *PlanSink, site: Site, item: Item) (Error || Allocator.Error)!void {
+        if (self.experts == .on_demand and expertSite(site) != null) return;
+
         const b = item.arenaBytes();
         _ = try self.small.place(self.gpa, b.small);
         self.largest.small = @max(self.largest.small, b.small);
@@ -674,9 +838,63 @@ pub fn walk(card: *const loader.ModelCard, refs: []const loader.TensorRef, sink:
 /// The device bytes of every weight of the walk. A weight past a device kernel is the typed
 /// refusal of `guard`, because the boot measures a file before init guards it.
 pub fn weightBytes(card: *const loader.ModelCard, refs: []const loader.TensorRef) Error!u64 {
-    var sink: SizeSink = .{};
+    const bytes = try homeBytes(card, refs, .resident);
+    assert(bytes.on_demand == 0);
+    return bytes.resident;
+}
+
+/// The device bytes of the walk by home, with the expert matrices at `experts`.
+pub fn homeBytes(
+    card: *const loader.ModelCard,
+    refs: []const loader.TensorRef,
+    experts: ExpertHome,
+) Error!HomeBytes {
+    var sink: SizeSink = .{ .experts = experts };
     try walk(card, refs, &sink);
     return sink.bytes;
+}
+
+/// The part strides of one frame of each layer into `shapes`, one entry per layer. The frame
+/// store takes `FrameShape.parts`, and `planFrames` takes `FrameShape.frameBytes`.
+pub fn frameShapes(
+    card: *const loader.ModelCard,
+    refs: []const loader.TensorRef,
+    shapes: []FrameShape,
+) Error!void {
+    assert(shapes.len == card.n_layers);
+    @memset(shapes, .{});
+    var sink: ShapeSink = .{ .experts = card.moe.?.experts, .shapes = shapes };
+    try walk(card, refs, &sink);
+    for (shapes) |shape| {
+        assert(shape.n > shape.gate_up_parts);
+        assert(shape.gate_up_parts >= 1);
+    }
+}
+
+/// The part strides of an expert item: the bytes of one expert in each of its weight views, the
+/// d plane or the scales first. `experts` divides each view, because a view holds whole outputs.
+pub fn onDemandParts(item: Item, experts: u32) FrameShape {
+    assert(experts >= 1);
+    assert(item.out % experts == 0);
+    assert(item.form == .planes or item.form == .q2_0);
+    const b = item.arenaBytes();
+    // A kernel reads the first part as f16 words and each other part as `uint` words.
+    assert(b.small % experts == 0);
+    assert(b.small / experts % @sizeOf(f16) == 0);
+    var shape: FrameShape = .{};
+    shape.strides[0] = b.small / experts;
+    shape.n = 1;
+    for (b.quants) |bytes| {
+        if (bytes == 0) continue;
+
+        assert(bytes % experts == 0);
+        assert(bytes / experts % @sizeOf(u32) == 0);
+        shape.strides[shape.n] = bytes / experts;
+        shape.n += 1;
+    }
+
+    assert(shape.n >= 2);
+    return shape;
 }
 
 /// The dry run of the walk over both arenas: each segment holds what the upload puts in it.
@@ -685,12 +903,24 @@ pub fn planArenas(
     card: *const loader.ModelCard,
     refs: []const loader.TensorRef,
 ) !Largest {
+    return planResidentArenas(memory, card, refs, .resident);
+}
+
+/// The dry run of the resident weights. With the experts `on_demand` the arenas hold no expert
+/// matrix.
+pub fn planResidentArenas(
+    memory: *gpu_weights.WeightMemory,
+    card: *const loader.ModelCard,
+    refs: []const loader.TensorRef,
+    experts: ExpertHome,
+) !Largest {
     const Packing = kernels.VramArena.Packing;
     const gpa = memory.small.gpa;
     var sink: PlanSink = .{
         .gpa = gpa,
         .small = .init(memory.small.packing.seg_capacity, memory.small.packing.align_bytes),
         .quants = .init(memory.quants.packing.seg_capacity, memory.quants.packing.align_bytes),
+        .experts = experts,
     };
     defer sink.small.deinit(gpa);
     defer sink.quants.deinit(gpa);
@@ -706,6 +936,74 @@ pub fn planArenas(
 
 fn layerSite(index: u32, field: Field) Site {
     return .{ .layer = .{ .index = index, .field = field } };
+}
+
+/// The layer of an expert matrix site, and whether it is the gate-up matrix. Null: another
+/// weight.
+fn expertSite(site: Site) ?struct { layer: u32, gate_up: bool } {
+    return switch (site) {
+        .layer => |at| switch (at.field) {
+            .gate_up => .{ .layer = at.index, .gate_up = true },
+            .down => .{ .layer = at.index, .gate_up = false },
+            else => null,
+        },
+        else => null,
+    };
+}
+
+/// The file bytes of `rows` outputs of an expert item.
+fn expertFileBytes(item: Item, rows: u32) u64 {
+    const in: u64 = item.in;
+    return switch (item.form) {
+        .planes => |form| rows * (in / form.blockValues()) * form.blockBytes(),
+        .q2_0 => rows * (in / kernels.q2_0_block_elems) * kernels.q2_0_block_bytes,
+        else => unreachable, // An expert matrix holds planes or Q2_0 blocks.
+    };
+}
+
+/// The views of `n` parts of `layer` from part `first`, with the frame table of the layer.
+fn frameWeight(
+    store: *const frame_store.FrameStore,
+    layer: u32,
+    first: u32,
+    n: u32,
+    item: Item,
+) kernels.LinearGroup.FrameWeight {
+    const none: View = .{ .buffer = .null_handle, .offset = 0, .range = 0 };
+    var weight: kernels.LinearGroup.FrameWeight = .{
+        .device = @splat(none),
+        .host = @splat(none),
+        .table = store.tableView(layer),
+        .in_features = item.in,
+        .rows = item.out,
+    };
+    for (0..n) |i| {
+        const views = store.partViews(layer, first + @as(u32, @intCast(i)));
+        weight.device[i] = views.device;
+        weight.host[i] = views.host;
+    }
+
+    return weight;
+}
+
+/// The frames of a layer after its down item: the gate-up weight of `before` and the down weight.
+fn layerFrames(
+    store: *const frame_store.FrameStore,
+    layer: u32,
+    down: Item,
+    before: ?LayerFrames,
+) LayerFrames {
+    const strides = onDemandParts(down, store.experts);
+    const first = store.partCount(layer) - strides.n;
+    return .{
+        .gate_up = before.?.gate_up,
+        .down = frameWeight(store, layer, first, strides.n, down),
+        .down_quant = switch (down.form) {
+            .planes => .iq4_nl,
+            .q2_0 => .q2_0,
+            else => unreachable, // The walk puts IQ4_NL planes or Q2_0 blocks at the down site.
+        },
+    };
 }
 
 fn putVector(

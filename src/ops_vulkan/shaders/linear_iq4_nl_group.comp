@@ -56,6 +56,9 @@
 //   5     readonly   u32   order[pairs]
 //   6     readonly   u32   used[1 + experts]
 //   7     readonly   f32   levels[16]
+//   8     readonly   f16   FRAMES: the d plane of the host frames
+//   9     readonly   uint  FRAMES: the code plane of the host frames
+//   10    readonly   u32   FRAMES: frames[1 + experts], the frame table of the layer
 //   push  uint k, uint n, uint segments, uint pair_div, uint sets
 //
 // Defines
@@ -63,6 +66,7 @@
 //   OUTPUTS    outputs of one output group, from `limits.span_outputs`
 //   ROWS       pairs of one chunk, 1 to `limits.span_rows_max`, one blob for each count
 //   INPUT_F32  the f32 input form, the only input form of the build
+//   FRAMES     the frame form of `span_body.glsl`: bindings 1 and 2 hold the device frames
 
 #version 450
 #extension GL_EXT_shader_16bit_storage : require
@@ -107,6 +111,20 @@ layout(std430, set = 0, binding = 7) readonly buffer LevelsBuf {
     float data[];
 } levels_buf;
 
+#ifdef FRAMES
+layout(std430, set = 0, binding = 8) readonly buffer ScalesHost {
+    float16_t data[];
+} scales_host;
+
+layout(std430, set = 0, binding = 9) readonly buffer CodesHost {
+    uint data[];
+} codes_host;
+
+layout(std430, set = 0, binding = 10) readonly buffer FramesBuf {
+    uint data[];
+} frames_buf;
+
+#endif
 layout(push_constant) uniform Params {
     uint k;
     uint n;
@@ -148,15 +166,15 @@ float add_term(float partial, float scale, float dot) {
 #define SPAN_UNITS vecs
 
 // The decode of input vec4 v for each output, then the terms of each chunk row.
-#define SPAN_UNIT(v) \
+#define SPAN_UNIT(v, TIER) \
     int nibble = int(4u * ((v % 8u) / 4u)); \
     uint word_at = (v / 8u) * 4u + v % 4u; \
     vec4 levels[OUTPUTS]; \
     float scale[OUTPUTS]; \
     for (uint o = 0u; o < OUTPUTS; ++o) { \
-        uint row = expert * params.n + min(j0 + o, params.n - 1u); \
-        uint word = codes_buf.data[row * (params.k / 8u) + word_at]; \
-        scale[o] = float(scales_buf.data[row * blocks + v / 8u]); \
+        uint row = SPAN_FRAME * params.n + min(j0 + o, params.n - 1u); \
+        uint word = codes_##TIER.data[row * (params.k / 8u) + word_at]; \
+        scale[o] = float(scales_##TIER.data[row * blocks + v / 8u]); \
         levels[o] = vec4( \
             lds_levels[bitfieldExtract(word, nibble, 4)], \
             lds_levels[bitfieldExtract(word, nibble + 8, 4)], \

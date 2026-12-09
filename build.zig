@@ -164,6 +164,11 @@ fn spanFamily(
     return family;
 }
 
+/// The frame form of a grouped span kernel: the kernel finds the weights of an expert through the
+/// frame table of its layer, in the device part or in the host part. `LinearGroup.Quant` binds the
+/// same list.
+const frames_define = "FRAMES";
+
 /// The GDN kernels of a file that folds `ssm_out` in the grouped head order.
 const grouped_heads_define = "GROUPED_HEADS";
 const gdn_grouped_defines = [_][]const u8{grouped_heads_define};
@@ -272,7 +277,10 @@ const vulkan_shaders = [_]Shader{
     spanFamily("linear_iq2_xxs_group", "linear_iq2_xxs_group", &.{}) ++
     spanFamily("linear_iq2_xxs_situ", "linear_iq2_xxs_group", &.{"SITU"}) ++
     spanFamily("linear_q6_k_span", "linear_q6_k_span", &.{}) ++
-    spanFamily("linear_q6_k_softcap", "linear_q6_k_span", &.{"SOFTCAP"});
+    spanFamily("linear_q6_k_softcap", "linear_q6_k_span", &.{"SOFTCAP"}) ++
+    spanFamily("linear_q2_0_frames", "linear_q2_0_span", &.{ "GROUPED", frames_define }) ++
+    spanFamily("linear_iq4_nl_frames", "linear_iq4_nl_group", &.{frames_define}) ++
+    spanFamily("linear_iq2_xxs_situ_frames", "linear_iq2_xxs_group", &.{ "SITU", frames_define });
 
 // -- constants: integration tests -------------------------------------------
 
@@ -326,6 +334,7 @@ const fused_integration_tests = [_][]const u8{
     "tests/qwen_vulkan_rotation_test.zig",
     "tests/qwen_vulkan_draft_round_test.zig",
     "tests/inkling_vulkan_runner_test.zig",
+    "tests/vulkan_expert_frames_test.zig",
     "tests/llama_hybrid_residency_test.zig",
     "tests/llama_hybrid_serve_test.zig",
 };

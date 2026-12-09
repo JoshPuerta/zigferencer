@@ -30,9 +30,9 @@ that kernels include.
 | `linear_q4_0_reduce.comp` | The Q4_0 matvec with one workgroup per output. |
 | `linear_q4_0_batch.comp` | The Q4_0 batched matmul. |
 | `linear_q2_0_span.comp` | The Q2_0 matvec of 1 to 8 rows in one dispatch: each wave owns 4 outputs over a span of code words. |
-| `span_body.glsl` | The include file with the shared main of the span kernels: the lane map, the k segments, the rows, and the tree. With `GROUPED`, the group slots of a step. |
+| `span_body.glsl` | The include file with the shared main of the span kernels: the lane map, the k segments, the rows, and the tree. With `GROUPED`, the group slots of a step. With `FRAMES`, the frame lookup of a group slot and one pass 1 loop for each tier. |
 | `linear_iq2_xxs_group.comp` | The IQ2_XXS expert gate-up over the pairs of a step, grouped by expert. With `SITU`, SiTU in the store. |
-| `linear_iq4_nl_group.comp` | The IQ4_NL expert down over the pairs of a step, grouped by expert. The Q2_0 form compiles `linear_q2_0_span.comp` with `GROUPED`. |
+| `linear_iq4_nl_group.comp` | The IQ4_NL expert down over the pairs of a step, grouped by expert. The Q2_0 form compiles `linear_q2_0_span.comp` with `GROUPED`. With `FRAMES`, each grouped kernel reads the device part or the host part of the frame of its expert. |
 | `linear_q6_k_span.comp` | The Q6_K head of 1 to 8 rows over the span map. With `SOFTCAP`, the softcap of the file in the store. |
 | `moe_topk.comp` | The router top k of each row and the route weights of its picks. |
 | `moe_groups.comp` | The pairs of a step sorted by expert, and the list of the used experts. |

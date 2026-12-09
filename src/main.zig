@@ -40,6 +40,7 @@ pub const attn_split = @import("core/attn_split.zig");
 pub const bpe = @import("core/tokenizer/bpe.zig");
 pub const chat = @import("core/chat.zig");
 pub const dtype = @import("core/dtype.zig");
+pub const expert_frames = @import("core/expert_frames.zig");
 pub const hwinfo = @import("core/utils/hwinfo.zig");
 pub const kv_budget = @import("core/kv_budget.zig");
 pub const kv_index = @import("core/kv_index.zig");
@@ -85,6 +86,17 @@ else
 
 pub const hybrid_runner = if (build_options.use_vulkan_fused_ops)
     @import("runtime/hybrid_runner.zig")
+else
+    struct {};
+
+/// The frame store of the expert frames and the Inkling upload that fills it.
+pub const frame_store = if (build_options.use_vulkan_fused_ops)
+    @import("runtime/gpu/frame_store.zig")
+else
+    struct {};
+
+pub const inkling_upload = if (build_options.use_vulkan_fused_ops)
+    @import("runtime/inkling/fused_upload.zig")
 else
     struct {};
 
@@ -488,6 +500,7 @@ test {
         // The fused runner tests are device-free and run only through this pull.
         _ = fused_runner;
         _ = @import("runtime/gpu/fused_weights.zig");
+        _ = frame_store;
         // The hybrid tests are device-free and run only through this pull.
         _ = hybrid_runner;
         // These methods reach production only through comptime branches, so take their addresses.

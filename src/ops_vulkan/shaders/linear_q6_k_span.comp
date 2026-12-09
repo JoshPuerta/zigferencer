@@ -158,7 +158,7 @@ float head_value(float z) {
 #define SPAN_UNITS vecs
 
 // The decode of input vec4 v for each output, then the terms of each row.
-#define SPAN_UNIT(v) \
+#define SPAN_UNIT(v, TIER) \
     uint block_at = v / 64u; \
     uint w = v % 64u; \
     uint half_at = w / 32u; \

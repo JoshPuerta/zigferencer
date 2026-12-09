@@ -15,6 +15,13 @@
 //! one pair and k is short, so a workgroup of one set spends most of its time on the slot, the
 //! offsets, the pairs, and the decode table. A workgroup of more sets runs those loads once for
 //! all of its sets.
+//!
+//! Frames. A frame quant reads the weights of an expert through the frame table of its layer:
+//! `table[0]` holds the device frames D, and `table[1 + e]` holds the frame f of expert e. Frame
+//! f < D is index f of the device part, and frame f >= D is index f - D of the host part. Each
+//! part holds one expert at `index * stride`, so the kernel keeps the address arithmetic and the
+//! add order of the resident form, and an output has the same bits for every table. The
+//! bindings of the resident form keep their numbers. The host parts and the table follow them.
 
 const std = @import("std");
 const vk = @import("vulkan");
@@ -34,6 +41,7 @@ const Copy = @import("submit.zig").Copy;
 const runStagingCopies = @import("submit.zig").runStagingCopies;
 const Q80Weight = @import("weights.zig").Q80Weight;
 const PlaneWeight = @import("planes.zig").PlaneWeight;
+const planes_max = @import("planes.zig").planes_max;
 const moe = @import("moe.zig");
 const Staged = moe.Staged;
 
@@ -52,10 +60,26 @@ pub const LinearGroup = struct {
 
     pub const rows_max: u32 = limits.span_rows_max;
 
+    /// The bindings of the widest kernel: the IQ2_XXS frame form.
+    pub const bindings_max = moe.staged_bindings_max;
+
+    comptime {
+        const quants = [_]Quant{
+            .q2_0,        .iq4_nl,        .iq2_xxs,             .iq2_xxs_situ,
+            .q2_0_frames, .iq4_nl_frames, .iq2_xxs_situ_frames,
+        };
+        for (quants) |quant| {
+            std.debug.assert(quant.bindings() <= bindings_max);
+            std.debug.assert(quant.weightViews() <= FrameWeight.parts_max);
+        }
+    }
+
     /// The SPIR-V of one quant at each chunk row count, its bindings, and its bound against the
     /// f64 sum of the file weights.
     pub const Quant = struct {
         kind: Kind,
+        /// The frame form: the kernel finds each expert through a frame table.
+        frames: bool = false,
         spvs: [rows_max][]align(@alignOf(u32)) const u8,
         tolerance: op_requires.Tolerance,
 
@@ -114,9 +138,52 @@ pub const LinearGroup = struct {
             .tolerance = .{ .relative = 1e-5 },
         };
 
-        /// The bindings of the kernel: the input, the weight views, the output, the offsets, the
-        /// order, the used list, and the decode table of an IQ quant.
-        pub fn bindings(quant: Quant) u32 {
+        /// The frame form of `q2_0`. Its bits are the bits of `q2_0`.
+        pub const q2_0_frames: Quant = .{
+            .kind = .q2_0,
+            .frames = true,
+            .spvs = .{
+                &spirv.linear_q2_0_frames_rows1_spv, &spirv.linear_q2_0_frames_rows2_spv,
+                &spirv.linear_q2_0_frames_rows3_spv, &spirv.linear_q2_0_frames_rows4_spv,
+                &spirv.linear_q2_0_frames_rows5_spv, &spirv.linear_q2_0_frames_rows6_spv,
+                &spirv.linear_q2_0_frames_rows7_spv, &spirv.linear_q2_0_frames_rows8_spv,
+            },
+            .tolerance = q2_0.tolerance,
+        };
+
+        /// The frame form of `iq4_nl`. Its bits are the bits of `iq4_nl`.
+        pub const iq4_nl_frames: Quant = .{
+            .kind = .iq4_nl,
+            .frames = true,
+            .spvs = .{
+                &spirv.linear_iq4_nl_frames_rows1_spv, &spirv.linear_iq4_nl_frames_rows2_spv,
+                &spirv.linear_iq4_nl_frames_rows3_spv, &spirv.linear_iq4_nl_frames_rows4_spv,
+                &spirv.linear_iq4_nl_frames_rows5_spv, &spirv.linear_iq4_nl_frames_rows6_spv,
+                &spirv.linear_iq4_nl_frames_rows7_spv, &spirv.linear_iq4_nl_frames_rows8_spv,
+            },
+            .tolerance = iq4_nl.tolerance,
+        };
+
+        /// The frame form of `iq2_xxs_situ`. Its bits are the bits of `iq2_xxs_situ`.
+        pub const iq2_xxs_situ_frames: Quant = .{
+            .kind = .iq2_xxs_situ,
+            .frames = true,
+            .spvs = .{
+                &spirv.linear_iq2_xxs_situ_frames_rows1_spv,
+                &spirv.linear_iq2_xxs_situ_frames_rows2_spv,
+                &spirv.linear_iq2_xxs_situ_frames_rows3_spv,
+                &spirv.linear_iq2_xxs_situ_frames_rows4_spv,
+                &spirv.linear_iq2_xxs_situ_frames_rows5_spv,
+                &spirv.linear_iq2_xxs_situ_frames_rows6_spv,
+                &spirv.linear_iq2_xxs_situ_frames_rows7_spv,
+                &spirv.linear_iq2_xxs_situ_frames_rows8_spv,
+            },
+            .tolerance = iq2_xxs_situ.tolerance,
+        };
+
+        /// The bindings of the resident form: the input, the weight views, the output, the
+        /// offsets, the order, the used list, and the decode table of an IQ quant.
+        fn residentBindings(quant: Quant) u32 {
             return switch (quant.kind) {
                 .q2_0 => 7,
                 .iq4_nl => 8,
@@ -124,9 +191,17 @@ pub const LinearGroup = struct {
             };
         }
 
-        /// The weight views of the quant: scales and codes, or the planes.
-        fn weightViews(quant: Quant) u32 {
-            return quant.bindings() - 5 - @intFromBool(quant.kind != .q2_0);
+        /// The bindings of the kernel. A frame quant adds the host part of each weight view and
+        /// the frame table.
+        pub fn bindings(quant: Quant) u32 {
+            const resident = quant.residentBindings();
+            return if (quant.frames) resident + quant.weightViews() + 1 else resident;
+        }
+
+        /// The weight views of the quant: scales and codes, or the planes. They are the parts of
+        /// a frame, in binding order.
+        pub fn weightViews(quant: Quant) u32 {
+            return quant.residentBindings() - 5 - @intFromBool(quant.kind != .q2_0);
         }
 
         /// The values of one weight block.
@@ -139,16 +214,33 @@ pub const LinearGroup = struct {
         }
     };
 
-    /// The weight of one dispatch: the resident Q2_0 weight or the planes of an IQ weight. Its
-    /// rows are the outputs of every expert, expert-major.
+    /// The weight of a frame quant: the views of each part in both tiers, in the order of the
+    /// weight views of the resident form, and the frame table of the layer. A tier with no frame
+    /// binds the view of the other tier, because the kernel never reads it.
+    pub const FrameWeight = struct {
+        device: [parts_max]vk.DescriptorBufferInfo,
+        host: [parts_max]vk.DescriptorBufferInfo,
+        table: vk.DescriptorBufferInfo,
+        in_features: u32,
+        /// The outputs of every expert.
+        rows: u32,
+
+        /// The most parts of one grouped weight.
+        pub const parts_max = planes_max - 1;
+    };
+
+    /// The weight of one dispatch: the resident Q2_0 weight, the planes of an IQ weight, or the
+    /// frames of either. Its rows are the outputs of every expert, expert-major.
     pub const Weight = union(enum) {
         q2_0: *const Q80Weight,
         planes: *const PlaneWeight,
+        frames: *const FrameWeight,
 
         fn rows(weight: Weight) u32 {
             return switch (weight) {
                 .q2_0 => |w| w.out_features,
                 .planes => |w| w.rows,
+                .frames => |w| w.rows,
             };
         }
 
@@ -156,6 +248,7 @@ pub const LinearGroup = struct {
             return switch (weight) {
                 .q2_0 => |w| w.in_features,
                 .planes => |w| w.in_features,
+                .frames => |w| w.in_features,
             };
         }
     };
@@ -326,24 +419,33 @@ pub const LinearGroup = struct {
         const width = if (self.quant.kind == .iq2_xxs_situ) shape.n / 2 else shape.n;
         if (out.len != order.len * width) return error.OutputShapeMismatch;
 
-        var staged: [9]Staged = undefined; // entries 0..bindings written below
+        var staged: [bindings_max]Staged = undefined; // entries 0..bindings written below
         var at: usize = 0;
         staged[at] = .{ .host = .{ .in = std.mem.sliceAsBytes(input) } };
         at += 1;
+        const views = self.quant.weightViews();
         switch (weight) {
             .q2_0 => |w| {
                 std.debug.assert(self.quant.kind == .q2_0);
+                std.debug.assert(!self.quant.frames);
                 staged[at] = .{ .device = w.scales };
                 staged[at + 1] = .{ .device = w.quants };
             },
             .planes => |w| {
                 std.debug.assert(self.quant.kind != .q2_0);
-                for (0..self.quant.weightViews()) |i| {
+                std.debug.assert(!self.quant.frames);
+                for (0..views) |i| {
                     staged[at + i] = .{ .device = w.plane(i) };
                 }
             },
+            .frames => |w| {
+                std.debug.assert(self.quant.frames);
+                for (0..views) |i| {
+                    staged[at + i] = .{ .device = w.device[i] };
+                }
+            },
         }
-        at += self.quant.weightViews();
+        at += views;
         const out_bytes = std.mem.sliceAsBytes(out);
         staged[at] = .{ .host = .{ .in = out_bytes, .out = out_bytes } };
         staged[at + 1] = .{ .host = .{ .in = std.mem.sliceAsBytes(offsets) } };
@@ -353,6 +455,16 @@ pub const LinearGroup = struct {
         if (self.tableView()) |view| {
             staged[at] = .{ .device = view };
             at += 1;
+        }
+        switch (weight) {
+            .q2_0, .planes => {},
+            .frames => |w| {
+                for (0..views) |i| {
+                    staged[at + i] = .{ .device = w.host[i] };
+                }
+                staged[at + views] = .{ .device = w.table };
+                at += views + 1;
+            },
         }
         std.debug.assert(at == self.quant.bindings());
 

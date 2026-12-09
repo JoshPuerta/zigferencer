@@ -1,5 +1,5 @@
 //! The buffers of the Vulkan backend: the host-visible buffer, the device-local buffer, the device
-//! KV store, and the VRAM arena.
+//! KV store, the VRAM arena, and the host arena.
 //!
 //! VRAM arenas. The driver sets the constraint. A Llama-8B Q8_0 model holds 225 Q8_0 weights, so
 //! one buffer and one memory object each makes 450 device allocations. That count plus a 512 MB KV
@@ -688,6 +688,122 @@ pub const VramArena = struct {
         log.debug("vram segment {d}: {d} MiB", .{ self.segments.items.len, capacity >> 20 });
         self.memory_bytes += reqs.size;
         return .{ .buffer = buffer, .memory = memory };
+    }
+};
+
+/// Host-visible arena for the host frames of the expert frames: the placement rule of `VramArena`
+/// over the memory type of `vulkan_ctx.pickHostFrameType`. Each segment stays mapped for its whole
+/// life, so the boot fill writes a view in place and a kernel reads the same bytes.
+pub const HostArena = struct {
+    ctx: *const vulkan_ctx.Context,
+    gpa: std.mem.Allocator,
+    packing: VramArena.Packing,
+    /// The buffer, the memory, and the mapping of each segment of `packing`, in the same order.
+    segments: std.ArrayList(Segment),
+    /// The host memory of every segment, which the driver can round up past its capacity.
+    memory_bytes: vk.DeviceSize,
+
+    pub const Segment = struct {
+        buffer: vk.Buffer,
+        memory: vk.DeviceMemory,
+        mapped: [*]u8,
+    };
+
+    /// A view of the arena and its mapped bytes.
+    pub const Placed = struct {
+        view: vk.DescriptorBufferInfo,
+        bytes: []u8,
+    };
+
+    pub const AllocError = VramArena.AllocError || vk.DeviceWrapper.MapMemoryError ||
+        error{MemoryMapFailed};
+
+    pub fn init(
+        ctx: *const vulkan_ctx.Context,
+        gpa: std.mem.Allocator,
+        seg_capacity: vk.DeviceSize,
+    ) HostArena {
+        return .{
+            .ctx = ctx,
+            .gpa = gpa,
+            .packing = .init(seg_capacity, ctx.buffer_limits.offset_alignment),
+            .segments = .empty,
+            .memory_bytes = 0,
+        };
+    }
+
+    pub fn deinit(self: *HostArena) void {
+        for (self.segments.items) |s| {
+            self.ctx.vkd.unmapMemory(self.ctx.device, s.memory);
+            self.ctx.vkd.destroyBuffer(self.ctx.device, s.buffer, null);
+            self.ctx.vkd.freeMemory(self.ctx.device, s.memory, null);
+        }
+
+        self.segments.deinit(self.gpa);
+        self.packing.deinit(self.gpa);
+    }
+
+    /// Size each segment from `dry`, a dry run of the requests that `alloc` takes next, in the
+    /// same order. Call it before the first `alloc`.
+    pub fn setPlan(self: *HostArena, dry: *const VramArena.Packing) std.mem.Allocator.Error!void {
+        std.debug.assert(self.segments.items.len == 0);
+
+        try self.packing.setPlan(self.gpa, dry);
+    }
+
+    /// Allocate `size` bytes where `Packing.place` puts them. A request that opens a segment
+    /// allocates and maps the segment at its capacity. After an error, the caller must free the
+    /// arena.
+    pub fn alloc(self: *HostArena, size: vk.DeviceSize) AllocError!Placed {
+        try self.segments.ensureUnusedCapacity(self.gpa, 1);
+        const at = try self.packing.place(self.gpa, size);
+        if (at.opens) {
+            const capacity = self.packing.fills.items[at.segment].capacity;
+            self.segments.appendAssumeCapacity(try self.createSegment(capacity));
+        }
+
+        std.debug.assert(self.segments.items.len == self.packing.fills.items.len);
+        const segment = self.segments.items[at.segment];
+        return .{
+            .view = .{ .buffer = segment.buffer, .offset = at.offset, .range = size },
+            .bytes = segment.mapped[at.offset..][0..size],
+        };
+    }
+
+    fn createSegment(self: *HostArena, capacity: vk.DeviceSize) AllocError!Segment {
+        const vkd = self.ctx.vkd;
+        const device = self.ctx.device;
+        const buf_info: vk.BufferCreateInfo = .{
+            .size = capacity,
+            .usage = .{
+                .storage_buffer_bit = true,
+                .transfer_src_bit = true,
+                .transfer_dst_bit = true,
+            },
+            .sharing_mode = .exclusive,
+        };
+        const buffer = try vkd.createBuffer(device, &buf_info, null);
+        errdefer vkd.destroyBuffer(device, buffer, null);
+
+        const reqs = vkd.getBufferMemoryRequirements(device, buffer);
+        const type_bits = reqs.memory_type_bits;
+        const mem_type = vulkan_ctx.pickHostFrameType(self.ctx.mem_props, type_bits) orelse
+            return error.NoSuitableMemoryType;
+        const alloc_info: vk.MemoryAllocateInfo = .{
+            .allocation_size = reqs.size,
+            .memory_type_index = mem_type,
+        };
+        const memory = try vkd.allocateMemory(device, &alloc_info, null);
+        errdefer vkd.freeMemory(device, memory, null);
+
+        try vkd.bindBufferMemory(device, buffer, memory, 0);
+        const mapped = try vkd.mapMemory(device, memory, 0, capacity, .{}) orelse
+            return error.MemoryMapFailed;
+        log.debug("host segment {d}: {d} MiB, memory type {d}", .{
+            self.segments.items.len, capacity >> 20, mem_type,
+        });
+        self.memory_bytes += reqs.size;
+        return .{ .buffer = buffer, .memory = memory, .mapped = @ptrCast(mapped) };
     }
 };
 
