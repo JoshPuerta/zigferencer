@@ -256,7 +256,7 @@ fn checkMix(ctx: *const Context, case: MixCase, seed: u64) !f64 {
     return worst;
 }
 
-test "inkling_mix: every form against depthMix and rmsnorm, and each row keeps its bits" {
+test "inkling_mix: every mix shape against depthMix and rmsnorm, and each row keeps its bits" {
     var ctx = try vulkan_device.openContext(testing.allocator);
     defer ctx.deinit();
 
@@ -297,11 +297,15 @@ test "inkling_mix: every form against depthMix and rmsnorm, and each row keeps i
             .scale = 2e-8,
         },
     };
+    // The cases must reach the register path and the memory path of the kernel.
+    var held: u32 = 0;
     var worst: f64 = 0;
     for (cases, 0..) |case, i| {
+        held += @intFromBool(kernels.InklingMix.holds(mixPush(case)));
         worst = @max(worst, try checkMix(&ctx, case, 0x1A7C_7100 + i));
     }
 
+    try testing.expect(held > 0 and held < cases.len);
     try testing.expect(worst <= kernels.InklingMix.requires.tolerance.relative);
 }
 

@@ -106,8 +106,23 @@ pub const InklingMix = struct {
         score_scale: f32,
     };
 
+    /// `HOLD_STATES` and `LANES * HOLD_STEPS` of `inkling_mix.comp`.
+    pub const hold_states_max: u32 = 8;
+    pub const hold_d_max: u32 = lanes * 9;
+
+    comptime {
+        assert(hold_states_max <= states_max);
+        assert(hold_d_max % lanes == 0);
+    }
+
     pub fn init(ctx: *const vulkan_ctx.Context) InitError!InklingMix {
         return .{ .core = try .init(ctx, &spirv.inkling_mix_spv, bindings, @sizeOf(Push)) };
+    }
+
+    /// Whether the kernel runs `push` from its registers, as `held_form` of the shader decides.
+    pub fn holds(push: Push) bool {
+        assert(push.n_blocks < states_max);
+        return push.n_blocks + 1 <= hold_states_max and push.d <= hold_d_max;
     }
 
     pub fn deinit(self: *InklingMix) void {

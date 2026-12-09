@@ -222,6 +222,11 @@ How the kernels use this:
   which is slow. The Gated-DeltaNet scan therefore fixes its head size at 128 and
   unrolls the loop, so every index is a constant. The Hadamard rotation keeps the 4
   values of a lane in named scalars for the same reason.
+- The depth mix (`inkling_mix`) loads the elements of each state that a lane owns once, into
+  an array of 8 x 9 floats, and every pass reads that array. Macros unroll each loop over it in
+  the source, so every index is a constant. The source does not unroll a loop of float
+  operations with `[[unroll]]`, because the `spirv-opt` unroller drops NoContraction from its
+  copies. A call past 8 states or a width past 2304 reads the states from memory in each pass.
 - The Hadamard rotation runs 10 butterfly passes on a block of 1024 values in 5
   register stages of 2 passes. In each stage, the 4 values of a lane are the 4 values
   that the 2 passes pair, so a stage needs no other lane. Between two stages the block

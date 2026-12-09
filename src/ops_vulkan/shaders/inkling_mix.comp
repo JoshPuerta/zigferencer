@@ -44,11 +44,19 @@
 //     lds_r    [STATES_MAX] f32
 //     lds_w    [STATES_MAX + 1] f32
 //
+//   Registers: a lane keeps 8 x 9 state floats and 9 query or norm weight floats.
+//
 // Hardware
 //   Waves: 256 lanes are 8 wave32 waves. The rows are independent, so the workgroups need no sync.
 //   Loads: the lanes of a wave read adjacent floats of a state row, the query, and the weight.
-//   Pass 8 reads every state again in place of an LDS copy of the output row, because a row of
-//   2304 floats per output passes the LDS budget at 4 outputs.
+//   Registers: a lane loads its elements of every state once, before pass 1, and passes 1, 3, 6,
+//   and 8 read them from registers in place of four reads of each state from memory. A call with
+//   more than HOLD_STATES states or d past 256 HOLD_STEPS reads the states from memory in each
+//   pass. Both paths keep the operands and the order of every add, so they give the same bits.
+//   The source unrolls each loop of float operations, because the spirv-opt loop unroller drops
+//   NoContraction from the copies that it makes.
+//   The memory path of pass 8 reads every state again in place of an LDS copy of the output row,
+//   because a row of 2304 floats per output passes the LDS budget at 4 outputs.
 //   Tails: a lane with l >= d sums nothing, and it still reaches every barrier.
 //
 // Numerics
@@ -71,6 +79,8 @@
 //   push  uvec4 blocks (16 byte indices), uint d, n_blocks, n_queries, depth_rstride, last_off,
 //         last_rstride, out_rstride, out_ostride, norm, norm_ostride, float mix_eps, norm_eps,
 //         score_scale
+//
+// Defines
 
 #version 450
 
@@ -78,6 +88,12 @@
 // `InklingMix.states_max` and `InklingMix.lanes` hold the same values on the host.
 #define LANES 256u
 #define STATES_MAX 16u
+
+#extension GL_EXT_control_flow_attributes : require
+#define HOLD_STATES 8u
+#define HOLD_STEPS 9u
+#define HOLD_EACH_STATE(F) F(0u) F(1u) F(2u) F(3u) F(4u) F(5u) F(6u) F(7u)
+#define HOLD_EACH_STEP(F) F(0u) F(1u) F(2u) F(3u) F(4u) F(5u) F(6u) F(7u) F(8u)
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -152,6 +168,120 @@ float mixAt(uint row, uint n_states, uint j) {
     return x;
 }
 
+float held[HOLD_STATES][HOLD_STEPS];
+float held_in[HOLD_STEPS];
+float held_x[HOLD_STEPS];
+
+// Element t of the lane walk, below d.
+bool live(uint local, uint d, uint t) {
+    return local + LANES * t < d;
+}
+
+// Every element of every state that the lane owns. A copy of these loops holds no float
+// operation, so the unroller keeps every mark.
+void loadHeld(uint row, uint local, uint n_states) {
+    [[unroll]] for (uint k = 0u; k < HOLD_STATES; k++) {
+        [[unroll]] for (uint t = 0u; t < HOLD_STEPS; t++) {
+            bool used = k < n_states && live(local, params.d, t);
+            held[k][t] = used ? stateAt(row, k, local + LANES * t) : 0.0;
+        }
+    }
+}
+
+// The query of each element of the lane, from offset `off`.
+void loadQuery(uint local, uint off) {
+    [[unroll]] for (uint t = 0u; t < HOLD_STEPS; t++) {
+        held_in[t] = live(local, params.d, t) ? query_buf.data[off + local + LANES * t] : 0.0;
+    }
+}
+
+// The norm weight of each element of the lane, from offset `off`.
+void loadNorm(uint local, uint off) {
+    [[unroll]] for (uint t = 0u; t < HOLD_STEPS; t++) {
+        held_in[t] = live(local, params.d, t) ? norm_buf.data[off + local + LANES * t] : 0.0;
+    }
+}
+
+float addSquare(float acc, float v, bool used) {
+    precise float sum = acc + v * v;
+    return used ? sum : acc;
+}
+
+float addScore(float acc, float v, float r, float q, bool used) {
+    precise float s = v * r;
+    precise float sum = acc + s * q;
+    return used ? sum : acc;
+}
+
+float addMixTerm(float acc, float v, uint k) {
+    precise float s = v * lds_r[k];
+    precise float sum = acc + lds_w[k] * s;
+    return sum;
+}
+
+// Pass 1 of state k from the registers.
+float heldSquares(uint k, uint local, uint d) {
+    precise float acc = 0.0;
+#define HOLD_SQUARE(t) acc = addSquare(acc, held[k][t], live(local, d, t));
+    HOLD_EACH_STEP(HOLD_SQUARE)
+#undef HOLD_SQUARE
+    return acc;
+}
+
+// Pass 3 of state k from the registers, with the query in `held_in`.
+float heldScore(uint k, uint local, uint d) {
+    precise float acc = 0.0;
+    float r = lds_r[k];
+#define HOLD_SCORE(t) acc = addScore(acc, held[k][t], r, held_in[t], live(local, d, t));
+    HOLD_EACH_STEP(HOLD_SCORE)
+#undef HOLD_SCORE
+    return acc;
+}
+
+// `mixAt` of element t of the lane from the registers.
+float mixHeld(uint t, uint n_states) {
+    if (params.n_queries == 0u) {
+        float last = 0.0;
+#define HOLD_LAST(k) last = k == params.n_blocks ? held[k][t] : last;
+        HOLD_EACH_STATE(HOLD_LAST)
+#undef HOLD_LAST
+        return last;
+    }
+
+    precise float acc = 0.0;
+#define HOLD_MIX(k) if (k < n_states) acc = addMixTerm(acc, held[k][t], k);
+    HOLD_EACH_STATE(HOLD_MIX)
+#undef HOLD_MIX
+    precise float x = acc * lds_w[STATES_MAX];
+    return x;
+}
+
+// Pass 6 from the registers. Each x_j stays in `held_x` for pass 8.
+float heldOutSquares(uint local, uint d, uint n_states) {
+    precise float sq = 0.0;
+#define HOLD_X(t) held_x[t] = mixHeld(t, n_states);
+    HOLD_EACH_STEP(HOLD_X)
+#undef HOLD_X
+#define HOLD_OUT_SQUARE(t) sq = addSquare(sq, held_x[t], live(local, d, t));
+    HOLD_EACH_STEP(HOLD_OUT_SQUARE)
+#undef HOLD_OUT_SQUARE
+    return sq;
+}
+
+// Pass 8 of element t, with x_j in `held_x` and the norm weight in `held_in`.
+void writeHeld(uint t, uint dst, uint local, float r_out) {
+    uint j = local + LANES * t;
+    if (j < params.d) {
+        precise float x = held_x[t];
+        if (params.norm != 0u) {
+            precise float y = x * r_out;
+            x = y * held_in[t];
+        }
+
+        out_buf.data[dst + j] = x;
+    }
+}
+
 // -- main -------------------------------------------------------------------
 void main() {
     uint row = gl_WorkGroupID.x;
@@ -160,16 +290,24 @@ void main() {
     uint n_states = params.n_blocks + 1u;
     uint n_mix = params.n_queries > 0u ? n_states : 0u;
     uint n_out = max(params.n_queries, 1u);
+    bool held_form = n_states <= HOLD_STATES && d <= LANES * HOLD_STEPS;
 
     // Pass 1: the sum of squares of each state.
-    for (uint k = 0u; k < n_mix; k++) {
-        precise float acc = 0.0;
-        for (uint j = local; j < d; j += LANES) {
-            precise float v = stateAt(row, k, j);
-            acc += v * v;
-        }
+    if (held_form) {
+        loadHeld(row, local, n_states);
+#define HOLD_PASS1(k) if (k < n_mix) lds_sum[k * LANES + local] = heldSquares(k, local, d);
+        HOLD_EACH_STATE(HOLD_PASS1)
+#undef HOLD_PASS1
+    } else {
+        for (uint k = 0u; k < n_mix; k++) {
+            precise float acc = 0.0;
+            for (uint j = local; j < d; j += LANES) {
+                precise float v = stateAt(row, k, j);
+                acc += v * v;
+            }
 
-        lds_sum[k * LANES + local] = acc;
+            lds_sum[k * LANES + local] = acc;
+        }
     }
 
     barrier();
@@ -194,14 +332,21 @@ void main() {
 
     for (uint o = 0u; o < n_out; o++) {
         // Pass 3: the score terms of query o.
-        for (uint k = 0u; k < n_mix; k++) {
-            precise float acc = 0.0;
-            for (uint j = local; j < d; j += LANES) {
-                precise float s = stateAt(row, k, j) * lds_r[k];
-                acc += s * query_buf.data[o * d + j];
-            }
+        if (held_form) {
+            loadQuery(local, o * d);
+#define HOLD_PASS3(k) if (k < n_mix) lds_sum[k * LANES + local] = heldScore(k, local, d);
+            HOLD_EACH_STATE(HOLD_PASS3)
+#undef HOLD_PASS3
+        } else {
+            for (uint k = 0u; k < n_mix; k++) {
+                precise float acc = 0.0;
+                for (uint j = local; j < d; j += LANES) {
+                    precise float s = stateAt(row, k, j) * lds_r[k];
+                    acc += s * query_buf.data[o * d + j];
+                }
 
-            lds_sum[k * LANES + local] = acc;
+                lds_sum[k * LANES + local] = acc;
+            }
         }
 
         barrier();
@@ -240,9 +385,13 @@ void main() {
 
         // Pass 6: the sum of squares of the output row.
         precise float sq = 0.0;
-        for (uint j = local; j < d; j += LANES) {
-            precise float x = mixAt(row, n_states, j);
-            sq += x * x;
+        if (held_form) {
+            sq = heldOutSquares(local, d, n_states);
+        } else {
+            for (uint j = local; j < d; j += LANES) {
+                precise float x = mixAt(row, n_states, j);
+                sq += x * x;
+            }
         }
 
         lds_sum[local] = sq;
@@ -259,14 +408,24 @@ void main() {
         uint dst = o * params.out_ostride + row * params.out_rstride;
 
         // Pass 8: the output, x_j or its norm.
-        for (uint j = local; j < d; j += LANES) {
-            precise float x = mixAt(row, n_states, j);
+        if (held_form) {
             if (params.norm != 0u) {
-                precise float y = x * r_out;
-                x = y * norm_buf.data[o * params.norm_ostride + j];
+                loadNorm(local, o * params.norm_ostride);
             }
 
-            out_buf.data[dst + j] = x;
+#define HOLD_PASS8(t) writeHeld(t, dst, local, r_out);
+            HOLD_EACH_STEP(HOLD_PASS8)
+#undef HOLD_PASS8
+        } else {
+            for (uint j = local; j < d; j += LANES) {
+                precise float x = mixAt(row, n_states, j);
+                if (params.norm != 0u) {
+                    precise float y = x * r_out;
+                    x = y * norm_buf.data[o * params.norm_ostride + j];
+                }
+
+                out_buf.data[dst + j] = x;
+            }
         }
 
         barrier();

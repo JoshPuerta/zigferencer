@@ -317,7 +317,8 @@ pub const InklingFusedRunner = struct {
 
         // Build the kernels, the scratch, the conv states, and the KV regions.
         const row_matvec_max = limits.rowMatvecMax(ctx.driver);
-        try self.kernels.init(ctx, options.kv_dtype, row_matvec_max, downNeeds(loaded));
+        const needs = downNeeds(loaded);
+        try self.kernels.init(ctx, options.kv_dtype, row_matvec_max, needs);
         errdefer self.kernels.deinit();
         errdefer self.scratch.deinit();
         try self.scratch.alloc(layout);

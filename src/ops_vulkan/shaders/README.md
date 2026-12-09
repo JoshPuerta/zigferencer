@@ -37,7 +37,7 @@ that kernels include.
 | `moe_topk.comp` | The router top k of each row and the route weights of its picks. |
 | `moe_groups.comp` | The pairs of a step sorted by expert, and the list of the used experts. |
 | `moe_sum_conv.comp` | The expert sum in rank order, the post conv, the residual into the stream, and the keep rule of one visit. |
-| `inkling_mix.comp` | The depth mix of an Inkling-2 visit (0 to 4 queries over up to 16 states), with an optional RMS norm of each output. |
+| `inkling_mix.comp` | The depth mix of an Inkling-2 visit (0 to 4 queries over up to 16 states), with an optional RMS norm of each output. A lane loads its elements of each state once into registers, and every pass reads them there. |
 | `inkling_gate.comp` | The loop gate of each row and controller. |
 | `inkling_control.comp` | The loop control of each row, with its RMS norm. |
 | `inkling_prep.comp` | The K and V short convs, the clips of Q, K, and R, the norm of V, the log scale, and the KV write of each row. Its `KV_F16` form stores f16 rows. |
@@ -114,6 +114,12 @@ rows share one cache and differ by causal `t_len`. In `attention_multi_stream` t
   each. `attention_merge` reads only f32 records, so it compiles once. `gdn_decode`,
   `gdn_chunk_scan`, and `gdn_chunk_norm` compile a second time with `GROUPED_HEADS`, for a model
   whose folded `ssm_out` reads the value heads in the grouped order.
+- **A loop of float operations unrolls in the source.** The `spirv-opt` loop unroller of `glslc -O`
+  drops NoContraction from the copies that it makes of an `[[unroll]]` loop. So a kernel whose bits
+  follow from the add order unrolls such a loop with a macro that calls `precise` helpers, as
+  `linear_q8_0_reduce` and `inkling_mix` do. A loop that holds only loads can keep
+  `[[unroll]]`. The `ordered_blobs` list of `../kernels/spirv.zig` names the blobs that must mark
+  every float add, subtract, and multiply, and its test fails on a blob with an open one.
 - **An include file holds a body that kernels share.** `hadamard_block.glsl` is the rotation of one
   block, so one source fixes the order of its operations. `span_body.glsl` is the span skeleton of
   the Q2_0, Q6_K, and grouped linears. A kernel gives it four hooks, `SPAN_SETUP`, `SPAN_UNITS`,
