@@ -410,39 +410,21 @@ fn printTensorStructure(w: *std.Io.Writer, arena: Allocator, loaded: *const load
         std.mem.sort(RoleRef, r.items, {}, roleLess);
     }
 
-    // Sign each layer by its roles.
-    const sigs = try arena.alloc([]const u8, n_layers);
-    for (0..n_layers) |i| {
-        sigs[i] = try signatureOf(arena, per_layer[i].items);
+    // Print one entry per layer type.
+    const roles_of = try arena.alloc([]const RoleRef, n_layers);
+    for (roles_of, per_layer) |*roles, list| {
+        roles.* = list.items;
     }
 
-    // Print one entry per layer type.
     try w.writeAll("\nper-layer weights (grouped by layer type):\n");
-    const done = try arena.alloc(bool, n_layers);
-    @memset(done, false);
-    for (0..n_layers) |i| {
-        if (done[i]) continue;
-
-        const roles = per_layer[i].items;
-        if (roles.len == 0) {
-            done[i] = true;
-            continue;
-        }
-
-        var members: std.ArrayList(u32) = .empty;
-        for (i..n_layers) |j| {
-            if (!done[j] and std.mem.eql(u8, sigs[j], sigs[i])) {
-                try members.append(arena, @intCast(j));
-                done[j] = true;
-            }
-        }
-
+    for (try layerTypes(arena, roles_of)) |members| {
+        const roles = roles_of[members[0]];
         try w.print("\n  type: {d} weights x {d} layer{s} (blk ", .{
             roles.len,
-            members.items.len,
-            if (members.items.len == 1) "" else "s",
+            members.len,
+            if (members.len == 1) "" else "s",
         });
-        try printIndexRanges(w, members.items);
+        try printIndexRanges(w, members);
         try w.writeAll("):\n");
         for (roles) |rr| {
             try printTensorLine(w, rr.role, rr.tensor);
@@ -494,10 +476,45 @@ fn roleLess(_: void, a: RoleRef, b: RoleRef) bool {
     return std.mem.order(u8, a.role, b.role) == .lt;
 }
 
+/// The layer types of `roles_of`, each as its sorted layer indices, in the order of the first
+/// layer of each type. A layer with no role has no type.
+fn layerTypes(arena: Allocator, roles_of: []const []const RoleRef) ![]const []const u32 {
+    const n_layers = roles_of.len;
+    const sigs = try arena.alloc([]const u8, n_layers);
+    for (sigs, roles_of) |*sig, roles| {
+        sig.* = try signatureOf(arena, roles);
+    }
+
+    var types: std.ArrayList([]const u32) = .empty;
+    const done = try arena.alloc(bool, n_layers);
+    @memset(done, false);
+    for (0..n_layers) |i| {
+        if (done[i]) continue;
+        done[i] = true;
+        if (roles_of[i].len == 0) continue;
+
+        var members: std.ArrayList(u32) = .empty;
+        try members.append(arena, @intCast(i));
+        for (i + 1..n_layers) |j| {
+            if (!done[j] and std.mem.eql(u8, sigs[j], sigs[i])) {
+                try members.append(arena, @intCast(j));
+                done[j] = true;
+            }
+        }
+        try types.append(arena, members.items);
+    }
+
+    return types.items;
+}
+
+/// The roles of a layer with the type of each. A file can give one role another type in some
+/// layers, and each such set of types is a layer type of its own.
 fn signatureOf(arena: Allocator, roles: []const RoleRef) ![]const u8 {
     var sig: std.ArrayList(u8) = .empty;
     for (roles) |rr| {
         try sig.appendSlice(arena, rr.role);
+        try sig.append(arena, ':');
+        try sig.appendSlice(arena, &std.mem.toBytes(@intFromEnum(rr.tensor.dtype)));
         try sig.append(arena, '|');
     }
 
@@ -560,4 +577,28 @@ test "parseBlock splits blk.<n>.<role> and rejects non-block names" {
     try std.testing.expect(parseBlock("token_embd.weight") == null);
     try std.testing.expect(parseBlock("output.weight") == null);
     try std.testing.expect(parseBlock("blk.x.weight") == null); // non-numeric index
+}
+
+test "layerTypes: two layers with one role set and two types are two layer types" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const q4: Tensor = .{
+        .dtype = .q4_k,
+        .n_dims = 1,
+        .shape = @splat(1),
+        .byte_stride = @splat(0),
+        .data = &.{},
+    };
+    var q5 = q4;
+    q5.dtype = .q5_k;
+    const role = "ffn_down_exps.weight";
+    const low = [_]RoleRef{.{ .role = role, .tensor = q4 }};
+    const high = [_]RoleRef{.{ .role = role, .tensor = q5 }};
+
+    const types = try layerTypes(arena, &.{ &low, &low, &high, &.{}, &high });
+    try std.testing.expectEqual(@as(usize, 2), types.len);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, types[0]);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 4 }, types[1]);
 }
