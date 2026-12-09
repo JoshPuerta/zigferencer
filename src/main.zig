@@ -384,6 +384,7 @@ test {
     _ = @import("core/utils/time.zig");
     _ = @import("core/step_stats.zig");
     _ = @import("core/record_ring.zig");
+    _ = @import("core/expert_frames.zig");
     _ = span;
     _ = prop;
     _ = test_fixtures;
