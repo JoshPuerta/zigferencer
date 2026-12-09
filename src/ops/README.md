@@ -20,12 +20,13 @@ on no backend.
 | `lane_tree_simd.zig` | The sum of the 8 lanes of a vector in one fixed order (`laneSum`, `transposeAdd`), and the `dot` and `sumSquares` that use it. |
 | `attention_ref.zig` | The f64 reference and the checks for the CPU attention tests. |
 | `attention_naive.zig` | The scalar attention part, merge, and row that `naive.zig` re-exports. |
-| `gdn.zig` | The control flow of the Gated DeltaNet step of the Qwen layers, and its scalar reference. |
+| `gdn.zig` | The control flow of the Gated DeltaNet step of the Qwen layers, and its scalar reference, with the silu gate of Qwen3.5 and the sigmoid gate of Qwen4. |
 | `gdn_simd.zig` | The lane arithmetic of the GDN step that both SIMD backends share. |
 | `hadamard.zig` | The Hadamard input rotation of a folded weight, its inverse for an embedding row, and the GDN head regroup. |
 | `hadamard_simd.zig` | The vector form of the Hadamard rotation that both SIMD backends share, with the bits of `hadamard.zig`. |
 | `quant_decode.zig` | The index maps and the dequants of Q4_K, IQ2_XXS, and IQ4_NL, and the scalar IQ2_XXS and IQ4_NL linears. |
-| `moe.zig` | The mixture-of-experts math of Inkling-2: the router top-k, the route weights, the expert groups of a step, SiTU, and the expert sum. |
+| `moe.zig` | The mixture-of-experts math of Inkling-2 and Qwen4: the sigmoid and the softmax router top-k, the route weights, the expert groups of a step, SiTU, the expert sum, and the gated shared expert. |
+| `gated_residual.zig` | The gated residual of Qwen4: the mix of the residual streams before a unit and the weighted write back after it. |
 | `inkling.zig` | The Inkling-2 math: the depth mix, the loop control, the short convolution, the norm clip, the log scale, the bias table, the attention with a relative bias and a sink (a scalar fold and a vector fold over tiles of `limits.attn_cpu_tile` positions), and the softcap. |
 
 ## How the pieces fit
@@ -64,9 +65,11 @@ lists the same names.
 | `hadamard.regroupRange` | `hadamard.zig` | One range of the grouped head order, so a block unit gathers its own values | the file itself | `runtime/parallel` |
 | `hadamard_simd` | `hadamard_simd.zig` | The same functions over the lanes, with the same bits | the file itself | `simd`, `simd_pf`, `tools/simd_probe`, `tools/bench_layer` |
 | `hadamardRotateBlocks`, `hadamardUnrotateEmbedding`, `hadamard_flops_per_element` | each backend | The rotation of a block range, the inverse of an embedding row, and the FLOP weight of one element | `hadamard.zig` or `hadamard_simd.zig` | `runtime/parallel`, `runtime/cpu_layer_kernels` |
+| `gdn.OutputGate`, `gdn.splitQkvGate`, `gdn.splitBetaAlpha`, `gdn.referenceValueHead` | `gdn.zig` | The gate activation of a layer (`Dims.output_gate`), the cuts of the fused Qwen4 projections, and the value-head order of the file against the model definition | the file itself | the tests |
 | `gdn.chunkScan` | `gdn.zig` | The chunked matrix form of the same recurrence | the file itself | `tools/simd_probe`, the tests |
 | The Q4_K, IQ2_XXS, and IQ4_NL decodes | `quant_decode.zig` | `dequantQ4K`, `dequantIq2Xxs`, `dequantIq4Nl`, and `linearF32Iq2Xxs` and `linearF32Iq4Nl` with their batch forms. A batch decodes each block once for a tile of rows | the file itself | `naive`, which re-exports them |
-| The MoE math | `moe.zig` | `routeTopK`, `routeWeights`, `ExpertGroups`, `situ`, and `sumExperts` | the file itself | `runtime/inkling/runner` |
+| The MoE math | `moe.zig` | `routeTopK`, `routeTopKSoftmax`, `routeWeights`, `ExpertGroups`, `situ`, `sumExperts`, and `addSharedExpert` | the file itself | `runtime/inkling/runner`, the tests |
+| The gated residual | `gated_residual.zig` | `splitDownInject`, `mixRank`, `mixStreams`, `injectWeights`, and `writeBack` | the file itself | the tests |
 | The Inkling-2 math | `inkling.zig` | `depthMix`, `loopGate`, `loopControl`, `shortConv`, `normClip`, `logScale`, `biasTable`, `relBiasAttention`, `relBiasAttentionVec`, and `softcap` | the file itself | `naive` (scalar form), `simd` and `simd_pf` (vector form), `runtime/inkling/runner`, the tests |
 
 A runner picks the backend once, at compile time. The `ops` constant of `runtime/cpu_runner`,

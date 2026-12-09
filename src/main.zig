@@ -60,6 +60,7 @@ pub const parser = @import("io/gguf/parser.zig");
 
 // ops/: CPU reference and SIMD kernels
 pub const exp_simd = @import("ops/exp_simd.zig");
+pub const gated_residual = @import("ops/gated_residual.zig");
 pub const gdn = @import("ops/gdn.zig");
 pub const gdn_simd = @import("ops/gdn_simd.zig");
 pub const hadamard = @import("ops/hadamard.zig");
@@ -392,6 +393,7 @@ test {
     _ = test_fixtures;
     _ = vocab;
     _ = chat;
+    _ = @import("ops/gated_residual.zig");
     _ = @import("ops/inkling.zig");
     _ = @import("ops/moe.zig");
     _ = @import("runtime/inkling/runner.zig");
