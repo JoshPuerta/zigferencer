@@ -250,7 +250,10 @@ pub fn run(ctx: context.Context) !void {
         .max_tokens = flags.max_tokens,
     };
     switch (loaded.card.arch) {
-        inline else => |arch| return benchFamily(family.Of(arch), &curve),
+        inline else => |arch| {
+            if (comptime !family.hasCpuRunner(family.Of(arch))) return family.refuseNoRunner(arch);
+            return benchFamily(family.Of(arch), &curve);
+        },
     }
 }
 

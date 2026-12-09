@@ -49,7 +49,7 @@ const File = struct {
         try loader.markRotations(refs, &card, name, .debug);
         // The runner reads no map, so the loaded value holds none.
         const loaded: loader.Loaded = .{
-            .map = undefined,
+            .shards = &.{},
             .parsed = parsed,
             .card = card,
             .tensors = refs,

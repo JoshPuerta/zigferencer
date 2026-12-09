@@ -13,6 +13,11 @@
 //! dispatch site names them only behind `hasGpuRunner` and `hasHybridRunner`, and the boot refuses
 //! a device placement of such a family with `checkGpuRunner` before it opens a device.
 //!
+//! No runner. An entry can hold no runner at all, while its loader and weight table exist. It sets
+//! `Cpu`, `Fused`, and `Hybrid` to `void`. A dispatch site names its runners only behind
+//! `hasCpuRunner`, and the boot refuses the file with `checkCpuRunner` after the weight check.
+//! `inspect` and `list` read such a file.
+//!
 //! Placements. A family can hold a whole-model GPU runner and no hybrid runner, because a looped
 //! model runs its core layers in several laps, and a split by layer range does not cut such a
 //! program. The boot refuses a split of such a family with `wholeModelLayers`.
@@ -30,6 +35,7 @@ const cpu_ops = @import("../runtime/cpu_ops.zig");
 const cpu_profile = @import("../runtime/cpu_profile.zig");
 const InklingRunner = @import("../runtime/inkling/runner.zig").InklingRunner;
 const inkling_weights = @import("../runtime/inkling/weights.zig");
+const qwen4_weights = @import("../runtime/qwen4/weights.zig");
 const weight_check = @import("../runtime/weight_check.zig");
 const layer_kernels = @import("../runtime/layer_kernels.zig");
 const llama_layer = @import("../runtime/llama_layer.zig");
@@ -60,7 +66,14 @@ pub fn Of(comptime arch: loader.Arch) type {
         .llama => Llama,
         .qwen35 => Qwen,
         .inkling2_loop => Inkling,
+        .qwen4exp => Qwen4,
     };
+}
+
+/// Whether the entry `Family` has a runner. An entry without one has no GPU runner either.
+pub fn hasCpuRunner(comptime Family: type) bool {
+    comptime std.debug.assert(Family.Cpu != void or Family.Fused == void);
+    return Family.Cpu != void;
 }
 
 /// Whether the entry `Family` has a GPU runner in this build. A CPU build has none.
@@ -117,6 +130,25 @@ pub fn refuseNoGpuRunner(arch: loader.Arch) error{UnsupportedArchitecture} {
     }
 
     return error.UnsupportedArchitecture;
+}
+
+/// Refuse a file of `arch`, with one line and a typed error. The line names the commands that read
+/// the file.
+pub fn refuseNoRunner(arch: loader.Arch) error{UnsupportedArchitecture} {
+    const fmt = "the architecture {t} has no runner in this build. inspect and list read its file";
+    switch (refusal_level) {
+        .err => log.err(fmt, .{arch}),
+        else => log.debug(fmt, .{arch}),
+    }
+
+    return error.UnsupportedArchitecture;
+}
+
+/// Refuse `arch` when its entry has no runner. Every boot calls it before a plan.
+pub fn checkCpuRunner(arch: loader.Arch) error{UnsupportedArchitecture}!void {
+    switch (arch) {
+        inline else => |a| if (comptime !hasCpuRunner(Of(a))) return refuseNoRunner(a),
+    }
 }
 
 /// Refuse a dev command that reads the surface of a GPU runner by layer range on a family whose
@@ -310,6 +342,30 @@ const Inkling = struct {
     }
 };
 
+const Qwen4 = struct {
+    pub const name = "qwen4";
+    // The loader, the card, and the weight table exist, and the runners do not.
+    pub const Cpu = void;
+    pub const Fused = void;
+    pub const Hybrid = void;
+
+    pub const fused_warmup = false;
+
+    pub const fused_min_slots: u32 = 1;
+
+    pub const prompt_cache = false;
+
+    pub const run_logs_every_placement = false;
+
+    /// Refuse a weight that the card does not describe, or that the file cannot give its role.
+    pub fn checkWeights(
+        card: *const loader.ModelCard,
+        tensors: []const loader.TensorRef,
+    ) weight_check.Error!void {
+        return qwen4_weights.checkWeights(card, tensors);
+    }
+};
+
 // -- helpers ----------------------------------------------------------------
 
 /// Bytes of the widest hybrid tag of an entry: the literal frame, the widest u32 layer count, the
@@ -411,6 +467,7 @@ test "gpu runner: a GPU build holds a runner of every family, and a split of the
     if (comptime !fused_build) return error.SkipZigTest;
 
     inline for (comptime std.enums.values(loader.Arch)) |arch| {
+        if (comptime !hasCpuRunner(Of(arch))) continue;
         try checkGpuRunner(arch);
     }
 
@@ -445,6 +502,16 @@ test "wholeModelLayers: a looped family takes every layer or none, and a split r
     for ([_]u32{ 1, 12, n - 1 }) |count| {
         const refused = wholeModelLayers(arch, .{ .count = count }, n);
         try std.testing.expectError(error.SplitUnsupported, refused);
+    }
+}
+
+test "no runner: a family with a card and no runner refuses every boot, and the others pass" {
+    try std.testing.expect(!hasCpuRunner(Of(.qwen4exp)));
+    try std.testing.expect(!hasGpuRunner(Of(.qwen4exp)));
+    try std.testing.expectError(error.UnsupportedArchitecture, checkCpuRunner(.qwen4exp));
+    inline for (.{ loader.Arch.llama, loader.Arch.qwen35, loader.Arch.inkling2_loop }) |arch| {
+        try std.testing.expect(hasCpuRunner(Of(arch)));
+        try checkCpuRunner(arch);
     }
 }
 

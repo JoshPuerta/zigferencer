@@ -713,7 +713,7 @@ test "hybrid plan: every interior plan sizes each tier by the blob span of its l
         const want: u64 = switch (arch) {
             .llama => @as(u64, kv.window) * 16 * row_pair,
             .qwen35 => @as(u64, kv.window) * 3 * row_pair + 9 * qwen_gdn_bytes,
-            .inkling2_loop => unreachable,
+            .inkling2_loop, .qwen4exp => unreachable,
         };
         try std.testing.expectEqual(want, half);
     }

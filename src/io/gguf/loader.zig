@@ -37,6 +37,15 @@
 //! `card_params` names the params that a card of each architecture holds. The read follows the
 //! table, a built card must match it, and `kvShape` asserts it again. The public names of the card
 //! files stay here, so no importer changes.
+//!
+//! Shards. A model can lie in N files behind one tensor table. The first file holds every
+//! metadata key and `split.count`. Each file holds `split.no`, `split.count`, and
+//! `split.tensors.count`, and its own tensors. The name of file i (from 1) ends in
+//! `-<i>-of-<N>.gguf`, both numbers in five digits. The loader derives the other names from the
+//! first, maps every file, checks the split keys of each, and binds the tensors of each file with
+//! the checks of a single file. Each `TensorRef` names its shard. A single file is one shard on
+//! the same path. `Loaded.close` unmaps every shard, and every error path of `loadWith` unmaps
+//! the shards that it mapped.
 
 const std = @import("std");
 const dtype = @import("../../core/dtype.zig");
@@ -51,6 +60,7 @@ const card_gdn = @import("card/gdn.zig");
 const card_hadamard = @import("card/hadamard.zig");
 const card_inkling = @import("card/inkling.zig");
 const card_moe = @import("card/moe.zig");
+const card_qwen4 = @import("card/qwen4.zig");
 const prop = @import("../../core/utils/prop.zig");
 const tensor_mod = @import("../../core/tensor.zig");
 const Tensor = tensor_mod.Tensor;
@@ -80,7 +90,11 @@ const card_params: std.EnumArray(Arch, ParamsSet) = .init(.{
     .llama = .{},
     .qwen35 = .{ .gdn = true },
     .inkling2_loop = .{ .moe = true, .inkling = true },
+    .qwen4exp = .{ .gdn = true, .moe = true, .qwen4 = true },
 });
+
+/// The most shards of one model. The file name numbers a shard in five digits.
+const split_count_max = 99_999;
 
 // -- types ------------------------------------------------------------------
 
@@ -97,6 +111,10 @@ pub const Error = error{
     TensorDataUnaligned,
     /// A tensor starts inside the data of the tensor before it.
     TensorDataOverlap,
+    /// A shard file, its name, or its split keys disagree with the first shard.
+    SplitMismatch,
+    /// Two tensors of one model hold one name.
+    TensorNameRepeated,
 } || metadata_mod.Error || parser.Error;
 
 /// What `load` and `loadWith` return: a refused file, or a failed map of the file.
@@ -107,6 +125,7 @@ pub const GdnParams = card_gdn.GdnParams;
 pub const MoeParams = card_moe.MoeParams;
 pub const LoopParams = card_inkling.LoopParams;
 pub const InklingParams = card_inkling.InklingParams;
+pub const Qwen4Params = card_qwen4.Qwen4Params;
 pub const HadamardRotation = card_hadamard.HadamardRotation;
 pub const HeadRegroup = card_hadamard.HeadRegroup;
 
@@ -119,7 +138,12 @@ const pk = metadata_mod.pk;
 const refuse = metadata_mod.refuse;
 
 /// The params types that a card holds, one flag each.
-const ParamsSet = struct { gdn: bool = false, moe: bool = false, inkling: bool = false };
+const ParamsSet = struct {
+    gdn: bool = false,
+    moe: bool = false,
+    inkling: bool = false,
+    qwen4: bool = false,
+};
 
 pub const ModelCard = struct {
     arch: Arch,
@@ -157,6 +181,9 @@ pub const ModelCard = struct {
     /// The loop and attention values of Inkling-2. Null for the other families.
     inkling: ?InklingParams = null,
 
+    /// The streams, sparse attention, and engram values of Qwen4. Null for the other families.
+    qwen4: ?Qwen4Params = null,
+
     /// The rotation of the folded matrices. Null: the file folds no matrix.
     hadamard_rotation: ?HadamardRotation = null,
 
@@ -186,18 +213,46 @@ pub const ModelCard = struct {
 pub const TensorRef = struct {
     name: []const u8,
     tensor: Tensor,
+    /// The shard whose bytes the tensor views. A single file is shard 0.
+    shard: u32 = 0,
+};
+
+/// One file of a model: its map, its parse, and its base name for the refusal lines.
+pub const Shard = struct {
+    map: mmap.Mapped,
+    parsed: parser.Parsed,
+    file: []const u8,
 };
 
 pub const Loaded = struct {
-    map: mmap.Mapped,
+    /// Every file of the model in shard order. The arena owns the slice.
+    shards: []Shard,
+    /// The parse of the first shard. It holds every metadata key that the card and the tokenizer
+    /// read.
     parsed: parser.Parsed,
     card: ModelCard,
     tensors: []const TensorRef,
 
+    /// Unmap every shard. It is the pair of `loadWith`.
     pub fn close(self: *Loaded) void {
-        self.map.close();
+        for (self.shards) |*s| {
+            s.map.close();
+        }
+    }
+
+    /// The bytes of all shard files.
+    pub fn fileBytes(self: *const Loaded) u64 {
+        var sum: u64 = 0;
+        for (self.shards) |*s| {
+            sum += s.map.bytes().len;
+        }
+
+        return sum;
     }
 };
+
+/// The split keys of a model: its shard count and the tensors of all shards.
+const Split = struct { count: u32, tensors: u64 };
 
 pub const LoadOptions = struct {
     /// Prefault all pages at map time, so the decode loop takes no page faults. Turn it off for
@@ -215,7 +270,8 @@ pub fn load(io: Io, arena: Allocator, path: []const u8) LoadError!Loaded {
     return loadWith(io, arena, path, .{});
 }
 
-/// Map `path`, parse it, and build the card and the tensor list. The arena owns every slice.
+/// Map `path` and every other shard of its model, parse them, and build the card and the tensor
+/// list. The arena owns every slice, and `Loaded.close` unmaps the shards.
 pub fn loadWith(
     io: Io,
     arena: Allocator,
@@ -225,85 +281,8 @@ pub fn loadWith(
     const sp = span.begin(.model_load);
     defer sp.end();
 
-    // Map the file. The prefault is the visible wait, so the announce comes first.
-    const file = std.Io.Dir.path.basename(path);
-    if (!opts.quiet) {
-        log.info("loading {s}...", .{file});
-    }
-
-    const t_start = Io.Clock.Timestamp.now(io, .awake);
-    const opened = if (opts.prefault)
-        mmap.openReadOnly(io, path)
-    else
-        mmap.openReadOnlyLazy(io, path);
-    var map = opened catch |err| {
-        if (err == error.ModelFileNotMapped) {
-            if (opts.quiet) {
-                log.debug("{s}: {s}", .{ file, file_map.not_mapped_message });
-            } else {
-                log.err("{s}: {s}", .{ file, file_map.not_mapped_message });
-            }
-        }
-
-        return err;
-    };
-    errdefer map.close();
-
-    const bytes = map.bytes();
-    const t_mapped = Io.Clock.Timestamp.now(io, .awake);
-
-    // Parse the bytes.
-    const parsed = parser.parse(arena, bytes) catch |err| {
-        if (opts.quiet) {
-            log.debug("{s}: the GGUF file is not valid: {t}", .{ file, err });
-        } else {
-            log.err("{s}: the GGUF file is not valid: {t}", .{ file, err });
-        }
-
-        return err;
-    };
-    const t_parsed = Io.Clock.Timestamp.now(io, .awake);
-
-    // Build the card.
-    const card = if (opts.quiet)
-        try cardFromParsed(parsed, file, .debug)
-    else
-        try cardFromParsed(parsed, file, .err);
-
-    // Bind the tensors and log the timings.
-    const refs = if (opts.quiet)
-        try bindTensors(arena, parsed, bytes, file, .debug)
-    else
-        try bindTensors(arena, parsed, bytes, file, .err);
-    if (opts.quiet) {
-        try markRotations(refs, &card, file, .debug);
-    } else {
-        try markRotations(refs, &card, file, .err);
-    }
-
-    const t_done = Io.Clock.Timestamp.now(io, .awake);
-    if (!opts.quiet) {
-        log.info("loaded {s}: {d} tensors, ctx {d}, {d:.0} MiB in {d:.0} ms", .{
-            card.architecture,
-            refs.len,
-            card.context_length,
-            mibOf(bytes.len),
-            time.msBetween(t_start, t_done),
-        });
-    }
-
-    log.debug("  timings: mmap {d:.1} ms | parse {d:.1} ms | build {d:.1} ms", .{
-        time.msBetween(t_start, t_mapped),
-        time.msBetween(t_mapped, t_parsed),
-        time.msBetween(t_parsed, t_done),
-    });
-
-    return .{
-        .map = map,
-        .parsed = parsed,
-        .card = card,
-        .tensors = refs,
-    };
+    if (opts.quiet) return loadAt(.debug, io, arena, path, opts);
+    return loadAt(.err, io, arena, path, opts);
 }
 
 /// The card of a parsed file, or the typed refusal of a card value. The function reads no file.
@@ -366,7 +345,12 @@ pub fn cardFromParsed(
         n_heads,
     );
     const embedding_length = try meta.int(pk(&kb, arch_str, ".embedding_length"));
-    const ffn_length = try meta.int(pk(&kb, arch_str, ".feed_forward_length"));
+    // A Qwen4 file states no dense width. Its one dense FFN of each layer is the shared expert.
+    const ffn_key = if (arch == .qwen4exp)
+        ".expert_shared_feed_forward_length"
+    else
+        ".feed_forward_length";
+    const ffn_length = try meta.int(pk(&kb, arch_str, ffn_key));
     const ctx_declared = try meta.int(pk(&kb, arch_str, ".context_length"));
 
     // A file without the key derives the head width, so a refusal names the source it read.
@@ -469,6 +453,11 @@ pub fn cardFromParsed(
     else
         null;
 
+    const qwen4: ?card_qwen4.Read = if (holds.qwen4)
+        try card_qwen4.read(meta, arch_str, block_count, n_layers, head_dim_explicit)
+    else
+        null;
+
     // Read the special tokens and build the card. BOS is optional: ChatML models omit it.
     const bos = try meta.intOr("tokenizer.ggml.bos_token_id", 0);
     const eos = try meta.int("tokenizer.ggml.eos_token_id");
@@ -496,8 +485,9 @@ pub fn cardFromParsed(
         .eos_token_id = eos,
         .chat_template = chat,
         .gdn = gdn,
-        .moe = if (inkling) |k| k.moe else null,
+        .moe = if (inkling) |k| k.moe else if (qwen4) |q| q.moe else null,
         .inkling = if (inkling) |k| k.params else null,
+        .qwen4 = if (qwen4) |q| q.params else null,
         .hadamard_rotation = hadamard_rotation,
     };
     assert(holdsItsParams(card));
@@ -735,12 +725,265 @@ pub fn ropeScalingSupported(scaling_type: ?[]const u8, has_rope_freqs: bool) boo
 
 // -- helpers ----------------------------------------------------------------
 
+/// `loadWith` at one refusal level. The first shard gives the split keys, then the other shards
+/// open in index order. An error unmaps every shard that this call mapped.
+fn loadAt(
+    comptime level: std.log.Level,
+    io: Io,
+    arena: Allocator,
+    path: []const u8,
+    opts: LoadOptions,
+) LoadError!Loaded {
+    // The prefault is the visible wait, so the announce comes first.
+    const file = std.Io.Dir.path.basename(path);
+    if (!opts.quiet) {
+        log.info("loading {s}...", .{file});
+    }
+
+    const t_start = Io.Clock.Timestamp.now(io, .awake);
+    var first = try openShard(level, io, arena, path, opts.prefault);
+    const split = readSplit(level, first) catch |err| {
+        first.map.close();
+        return err;
+    };
+    const shards = arena.alloc(Shard, split.count) catch |err| {
+        first.map.close();
+        return err;
+    };
+    shards[0] = first;
+    var n_open: u32 = 1;
+    errdefer for (shards[0..n_open]) |*s| {
+        s.map.close();
+    };
+
+    // Open the other shards. Each one must name its place in the split of the first.
+    while (n_open < split.count) : (n_open += 1) {
+        const shard_path = try shardPath(level, arena, path, n_open, split.count);
+        shards[n_open] = openShard(level, io, arena, shard_path, opts.prefault) catch |err| {
+            refuse(level, "{s}: shard {d} of {d} does not open: {t}", .{
+                std.Io.Dir.path.basename(shard_path), n_open + 1, split.count, err,
+            });
+            return err;
+        };
+        checkShardKeys(level, shards[n_open], n_open, split) catch |err| {
+            shards[n_open].map.close();
+            return err;
+        };
+    }
+
+    assert(n_open == split.count);
+    const t_opened = Io.Clock.Timestamp.now(io, .awake);
+
+    // Build the card from the first shard, then bind the tensors of every shard.
+    const card = try cardFromParsed(first.parsed, file, level);
+    const refs = try bindShards(level, arena, shards, split);
+    try markRotations(refs, &card, file, level);
+
+    const loaded: Loaded = .{
+        .shards = shards,
+        .parsed = first.parsed,
+        .card = card,
+        .tensors = refs,
+    };
+    const t_done = Io.Clock.Timestamp.now(io, .awake);
+    if (!opts.quiet) {
+        log.info("loaded {s}: {d} tensors, ctx {d}, {d:.0} MiB in {d:.0} ms", .{
+            card.architecture,
+            refs.len,
+            card.context_length,
+            mibOf(loaded.fileBytes()),
+            time.msBetween(t_start, t_done),
+        });
+    }
+
+    log.debug("  timings: map and parse of {d} shards {d:.1} ms | build {d:.1} ms", .{
+        split.count,
+        time.msBetween(t_start, t_opened),
+        time.msBetween(t_opened, t_done),
+    });
+    return loaded;
+}
+
+/// Map one shard file and parse it. An error unmaps the file.
+fn openShard(
+    comptime level: std.log.Level,
+    io: Io,
+    arena: Allocator,
+    path: []const u8,
+    prefault: bool,
+) LoadError!Shard {
+    const file = std.Io.Dir.path.basename(path);
+    const opened = if (prefault) mmap.openReadOnly(io, path) else mmap.openReadOnlyLazy(io, path);
+    var map = opened catch |err| {
+        if (err == error.ModelFileNotMapped) {
+            refuse(level, "{s}: {s}", .{ file, file_map.not_mapped_message });
+        }
+
+        return err;
+    };
+    errdefer map.close();
+
+    const parsed = parser.parse(arena, map.bytes()) catch |err| {
+        refuse(level, "{s}: the GGUF file is not valid: {t}", .{ file, err });
+        return err;
+    };
+    return .{ .map = map, .parsed = parsed, .file = file };
+}
+
+/// The split keys of the first shard. A file without `split.count` is one shard, and its own
+/// tensors are all the tensors of the model.
+fn readSplit(comptime level: std.log.Level, first: Shard) Error!Split {
+    const meta: MetadataReader = .{ .parsed = first.parsed, .file = first.file, .level = level };
+    const count = try meta.intOr("split.count", 1);
+    if (count == 0 or count > split_count_max) {
+        meta.fail("the key split.count holds {d}, and a model holds 1 to {d} shards", .{
+            count, split_count_max,
+        });
+        return error.SplitMismatch;
+    }
+
+    const index = try meta.intOr("split.no", 0);
+    if (index != 0) {
+        meta.fail("the key split.no holds {d}, and the first shard holds 0. Name the file " ++
+            "of shard 1", .{index});
+        return error.SplitMismatch;
+    }
+
+    const own: u64 = first.parsed.tensors.len;
+    const tensors: u64 = if (count == 1)
+        try meta.intOr("split.tensors.count", @intCast(@min(own, std.math.maxInt(u32))))
+    else
+        try meta.int("split.tensors.count");
+    if (count == 1 and tensors != own) {
+        meta.fail("the key split.tensors.count holds {d}, and the file holds {d} tensors", .{
+            tensors, own,
+        });
+        return error.SplitMismatch;
+    }
+
+    return .{ .count = count, .tensors = tensors };
+}
+
+/// Refuse a shard whose split keys disagree with the first shard.
+fn checkShardKeys(
+    comptime level: std.log.Level,
+    shard: Shard,
+    index: u32,
+    split: Split,
+) Error!void {
+    assert(index >= 1);
+    assert(index < split.count);
+
+    const meta: MetadataReader = .{ .parsed = shard.parsed, .file = shard.file, .level = level };
+    const got = [_]struct { key: []const u8, value: u64, want: u64 }{
+        .{ .key = "split.no", .value = try meta.int("split.no"), .want = index },
+        .{ .key = "split.count", .value = try meta.int("split.count"), .want = split.count },
+        .{
+            .key = "split.tensors.count",
+            .value = try meta.int("split.tensors.count"),
+            .want = split.tensors,
+        },
+    };
+    for (got) |g| {
+        if (g.value == g.want) continue;
+
+        meta.fail("the key {s} holds {d}, and the shard {d} of this split holds {d}", .{
+            g.key, g.value, index + 1, g.want,
+        });
+        return error.SplitMismatch;
+    }
+}
+
+/// The path of shard `index` (from 0) of `count`. The first path must end in
+/// `-00001-of-<count>.gguf`, the name form of a split, so the other names follow from it.
+fn shardPath(
+    comptime level: std.log.Level,
+    arena: Allocator,
+    first_path: []const u8,
+    index: u32,
+    count: u32,
+) (Error || Allocator.Error)![]const u8 {
+    assert(index < count);
+    assert(count <= split_count_max);
+
+    const form = "-{d:0>5}-of-{d:0>5}.gguf";
+    var buf: [32]u8 = undefined;
+    const first_end = std.fmt.bufPrint(&buf, form, .{ 1, count }) catch unreachable;
+    if (!std.mem.endsWith(u8, first_path, first_end)) {
+        refuse(level, "{s}: the model holds {d} shards, and the file name does not end in {s}, " ++
+            "so the loader cannot name the other shards", .{
+            std.Io.Dir.path.basename(first_path), count, first_end,
+        });
+        return error.SplitMismatch;
+    }
+
+    const stem = first_path[0 .. first_path.len - first_end.len];
+    return std.fmt.allocPrint(arena, "{s}" ++ form, .{ stem, index + 1, count });
+}
+
+/// Bind the tensors of every shard with the checks of a single file, and join them into one
+/// table. Refuse a tensor count other than the split states, and a name that two tensors hold.
+fn bindShards(
+    comptime level: std.log.Level,
+    arena: Allocator,
+    shards: []const Shard,
+    split: Split,
+) (Error || Allocator.Error)![]TensorRef {
+    assert(shards.len == split.count);
+    assert(shards.len >= 1);
+
+    var total: u64 = 0;
+    for (shards) |s| {
+        total += s.parsed.tensors.len;
+    }
+    if (total != split.tensors) {
+        refuse(level, "{s}: the {d} shards hold {d} tensors, and the key split.tensors.count " ++
+            "holds {d}", .{ shards[0].file, shards.len, total, split.tensors });
+        return error.SplitMismatch;
+    }
+
+    // The parser bounds each count by the bytes of its file, and the key is a 32-bit count.
+    const total32: u32 = @intCast(total);
+
+    const refs = try arena.alloc(TensorRef, total32);
+    var at: usize = 0;
+    for (shards, 0..) |*s, i| {
+        const part = try bindTensors(arena, s.parsed, s.map.bytes(), s.file, level);
+        for (part) |*r| {
+            r.shard = @intCast(i);
+        }
+
+        @memcpy(refs[at..][0..part.len], part);
+        at += part.len;
+    }
+
+    assert(at == refs.len);
+
+    // A name lookup must find one tensor, so a repeated name refuses the model.
+    var seen: std.StringHashMapUnmanaged(u32) = .empty;
+    try seen.ensureTotalCapacity(arena, total32);
+    for (refs) |r| {
+        const entry = seen.getOrPutAssumeCapacity(r.name);
+        if (entry.found_existing) {
+            refuse(level, "{s}: the tensor {s} is in {s} and again in {s}", .{
+                shards[0].file, r.name, shards[entry.value_ptr.*].file, shards[r.shard].file,
+            });
+            return error.TensorNameRepeated;
+        }
+
+        entry.value_ptr.* = r.shard;
+    }
+
+    return refs;
+}
+
 /// Refuse a card value that a runner turns into an index past its buffer. The zero and head
 /// grouping checks run first.
 fn checkCard(card: ModelCard, file: []const u8, comptime refusal_level: std.log.Level) Error!void {
     std.debug.assert(card.n_heads >= 1);
     std.debug.assert(card.n_kv_heads >= 1);
     std.debug.assert(card.gdn == null or card.inkling == null);
+    std.debug.assert(card.inkling == null or card.qwen4 == null);
 
     // RoPE rotates pairs of the first `rope_dim_count` lanes of each head. The GPU binds a
     // factor buffer of one entry per pair, so the count holds one pair at least. Inkling-2 has
@@ -807,6 +1050,9 @@ fn checkCard(card: ModelCard, file: []const u8, comptime refusal_level: std.log.
     }
     if (card.inkling) |k| {
         try card_inkling.check(cardDims(card), k, card.moe.?, file, refusal_level);
+    }
+    if (card.qwen4) |q| {
+        try card_qwen4.check(cardDims(card), q, card.gdn.?, card.moe.?, file, refusal_level);
     }
 }
 
@@ -903,7 +1149,7 @@ fn zeroDim(dims: []const Dim, gdn: ?GdnParams) ?[]const u8 {
 fn holdsItsParams(card: ModelCard) bool {
     const want = card_params.get(card.arch);
     return want.gdn == (card.gdn != null) and want.moe == (card.moe != null) and
-        want.inkling == (card.inkling != null);
+        want.inkling == (card.inkling != null) and want.qwen4 == (card.qwen4 != null);
 }
 
 /// The shared values of `card` that a card check reads. A field of `CardDims` that `ModelCard`
@@ -918,6 +1164,10 @@ fn cardDims(card: ModelCard) CardDims {
 }
 
 // -- tests ------------------------------------------------------------------
+
+test {
+    _ = @import("widen.zig");
+}
 
 test "zeroDim: the first zero card dimension or GDN parameter, else null" {
     const good = [_]Dim{ .{ .key = "a", .value = 1 }, .{ .key = "b", .value = 7 } };
@@ -1032,7 +1282,66 @@ fn smallCard(comptime arch: Arch) ModelCard {
             .situ_linear_beta = 25.0,
         };
     }
+    if (arch == .qwen4exp) {
+        card = qwen4SmallCard(card);
+    }
 
+    return card;
+}
+
+/// The engram hash arrays of the small Qwen4 card. The card borrows them.
+const qwen4_multipliers = [_]u64{ 23, 1_000_003, 9_999_991 };
+const qwen4_offsets = [_]u64{ 0, 3, 8, 15 };
+const qwen4_rows = [_]u64{ 3, 5, 7, 11 };
+
+/// `base` as a small Qwen4 card: four layers, layer 3 a sparse attention layer, layer 1 an engram
+/// layer, and one next-token block, as the real file.
+fn qwen4SmallCard(base: ModelCard) ModelCard {
+    var card = base;
+    card.nextn_layers = 1;
+    card.feed_forward_length = 64;
+    card.gdn = .{
+        .conv_kernel = 4,
+        .state_size = 8,
+        .group_count = 2,
+        .inner_size = 32,
+        .time_step_rank = 4,
+        .full_attention_interval = 4,
+    };
+    card.moe = .{
+        .experts = 8,
+        .experts_used = 2,
+        .expert_ffn = 16,
+        .weights_scale = 1.0,
+        .situ_beta = 0,
+        .situ_linear_beta = 0,
+        .router = .softmax,
+        .activation = .silu,
+        .shared_ffn = 64,
+    };
+    var attention: std.bit_set.IntegerBitSet(limits.max_layers) = .initEmpty();
+    attention.set(3);
+    var engram_layers: std.bit_set.IntegerBitSet(limits.max_layers) = .initEmpty();
+    engram_layers.set(1);
+    card.qwen4 = .{
+        .streams = 2,
+        .mix_rank = 4,
+        .rope_sections = .{ 2, 1, 1, 0 },
+        .attention_layers = attention,
+        .indexer = .{ .heads = 2, .key_width = 8, .budget = 8, .group = 4 },
+        .engram = .{
+            .layers = engram_layers,
+            .ngram_size = 3,
+            .heads_per_ngram = 2,
+            .conv_kernel = 4,
+            .eos_id = 0,
+            .image_id = 1,
+            .entry_width = 32,
+            .multipliers = &qwen4_multipliers,
+            .head_offsets = &qwen4_offsets,
+            .head_rows = &qwen4_rows,
+        },
+    };
     return card;
 }
 
@@ -1047,6 +1356,10 @@ const CardBuf = struct {
     heads: [limits.max_layers + 1]i32 = undefined,
     kv_heads: [limits.max_layers + 1]i32 = undefined,
     window_pattern: [limits.max_layers + 1]bool = undefined,
+    recurrent: [limits.max_layers + 1]bool = undefined,
+    ratios: [limits.max_layers + 1]i32 = undefined,
+    sections: [card_qwen4.rope_section_count]i32 = undefined,
+    engram_layers: [limits.max_layers]i32 = undefined,
 };
 
 /// The metadata pairs of `card` as a file holds them. The token list sets the vocab size. The
@@ -1102,6 +1415,13 @@ fn cardMetadata(
     };
     @memcpy(out[0..common.len], &common);
     var n: usize = common.len;
+    // A Qwen4 file states no dense width.
+    if (arch == .qwen4exp) {
+        const at = 5;
+        assert(std.mem.endsWith(u8, out[at].key, ".feed_forward_length"));
+        std.mem.copyForwards(parser.MetadataPair, out[at .. n - 1], out[at + 1 .. n]);
+        n -= 1;
+    }
     if (card.nextn_layers > 0) {
         out[n] = .{ .key = p ++ ".nextn_predict_layers", .value = u(card.nextn_layers) };
         n += 1;
@@ -1110,6 +1430,10 @@ fn cardMetadata(
     if (card.inkling) |k| return out[0 .. n + inklingMetadata(card, k, buf, out[n..])];
 
     const g = card.gdn orelse return out[0..n];
+    if (card.qwen4) |q| {
+        n += qwen4Metadata(card, q, buf, out[n..]);
+    }
+
     const ssm = [_]parser.MetadataPair{
         .{ .key = p ++ ".ssm.conv_kernel", .value = u(g.conv_kernel) },
         .{ .key = p ++ ".ssm.state_size", .value = u(g.state_size) },
@@ -1180,6 +1504,83 @@ fn inklingMetadata(
     return keys.len;
 }
 
+/// Write the Qwen4 and expert keys of `card` into `out`, and return their count. The next-token
+/// blocks are attention blocks, as in the real file.
+fn qwen4Metadata(
+    card: ModelCard,
+    q: Qwen4Params,
+    buf: *CardBuf,
+    out: []parser.MetadataPair,
+) usize {
+    const p = "qwen4exp";
+    const u = struct {
+        fn of(x: u32) parser.Value {
+            return .{ .u32_val = x };
+        }
+    }.of;
+    const block_count = card.n_layers + card.nextn_layers;
+    for (0..block_count) |layer| {
+        const attention = layer >= card.n_layers or q.isAttention(@intCast(layer));
+        buf.recurrent[layer] = !attention;
+        buf.ratios[layer] = if (attention) @intCast(q.indexer.group) else 0;
+    }
+
+    for (&buf.sections, q.rope_sections) |*x, section| {
+        x.* = @intCast(section);
+    }
+
+    var n_engram: usize = 0;
+    var it = q.engram.layers.iterator(.{});
+    while (it.next()) |layer| : (n_engram += 1) {
+        buf.engram_layers[n_engram] = @intCast(layer);
+    }
+
+    const m = card.moe.?;
+    const e = q.engram;
+    const keys = [_]parser.MetadataPair{
+        .{ .key = p ++ ".attention.value_length", .value = u(card.head_dim) },
+        .{
+            .key = p ++ ".rope.dimension_sections",
+            .value = .{ .array = .{ .i32s = &buf.sections } },
+        },
+        .{
+            .key = p ++ ".attention.recurrent_layers",
+            .value = .{ .array = .{ .bools = buf.recurrent[0..block_count] } },
+        },
+        .{
+            .key = p ++ ".attention.compress_ratios",
+            .value = .{ .array = .{ .i32s = buf.ratios[0..block_count] } },
+        },
+        .{ .key = p ++ ".hyper_connection.count", .value = u(q.streams) },
+        .{ .key = p ++ ".hyper_connection.low_rank", .value = u(q.mix_rank) },
+        .{ .key = p ++ ".attention.indexer.head_count", .value = u(q.indexer.heads) },
+        .{ .key = p ++ ".attention.indexer.key_length", .value = u(q.indexer.key_width) },
+        .{ .key = p ++ ".attention.indexer.top_k", .value = u(q.indexer.budget) },
+        .{
+            .key = p ++ ".ple.layers",
+            .value = .{ .array = .{ .i32s = buf.engram_layers[0..n_engram] } },
+        },
+        .{ .key = p ++ ".ple.ngram_size", .value = u(e.ngram_size) },
+        .{ .key = p ++ ".ple.heads_per_ngram", .value = u(e.heads_per_ngram) },
+        .{ .key = p ++ ".ple.conv_kernel", .value = u(e.conv_kernel) },
+        .{ .key = p ++ ".ple.eos_token_id", .value = u(e.eos_id) },
+        .{ .key = p ++ ".ple.image_token_id", .value = u(e.image_id) },
+        .{ .key = p ++ ".embedding_length_per_layer_input", .value = u(e.entry_width) },
+        .{
+            .key = p ++ ".ple.layer_multipliers",
+            .value = .{ .array = .{ .u64s = e.multipliers } },
+        },
+        .{ .key = p ++ ".ple.head_offsets", .value = .{ .array = .{ .u64s = e.head_offsets } } },
+        .{ .key = p ++ ".ple.head_vocab_sizes", .value = .{ .array = .{ .u64s = e.head_rows } } },
+        .{ .key = p ++ ".expert_count", .value = u(m.experts) },
+        .{ .key = p ++ ".expert_used_count", .value = u(m.experts_used) },
+        .{ .key = p ++ ".expert_feed_forward_length", .value = u(m.expert_ffn) },
+        .{ .key = p ++ ".expert_shared_feed_forward_length", .value = u(m.shared_ffn) },
+    };
+    @memcpy(out[0..keys.len], &keys);
+    return keys.len;
+}
+
 /// Keep the GDN inner size equal to the value width after a change of its factors.
 fn matchInnerSize(c: *ModelCard) void {
     const g = &c.gdn.?;
@@ -1220,6 +1621,7 @@ fn expectCardCase(c: CardCase) !void {
     try std.testing.expectEqual(card.nextn_layers, loaded.nextn_layers);
     try std.testing.expectEqual(card.inkling, loaded.inkling);
     try std.testing.expectEqual(card.moe, loaded.moe);
+    try std.testing.expectEqual(card.qwen4, loaded.qwen4);
 }
 
 test "cardFromParsed: each card rule refuses a file value that breaks it" {
@@ -1391,7 +1793,7 @@ test "cardFromParsed: each card rule refuses a file value that breaks it" {
         .{ .arch = .llama, .edit = &E.blocksPastLimit, .want = error.TooManyLayers },
         .{ .arch = .inkling2_loop, .edit = &E.nextnOne, .want = bad },
         .{ .arch = .inkling2_loop, .edit = &E.ropeOdd, .want = bad },
-    } ++ inklingCardCases();
+    } ++ inklingCardCases() ++ qwen4CardCases();
     // Every case runs, so one failure does not hide the next.
     var failed: u32 = 0;
     for (cases, 0..) |c, i| {
@@ -1726,6 +2128,201 @@ fn inklingCardCases() [68]CardCase {
     };
 }
 
+/// One case for each Qwen4 card rule, and the bounds that a rule keeps.
+fn qwen4CardCases() [43]CardCase {
+    const E = struct {
+        const gap_offsets = [_]u64{ 0, 3, 9, 15 };
+        const zero_rows = [_]u64{ 3, 0, 7, 11 };
+        const zero_offsets = [_]u64{ 0, 3, 3, 10 };
+        const wide_rows = [_]u64{ 3, 5, 7, 1 << 32 };
+        fn none(_: *ModelCard) void {}
+        fn streamsOne(c: *ModelCard) void {
+            c.qwen4.?.streams = 1;
+        }
+        fn rankZero(c: *ModelCard) void {
+            c.qwen4.?.mix_rank = 0;
+        }
+        fn stateWidthPast32Bits(c: *ModelCard) void {
+            c.qwen4.?.streams = 1 << 28;
+        }
+        fn sectionsShort(c: *ModelCard) void {
+            c.qwen4.?.rope_sections = .{ 2, 1, 0, 0 };
+        }
+        fn sectionsInLastPlace(c: *ModelCard) void {
+            c.qwen4.?.rope_sections = .{ 2, 1, 0, 1 };
+        }
+        fn attentionOffInterval(c: *ModelCard) void {
+            c.qwen4.?.attention_layers.set(1);
+        }
+        fn attentionNone(c: *ModelCard) void {
+            c.qwen4.?.attention_layers.unset(3);
+        }
+        fn indexerHeadsZero(c: *ModelCard) void {
+            c.qwen4.?.indexer.heads = 0;
+        }
+        fn indexerKeyBelowRope(c: *ModelCard) void {
+            c.qwen4.?.indexer.key_width = c.rope_dim_count - 2;
+        }
+        fn indexerKeyAtRope(c: *ModelCard) void {
+            c.qwen4.?.indexer.key_width = c.rope_dim_count;
+        }
+        fn budgetOffGroups(c: *ModelCard) void {
+            c.qwen4.?.indexer.budget = 6;
+        }
+        fn budgetZero(c: *ModelCard) void {
+            c.qwen4.?.indexer.budget = 0;
+        }
+        fn groupOne(c: *ModelCard) void {
+            c.qwen4.?.indexer.group = 1;
+        }
+        fn ngramOne(c: *ModelCard) void {
+            c.qwen4.?.engram.ngram_size = 1;
+            c.qwen4.?.engram.multipliers = qwen4_multipliers[0..1];
+        }
+        fn headsPerNgramZero(c: *ModelCard) void {
+            c.qwen4.?.engram.heads_per_ngram = 0;
+        }
+        fn entryWidthZero(c: *ModelCard) void {
+            c.qwen4.?.engram.entry_width = 0;
+        }
+        fn engramConvZero(c: *ModelCard) void {
+            c.qwen4.?.engram.conv_kernel = 0;
+        }
+        fn multipliersShort(c: *ModelCard) void {
+            c.qwen4.?.engram.multipliers = qwen4_multipliers[0..2];
+        }
+        fn offsetsShort(c: *ModelCard) void {
+            c.qwen4.?.engram.head_offsets = qwen4_offsets[0..3];
+        }
+        fn offsetsGap(c: *ModelCard) void {
+            c.qwen4.?.engram.head_offsets = &gap_offsets;
+        }
+        fn rowsZero(c: *ModelCard) void {
+            c.qwen4.?.engram.head_rows = &zero_rows;
+            c.qwen4.?.engram.head_offsets = &zero_offsets;
+        }
+        fn rowsPast32Bits(c: *ModelCard) void {
+            c.qwen4.?.engram.head_rows = &wide_rows;
+        }
+        fn engramEosPastVocab(c: *ModelCard) void {
+            c.qwen4.?.engram.eos_id = c.vocab_size;
+        }
+        fn imagePastVocab(c: *ModelCard) void {
+            c.qwen4.?.engram.image_id = c.vocab_size;
+        }
+        fn engramOnAttention(c: *ModelCard) void {
+            c.qwen4.?.engram.layers.set(3);
+        }
+        fn engramNone(c: *ModelCard) void {
+            c.qwen4.?.engram.layers = .initEmpty();
+        }
+        fn expertsZero(c: *ModelCard) void {
+            c.moe.?.experts = 0;
+        }
+        fn expertsPastLimit(c: *ModelCard) void {
+            c.moe.?.experts = limits.moe_experts_max + 1;
+        }
+        fn expertsAtLimit(c: *ModelCard) void {
+            c.moe.?.experts = limits.moe_experts_max;
+            c.moe.?.experts_used = limits.moe_used_max;
+        }
+        fn usedZero(c: *ModelCard) void {
+            c.moe.?.experts_used = 0;
+        }
+        fn usedPastExperts(c: *ModelCard) void {
+            c.moe.?.experts_used = c.moe.?.experts + 1;
+        }
+        fn usedPastLimit(c: *ModelCard) void {
+            c.moe.?.experts = limits.moe_experts_max;
+            c.moe.?.experts_used = limits.moe_used_max + 1;
+        }
+        fn sharedZero(c: *ModelCard) void {
+            c.moe.?.shared_ffn = 0;
+            c.feed_forward_length = 0;
+        }
+        fn sharedPastLimit(c: *ModelCard) void {
+            c.moe.?.shared_ffn = limits.moe_expert_ffn_max + 1;
+            c.feed_forward_length = c.moe.?.shared_ffn;
+        }
+        fn expertFfnAtLimit(c: *ModelCard) void {
+            c.moe.?.expert_ffn = limits.moe_expert_ffn_max;
+        }
+        fn expertFfnPastLimit(c: *ModelCard) void {
+            c.moe.?.expert_ffn = limits.moe_expert_ffn_max + 1;
+        }
+        fn gdnInnerOff(c: *ModelCard) void {
+            c.gdn.?.inner_size += 1;
+        }
+        fn nextnNone(c: *ModelCard) void {
+            c.nextn_layers = 0;
+        }
+        fn layersAtLimit(c: *ModelCard) void {
+            c.n_layers = limits.max_layers;
+            var layer: u32 = 3;
+            while (layer < c.n_layers) : (layer += 4) {
+                c.qwen4.?.attention_layers.set(layer);
+            }
+        }
+        fn kvHeadsOffGroups(c: *ModelCard) void {
+            c.n_kv_heads = 3;
+        }
+        fn ropeOddQwen4(c: *ModelCard) void {
+            c.rope_dim_count = 7;
+        }
+        fn ropePastIndexer(c: *ModelCard) void {
+            c.rope_dim_count = 10;
+            c.qwen4.?.rope_sections = .{ 3, 1, 1, 0 };
+        }
+    };
+    const bad = error.BadKeyValue;
+    const q = Arch.qwen4exp;
+    return .{
+        .{ .arch = q, .edit = &E.none, .want = null },
+        .{ .arch = q, .edit = &E.streamsOne, .want = bad },
+        .{ .arch = q, .edit = &E.rankZero, .want = bad },
+        .{ .arch = q, .edit = &E.stateWidthPast32Bits, .want = bad },
+        .{ .arch = q, .edit = &E.sectionsShort, .want = bad },
+        .{ .arch = q, .edit = &E.sectionsInLastPlace, .want = null },
+        .{ .arch = q, .edit = &E.attentionOffInterval, .want = bad },
+        .{ .arch = q, .edit = &E.attentionNone, .want = bad },
+        .{ .arch = q, .edit = &E.indexerHeadsZero, .want = bad },
+        .{ .arch = q, .edit = &E.indexerKeyBelowRope, .want = bad },
+        .{ .arch = q, .edit = &E.indexerKeyAtRope, .want = null },
+        .{ .arch = q, .edit = &E.budgetOffGroups, .want = bad },
+        .{ .arch = q, .edit = &E.budgetZero, .want = bad },
+        .{ .arch = q, .edit = &E.groupOne, .want = null },
+        .{ .arch = q, .edit = &E.ngramOne, .want = bad },
+        .{ .arch = q, .edit = &E.headsPerNgramZero, .want = bad },
+        .{ .arch = q, .edit = &E.entryWidthZero, .want = bad },
+        .{ .arch = q, .edit = &E.engramConvZero, .want = bad },
+        .{ .arch = q, .edit = &E.multipliersShort, .want = bad },
+        .{ .arch = q, .edit = &E.offsetsShort, .want = bad },
+        .{ .arch = q, .edit = &E.offsetsGap, .want = bad },
+        .{ .arch = q, .edit = &E.rowsZero, .want = bad },
+        .{ .arch = q, .edit = &E.rowsPast32Bits, .want = bad },
+        .{ .arch = q, .edit = &E.engramEosPastVocab, .want = bad },
+        .{ .arch = q, .edit = &E.imagePastVocab, .want = bad },
+        .{ .arch = q, .edit = &E.engramOnAttention, .want = bad },
+        .{ .arch = q, .edit = &E.engramNone, .want = null },
+        .{ .arch = q, .edit = &E.expertsZero, .want = bad },
+        .{ .arch = q, .edit = &E.expertsPastLimit, .want = bad },
+        .{ .arch = q, .edit = &E.expertsAtLimit, .want = null },
+        .{ .arch = q, .edit = &E.usedZero, .want = bad },
+        .{ .arch = q, .edit = &E.usedPastExperts, .want = bad },
+        .{ .arch = q, .edit = &E.usedPastLimit, .want = bad },
+        .{ .arch = q, .edit = &E.sharedZero, .want = bad },
+        .{ .arch = q, .edit = &E.sharedPastLimit, .want = bad },
+        .{ .arch = q, .edit = &E.expertFfnAtLimit, .want = null },
+        .{ .arch = q, .edit = &E.expertFfnPastLimit, .want = bad },
+        .{ .arch = q, .edit = &E.gdnInnerOff, .want = bad },
+        .{ .arch = q, .edit = &E.nextnNone, .want = null },
+        .{ .arch = q, .edit = &E.layersAtLimit, .want = null },
+        .{ .arch = q, .edit = &E.kvHeadsOffGroups, .want = bad },
+        .{ .arch = q, .edit = &E.ropeOddQwen4, .want = bad },
+        .{ .arch = q, .edit = &E.ropePastIndexer, .want = bad },
+    };
+}
+
 /// One metadata edit of a test file: `key` gets `value`, or leaves the file when `value` is null.
 /// A key that the file does not hold is added.
 const KeyEdit = struct { key: []const u8, value: ?parser.Value };
@@ -1922,9 +2519,124 @@ test "cardFromParsed: per-layer arrays on every family, and an empty array" {
 
     // A file of no blocks with an empty head array gets a refusal, not an assert.
     const empty: parser.Value = .{ .array = .{ .u32s = &.{} } };
-    inline for (.{ Arch.llama, Arch.qwen35, Arch.inkling2_loop }) |a| {
+    inline for (.{ Arch.llama, Arch.qwen35, Arch.inkling2_loop, Arch.qwen4exp }) |a| {
         try std.testing.expectError(bad, arrayCard(a, 0, empty, 0));
     }
+}
+
+/// The card of the small Qwen4 test file after one edit.
+fn qwen4CardWith(key: []const u8, value: ?parser.Value) Error!ModelCard {
+    const edits = [_]KeyEdit{.{ .key = key, .value = value }};
+    return cardWith(.qwen4exp, smallCard(.qwen4exp), &edits);
+}
+
+test "cardFromParsed: the Qwen4 read takes its arrays at their types and lengths" {
+    const card = try qwen4CardWith("general.name", .{ .string = "small" });
+    const q = card.qwen4.?;
+    try std.testing.expectEqual(@as(u32, 4), card.n_layers);
+    try std.testing.expectEqual(@as(u32, 1), card.nextn_layers);
+    try std.testing.expectEqual(@as(u32, 64), card.feed_forward_length);
+    try std.testing.expect(q.isAttention(3));
+    try std.testing.expect(!q.isAttention(2));
+    try std.testing.expectEqual(@as(u32, 3), q.indexer.tail());
+    try std.testing.expectEqual(@as(u32, 2), q.indexer.budgetGroups());
+    try std.testing.expectEqual(@as(u32, 4), q.engram.heads());
+    try std.testing.expectEqual(@as(u32, 3), q.engram.convDilation());
+    try std.testing.expectEqual(@as(u64, 26), q.engram.tableRows());
+    try std.testing.expectEqual(card_moe.Router.softmax, card.moe.?.router);
+    try std.testing.expectEqual(@as(f32, 1.0), card.moe.?.weights_scale);
+
+    const p = "qwen4exp.";
+    const ratios_key = p ++ "attention.compress_ratios";
+    const shared_key = p ++ "expert_shared_feed_forward_length";
+    const wrong = error.WrongKeyType;
+    const bad = error.BadKeyValue;
+    const Case = struct { key: []const u8, value: ?parser.Value, want: ?Error };
+    const ints = struct {
+        fn of(comptime xs: []const i32) parser.Value {
+            return .{ .array = .{ .i32s = xs } };
+        }
+    }.of;
+    const bools = struct {
+        fn of(comptime xs: []const bool) parser.Value {
+            return .{ .array = .{ .bools = xs } };
+        }
+    }.of;
+    const cases = [_]Case{
+        .{ .key = p ++ "attention.value_length", .value = .{ .u32_val = 8 }, .want = bad },
+        .{ .key = p ++ "rope.dimension_sections", .value = ints(&.{ 2, 1, 1 }), .want = bad },
+        .{ .key = p ++ "rope.dimension_sections", .value = ints(&.{ 2, -1, 3, 0 }), .want = bad },
+        .{
+            .key = p ++ "rope.dimension_sections",
+            .value = .{ .array = .{ .u32s = &.{ 2, 1, 1, 0 } } },
+            .want = wrong,
+        },
+        .{
+            .key = p ++ "attention.recurrent_layers",
+            .value = bools(&.{ true, true, true, false }),
+            .want = bad,
+        },
+        .{
+            .key = p ++ "attention.recurrent_layers",
+            .value = ints(&.{ 1, 1, 1, 0, 0 }),
+            .want = wrong,
+        },
+        .{ .key = ratios_key, .value = ints(&.{ 0, 0, 0, 4 }), .want = bad },
+        .{ .key = ratios_key, .value = ints(&.{ 0, 4, 0, 4, 4 }), .want = bad },
+        .{ .key = ratios_key, .value = ints(&.{ 0, 0, 0, 0, 4 }), .want = bad },
+        .{ .key = ratios_key, .value = ints(&.{ 0, 0, 0, -4, 4 }), .want = bad },
+        // The next-token block is outside the trunk, so the read skips its ratio.
+        .{ .key = ratios_key, .value = ints(&.{ 0, 0, 0, 4, 9 }), .want = null },
+        .{ .key = p ++ "ple.layers", .value = ints(&.{-1}), .want = bad },
+        .{ .key = p ++ "ple.layers", .value = ints(&.{ 1, 1 }), .want = bad },
+        .{ .key = p ++ "ple.layers", .value = ints(&.{4}), .want = bad },
+        .{ .key = p ++ "ple.layers", .value = ints(&.{ 0, 1, 2 }), .want = null },
+        .{ .key = p ++ "ple.layer_multipliers", .value = ints(&.{ 1, 2, 3 }), .want = wrong },
+        .{ .key = p ++ "ple.head_offsets", .value = null, .want = error.MissingKey },
+        .{ .key = shared_key, .value = null, .want = error.MissingKey },
+        .{ .key = p ++ "feed_forward_length", .value = .{ .u32_val = 7 }, .want = null },
+        .{ .key = hadamard_prefix ++ "version", .value = .{ .u32_val = 1 }, .want = bad },
+        .{ .key = p ++ "hyper_connection.count", .value = .{ .u16_val = 2 }, .want = null },
+    };
+    var failed: u32 = 0;
+    for (cases, 0..) |c, i| {
+        const got = qwen4CardWith(c.key, c.value);
+        const ok = if (c.want) |err| got == err else if (got) |_| true else |_| false;
+        if (!ok) {
+            std.debug.print("qwen4 read case {d} ({s}) failed\n", .{ i, c.key });
+            failed += 1;
+        }
+    }
+
+    try std.testing.expectEqual(@as(u32, 0), failed);
+}
+
+test "cardFromParsed: the Qwen4 read refuses a file without each required key" {
+    var buf: CardBuf = .{};
+    const base = cardMetadata(.qwen4exp, smallCard(.qwen4exp), &buf);
+    // The KV heads take the head count, the key width its share, and the rope values a default.
+    // A file without the next-token key counts its block in the trunk, so another rule refuses.
+    const optional = [_][]const u8{
+        "attention.head_count_kv", "rope.freq_base",       "rope.dimension_count",
+        "attention.key_length",    "nextn_predict_layers",
+    };
+    var checked: u32 = 0;
+    next_key: for (base) |pair| {
+        const prefix = "qwen4exp.";
+        if (!std.mem.startsWith(u8, pair.key, prefix)) continue;
+        for (optional) |o| {
+            if (std.mem.eql(u8, pair.key[prefix.len..], o)) continue :next_key;
+        }
+
+        std.testing.expectError(error.MissingKey, qwen4CardWith(pair.key, null)) catch |err| {
+            std.debug.print("missing key {s}\n", .{pair.key});
+            return err;
+        };
+        checked += 1;
+    }
+
+    // 5 shared keys, 6 GDN keys, and 23 Qwen4 and expert keys of `cardMetadata` are required.
+    try std.testing.expectEqual(@as(u32, 34), checked);
 }
 
 /// The card of the small test file of `arch` with `heads` as its head count. A non-null

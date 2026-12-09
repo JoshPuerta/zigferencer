@@ -1086,7 +1086,7 @@ fn loadedOf(arena: Allocator, built: test_gguf.Built, name: []const u8) !loader.
     const parsed = try zigferencer.parser.parse(arena, built.bytes);
     const card = try loader.cardFromParsed(parsed, name, .debug);
     const refs = try loader.bindTensors(arena, parsed, built.bytes, name, .debug);
-    return .{ .map = undefined, .parsed = parsed, .card = card, .tensors = refs };
+    return .{ .shards = &.{}, .parsed = parsed, .card = card, .tensors = refs };
 }
 
 /// Dump `turn` on the tiny file and return its record. Every CPU backend reads every weight type

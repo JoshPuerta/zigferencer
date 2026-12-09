@@ -1215,6 +1215,7 @@ test "clampSession: the cut is recorded once, and a named window passes" {
     card.gdn = null;
     card.moe = null;
     card.inkling = null;
+    card.qwen4 = null;
     const run: Window = .{
         .base = 174_592,
         .ceiling = limits.max_model_ctx,

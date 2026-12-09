@@ -184,7 +184,10 @@ pub fn run(ctx: context.Context) !void {
     };
 
     switch (opened.loaded.card.arch) {
-        inline else => |arch| return runFamily(family.Of(arch), &boot),
+        inline else => |arch| {
+            if (comptime !family.hasCpuRunner(family.Of(arch))) return family.refuseNoRunner(arch);
+            return runFamily(family.Of(arch), &boot);
+        },
     }
 }
 
@@ -557,7 +560,7 @@ fn prefillCachedAndStream(runner: anytype, t: *const Turn) !void {
     if (b.flags.prompt_cache) {
         // The blobs share the namespace of the fused placement of serve.
         const fp = prompt_cache_mod.backendFingerprint(
-            prompt_cache_mod.modelFingerprint(b.model.pub_name, b.loaded.map.bytes().len),
+            prompt_cache_mod.modelFingerprint(b.model.pub_name, b.loaded.fileBytes()),
             "vulkan_fused",
         );
         cache_key = prompt_cache_mod.prefixKey(fp, ids);

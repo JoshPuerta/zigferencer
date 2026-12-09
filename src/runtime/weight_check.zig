@@ -305,6 +305,7 @@ fn stageBound(
         .llama => .chatml_smollm2,
         .qwen35 => .{ .chatml_qwen = .off },
         .inkling2_loop => .inkling,
+        .qwen4exp => @compileError("no layer file of the qwen4exp family exists"),
     };
     const entry: resolve.Entry = .{
         .pub_name = "test",
@@ -336,7 +337,7 @@ fn stepLogits(comptime Family: type, arena: std.mem.Allocator, staged: *const St
 
     // The runner reads no map, so the loaded value holds none.
     var loaded: loader.Loaded = .{
-        .map = undefined,
+        .shards = &.{},
         .parsed = staged.parsed,
         .card = staged.card,
         .tensors = staged.refs,

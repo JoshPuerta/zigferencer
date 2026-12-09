@@ -190,6 +190,16 @@ const models = [_]Model{
         .download_url = "https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF/resolve/08c8d66f208fc48bb0d801cd5374e38fc691cfd3/Inkling-2-Mini-Uncensored-AD-IQ2_M.gguf",
         .chat_template_kind = .inkling,
     },
+    // A mixture of experts with residual streams, sparse attention, and an n-gram table, in two
+    // shard files. The second shard holds the n-gram table alone. The family has a card and a
+    // weight table and no runner. The URL pins one repo commit.
+    .{
+        .pub_name = "Qwen4-35B-A3B-UD-Q4_K_XL",
+        .local_path = "unsloth_Qwen4-35B-A3B-GGUF",
+        .file_name = "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        .shard_count = 2,
+        .download_url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    },
 };
 
 // The card values cross the wire in every `hello_ack`, and the client
@@ -255,8 +265,11 @@ pub const Model = struct {
     pub_name: []const u8,
     /// Per-model subdirectory under the models root, as `<org>_<repo>`.
     local_path: []const u8,
-    /// Bare filename of the GGUF on disk.
+    /// Bare filename of the GGUF on disk. A model in shards names its first shard, and the loader
+    /// derives the other names from it.
     file_name: []const u8,
+    /// The shard files of the model. `fetch` downloads a model of one file only.
+    shard_count: u32 = 1,
     /// Raw download URL. For Hugging Face, it must use the `/resolve/<rev>/<file>` form.
     download_url: []const u8,
     /// Which prompt wrap `--chat` applies. `.none` passes the prompt through.
@@ -371,6 +384,20 @@ fn fileExists(io: Io, dir: *Io.Dir, path: []const u8) bool {
 }
 
 // -- tests ------------------------------------------------------------------
+
+test "a model in shards names its first shard file and the count of the name" {
+    for (all()) |m| {
+        try std.testing.expect(m.shard_count >= 1);
+        try std.testing.expect(std.mem.endsWith(u8, m.download_url, m.file_name));
+        if (m.shard_count == 1) continue;
+
+        var buf: [32]u8 = undefined;
+        const end = try std.fmt.bufPrint(&buf, "-00001-of-{d:0>5}.gguf", .{m.shard_count});
+        try std.testing.expect(std.mem.endsWith(u8, m.file_name, end));
+    }
+
+    try std.testing.expectEqual(@as(u32, 2), lookup("Qwen4-35B-A3B-UD-Q4_K_XL").?.shard_count);
+}
 
 test "lookup returns null for unknown" {
     try std.testing.expect(lookup("does-not-exist") == null);

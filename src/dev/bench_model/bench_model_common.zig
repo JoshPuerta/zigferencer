@@ -284,7 +284,10 @@ pub fn loadAndRun(
     };
 
     switch (opened.loaded.card.arch) {
-        inline else => |arch| return handler(family.Of(arch), &bench, extra),
+        inline else => |arch| {
+            if (comptime !family.hasCpuRunner(family.Of(arch))) return family.refuseNoRunner(arch);
+            return handler(family.Of(arch), &bench, extra);
+        },
     }
 }
 

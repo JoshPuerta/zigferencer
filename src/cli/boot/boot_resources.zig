@@ -123,6 +123,7 @@ pub fn resolveLoaded(
     // A family without a split takes every layer on the device or none, so the plans below read
     // the whole-model value of the flag.
     var input = input_flags;
+    try family.checkCpuRunner(loaded.card.arch);
     if (comptime fused_build) {
         if (wantsDevice(input)) {
             try family.checkGpuRunner(loaded.card.arch);

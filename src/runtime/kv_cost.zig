@@ -26,6 +26,8 @@ pub fn costVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_budget.KvC
         .llama => llamaCostVector(card, kv_dtype),
         .qwen35 => qwenCostVector(card, kv_dtype),
         .inkling2_loop => inklingCostVector(card, kv_dtype),
+        // The family has no runner, and every boot refuses it before a plan.
+        .qwen4exp => unreachable,
     };
 }
 
@@ -96,6 +98,8 @@ pub fn hasNextTokenBlock(card: loader.ModelCard) bool {
         .qwen35 => layer_kernels.hasNextTokenBlock(qwen_layer, &card),
         // The loader refuses an Inkling-2 file with a next-token block.
         .inkling2_loop => false,
+        // No runner of the family reads its next-token block.
+        .qwen4exp => false,
     };
 }
 

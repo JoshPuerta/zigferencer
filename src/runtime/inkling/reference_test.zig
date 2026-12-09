@@ -103,7 +103,7 @@ test "InklingRunner: the logits of each position stay inside a stated bound of t
     const card = try loader.cardFromParsed(parsed, "inkling.gguf", .debug);
     const refs = try loader.bindTensors(arena, parsed, built.bytes, "inkling.gguf", .debug);
     const loaded: loader.Loaded = .{
-        .map = undefined,
+        .shards = &.{},
         .parsed = parsed,
         .card = card,
         .tensors = refs,

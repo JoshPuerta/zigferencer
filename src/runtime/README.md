@@ -28,6 +28,7 @@ comes in, and token ids go out.
 | `inkling/runner.zig` | `InklingRunner`, the CPU forward pass of an Inkling-2 file: the visits, the KV regions and rings, the conv states, the experts, and the head. |
 | `inkling/visits.zig` | `visitPlan`, the table of the visits of a card that the step walks, with the depth sources of each mix. |
 | `inkling/weights.zig` | The check of the weights against the card, the binding, and the zero-copy expert views. |
+| `qwen4/weights.zig` | The weight table of a Qwen4 file: the roles, the layers that hold them, their dims and dtypes, and the check against the card. The family has no runner. |
 | `inkling/checkpoint.zig` | `Checkpoint`, the checkpoints of the Inkling-2 step on the CPU and on the GPU. |
 | `inkling/fused_runner.zig` | `InklingFusedRunner`, the GPU forward pass of an Inkling-2 file: the device weights, the KV regions, rings, and conv states, and one command buffer per step. A runner beside `FusedRunner`, because it walks the visit plan. |
 | `inkling/fused_visit.zig` | The device step: the scratch, the descriptor sets of each visit, and `recordStep`, which records the 48 visits in the order of the plan. |

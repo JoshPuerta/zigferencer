@@ -114,6 +114,21 @@ pub fn run(ctx: context.Context) !void {
         break :m found.*;
     };
 
+    // The download writes one file, so a model in shards needs each shard from its repository.
+    if (model.shard_count > 1) {
+        var stderr_buffer: [error_buffer_bytes]u8 = undefined;
+        var stderr_writer: Io.File.Writer = .initStreaming(.stderr(), ctx.io, &stderr_buffer);
+        const w = &stderr_writer.interface;
+        try w.print("error: model '{s}' lies in {d} shard files, and fetch downloads one file\n", .{
+            model.pub_name, model.shard_count,
+        });
+        try w.print("       download each shard next to {s} from {s}\n", .{
+            model.file_name, model.download_url,
+        });
+        try w.flush();
+        return error.ShardedModel;
+    }
+
     if (flags.dry_run) return printPlan(ctx, model);
 
     // Ask before a refetch. `locate` finds every copy that a load can read.

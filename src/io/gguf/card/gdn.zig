@@ -15,7 +15,8 @@ const refuse = metadata.refuse;
 
 // -- types ------------------------------------------------------------------
 
-/// Gated-DeltaNet (linear-attention) parameters, under `qwen35.ssm.*`. Present only for `.qwen35`.
+/// Gated-DeltaNet (linear-attention) parameters, under `<arch>.ssm.*`. Present for `.qwen35` and
+/// `.qwen4exp`.
 pub const GdnParams = struct {
     /// Causal depthwise conv kernel width over the q|k|v channels (= 4).
     conv_kernel: u32,
@@ -54,8 +55,8 @@ pub fn read(meta: MetadataReader, prefix: []const u8) Error!GdnParams {
     };
 }
 
-/// The Qwen3.5 rules: the GDN state fits the scratch of the kernels, the conv ring holds at least
-/// one past step, and every GDN width fits a u32.
+/// The GDN rules of Qwen3.5 and Qwen4: the GDN state fits the scratch of the kernels, the conv
+/// ring holds at least one past step, and every GDN width fits a u32.
 pub fn check(
     card: CardDims,
     g: GdnParams,
@@ -63,7 +64,7 @@ pub fn check(
     file: []const u8,
     comptime refusal_level: std.log.Level,
 ) Error!void {
-    std.debug.assert(card.arch == .qwen35);
+    std.debug.assert(card.arch == .qwen35 or card.arch == .qwen4exp);
     std.debug.assert(q_dim >= 1);
 
     if (g.state_size > limits.gdn_head_dim) {

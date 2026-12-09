@@ -161,6 +161,7 @@ pub fn testCard(comptime arch: loader.Arch) loader.ModelCard {
                 .loop = .{ .start = 6, .stop = 18, .laps = 3, .gate_rank = 64, .block = 6 },
             },
         },
+        .qwen4exp => @compileError("no runner reads a fake card of the qwen4exp family"),
     };
 }
 

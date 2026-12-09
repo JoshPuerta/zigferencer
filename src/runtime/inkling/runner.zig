@@ -1255,7 +1255,7 @@ fn loadFile(arena: Allocator) !loader.Loaded {
     const parsed = try parser.parse(arena, built.bytes);
     const card = try loader.cardFromParsed(parsed, name, .debug);
     const refs = try loader.bindTensors(arena, parsed, built.bytes, name, .debug);
-    return .{ .map = undefined, .parsed = parsed, .card = card, .tensors = refs };
+    return .{ .shards = &.{}, .parsed = parsed, .card = card, .tensors = refs };
 }
 
 const Setup = struct {

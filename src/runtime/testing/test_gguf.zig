@@ -32,6 +32,11 @@
 //! Inkling-2 file. `buildInkling` writes a file of the Inkling-2 family with the weight roles and
 //! dims of `inkling/weights.zig`, so the file and the weight check share one table.
 //!
+//! Qwen4 file. `buildQwen4` writes the Qwen4 family at tiny widths with every role of
+//! `qwen4/weights.zig`, the dtypes of each kind of the real file, and one tensor of a next-token
+//! block. With two shards the engram table lies alone in the second file, as in the real model,
+//! and the split keys hold the types of the real file.
+//!
 //! Device shape. `Shape.device` holds the widths that the GPU kernels and the GPU rotation take:
 //! a head of 256, a GDN head of 128, and every rotated width a multiple of 1024. Its three sign
 //! widths differ, so a wrong sign vector changes the output.
@@ -43,6 +48,7 @@ const limits = @import("../../core/limits.zig");
 const layer_kernels = @import("../layer_kernels.zig");
 const tensor_lookup = @import("../tensor_lookup.zig");
 const inkling_weights = @import("../inkling/weights.zig");
+const qwen4_weights = @import("../qwen4/weights.zig");
 const Allocator = std.mem.Allocator;
 
 const Weight = layer_kernels.Weight;
@@ -56,12 +62,14 @@ pub const tokens = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h" };
 pub const alignment = 32;
 
 /// The GGUF value type ids that the writer uses.
+const type_u16: u32 = 2;
 const type_u32: u32 = 4;
 const type_i32: u32 = 5;
 const type_f32: u32 = 6;
 const type_bool: u32 = 7;
 const type_string: u32 = 8;
 const type_array: u32 = 9;
+const type_u64: u32 = 10;
 
 /// The f16 bits of 1/128, the scale of every Q8_0 block.
 const q8_scale_bits: u16 = 0x2000;
@@ -221,6 +229,34 @@ const Writer = struct {
         }
     }
 
+    fn keyU16(self: Writer, name: []const u8, v: u16) !void {
+        try self.key(name, type_u16);
+        try self.int(u16, v);
+    }
+
+    fn keyI32(self: Writer, name: []const u8, v: i32) !void {
+        try self.key(name, type_i32);
+        try self.int(i32, v);
+    }
+
+    fn keyBools(self: Writer, name: []const u8, v: []const bool) !void {
+        try self.key(name, type_array);
+        try self.int(u32, type_bool);
+        try self.int(u64, v.len);
+        for (v) |x| {
+            try self.out.append(self.arena, @intFromBool(x));
+        }
+    }
+
+    fn keyU64s(self: Writer, name: []const u8, v: []const u64) !void {
+        try self.key(name, type_array);
+        try self.int(u32, type_u64);
+        try self.int(u64, v.len);
+        for (v) |x| {
+            try self.int(u64, x);
+        }
+    }
+
     fn keyStrings(self: Writer, name: []const u8, v: []const []const u8) !void {
         try self.key(name, type_array);
         try self.int(u32, type_string);
@@ -230,6 +266,32 @@ const Writer = struct {
         }
     }
 };
+
+/// The shard choices of a Qwen4 file and the split keys of its second shard. A changed key makes
+/// a file that the loader refuses.
+pub const Qwen4Options = struct {
+    /// 2: the engram table lies alone in a second file. 1: one file without split keys.
+    shards: u32 = 2,
+    /// The `split.no` of the second shard.
+    second_no: u16 = 1,
+    /// The `split.count` of the second shard.
+    second_count: u16 = 2,
+    /// The `split.tensors.count` of the second shard. Null: the true count.
+    second_tensors: ?i32 = null,
+    /// The second shard also holds the token table, a name of the first shard.
+    repeat_name: bool = false,
+};
+
+/// One tensor of the Qwen4 file before the write.
+const Qwen4Spec = struct {
+    name: []const u8,
+    /// The dims, first dim first. A trailing 0 is an absent dim.
+    dims: [3]u64,
+    dtype: dtype.GgmlType,
+};
+
+/// The split keys of one Qwen4 shard, and whether it is the first shard, which holds the card.
+const ShardKeys = struct { no: u16, count: u16, tensors: i32, first: bool, split_keys: bool };
 
 /// The value class of an f32 tensor of the Inkling-2 file.
 const FillKind = enum { norm, scale, conv, bias_table, query, selection_bias, router, quant };
@@ -630,7 +692,337 @@ pub fn buildInklingHead(arena: Allocator, head_dtype: InklingHeadDtype) !Built {
     return .{ .bytes = bytes, .fields = fields.items };
 }
 
+/// The engram hash arrays of the Qwen4 test card. The card borrows them.
+const qwen4_multipliers = [_]u64{ 23, 1_000_003, 9_999_991 };
+const qwen4_head_offsets = [_]u64{ 0, 3, 8, 15 };
+const qwen4_head_rows = [_]u64{ 3, 5, 7, 11 };
+
+/// The engram table rows of the Qwen4 file: the 26 head entries padded to a multiple of 32.
+pub const qwen4_table_rows = 32;
+
+/// The card of the Qwen4 file: four layers, layer 3 a sparse attention layer, layer 1 an engram
+/// layer, and one next-token block.
+pub fn qwen4Card() loader.ModelCard {
+    var attention: std.bit_set.IntegerBitSet(limits.max_layers) = .initEmpty();
+    attention.set(3);
+    var engram_layers: std.bit_set.IntegerBitSet(limits.max_layers) = .initEmpty();
+    engram_layers.set(1);
+    return .{
+        .arch = .qwen4exp,
+        .architecture = "qwen4exp",
+        .n_layers = 4,
+        .nextn_layers = 1,
+        .n_heads = 2,
+        .n_kv_heads = 1,
+        .head_dim = 16,
+        .embedding_length = 32,
+        .feed_forward_length = 8,
+        .context_length = 64,
+        .vocab_size = tokens.len,
+        .rope_freq_base = 10000.0,
+        .rope_dim_count = 8,
+        .rms_norm_eps = 1e-6,
+        .bos_token_id = 0,
+        .eos_token_id = 1,
+        .chat_template = "",
+        .gdn = .{
+            .conv_kernel = 4,
+            .state_size = 8,
+            .group_count = 2,
+            .inner_size = 32,
+            .time_step_rank = 4,
+            .full_attention_interval = 4,
+        },
+        .moe = .{
+            .experts = 4,
+            .experts_used = 2,
+            .expert_ffn = 8,
+            .weights_scale = 1.0,
+            .situ_beta = 0,
+            .situ_linear_beta = 0,
+            .router = .softmax,
+            .activation = .silu,
+            .shared_ffn = 8,
+        },
+        .qwen4 = .{
+            .streams = 2,
+            .mix_rank = 4,
+            .rope_sections = .{ 2, 1, 1, 0 },
+            .attention_layers = attention,
+            .indexer = .{ .heads = 2, .key_width = 8, .budget = 8, .group = 4 },
+            .engram = .{
+                .layers = engram_layers,
+                .ngram_size = 3,
+                .heads_per_ngram = 2,
+                .conv_kernel = 4,
+                .eos_id = 0,
+                .image_id = 1,
+                .entry_width = 32,
+                .multipliers = &qwen4_multipliers,
+                .head_offsets = &qwen4_head_offsets,
+                .head_rows = &qwen4_head_rows,
+            },
+        },
+    };
+}
+
+/// Write the tiny Qwen4 model of `qwen4Card`, one `Built` per shard. The arena owns every file.
+pub fn buildQwen4(arena: Allocator, options: Qwen4Options) ![]Built {
+    std.debug.assert(options.shards == 1 or options.shards == 2);
+    const c = qwen4Card();
+    var specs: std.ArrayList(Qwen4Spec) = .empty;
+    try qwen4Specs(arena, &c, &specs);
+
+    // The engram table is the last spec. With two shards it moves to the second file.
+    const n_first = if (options.shards == 2) specs.items.len - 1 else specs.items.len;
+    // A repeated name adds a tensor, so both shards state the larger count.
+    const n_total: i32 = @intCast(specs.items.len + @intFromBool(options.repeat_name));
+    const files = try arena.alloc(Built, options.shards);
+    files[0] = try writeQwen4Shard(arena, &c, specs.items[0..n_first], .{
+        .no = 0,
+        .count = @intCast(options.shards),
+        .tensors = n_total,
+        .first = true,
+        .split_keys = options.shards == 2,
+    });
+    if (options.shards == 1) return files;
+
+    var second: std.ArrayList(Qwen4Spec) = .empty;
+    if (options.repeat_name) {
+        try second.append(arena, specs.items[0]);
+    }
+    try second.append(arena, specs.items[n_first]);
+    files[1] = try writeQwen4Shard(arena, &c, second.items, .{
+        .no = options.second_no,
+        .count = options.second_count,
+        .tensors = options.second_tensors orelse n_total,
+        .first = false,
+        .split_keys = true,
+    });
+    return files;
+}
+
 // -- helpers ----------------------------------------------------------------
+
+/// The tensors of the Qwen4 file in the order of the real file: the layers, one tensor of the
+/// next-token block, the model tensors, and the engram table last.
+fn qwen4Specs(
+    arena: Allocator,
+    c: *const loader.ModelCard,
+    specs: *std.ArrayList(Qwen4Spec),
+) !void {
+    const q = c.qwen4.?;
+    var layer: u32 = 0;
+    while (layer < c.n_layers) : (layer += 1) {
+        for (std.enums.values(qwen4_weights.Role)) |role| {
+            if (!qwen4_weights.holds(c, role, layer)) continue;
+
+            var buf: [tensor_lookup.role_name_bytes_max]u8 = undefined;
+            const name = try arena.dupe(u8, qwen4_weights.roleName(&buf, role, layer));
+            try specs.append(arena, .{
+                .name = name,
+                .dims = qwen4_weights.roleDims(c, role),
+                .dtype = qwen4Dtype(role),
+            });
+        }
+    }
+
+    const d: u64 = c.embedding_length;
+    const state = q.streams * d;
+    const model = [_]Qwen4Spec{
+        .{ .name = "blk.4.nextn.enorm.weight", .dims = .{ d, 0, 0 }, .dtype = .f32 },
+        .{ .name = loader.embed_tensor, .dims = .{ d, c.vocab_size, 0 }, .dtype = .iq4_nl },
+        .{ .name = loader.head_tensor, .dims = .{ d, c.vocab_size, 0 }, .dtype = .q8_0 },
+        .{ .name = qwen4_weights.output_mix_norm_tensor, .dims = .{ state, 0, 0 }, .dtype = .f32 },
+        .{
+            .name = qwen4_weights.output_mix_down_tensor,
+            .dims = .{ state, q.mix_rank, 0 },
+            .dtype = .f32,
+        },
+        .{
+            .name = qwen4_weights.output_mix_up_tensor,
+            .dims = .{ q.mix_rank, state, 0 },
+            .dtype = .f32,
+        },
+        .{
+            .name = qwen4_weights.engram_table_tensor,
+            .dims = .{ q.engram.entry_width, qwen4_table_rows, 0 },
+            .dtype = .iq4_nl,
+        },
+    };
+    try specs.appendSlice(arena, &model);
+}
+
+/// The dtype of a role in the Qwen4 file: BF16 for the indexer and engram projections, F16 for the
+/// engram conv, and f32 for the rest, so each half widen of the real file occurs.
+fn qwen4Dtype(role: qwen4_weights.Role) dtype.GgmlType {
+    return switch (role) {
+        .indexer_q_proj, .indexer_k_proj, .ple_key, .ple_value => .bf16,
+        .ple_conv1d => .f16,
+        else => .f32,
+    };
+}
+
+fn writeQwen4Shard(
+    arena: Allocator,
+    c: *const loader.ModelCard,
+    specs: []const Qwen4Spec,
+    keys: ShardKeys,
+) !Built {
+    var out: std.ArrayList(u8) = .empty;
+    var fields: std.ArrayList(Field) = .empty;
+    var group: Field.Group = .card;
+    const w: Writer = .{ .arena = arena, .out = &out, .fields = &fields, .group = &group };
+
+    const card_keys: u64 = if (keys.first) 44 else 0;
+    const split_keys: u64 = if (keys.split_keys) 3 else 0;
+    try out.appendSlice(arena, "GGUF");
+    try w.int(u32, 3);
+    try w.int(u64, specs.len);
+    try w.int(u64, card_keys + split_keys);
+    if (keys.first) {
+        try writeQwen4Card(w, c);
+    }
+    if (keys.split_keys) {
+        try w.keyU16("split.no", keys.no);
+        try w.keyU16("split.count", keys.count);
+        try w.keyI32("split.tensors.count", keys.tensors);
+    }
+
+    // The tensor table, then the data. Each tensor starts at an aligned offset.
+    group = .tensor;
+    var offset: u64 = 0;
+    for (specs) |sp| {
+        const n_dims: u32 = if (sp.dims[2] != 0) 3 else if (sp.dims[1] != 0) 2 else 1;
+        try w.string(sp.name);
+        try w.field(u32, n_dims, .int);
+        for (sp.dims[0..n_dims]) |d| {
+            try w.field(u64, d, .int);
+        }
+
+        try w.field(u32, @intFromEnum(sp.dtype), .int);
+        try w.field(u64, offset, .offset);
+        offset = std.mem.alignForward(u64, offset + qwen4SpecBytes(sp), alignment);
+    }
+
+    try w.pad();
+    for (specs, 0..) |sp, i| {
+        try writeQwen4Data(w, sp, i);
+        try w.pad();
+    }
+
+    const bytes = try arena.alignedAlloc(u8, .fromByteUnits(alignment), out.items.len);
+    @memcpy(bytes, out.items);
+    return .{ .bytes = bytes, .fields = fields.items };
+}
+
+/// The 44 metadata keys of the Qwen4 card, in the order of the real file where it has the key.
+fn writeQwen4Card(w: Writer, c: *const loader.ModelCard) !void {
+    const p = "qwen4exp";
+    const q = c.qwen4.?;
+    const g = c.gdn.?;
+    const m = c.moe.?;
+    const e = q.engram;
+    const block_count = c.n_layers + c.nextn_layers;
+    var recurrent: [8]bool = undefined;
+    var ratios: [8]i32 = undefined;
+    std.debug.assert(block_count <= recurrent.len);
+    for (0..block_count) |layer| {
+        // The next-token block is an attention block, as in the real file.
+        const attention = layer >= c.n_layers or q.isAttention(@intCast(layer));
+        recurrent[layer] = !attention;
+        ratios[layer] = if (attention) @intCast(q.indexer.group) else 0;
+    }
+
+    var sections: [4]i32 = undefined;
+    for (&sections, q.rope_sections) |*out, x| {
+        out.* = @intCast(x);
+    }
+
+    try w.keyString("general.architecture", p);
+    try w.keyU32(p ++ ".block_count", block_count);
+    try w.keyU32(p ++ ".context_length", c.context_length);
+    try w.keyU32(p ++ ".embedding_length", c.embedding_length);
+    try w.keyU32(p ++ ".attention.head_count", c.n_heads);
+    try w.keyU32(p ++ ".attention.head_count_kv", c.n_kv_heads);
+    try w.keyI32s(p ++ ".rope.dimension_sections", &sections);
+    try w.keyF32(p ++ ".rope.freq_base", c.rope_freq_base);
+    try w.keyF32(p ++ ".attention.layer_norm_rms_epsilon", c.rms_norm_eps);
+    try w.keyU32(p ++ ".expert_count", m.experts);
+    try w.keyU32(p ++ ".expert_used_count", m.experts_used);
+    try w.keyU32(p ++ ".attention.key_length", c.head_dim);
+    try w.keyU32(p ++ ".attention.value_length", c.head_dim);
+    try w.keyU32(p ++ ".expert_feed_forward_length", m.expert_ffn);
+    try w.keyU32(p ++ ".expert_shared_feed_forward_length", m.shared_ffn);
+    try w.keyU32(p ++ ".nextn_predict_layers", c.nextn_layers);
+    try w.keyU32(p ++ ".ssm.conv_kernel", g.conv_kernel);
+    try w.keyU32(p ++ ".ssm.state_size", g.state_size);
+    try w.keyU32(p ++ ".ssm.group_count", g.group_count);
+    try w.keyU32(p ++ ".ssm.time_step_rank", g.time_step_rank);
+    try w.keyU32(p ++ ".ssm.inner_size", g.inner_size);
+    try w.keyBools(p ++ ".attention.recurrent_layers", recurrent[0..block_count]);
+    try w.keyU32(p ++ ".full_attention_interval", g.full_attention_interval);
+    try w.keyU32(p ++ ".rope.dimension_count", c.rope_dim_count);
+    try w.keyU32(p ++ ".hyper_connection.count", q.streams);
+    try w.keyU32(p ++ ".hyper_connection.low_rank", q.mix_rank);
+    try w.keyU32(p ++ ".attention.indexer.head_count", q.indexer.heads);
+    try w.keyU32(p ++ ".attention.indexer.key_length", q.indexer.key_width);
+    try w.keyU32(p ++ ".attention.indexer.top_k", q.indexer.budget);
+    try w.keyI32s(p ++ ".attention.compress_ratios", ratios[0..block_count]);
+    var engram_layers: [8]i32 = undefined;
+    var n_engram: usize = 0;
+    var it = e.layers.iterator(.{});
+    while (it.next()) |layer| : (n_engram += 1) {
+        engram_layers[n_engram] = @intCast(layer);
+    }
+    try w.keyI32s(p ++ ".ple.layers", engram_layers[0..n_engram]);
+    try w.keyU32(p ++ ".ple.ngram_size", e.ngram_size);
+    try w.keyU32(p ++ ".ple.heads_per_ngram", e.heads_per_ngram);
+    try w.keyU32(p ++ ".ple.conv_kernel", e.conv_kernel);
+    try w.keyU32(p ++ ".ple.eos_token_id", e.eos_id);
+    try w.keyU32(p ++ ".ple.image_token_id", e.image_id);
+    try w.keyU32(p ++ ".embedding_length_per_layer_input", e.entry_width);
+    try w.keyU64s(p ++ ".ple.layer_multipliers", e.multipliers);
+    try w.keyU64s(p ++ ".ple.head_offsets", e.head_offsets);
+    try w.keyU64s(p ++ ".ple.head_vocab_sizes", e.head_rows);
+
+    w.group.* = .tokenizer;
+    try w.keyStrings("tokenizer.ggml.tokens", &tokens);
+    try w.keyU32("tokenizer.ggml.bos_token_id", c.bos_token_id);
+    try w.keyU32("tokenizer.ggml.eos_token_id", c.eos_token_id);
+    try w.keyString("tokenizer.ggml.pre", "qwen4");
+}
+
+fn qwen4SpecBytes(sp: Qwen4Spec) u64 {
+    const numel = sp.dims[0] * @max(sp.dims[1], 1) * @max(sp.dims[2], 1);
+    return dtype.bytesForNumelChecked(sp.dtype, numel).?;
+}
+
+/// Small finite values of each dtype. The loader and the weight check read no value, and the
+/// widen reads the half values.
+fn writeQwen4Data(w: Writer, sp: Qwen4Spec, seed: usize) !void {
+    const n_bytes = qwen4SpecBytes(sp);
+    switch (sp.dtype) {
+        .f32 => for (0..n_bytes / 4) |i| {
+            try w.int(u32, @bitCast(fillValue(.query, seed, i)));
+        },
+        // The high bits fix a small exponent, so each half value is finite and below 1.
+        .bf16 => for (0..n_bytes / 2) |i| {
+            try w.int(u16, 0x3c00 | @as(u16, @truncate(hash(seed, i) & 0x80ff)));
+        },
+        .f16 => for (0..n_bytes / 2) |i| {
+            try w.int(u16, 0x2c00 | @as(u16, @truncate(hash(seed, i) & 0x83ff)));
+        },
+        .q8_0, .iq4_nl => for (0..n_bytes / dtype.bytesPerBlock(sp.dtype)) |b| {
+            const block_bytes = dtype.bytesPerBlock(sp.dtype);
+            try w.int(u16, scale_2_10);
+            for (2..block_bytes) |i| {
+                try w.out.append(w.arena, @truncate(hash(seed, b * block_bytes + i)));
+            }
+        },
+        else => unreachable, // The file holds the 5 types above.
+    }
+}
 
 /// The tensors of the file: every layer weight at the dims of the card, the weights of the
 /// next-token block, then the model tensors.

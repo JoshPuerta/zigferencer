@@ -108,6 +108,13 @@ pub fn read(meta: MetadataReader, arch: Arch, gdn: ?GdnParams) Error!?HadamardRo
         });
         return error.BadKeyValue;
     }
+    // No Qwen4 op applies a rotation either.
+    if (arch == .qwen4exp) {
+        meta.fail("the key {s} names a rotation, and Qwen4 reads no folded matrix", .{
+            version_key,
+        });
+        return error.BadKeyValue;
+    }
 
     const version = try meta.int(version_key);
     if (version != 1) {
@@ -270,7 +277,7 @@ fn foldable(arch: Arch, name: []const u8) bool {
     const kinds: []const []const u8 = switch (arch) {
         .llama => &llama_foldable,
         .qwen35 => &qwen35_foldable,
-        .inkling2_loop => &.{},
+        .inkling2_loop, .qwen4exp => &.{},
     };
     for (kinds) |k| {
         if (std.mem.eql(u8, k, kind)) return true;

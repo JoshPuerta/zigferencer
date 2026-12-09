@@ -33,7 +33,7 @@ pub const Error = error{ MissingKey, WrongKeyType, BadKeyValue };
 
 /// Architectures the engine understands. The `general.architecture` string is the metadata key
 /// prefix.
-pub const Arch = enum { llama, qwen35, inkling2_loop };
+pub const Arch = enum { llama, qwen35, inkling2_loop, qwen4exp };
 
 /// One dimension of the model card, named by its key after the arch prefix.
 pub const Dim = struct { key: []const u8, value: u32 };
@@ -101,6 +101,18 @@ pub const MetadataReader = struct {
         return switch (v.*) {
             .array => |a| switch (a) {
                 .i32s => |s| s,
+                else => self.wrongType(key, v),
+            },
+            else => self.wrongType(key, v),
+        };
+    }
+
+    /// The values of a key that holds an array of 64-bit unsigned integers.
+    pub fn u64s(self: MetadataReader, key: []const u8) Error![]const u64 {
+        const v = try self.value(key);
+        return switch (v.*) {
+            .array => |a| switch (a) {
+                .u64s => |s| s,
                 else => self.wrongType(key, v),
             },
             else => self.wrongType(key, v),
@@ -196,6 +208,10 @@ pub const MetadataReader = struct {
     pub fn int(self: MetadataReader, key: []const u8) Error!u32 {
         const v = try self.value(key);
         const wide: i128 = switch (v.*) {
+            .u8_val => |u| u,
+            .u16_val => |u| u,
+            .i8_val => |i| i,
+            .i16_val => |i| i,
             .u32_val => |u| u,
             .u64_val => |u| u,
             .i32_val => |i| i,

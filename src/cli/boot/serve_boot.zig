@@ -187,7 +187,10 @@ pub fn buildAndServe(
 
     // Serve with the family of the architecture.
     switch (opened.loaded.card.arch) {
-        inline else => |arch| return serveFamily(family.Of(arch), &boot, sched_cfg, launcher),
+        inline else => |arch| {
+            if (comptime !family.hasCpuRunner(family.Of(arch))) return family.refuseNoRunner(arch);
+            return serveFamily(family.Of(arch), &boot, sched_cfg, launcher);
+        },
     }
 }
 
@@ -619,7 +622,7 @@ fn thinkingBudgetFits(budget: u32, window: u32) bool {
 /// The weights identity of one runner family: the model fingerprint qualified by the family tag.
 fn familyFp(model: *const registry.Model, loaded: *const loader.Loaded, tag: []const u8) u64 {
     return prompt_cache_mod.backendFingerprint(
-        prompt_cache_mod.modelFingerprint(model.pub_name, loaded.map.bytes().len),
+        prompt_cache_mod.modelFingerprint(model.pub_name, loaded.fileBytes()),
         tag,
     );
 }

@@ -198,6 +198,7 @@ fn runFused(ctx: context.Context, opt_in: Opt) !void {
     switch (loaded.card.arch) {
         inline else => |arch| {
             const Family = family.Of(arch);
+            if (comptime !family.hasCpuRunner(Family)) return family.refuseNoRunner(arch);
             if (comptime !family.hasGpuRunner(Family)) {
                 return family.refuseNoGpuRunner(arch);
             }

@@ -101,7 +101,15 @@ fn printCard(
     }
 
     try w.print("file:            {s}\n", .{path});
-    try w.print("file size:       {d} bytes\n", .{loaded.map.bytes().len});
+    try w.print("file size:       {d} bytes\n", .{loaded.fileBytes()});
+    if (loaded.shards.len > 1) {
+        try w.print("shards:          {d}\n", .{loaded.shards.len});
+        for (loaded.shards) |*s| {
+            try w.print("  {s}  {d} bytes, {d} tensors\n", .{
+                s.file, s.map.bytes().len, s.parsed.tensors.len,
+            });
+        }
+    }
     try w.writeAll("\n");
 
     // Print the dimensions.
@@ -129,9 +137,9 @@ fn printCard(
     try w.print("bos id:          {d}\n", .{c.bos_token_id});
     try w.print("eos id:          {d}\n", .{c.eos_token_id});
 
-    // Print the Gated-DeltaNet shape of a qwen35 card.
+    // Print the Gated-DeltaNet shape of a card with GDN layers.
     if (c.gdn) |g| {
-        try w.writeAll("\ngated-deltanet (qwen35):\n");
+        try w.print("\ngated-deltanet ({s}):\n", .{c.architecture});
         try w.print("  conv_kernel:     {d}\n", .{g.conv_kernel});
         try w.print("  state_size:      {d}  (per-head state dim)\n", .{g.state_size});
         try w.print("  group_count:     {d}  (gdn heads)\n", .{g.group_count});
@@ -151,6 +159,48 @@ fn printCard(
     if (c.inkling) |k| {
         try printInkling(w, c.n_layers, k, c.moe.?);
     }
+    if (c.qwen4) |q| {
+        try printQwen4(w, q, c.moe.?);
+    }
+}
+
+/// Print the streams, the sparse attention, the engram, and the MoE values of a Qwen4 card.
+fn printQwen4(w: *Io.Writer, q: loader.Qwen4Params, m: loader.MoeParams) !void {
+    try w.writeAll("\nresidual streams (qwen4exp):\n");
+    try w.print("  streams:         {d}  (mix rank: {d})\n", .{ q.streams, q.mix_rank });
+    try w.print("  rope sections:   {any}  (rotated pairs)\n", .{q.rope_sections});
+
+    const x = q.indexer;
+    try w.writeAll("\nsparse attention (qwen4exp):\n");
+    try w.print("  indexer:         {d} heads of {d}, one key head\n", .{ x.heads, x.key_width });
+    try w.print("  budget:          {d} tokens  ({d} groups of {d}, tail {d})\n", .{
+        x.budget, x.budgetGroups(), x.group, x.tail(),
+    });
+
+    const e = q.engram;
+    try w.writeAll("\nengram (qwen4exp):\n");
+    try w.writeAll("  layers:          ");
+    var it = e.layers.iterator(.{});
+    while (it.next()) |layer| {
+        try w.print("{d} ", .{layer});
+    }
+
+    try w.writeAll("\n");
+    try w.print("  n-grams:         2..{d}, {d} heads an order ({d} heads)\n", .{
+        e.ngram_size, e.heads_per_ngram, e.heads(),
+    });
+    try w.print("  entry width:     {d}  (table entries: {d})\n", .{
+        e.entry_width, e.tableRows(),
+    });
+    try w.print("  conv:            {d} taps, dilation {d}\n", .{
+        e.conv_kernel, e.convDilation(),
+    });
+    try w.print("  eos id:          {d}  (image id: {d})\n", .{ e.eos_id, e.image_id });
+
+    try w.writeAll("\nmixture of experts (qwen4exp):\n");
+    try w.print("  experts:         {d}  (used per row: {d})\n", .{ m.experts, m.experts_used });
+    try w.print("  expert ffn dim:  {d}  (shared expert: {d})\n", .{ m.expert_ffn, m.shared_ffn });
+    try w.print("  router:          {t}, activation {t}\n", .{ m.router, m.activation });
 }
 
 /// Print the loop, the attention, and the MoE values of an Inkling-2 card.
