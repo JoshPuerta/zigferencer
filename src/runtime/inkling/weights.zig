@@ -253,8 +253,8 @@ pub fn roleDims(card: *const loader.ModelCard, role: Role, layer: u32) [3]u32 {
     const rank = k.rel_rank;
     const taps = k.conv_taps;
     const gr = k.loop.gate_rank;
-    const ffn = k.moe.expert_ffn;
-    const experts = k.moe.experts;
+    const ffn = card.moe.?.expert_ffn;
+    const experts = card.moe.?.experts;
     // A window layer attends over the window, so its bias table spans the window.
     const extent = if (k.isGlobal(layer)) k.rel_extent else k.sliding_window;
     return switch (role) {
@@ -340,8 +340,7 @@ pub fn bind(
     refs: []const loader.TensorRef,
 ) (Error || Allocator.Error)!Weights {
     try checkWeights(card, refs);
-    const k = card.inkling.?;
-    const experts = k.moe.experts;
+    const experts = card.moe.?.experts;
 
     const layers = try arena.alloc(LayerTensors, card.n_layers);
     const n_views = @as(usize, card.n_layers) * experts;

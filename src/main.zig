@@ -373,6 +373,11 @@ test {
     _ = ops;
     _ = parser;
     _ = loader;
+    _ = @import("io/gguf/metadata.zig");
+    _ = @import("io/gguf/card/gdn.zig");
+    _ = @import("io/gguf/card/hadamard.zig");
+    _ = @import("io/gguf/card/inkling.zig");
+    _ = @import("io/gguf/card/moe.zig");
     _ = registry;
     _ = limits;
     _ = kv_budget;

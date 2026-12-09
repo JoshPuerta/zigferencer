@@ -290,6 +290,7 @@ test "runner init refuses a dtype from the file before the first step" {
     card.n_layers = 1;
     card.arch = .llama;
     card.gdn = null;
+    card.moe = null;
     card.inkling = null;
     try expectRunnerRefuses(CpuRunner(@import("llama_layer.zig")), card);
 

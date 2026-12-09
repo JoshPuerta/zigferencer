@@ -761,6 +761,7 @@ pub const InklingFusedRunner = struct {
             .ctx = self.commands.ctx,
             .layout = self.layout,
             .params = self.params,
+            .moe = self.card.moe.?,
             .eps = self.card.rms_norm_eps,
             .plan = &self.plan,
             .kernels = &self.kernels,

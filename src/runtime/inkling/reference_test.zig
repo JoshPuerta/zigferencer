@@ -81,7 +81,7 @@ pub fn pathLength(card: *const loader.ModelCard, n_visits: u32, positions: u32) 
     const mix = d + mix_states;
     const controller = 2 * d + k.loop.gate_rank;
     const attention = d + card.head_dim + positions + card.n_heads * card.head_dim;
-    const ffn = d + d + k.moe.expert_ffn + k.moe.experts_used;
+    const ffn = d + d + card.moe.?.expert_ffn + card.moe.?.experts_used;
     const convs = 3 * (2 * (lags + 1) + 1);
     const visit = 2 * mix + 2 * controller + attention + ffn + convs;
     return n_visits * visit + mix + d;

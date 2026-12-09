@@ -520,6 +520,7 @@ pub fn padRows(rows: u32) u32 {
 pub fn guard(card: *const loader.ModelCard, refs: []const loader.TensorRef) Error!void {
     try weights_mod.requireCard(card);
     const k = card.inkling.?;
+    const m = card.moe.?;
     const d = card.embedding_length;
 
     // Each rule names the kernel bound that it keeps.
@@ -538,9 +539,9 @@ pub fn guard(card: *const loader.ModelCard, refs: []const loader.TensorRef) Erro
                 .{limits.inkling_conv_taps},
             ),
         },
-        .{ .ok = k.moe.experts <= limits.moe_experts_max, .text = "too many experts" },
-        .{ .ok = k.moe.experts_used <= limits.moe_used_max, .text = "too many experts per row" },
-        .{ .ok = k.moe.expert_ffn % 64 == 0, .text = "the expert width must be a multiple of 64" },
+        .{ .ok = m.experts <= limits.moe_experts_max, .text = "too many experts" },
+        .{ .ok = m.experts_used <= limits.moe_used_max, .text = "too many experts per row" },
+        .{ .ok = m.expert_ffn % 64 == 0, .text = "the expert width must be a multiple of 64" },
         .{ .ok = k.loop.gate_rank % 32 == 0, .text = "the gate rank must be a multiple of 32" },
         .{ .ok = card.vocab_size <= limits.max_vocab, .text = "the vocabulary is too large" },
     };
@@ -653,9 +654,9 @@ pub fn walk(card: *const loader.ModelCard, refs: []const loader.TensorRef, sink:
         try sink.put(.zero_bias, .{
             .name = "zero bias",
             .form = .vector,
-            .in = k.moe.experts,
+            .in = card.moe.?.experts,
             .out = 1,
-            .source = .{ .zeros = k.moe.experts },
+            .source = .{ .zeros = card.moe.?.experts },
         });
     }
 
@@ -772,7 +773,7 @@ fn putExperts(
     refs: []const loader.TensorRef,
     layer: u32,
 ) !void {
-    const m = card.inkling.?.moe;
+    const m = card.moe.?;
     const gate_up = try roleTensor(refs, .ffn_gate_up_exps, layer);
     try requireDtype("ffn_gate_up_exps", gate_up.dtype, .iq2_xxs);
     try sink.put(.{ .layer = .{ .index = layer, .field = .gate_up } }, .{

@@ -165,7 +165,7 @@ These rules hold across the repository:
 | `src/` | Package entry point, library re-exports, and CLI surface for `dev/`. | `main.zig`, `cli.zig` |
 | `src/os/` | Platform abstractions for Linux and Windows. | `file_map.zig`, `host_memory.zig`, `socket_wait.zig`, `threads.zig` |
 | `src/core/` | Shared data structures, limits, KV planning, model registry, tokenizer, tracing. | `tensor.zig`, `dtype.zig`, `limits.zig`, `kv_budget.zig`, `registry.zig`, `tokenizer/bpe.zig` |
-| `src/io/` | Memory-mapped file I/O, GGUF parsing/loading, HTTPS model downloads. | `gguf/parser.zig`, `gguf/loader.zig`, `mmap.zig`, `download.zig` |
+| `src/io/` | Memory-mapped file I/O, GGUF parsing/loading, HTTPS model downloads. | `gguf/parser.zig`, `gguf/loader.zig`, `gguf/metadata.zig`, `gguf/card/`, `mmap.zig`, `download.zig` |
 | `src/resolve/` | Pure boot-time decision logic: validates flags and host resources into a concrete plan or an early refusal. | `resolve.zig`, `device_placement.zig`, `family.zig`, `flags.zig` |
 | `src/ops/` | CPU numerical kernels (scalar reference, and SIMD for AVX2 or NEON). | `naive.zig`, `simd.zig`, `simd_pf.zig`, `linear_simd.zig`, `attention_simd.zig`, `gdn.zig` |
 | `src/ops_vulkan/` | GLSL compute shaders and Vulkan pipeline wrappers. | `shaders/*.comp`, `kernels.zig`, `kernels/*.zig` |
@@ -183,7 +183,7 @@ Understanding a handful of central types makes most of the codebase immediately 
 | Type | Location | Role |
 | --- | --- | --- |
 | `Tensor` | `core/tensor.zig` | Non-owning view over a tensor: dtype, rank, shape, byte strides, a byte slice pointing directly into the memory-mapped GGUF file, and the `input_rotation` mark of a folded matrix. |
-| `ModelCard` | `io/gguf/loader.zig` | Architectural metadata parsed from GGUF: model family, layer/head dimensions, context length, RoPE settings, EOS token, optional GDN parameters, the count of next-token blocks after the trunk, the optional Hadamard rotation of a folded file, and the optional Inkling-2 parameters (`InklingParams`: the experts, the loop, the window layers, and the relative bias). |
+| `ModelCard` | `io/gguf/loader.zig` | Architectural metadata parsed from GGUF: model family, layer/head dimensions, context length, RoPE settings, EOS token, optional GDN parameters, the count of next-token blocks after the trunk, the optional Hadamard rotation of a folded file, the optional mixture-of-experts parameters (`MoeParams`), and the optional Inkling-2 parameters (`InklingParams`: the loop, the window layers, and the relative bias). Each params type lives in a file of `io/gguf/card/`. |
 | `Vocab` | `core/tokenizer/vocab.zig` | Immutable token strings, BPE merge ranks, special tokens, and byte tables built once at load time. |
 | `EngineFlags` | `resolve/flags.zig` | Shared runtime flags (`--kv-dtype`, `--max-seq`, `--gpu-layers`, `--threads`, `--thinking`). |
 | `Resources`, `BootPlan`, `Refusal` | `resolve/resolve.zig` | Host measurements collected once at boot (`Resources`), and the pure decision result: either a validated boot plan (`BootPlan`) or a structured refusal before large allocations occur. |
@@ -758,7 +758,9 @@ the time of the draft steps.
 ### What goes where
 
 - A new model of a known family: one entry in the `models` table of `core/registry.zig`.
-- A new model family: an `Arch` tag in `io/gguf/loader.zig`, a layer file in `runtime/` such as
+- A new model family: an `Arch` tag in `io/gguf/metadata.zig` and its row in `card_params` of
+  `io/gguf/loader.zig`. Params of its own go in a card file in `io/gguf/card/`, with its key read
+  and its checks. It also needs a layer file in `runtime/` such as
   `llama_layer.zig`, and one entry in `family.Of` of `resolve/family.zig`. A family that the
   kernel set cannot express gets a runner of its own, as `runtime/inkling/` does, and its entry
   sets `Fused` and `Hybrid` to `void` when it has no GPU runner.

@@ -1,6 +1,7 @@
 //! Role. Build a `ModelCard` and a tensor list from a GGUF file. The loader maps the file, calls
-//! the parser, and reads the architecture-specific metadata keys. The card is the typed view of the
-//! metadata the engine needs. Each `TensorRef` holds a `Tensor` whose `data` slices into the map.
+//! the parser, and reads the architecture-specific metadata keys through the card files. The card
+//! is the typed view of the metadata the engine needs. Each `TensorRef` holds a `Tensor` whose
+//! `data` slices into the map.
 //!
 //! Comptime. The refusal level is a comptime parameter, and an assert pins the load errors to
 //! `LoadError`.
@@ -31,6 +32,11 @@
 //! Alignment. The kernels view tensor data in place. A scalar dtype needs its element width as the
 //! address alignment, and a quant block type needs none. The parser proves only the offset a
 //! multiple of `general.alignment`, so `bindTensors` checks the address.
+//!
+//! Card files. Each params type lives in a file of `card/` with its key read and its checks.
+//! `card_params` names the params that a card of each architecture holds. The read follows the
+//! table, a built card must match it, and `kvShape` asserts it again. The public names of the card
+//! files stay here, so no importer changes.
 
 const std = @import("std");
 const dtype = @import("../../core/dtype.zig");
@@ -40,6 +46,11 @@ const span = @import("../../core/span.zig");
 const file_map = @import("../../os/file_map.zig");
 const mmap = @import("../mmap.zig");
 const parser = @import("parser.zig");
+const metadata_mod = @import("metadata.zig");
+const card_gdn = @import("card/gdn.zig");
+const card_hadamard = @import("card/hadamard.zig");
+const card_inkling = @import("card/inkling.zig");
+const card_moe = @import("card/moe.zig");
 const prop = @import("../../core/utils/prop.zig");
 const tensor_mod = @import("../../core/tensor.zig");
 const Tensor = tensor_mod.Tensor;
@@ -52,43 +63,30 @@ const assert = std.debug.assert;
 
 // -- constants --------------------------------------------------------------
 
-/// The tensor that holds the llama3 RoPE frequency factors.
-pub const rope_freqs_tensor = "rope_freqs.weight";
+pub const rope_freqs_tensor = metadata_mod.rope_freqs_tensor;
+pub const embed_tensor = metadata_mod.embed_tensor;
+pub const head_tensor = metadata_mod.head_tensor;
+pub const output_norm_tensor = metadata_mod.output_norm_tensor;
 
-/// The token embedding table. A model without `head_tensor` reads it as its lm_head too.
-pub const embed_tensor = "token_embd.weight";
-
-/// The lm_head of a model that does not tie it to the embedding table.
-pub const head_tensor = "output.weight";
-
-/// The norm before the lm_head.
-pub const output_norm_tensor = "output_norm.weight";
-
-/// The prefix of the metadata keys of the Hadamard rotation.
-const hadamard_prefix = "prism.hadamard.";
-
-/// The most sign vectors of one file. A folded matrix reads one of a few input widths.
-const hadamard_sign_widths_max = 8;
-
-/// The matrices of a family whose input the file can rotate, as the `<kind>` of
-/// `blk.<layer>.<kind>.weight`. `output.weight` is foldable in every family.
-const llama_foldable = [_][]const u8{
-    "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down",
-};
-const qwen35_foldable = llama_foldable ++ [_][]const u8{ "attn_qkv", "attn_gate", "ssm_out" };
+const hadamard_prefix = card_hadamard.hadamard_prefix;
 
 /// The most blocks of one file: `limits.max_layers` trunk layers and as many next-token blocks.
 /// The per-layer arrays hold one value per block, so the read checks this bound first.
 const block_count_max = 2 * limits.max_layers;
 
+/// The params that a card of each architecture holds. `cardFromParsed` reads the params of the
+/// entry and checks the card against it, and `ModelCard.kvShape` asserts the same table.
+const card_params: std.EnumArray(Arch, ParamsSet) = .init(.{
+    .llama = .{},
+    .qwen35 = .{ .gdn = true },
+    .inkling2_loop = .{ .moe = true, .inkling = true },
+});
+
 // -- types ------------------------------------------------------------------
 
 pub const Error = error{
-    MissingKey,
-    WrongKeyType,
     UnsupportedArchitecture,
     NotEnoughBytes,
-    BadKeyValue,
     TooManyLayers,
     VocabTooLarge,
     UnsupportedRopeScaling,
@@ -99,175 +97,29 @@ pub const Error = error{
     TensorDataUnaligned,
     /// A tensor starts inside the data of the tensor before it.
     TensorDataOverlap,
-} || parser.Error;
+} || metadata_mod.Error || parser.Error;
 
 /// What `load` and `loadWith` return: a refused file, or a failed map of the file.
 pub const LoadError = Error || Allocator.Error || mmap.OpenError;
 
-/// Architectures the engine understands. The `general.architecture` string is the metadata key
-/// prefix.
-pub const Arch = enum { llama, qwen35, inkling2_loop };
+pub const Arch = metadata_mod.Arch;
+pub const GdnParams = card_gdn.GdnParams;
+pub const MoeParams = card_moe.MoeParams;
+pub const LoopParams = card_inkling.LoopParams;
+pub const InklingParams = card_inkling.InklingParams;
+pub const HadamardRotation = card_hadamard.HadamardRotation;
+pub const HeadRegroup = card_hadamard.HeadRegroup;
 
-/// Gated-DeltaNet (linear-attention) parameters, under `qwen35.ssm.*`. Present only for `.qwen35`.
-pub const GdnParams = struct {
-    /// Causal depthwise conv kernel width over the q|k|v channels (= 4).
-    conv_kernel: u32,
-    /// Per-head recurrent state dimension d (= 128), the GDN "head_dim".
-    state_size: u32,
-    /// Number of GDN heads (= 16 on the 2B).
-    group_count: u32,
-    /// Width of v, z, and the readout: time_step_rank * state_size. The loader refuses another
-    /// value, and only `inspect` reads it.
-    inner_size: u32,
-    /// Rank of the dt (time-step) projection feeding the decay gate (= 16).
-    time_step_rank: u32,
-    /// Every `full_attention_interval`-th layer is full softmax attention. The
-    /// rest are GDN. Layer i is full iff (i+1) % interval == 0 (interval = 4).
-    full_attention_interval: u32,
+const CardDims = metadata_mod.CardDims;
+const Dim = metadata_mod.Dim;
+const MetadataReader = metadata_mod.MetadataReader;
+const cardProduct = metadata_mod.cardProduct;
+const findMetadata = metadata_mod.findMetadata;
+const pk = metadata_mod.pk;
+const refuse = metadata_mod.refuse;
 
-    /// True for the full-attention (softmax) layers, false for GDN layers. The rule holds for the
-    /// trunk layers only, and the card counts no next-token block in `n_layers`.
-    pub fn isFullAttention(self: GdnParams, layer: u32) bool {
-        return (layer + 1) % self.full_attention_interval == 0;
-    }
-};
-
-/// The mixture-of-experts values of an Inkling-2 card.
-pub const MoeParams = struct {
-    /// Experts of each layer, `expert_count`.
-    experts: u32,
-    /// Experts that one row selects, `expert_used_count`.
-    experts_used: u32,
-    /// Outputs of the gate half and of the up half of one expert, `expert_feed_forward_length`.
-    expert_ffn: u32,
-    /// The factor of the route weights, `expert_weights_scale`.
-    weights_scale: f32,
-    /// The tanh clip of the gate half in the SiTU activation, `activation.situ_beta`.
-    situ_beta: f32,
-    /// The tanh clip of the up half in the SiTU activation, `activation.situ_linear_beta`.
-    situ_linear_beta: f32,
-};
-
-/// The loop of an Inkling-2 card. The core layers `[start, stop)` run `laps` times per token.
-pub const LoopParams = struct {
-    /// The first core layer, `loop.start`.
-    start: u32,
-    /// The first layer after the core, `loop.end`.
-    stop: u32,
-    /// The runs of the core per token, `loop.count`.
-    laps: u32,
-    /// The inner width of the loop controllers, `loop.gate_rank`.
-    gate_rank: u32,
-    /// The depth-mix block size, `attn_res.block_size`. It divides `start` and `stop`.
-    block: u32,
-
-    /// The layer visits of one token: every layer once, and the core `laps - 1` more times.
-    /// The card check refuses a loop past `limits.max_layer_visits` first, so the sum fits.
-    pub fn visits(self: LoopParams, n_layers: u32) u32 {
-        assert(self.start < self.stop);
-        assert(self.stop <= n_layers);
-
-        return n_layers + (self.laps - 1) * (self.stop - self.start);
-    }
-
-    /// The visits of physical layer `layer` in one token: `laps` for a core layer, else 1.
-    pub fn layerVisits(self: LoopParams, layer: u32) u32 {
-        assert(self.start < self.stop);
-        assert(self.laps >= 1);
-
-        return if (layer >= self.start and layer < self.stop) self.laps else 1;
-    }
-};
-
-/// The values of an Inkling-2 card past the shared ones. Present only for `.inkling2_loop`.
-pub const InklingParams = struct {
-    /// The rows of `token_embd` and `output`, `vocab_size`. The rows past the token count pad
-    /// the tables, and the head computes no logit for them.
-    vocab_rows: u32,
-    sliding_window: u32,
-    /// Bit l set: layer l attends over the window. Bit l clear: layer l is a global layer.
-    window_layers: std.bit_set.IntegerBitSet(limits.max_layers),
-    /// The taps of the short convolution, `shortconv.l_cache`.
-    conv_taps: u32,
-    /// The rank and the distance extent of the relative bias.
-    rel_rank: u32,
-    rel_extent: u32,
-    qk_clip: f32,
-    rel_clip: f32,
-    log_scale_floor: u32,
-    log_scale_alpha: f32,
-    /// The logit softcap, `final_logit_softcapping`.
-    softcap: f32,
-    moe: MoeParams,
-    loop: LoopParams,
-
-    /// True for the global layers, false for the window layers. The argument is a physical
-    /// layer, so the runner maps a visit to its layer first.
-    pub fn isGlobal(self: InklingParams, layer: u32) bool {
-        assert(layer < limits.max_layers);
-        return !self.window_layers.isSet(layer);
-    }
-};
-
-/// The Hadamard rotation of a file with folded matrices. The slices borrow from the parse.
-pub const HadamardRotation = struct {
-    /// The order of one diagonal block of H, a power of two.
-    block: u32,
-    /// The input width of each sign vector, in file order. Each is a multiple of `block`.
-    sign_widths: []const i32,
-    /// The sign vectors back to back, in `sign_widths` order. Each value is +1 or -1.
-    sign_values: []const i32,
-    /// The folded matrices, by tensor name.
-    weight_names: []const []const u8,
-    /// The head order of the `ssm_out` input. Null: the file keeps the tiled order.
-    head_regroup: ?HeadRegroup,
-
-    /// The sign vector of the input width `width`, or null when the file holds none.
-    pub fn signs(self: HadamardRotation, width: usize) ?[]const i32 {
-        const offset = self.signOffset(width) orelse return null;
-        return self.sign_values[offset..][0..width];
-    }
-
-    /// The index in `sign_values` of the first sign of the input width `width`, or null when the
-    /// file holds no sign vector of that width.
-    pub fn signOffset(self: HadamardRotation, width: usize) ?usize {
-        assert(self.sign_widths.len <= hadamard_sign_widths_max);
-
-        var offset: usize = 0;
-        for (self.sign_widths) |w| {
-            const len: usize = @intCast(w);
-            if (len == width) return offset;
-
-            offset += len;
-        }
-
-        return null;
-    }
-
-    /// The widest input of a rotated matrix, the row width of the rotation scratch.
-    pub fn maxWidth(self: HadamardRotation) u32 {
-        assert(self.sign_widths.len >= 1);
-
-        var widest: u32 = 0;
-        for (self.sign_widths) |w| {
-            widest = @max(widest, @as(u32, @intCast(w)));
-        }
-
-        return widest;
-    }
-};
-
-/// The head order of a GDN value vector that a folded `ssm_out` reads: `repeat` heads of each of
-/// the `key_heads` key heads, side by side.
-pub const HeadRegroup = struct {
-    head_dim: u32,
-    key_heads: u32,
-    repeat: u32,
-
-    pub fn width(self: HeadRegroup) u64 {
-        return @as(u64, self.head_dim) * self.key_heads * self.repeat;
-    }
-};
+/// The params types that a card holds, one flag each.
+const ParamsSet = struct { gdn: bool = false, moe: bool = false, inkling: bool = false };
 
 pub const ModelCard = struct {
     arch: Arch,
@@ -299,7 +151,10 @@ pub const ModelCard = struct {
     /// Gated-DeltaNet params. Null for Llama.
     gdn: ?GdnParams = null,
 
-    /// The loop, MoE, and attention values of Inkling-2. Null for the other families.
+    /// The mixture-of-experts values. Null for a family without experts.
+    moe: ?MoeParams = null,
+
+    /// The loop and attention values of Inkling-2. Null for the other families.
     inkling: ?InklingParams = null,
 
     /// The rotation of the folded matrices. Null: the file folds no matrix.
@@ -308,12 +163,15 @@ pub const ModelCard = struct {
     /// The dimensions that size the KV, as a plain value for the planner. An Inkling-2 card
     /// counts its visits in the windowed form.
     pub fn kvShape(self: ModelCard) kv_budget.KvShape {
-        assert(self.gdn == null or self.inkling == null);
+        assert(holdsItsParams(self));
 
         return .{
             .n_layers = self.n_layers,
             .kv_row_elems = self.n_kv_heads * self.head_dim,
-            .windowed = if (self.inkling) |k| windowedShape(self, k) else null,
+            .windowed = if (self.inkling) |k|
+                card_inkling.windowedShape(cardDims(self), k)
+            else
+                null,
             .recurrent = if (self.gdn) |g| .{
                 .full_attention_interval = g.full_attention_interval,
                 .conv_kernel = g.conv_kernel,
@@ -324,54 +182,6 @@ pub const ModelCard = struct {
         };
     }
 };
-
-/// The visits of an Inkling-2 card by kind. The conv state of a visit holds `conv_taps - 1` past
-/// steps of four streams: the K and V projections and the attention and MoE outputs.
-fn windowedShape(card: ModelCard, k: InklingParams) kv_budget.KvShape.Windowed {
-    assert(card.n_layers <= limits.max_layers);
-    assert(k.conv_taps >= 2);
-
-    const counts = visitCounts(card, k);
-    assert(counts.global <= limits.max_layers);
-    assert(counts.window <= limits.max_layers);
-
-    return .{
-        .window = k.sliding_window,
-        .ring_rows = kv_budget.KvShape.Windowed.ringRows(k.sliding_window),
-        .window_visits = counts.window,
-        .global_visits = counts.global,
-        // The card check refuses a conv state past 32 bits.
-        .conv_elems = @intCast(convElems(card, k)),
-    };
-}
-
-/// The global visits and the window visits of one token. Each kind holds one KV region a slot.
-fn visitCounts(card: ModelCard, k: InklingParams) struct { global: u32, window: u32 } {
-    assert(card.n_layers <= limits.max_layers);
-    assert(k.loop.visits(card.n_layers) <= limits.max_layer_visits);
-
-    var window: u32 = 0;
-    var global: u32 = 0;
-    var layer: u32 = 0;
-    while (layer < card.n_layers) : (layer += 1) {
-        const visits = k.loop.layerVisits(layer);
-        if (k.isGlobal(layer)) {
-            global += visits;
-        } else {
-            window += visits;
-        }
-    }
-
-    assert(window + global == k.loop.visits(card.n_layers));
-    return .{ .global = global, .window = window };
-}
-
-/// The f32 values of the conv state of one visit, as u64 because no card check bounds
-/// `embedding_length`. `checkInklingState` refuses a count past 32 bits before `kvShape` casts it.
-fn convElems(card: ModelCard, k: InklingParams) u64 {
-    const kv_row: u64 = @as(u64, card.n_kv_heads) * card.head_dim;
-    return @as(u64, k.conv_taps - 1) * (2 * kv_row + 2 * @as(u64, card.embedding_length));
-}
 
 pub const TensorRef = struct {
     name: []const u8,
@@ -396,183 +206,6 @@ pub const LoadOptions = struct {
     /// Suppress the `loading...` and `loaded...` info logs and log each refusal at `debug`, for a
     /// caller that reads many models and lists a bad file without its numbers.
     quiet: bool = false,
-};
-
-/// One dimension of the model card, named by its key after the arch prefix.
-const Dim = struct { key: []const u8, value: u32 };
-
-/// The metadata reads of one card. Each refusal logs one line with the file name, and the key or
-/// the value that it refuses.
-const MetadataReader = struct {
-    parsed: parser.Parsed,
-    file: []const u8,
-    level: std.log.Level,
-
-    fn fail(self: MetadataReader, comptime format: []const u8, args: anytype) void {
-        switch (self.level) {
-            inline else => |level| refuse(level, "{s}: " ++ format, .{self.file} ++ args),
-        }
-    }
-
-    fn value(self: MetadataReader, key: []const u8) Error!*const parser.Value {
-        return findMetadata(self.parsed, key) orelse {
-            self.fail("the key {s} is missing", .{key});
-            return error.MissingKey;
-        };
-    }
-
-    fn wrongType(self: MetadataReader, key: []const u8, v: *const parser.Value) Error {
-        self.fail("the key {s} holds a value of type {t}", .{ key, v.* });
-        return error.WrongKeyType;
-    }
-
-    fn string(self: MetadataReader, key: []const u8) Error![]const u8 {
-        const v = try self.value(key);
-        return switch (v.*) {
-            .string => |s| s,
-            else => self.wrongType(key, v),
-        };
-    }
-
-    fn strings(self: MetadataReader, key: []const u8) Error![]const []const u8 {
-        const v = try self.value(key);
-        return switch (v.*) {
-            .array => |a| switch (a) {
-                .strings => |s| s,
-                else => self.wrongType(key, v),
-            },
-            else => self.wrongType(key, v),
-        };
-    }
-
-    fn ints(self: MetadataReader, key: []const u8) Error![]const i32 {
-        const v = try self.value(key);
-        return switch (v.*) {
-            .array => |a| switch (a) {
-                .i32s => |s| s,
-                else => self.wrongType(key, v),
-            },
-            else => self.wrongType(key, v),
-        };
-    }
-
-    /// The values of a key that holds an array of bools.
-    fn bools(self: MetadataReader, key: []const u8) Error![]const bool {
-        const v = try self.value(key);
-        return switch (v.*) {
-            .array => |a| switch (a) {
-                .bools => |s| s,
-                else => self.wrongType(key, v),
-            },
-            else => self.wrongType(key, v),
-        };
-    }
-
-    /// A count that the file holds as one value, or as an array of one value per layer. The
-    /// runners size every layer alike, so an array of unequal values fails with its key.
-    fn uniformInt(self: MetadataReader, key: []const u8, n_layers: u32) Error!u32 {
-        const v = try self.value(key);
-        const arr = switch (v.*) {
-            .array => |a| a,
-            else => return self.int(key),
-        };
-
-        return switch (arr) {
-            inline .u32s, .i32s => |s| self.uniformOf(key, s, n_layers),
-            else => self.wrongType(key, v),
-        };
-    }
-
-    /// The value of an optional key. Only an absent key takes `default`. A bad value fails.
-    fn uniformIntOr(self: MetadataReader, key: []const u8, n_layers: u32, default: u32) Error!u32 {
-        if (findMetadata(self.parsed, key) == null) return default;
-        return self.uniformInt(key, n_layers);
-    }
-
-    /// The one value of the per-layer array `s` of `key`. The array holds one value for each of
-    /// the `n_layers` layers, and every value fits a `u32`.
-    fn uniformOf(self: MetadataReader, key: []const u8, s: anytype, n_layers: u32) Error!u32 {
-        if (s.len != n_layers) {
-            self.fail("the key {s} holds {d} values, and the file holds {d} layers", .{
-                key, s.len, n_layers,
-            });
-            return error.BadKeyValue;
-        }
-        if (s.len == 0) {
-            self.fail("the key {s} is an array that holds no values", .{key});
-            return error.BadKeyValue;
-        }
-
-        assert(s.len >= 1);
-        for (s) |x| {
-            if (x == s[0]) continue;
-
-            self.fail("the key {s} holds {d} and {d}, and the engine reads one value for " ++
-                "every layer", .{ key, s[0], x });
-            return error.BadKeyValue;
-        }
-
-        return std.math.cast(u32, s[0]) orelse {
-            self.fail("the key {s} holds {d}, which is not a 32-bit count", .{ key, s[0] });
-            return error.BadKeyValue;
-        };
-    }
-
-    /// The value of an optional key. Only an absent key takes `default`. A wrong type fails.
-    fn boolOr(self: MetadataReader, key: []const u8, default: bool) Error!bool {
-        const v = findMetadata(self.parsed, key) orelse return default;
-        return switch (v.*) {
-            .bool_val => |b| b,
-            else => self.wrongType(key, v),
-        };
-    }
-
-    /// Refuse a string key that holds another value than `want`.
-    fn expectString(self: MetadataReader, key: []const u8, want: []const u8) Error!void {
-        const got = try self.string(key);
-        if (std.mem.eql(u8, got, want)) return;
-
-        self.fail("the key {s} holds {s}, and the engine reads {s} only", .{ key, got, want });
-        return error.BadKeyValue;
-    }
-
-    /// A value that does not fit a `u32` is a bad value, not a narrowing cast.
-    fn int(self: MetadataReader, key: []const u8) Error!u32 {
-        const v = try self.value(key);
-        const wide: i128 = switch (v.*) {
-            .u32_val => |u| u,
-            .u64_val => |u| u,
-            .i32_val => |i| i,
-            .i64_val => |i| i,
-            else => return self.wrongType(key, v),
-        };
-
-        return std.math.cast(u32, wide) orelse {
-            self.fail("the key {s} holds {d}, which is not a 32-bit count", .{ key, wide });
-            return error.BadKeyValue;
-        };
-    }
-
-    /// The value of an optional key. Only an absent key takes `default`. A bad value fails.
-    fn intOr(self: MetadataReader, key: []const u8, default: u32) Error!u32 {
-        if (findMetadata(self.parsed, key) == null) return default;
-        return self.int(key);
-    }
-
-    fn float(self: MetadataReader, key: []const u8) Error!f32 {
-        const v = try self.value(key);
-        return switch (v.*) {
-            .f32_val => |x| x,
-            .f64_val => |x| @floatCast(x),
-            else => self.wrongType(key, v),
-        };
-    }
-
-    /// The value of an optional key. Only an absent key takes `default`. A wrong type fails.
-    fn floatOr(self: MetadataReader, key: []const u8, default: f32) Error!f32 {
-        if (findMetadata(self.parsed, key) == null) return default;
-        return self.float(key);
-    }
 };
 
 // -- api --------------------------------------------------------------------
@@ -755,17 +388,11 @@ pub fn cardFromParsed(
     const rope_freq_base = try meta.floatOr(pk(&kb, arch_str, ".rope.freq_base"), 10000.0);
     const rms_norm_eps = try meta.float(pk(&kb, arch_str, ".attention.layer_norm_rms_epsilon"));
 
-    // Read the Gated-DeltaNet keys, which only qwen35 has.
-    const gdn: ?GdnParams = if (arch == .qwen35) GdnParams{
-        .conv_kernel = try meta.int(pk(&kb, arch_str, ".ssm.conv_kernel")),
-        .state_size = try meta.int(pk(&kb, arch_str, ".ssm.state_size")),
-        .group_count = try meta.int(pk(&kb, arch_str, ".ssm.group_count")),
-        .inner_size = try meta.int(pk(&kb, arch_str, ".ssm.inner_size")),
-        .time_step_rank = try meta.int(pk(&kb, arch_str, ".ssm.time_step_rank")),
-        .full_attention_interval = try meta.int(pk(&kb, arch_str, ".full_attention_interval")),
-    } else null;
+    // Read the params that the table names for the architecture.
+    const holds = card_params.get(arch);
+    const gdn: ?GdnParams = if (holds.gdn) try card_gdn.read(meta, arch_str) else null;
 
-    const hadamard_rotation = try readHadamard(meta, arch, gdn);
+    const hadamard_rotation = try card_hadamard.read(meta, arch, gdn);
     const tokens = try meta.strings("tokenizer.ggml.tokens");
 
     // Check the bounds. A typed error here keeps a file from sizing past `core/limits.zig`.
@@ -837,8 +464,8 @@ pub fn cardFromParsed(
     }
 
     // The layer bound holds, so the window pattern fits its bit set.
-    const inkling: ?InklingParams = if (arch == .inkling2_loop)
-        try readInkling(meta, arch_str, block_count, head_dim_explicit, vocab_size)
+    const inkling: ?card_inkling.Read = if (holds.inkling)
+        try card_inkling.read(meta, arch_str, block_count, head_dim_explicit, vocab_size)
     else
         null;
 
@@ -869,9 +496,12 @@ pub fn cardFromParsed(
         .eos_token_id = eos,
         .chat_template = chat,
         .gdn = gdn,
-        .inkling = inkling,
+        .moe = if (inkling) |k| k.moe else null,
+        .inkling = if (inkling) |k| k.params else null,
         .hadamard_rotation = hadamard_rotation,
     };
+    assert(holdsItsParams(card));
+
     try checkCard(card, file, refusal_level);
     return card;
 }
@@ -1173,637 +803,11 @@ fn checkCard(card: ModelCard, file: []const u8, comptime refusal_level: std.log.
     }
 
     if (card.gdn) |g| {
-        try checkGdn(card, g, q_dim, file, refusal_level);
+        try card_gdn.check(cardDims(card), g, q_dim, file, refusal_level);
     }
     if (card.inkling) |k| {
-        try checkInkling(card, k, file, refusal_level);
+        try card_inkling.check(cardDims(card), k, card.moe.?, file, refusal_level);
     }
-}
-
-/// The Inkling-2 values of the file. The read refuses a per-layer array of unequal values, a
-/// token count other than `vocab_size_unpadded`, and a value width other than the key width.
-fn readInkling(
-    meta: MetadataReader,
-    arch_str: []const u8,
-    block_count: u32,
-    head_dim: u32,
-    n_tokens: u32,
-) Error!InklingParams {
-    assert(block_count <= limits.max_layers);
-    assert(head_dim >= 1);
-
-    var kb: [96]u8 = undefined;
-    const pattern_key = pk(&kb, arch_str, ".attention.sliding_window_pattern");
-    const pattern = try meta.bools(pattern_key);
-    if (pattern.len != block_count) {
-        meta.fail("the key {s} holds {d} values, and the file holds {d} layers", .{
-            pattern_key, pattern.len, block_count,
-        });
-        return error.BadKeyValue;
-    }
-
-    var window_layers: std.bit_set.IntegerBitSet(limits.max_layers) = .initEmpty();
-    for (pattern, 0..) |is_window, layer| {
-        window_layers.setValue(layer, is_window);
-    }
-
-    // The tokenizer and the head agree on one token count, and the padded rows add none.
-    const unpadded_key = pk(&kb, arch_str, ".vocab_size_unpadded");
-    const unpadded = try meta.int(unpadded_key);
-    if (unpadded != n_tokens) {
-        meta.fail("the key {s} holds {d}, and the token list holds {d} tokens", .{
-            unpadded_key, unpadded, n_tokens,
-        });
-        return error.BadKeyValue;
-    }
-
-    // The attention reads one width for the K and V heads of every layer.
-    const widths = [_][]const u8{
-        ".attention.value_length", ".attention.key_length_swa", ".attention.value_length_swa",
-    };
-    inline for (widths) |suffix| {
-        const key = pk(&kb, arch_str, suffix);
-        const width = try meta.intOr(key, head_dim);
-        if (width != head_dim) {
-            meta.fail("the key {s} holds {d}, and the key width is {d}", .{
-                key, width, head_dim,
-            });
-            return error.BadKeyValue;
-        }
-    }
-
-    const moe: MoeParams = .{
-        .experts = try meta.int(pk(&kb, arch_str, ".expert_count")),
-        .experts_used = try meta.int(pk(&kb, arch_str, ".expert_used_count")),
-        .expert_ffn = try meta.uniformInt(
-            pk(&kb, arch_str, ".expert_feed_forward_length"),
-            block_count,
-        ),
-        .weights_scale = try meta.float(pk(&kb, arch_str, ".expert_weights_scale")),
-        .situ_beta = try meta.float(pk(&kb, arch_str, ".activation.situ_beta")),
-        .situ_linear_beta = try meta.float(pk(&kb, arch_str, ".activation.situ_linear_beta")),
-    };
-    // A varying loop runs a variable count of laps. The visit plan of the runner is fixed.
-    const varying_key = pk(&kb, arch_str, ".loop.varying");
-    if (try meta.boolOr(varying_key, false)) {
-        meta.fail("the key {s} is true, and the engine runs a fixed count of laps", .{
-            varying_key,
-        });
-        return error.BadKeyValue;
-    }
-
-    const loop: LoopParams = .{
-        .start = try meta.int(pk(&kb, arch_str, ".loop.start")),
-        .stop = try meta.int(pk(&kb, arch_str, ".loop.end")),
-        .laps = try meta.int(pk(&kb, arch_str, ".loop.count")),
-        .gate_rank = try meta.int(pk(&kb, arch_str, ".loop.gate_rank")),
-        .block = try meta.int(pk(&kb, arch_str, ".attn_res.block_size")),
-    };
-
-    return .{
-        .vocab_rows = try meta.int(pk(&kb, arch_str, ".vocab_size")),
-        .sliding_window = try meta.int(pk(&kb, arch_str, ".attention.sliding_window")),
-        .window_layers = window_layers,
-        .conv_taps = try meta.int(pk(&kb, arch_str, ".shortconv.l_cache")),
-        .rel_rank = try meta.int(pk(&kb, arch_str, ".attention.relative_length")),
-        .rel_extent = try meta.int(pk(&kb, arch_str, ".attention.relative_extent")),
-        .qk_clip = try meta.float(pk(&kb, arch_str, ".attention.qk_clip")),
-        .rel_clip = try meta.float(pk(&kb, arch_str, ".attention.relative_clip")),
-        .log_scale_floor = try meta.int(pk(&kb, arch_str, ".attention.log_scale_floor")),
-        .log_scale_alpha = try meta.float(pk(&kb, arch_str, ".attention.log_scale_alpha")),
-        .softcap = try meta.float(pk(&kb, arch_str, ".final_logit_softcapping")),
-        .moe = moe,
-        .loop = loop,
-    };
-}
-
-/// The Inkling-2 rules: no RoPE and no next-token block, the table rows cover the tokens, the
-/// short conv has the taps of `inkling.shortConv`, the MoE fits the stack bounds of the router,
-/// and the loop core is a run of whole blocks that runs twice or more.
-fn checkInkling(
-    card: ModelCard,
-    k: InklingParams,
-    file: []const u8,
-    comptime refusal_level: std.log.Level,
-) Error!void {
-    assert(card.arch == .inkling2_loop);
-    assert(card.gdn == null);
-    assert(card.nextn_layers == 0);
-
-    if (card.rope_dim_count != 0) {
-        refuse(refusal_level, "{s}: the RoPE dimension count is {d}, and Inkling-2 has no RoPE", .{
-            file, card.rope_dim_count,
-        });
-        return error.BadKeyValue;
-    }
-
-    // Each count sizes a table or divides an index.
-    const counts = [_]Dim{
-        .{ .key = "attention.sliding_window", .value = k.sliding_window },
-        .{ .key = "attention.relative_length", .value = k.rel_rank },
-        .{ .key = "attention.relative_extent", .value = k.rel_extent },
-        .{ .key = "attention.log_scale_floor", .value = k.log_scale_floor },
-        .{ .key = "expert_count", .value = k.moe.experts },
-        .{ .key = "expert_used_count", .value = k.moe.experts_used },
-        .{ .key = "expert_feed_forward_length", .value = k.moe.expert_ffn },
-        .{ .key = "loop.gate_rank", .value = k.loop.gate_rank },
-        .{ .key = "attn_res.block_size", .value = k.loop.block },
-        .{ .key = "loop.start", .value = k.loop.start },
-    };
-    for (counts) |c| {
-        if (c.value != 0) continue;
-
-        refuse(refusal_level, "{s}: the card value {s} is 0", .{ file, c.key });
-        return error.BadKeyValue;
-    }
-
-    // The ops divide by the clips and the betas, and take tanh of a value over the softcap.
-    const floats = [_]struct { key: []const u8, value: f32 }{
-        .{ .key = "attention.qk_clip", .value = k.qk_clip },
-        .{ .key = "attention.relative_clip", .value = k.rel_clip },
-        .{ .key = "final_logit_softcapping", .value = k.softcap },
-        .{ .key = "expert_weights_scale", .value = k.moe.weights_scale },
-        .{ .key = "activation.situ_beta", .value = k.moe.situ_beta },
-        .{ .key = "activation.situ_linear_beta", .value = k.moe.situ_linear_beta },
-    };
-    for (floats) |f| {
-        if (std.math.isFinite(f.value) and f.value > 0) continue;
-
-        refuse(
-            refusal_level,
-            "{s}: the card value {s} is {d}, and it must be finite and above 0",
-            .{ file, f.key, f.value },
-        );
-        return error.BadKeyValue;
-    }
-    if (!std.math.isFinite(k.log_scale_alpha) or k.log_scale_alpha < 0) {
-        refuse(
-            refusal_level,
-            "{s}: the card value attention.log_scale_alpha is {d}, and it must be finite and 0 " ++
-                "or above",
-            .{ file, k.log_scale_alpha },
-        );
-        return error.BadKeyValue;
-    }
-
-    try checkInklingTables(card, k, file, refusal_level);
-    try checkInklingLoop(card, k, file, refusal_level);
-    try checkInklingState(card, k, file, refusal_level);
-}
-
-/// The planner sizes the state of one slot at f32 KV under the two ceilings of `limits.zig`. A
-/// layer holds the rings and the conv states of all its visits.
-fn checkInklingState(
-    card: ModelCard,
-    k: InklingParams,
-    file: []const u8,
-    comptime refusal_level: std.log.Level,
-) Error!void {
-    assert(k.sliding_window >= 1);
-    assert(k.loop.visits(card.n_layers) <= limits.max_layer_visits);
-
-    const conv_elems = convElems(card, k);
-    if (conv_elems > std.math.maxInt(u32)) {
-        refuse(refusal_level, "{s}: the conv state of one visit holds {d} values, past 32 bits", .{
-            file, conv_elems,
-        });
-        return error.BadKeyValue;
-    }
-
-    const shape = card.kvShape().windowed.?;
-    const row_pair: u64 = 2 * dtype.KvDtype.f32.rowBytes(card.n_kv_heads * card.head_dim);
-    var sum: u64 = 0;
-    var layer: u32 = 0;
-    while (layer < card.n_layers) : (layer += 1) {
-        const visit = shape.visitCost(row_pair, k.isGlobal(layer));
-        const bytes = @as(u64, k.loop.layerVisits(layer)) * visit.fixed_state_bytes_per_slot;
-        if (bytes > limits.max_fixed_state_bytes_per_layer) {
-            refuse(
-                refusal_level,
-                "{s}: the window rings and conv states of layer {d} hold {d} bytes a slot, " ++
-                    "past the limit of {d} bytes a layer",
-                .{ file, layer, bytes, limits.max_fixed_state_bytes_per_layer },
-            );
-            return error.BadKeyValue;
-        }
-        sum += bytes;
-    }
-    if (sum > limits.max_fixed_state_bytes) {
-        refuse(
-            refusal_level,
-            "{s}: the window rings and conv states of all layers hold {d} bytes a slot, " ++
-                "past the limit of {d} bytes in all",
-            .{ file, sum, limits.max_fixed_state_bytes },
-        );
-        return error.BadKeyValue;
-    }
-}
-
-/// The Inkling-2 table rules: the embedding rows, the window, the bias table, the conv taps, and
-/// the expert counts.
-fn checkInklingTables(
-    card: ModelCard,
-    k: InklingParams,
-    file: []const u8,
-    comptime refusal_level: std.log.Level,
-) Error!void {
-    assert(card.vocab_size >= 1);
-    assert(k.moe.experts >= 1);
-
-    if (k.vocab_rows < card.vocab_size or k.vocab_rows > limits.max_vocab) {
-        refuse(
-            refusal_level,
-            "{s}: the card value vocab_size {d} is not in {d}..{d}, the token count and the limit",
-            .{ file, k.vocab_rows, card.vocab_size, limits.max_vocab },
-        );
-        return error.BadKeyValue;
-    }
-
-    // A window or a bias extent past the longest context holds entries no position reads. A scale
-    // floor past it leaves the factor of every position at 1.
-    const spans = [_]Dim{
-        .{ .key = "attention.sliding_window", .value = k.sliding_window },
-        .{ .key = "attention.relative_extent", .value = k.rel_extent },
-        .{ .key = "attention.log_scale_floor", .value = k.log_scale_floor },
-    };
-    for (spans) |s| {
-        if (s.value <= limits.max_model_ctx) continue;
-
-        refuse(refusal_level, "{s}: the card value {s} is {d}, past the context limit of {d}", .{
-            file, s.key, s.value, limits.max_model_ctx,
-        });
-        return error.BadKeyValue;
-    }
-
-    // A runner indexes the ring of a window visit by position, so the ring stays within the
-    // engine bound. The spans check above keeps the sum inside a u32.
-    const ring_rows = @as(u64, k.sliding_window) - 1 + limits.step_rows_max;
-    if (ring_rows > limits.max_model_ctx) {
-        refuse(
-            refusal_level,
-            "{s}: the window ring of attention.sliding_window {d} holds {d} rows, past the " ++
-                "context limit of {d}",
-            .{ file, k.sliding_window, ring_rows, limits.max_model_ctx },
-        );
-        return error.BadKeyValue;
-    }
-
-    // A runner sizes the bias table of one row at the wider extent, a u32 width. The spans check
-    // above keeps the extent sum inside a u32.
-    const extent = @max(k.rel_extent, k.sliding_window);
-    _ = try cardProduct(file, refusal_level, "head_count * (the wider extent + 1)", .{
-        card.n_heads, extent + 1,
-    });
-
-    const rel_rank_max = limits.rel_bias_rank_max;
-    const ffn_max = limits.moe_expert_ffn_max;
-    const caps = [_]struct { key: []const u8, value: u32, max: u32 }{
-        .{ .key = "attention.relative_length", .value = k.rel_rank, .max = rel_rank_max },
-        .{ .key = "loop.gate_rank", .value = k.loop.gate_rank, .max = limits.loop_gate_rank_max },
-        .{ .key = "expert_feed_forward_length", .value = k.moe.expert_ffn, .max = ffn_max },
-        .{ .key = "attn_res.block_size", .value = k.loop.block, .max = limits.max_layers },
-    };
-    for (caps) |c| {
-        if (c.value <= c.max) continue;
-
-        refuse(refusal_level, "{s}: the card value {s} is {d}, past the limit of {d}", .{
-            file, c.key, c.value, c.max,
-        });
-        return error.BadKeyValue;
-    }
-
-    if (k.conv_taps != limits.inkling_conv_taps) {
-        refuse(
-            refusal_level,
-            "{s}: the card value shortconv.l_cache is {d}, and the short conv reads {d} taps",
-            .{ file, k.conv_taps, limits.inkling_conv_taps },
-        );
-        return error.BadKeyValue;
-    }
-
-    if (k.moe.experts > limits.moe_experts_max) {
-        refuse(refusal_level, "{s}: the card value expert_count {d} passes the limit of {d}", .{
-            file, k.moe.experts, limits.moe_experts_max,
-        });
-        return error.BadKeyValue;
-    }
-
-    const used = k.moe.experts_used;
-    if (used > k.moe.experts or used > limits.moe_used_max) {
-        refuse(
-            refusal_level,
-            "{s}: the card value expert_used_count {d} passes expert_count {d} or the limit of {d}",
-            .{ file, used, k.moe.experts, limits.moe_used_max },
-        );
-        return error.BadKeyValue;
-    }
-}
-
-/// The loop rules: the core `[start, stop)` lies inside the layers, starts and stops on a block
-/// boundary, and runs at least twice. The visits fit `limits.max_layer_visits`, and the visits
-/// of each kind fit `limits.max_layers`.
-fn checkInklingLoop(
-    card: ModelCard,
-    k: InklingParams,
-    file: []const u8,
-    comptime refusal_level: std.log.Level,
-) Error!void {
-    const l = k.loop;
-    assert(l.block >= 1);
-    assert(l.start >= 1);
-
-    if (l.start >= l.stop or l.stop > card.n_layers) {
-        refuse(refusal_level, "{s}: the loop core {d}..{d} is not a run inside the {d} layers", .{
-            file, l.start, l.stop, card.n_layers,
-        });
-        return error.BadKeyValue;
-    }
-    if (l.start % l.block != 0 or l.stop % l.block != 0) {
-        refuse(
-            refusal_level,
-            "{s}: the loop core {d}..{d} does not start and stop on a block of {d} layers",
-            .{ file, l.start, l.stop, l.block },
-        );
-        return error.BadKeyValue;
-    }
-    // The visit plan of the runner counts whole blocks of layers.
-    if (card.n_layers % l.block != 0) {
-        refuse(refusal_level, "{s}: the {d} layers do not split into blocks of {d} layers", .{
-            file, card.n_layers, l.block,
-        });
-        return error.BadKeyValue;
-    }
-
-    const visits_wide = card.n_layers + (@as(u64, l.laps) -| 1) * (l.stop - l.start);
-    if (l.laps < 2 or visits_wide > limits.max_layer_visits) {
-        refuse(
-            refusal_level,
-            "{s}: the loop count {d} is below 2, or its {d} layer visits pass the limit of {d}",
-            .{ file, l.laps, visits_wide, limits.max_layer_visits },
-        );
-        return error.BadKeyValue;
-    }
-
-    assert(l.visits(card.n_layers) == visits_wide);
-
-    // A runner holds the KV of each kind in one region of a slot, a layer per visit.
-    const counts = visitCounts(card, k);
-    if (counts.global > limits.max_layers or counts.window > limits.max_layers) {
-        refuse(
-            refusal_level,
-            "{s}: the loop gives {d} global and {d} window visits, and each kind holds at " ++
-                "most {d}",
-            .{ file, counts.global, counts.window, limits.max_layers },
-        );
-        return error.BadKeyValue;
-    }
-}
-
-/// The Qwen3.5 rules: the GDN state fits the scratch of the kernels, the conv ring holds at least
-/// one past step, and every GDN width fits a u32.
-fn checkGdn(
-    card: ModelCard,
-    g: GdnParams,
-    q_dim: u32,
-    file: []const u8,
-    comptime refusal_level: std.log.Level,
-) Error!void {
-    std.debug.assert(card.arch == .qwen35);
-    std.debug.assert(q_dim >= 1);
-
-    if (g.state_size > limits.gdn_head_dim) {
-        refuse(
-            refusal_level,
-            "{s}: the GDN state size {d} passes the limit of {d}",
-            .{ file, g.state_size, limits.gdn_head_dim },
-        );
-        return error.BadKeyValue;
-    }
-    if (g.conv_kernel < 2) {
-        refuse(
-            refusal_level,
-            "{s}: the GDN conv kernel {d} is less than 2",
-            .{ file, g.conv_kernel },
-        );
-        return error.BadKeyValue;
-    }
-
-    // The q projection interleaves q and the attention gate per head.
-    _ = try cardProduct(file, refusal_level, "2 * head_count * key_length", .{ 2, q_dim });
-    const key_dim = try cardProduct(file, refusal_level, "group_count * state_size", .{
-        g.group_count, g.state_size,
-    });
-    const value_dim = try cardProduct(file, refusal_level, "time_step_rank * state_size", .{
-        g.time_step_rank, g.state_size,
-    });
-    if (g.inner_size != value_dim) {
-        refuse(
-            refusal_level,
-            "{s}: the GDN inner size {d} differs from time_step_rank * state_size, {d}",
-            .{ file, g.inner_size, value_dim },
-        );
-        return error.BadKeyValue;
-    }
-
-    // Each key head serves a whole tile of value heads. The zero check ran before this one.
-    std.debug.assert(g.group_count >= 1);
-    if (g.time_step_rank % g.group_count != 0) {
-        refuse(
-            refusal_level,
-            "{s}: the GDN value heads {d} do not split into groups over {d} key heads",
-            .{ file, g.time_step_rank, g.group_count },
-        );
-        return error.BadKeyValue;
-    }
-
-    const qkv_wide = 2 * @as(u64, key_dim) + value_dim;
-    const qkv = std.math.cast(u32, qkv_wide) orelse {
-        refuse(
-            refusal_level,
-            "{s}: the GDN qkv width {d} passes 32 bits",
-            .{ file, qkv_wide },
-        );
-        return error.BadKeyValue;
-    };
-    const state = try cardProduct(file, refusal_level, "time_step_rank * state_size^2", .{
-        value_dim, g.state_size,
-    });
-    const conv = try cardProduct(file, refusal_level, "(conv_kernel - 1) * qkv width", .{
-        g.conv_kernel - 1, qkv,
-    });
-
-    // The planner sizes the GDN state of one slot under the two ceilings of `limits.zig`.
-    const layer_bytes = (@as(u64, state) + conv) * @sizeOf(f32);
-    const n_gdn: u64 = card.n_layers - card.n_layers / g.full_attention_interval;
-    if (layer_bytes > limits.max_fixed_state_bytes_per_layer or
-        n_gdn * layer_bytes > limits.max_fixed_state_bytes)
-    {
-        refuse(
-            refusal_level,
-            "{s}: the GDN state of one slot is {d} bytes on each of {d} layers, past the " ++
-                "limits of {d} bytes a layer and {d} bytes in all",
-            .{
-                file,
-                layer_bytes,
-                n_gdn,
-                limits.max_fixed_state_bytes_per_layer,
-                limits.max_fixed_state_bytes,
-            },
-        );
-        return error.BadKeyValue;
-    }
-}
-
-/// The Hadamard rotation of the file, or null when it holds no version key. Each key gets a check
-/// here, because a wrong sign or block changes every output and nothing downstream detects it.
-fn readHadamard(meta: MetadataReader, arch: Arch, gdn: ?GdnParams) Error!?HadamardRotation {
-    const version_key = hadamard_prefix ++ "version";
-    if (findMetadata(meta.parsed, version_key) == null) return null;
-
-    // The Inkling-2 runner applies no rotation, so a folded matrix gives wrong outputs.
-    if (arch == .inkling2_loop) {
-        meta.fail("the key {s} names a rotation, and Inkling-2 reads no folded matrix", .{
-            version_key,
-        });
-        return error.BadKeyValue;
-    }
-
-    const version = try meta.int(version_key);
-    if (version != 1) {
-        meta.fail("the key {s} holds {d}, and the engine reads version 1 only", .{
-            version_key, version,
-        });
-        return error.BadKeyValue;
-    }
-
-    // Version 1 keeps an lm_head of its own.
-    const tied_key = hadamard_prefix ++ "tied_output";
-    if (try meta.boolOr(tied_key, false)) {
-        meta.fail("the key {s} is true, and version 1 holds no tied output", .{tied_key});
-        return error.BadKeyValue;
-    }
-
-    const block_key = hadamard_prefix ++ "block_size";
-    const block = try meta.int(block_key);
-    if (block == 0 or !std.math.isPowerOfTwo(block)) {
-        meta.fail("the key {s} holds {d}, which is not a power of two", .{ block_key, block });
-        return error.BadKeyValue;
-    }
-
-    try meta.expectString(hadamard_prefix ++ "transform", "normalized-sylvester-walsh-hadamard");
-    try meta.expectString(hadamard_prefix ++ "axis", "input-last-dimension");
-    try meta.expectString(hadamard_prefix ++ "sign_mode", "explicit");
-
-    const widths = try meta.ints(hadamard_prefix ++ "sign_widths");
-    const values = try meta.ints(hadamard_prefix ++ "sign_values");
-    try checkSigns(meta, block, widths, values);
-
-    const names = try readFoldedNames(meta, arch);
-    const inverse_key = hadamard_prefix ++ "inverse_weight_names";
-    const inverse = try meta.strings(inverse_key);
-    if (inverse.len != 1 or !std.mem.eql(u8, inverse[0], embed_tensor)) {
-        meta.fail("the key {s} holds {d} names, and the engine reads [" ++ embed_tensor ++
-            "] only", .{ inverse_key, inverse.len });
-        return error.BadKeyValue;
-    }
-
-    const grouped = try meta.boolOr(hadamard_prefix ++ "gdn_v_grouped", false);
-    return .{
-        .block = block,
-        .sign_widths = widths,
-        .sign_values = values,
-        .weight_names = names,
-        .head_regroup = if (grouped) try headRegroup(meta, gdn) else null,
-    };
-}
-
-/// Refuse a sign table whose widths do not split the values into whole blocks, or whose values
-/// are not +1 or -1.
-fn checkSigns(
-    meta: MetadataReader,
-    block: u32,
-    widths: []const i32,
-    values: []const i32,
-) Error!void {
-    assert(std.math.isPowerOfTwo(block));
-
-    const widths_key = hadamard_prefix ++ "sign_widths";
-    if (widths.len == 0 or widths.len > hadamard_sign_widths_max) {
-        meta.fail("the key {s} holds {d} widths, and the engine reads 1 to {d}", .{
-            widths_key, widths.len, hadamard_sign_widths_max,
-        });
-        return error.BadKeyValue;
-    }
-
-    var total: u64 = 0;
-    for (widths, 0..) |w, i| {
-        const duplicate = std.mem.indexOfScalar(i32, widths[0..i], w) != null;
-        if (w <= 0 or @as(u32, @intCast(w)) % block != 0 or duplicate) {
-            meta.fail("the key {s} holds the width {d}, which is not a new multiple of {d}", .{
-                widths_key, w, block,
-            });
-            return error.BadKeyValue;
-        }
-
-        total += @intCast(w);
-    }
-
-    const values_key = hadamard_prefix ++ "sign_values";
-    if (total != values.len) {
-        meta.fail("the key {s} holds {d} values, and the widths sum to {d}", .{
-            values_key, values.len, total,
-        });
-        return error.BadKeyValue;
-    }
-
-    for (values) |v| {
-        if (v == 1 or v == -1) continue;
-
-        meta.fail("the key {s} holds {d}, which is not +1 or -1", .{ values_key, v });
-        return error.BadKeyValue;
-    }
-}
-
-/// The list of folded matrices. The format folds only the foldable matrices of the family.
-fn readFoldedNames(meta: MetadataReader, arch: Arch) Error![]const []const u8 {
-    const names_key = hadamard_prefix ++ "weight_names";
-    const names = try meta.strings(names_key);
-    if (names.len == 0) {
-        meta.fail("the key {s} is empty", .{names_key});
-        return error.BadKeyValue;
-    }
-
-    for (names) |name| {
-        if (foldable(arch, name)) continue;
-
-        meta.fail("the key {s} names {s}, which is not a foldable matrix of {t}", .{
-            names_key, name, arch,
-        });
-        return error.BadKeyValue;
-    }
-
-    return names;
-}
-
-/// The regroup of a GDN value vector into the grouped head order of a folded `ssm_out`.
-fn headRegroup(meta: MetadataReader, gdn: ?GdnParams) Error!HeadRegroup {
-    const key = hadamard_prefix ++ "gdn_v_grouped";
-    const g = gdn orelse {
-        meta.fail("the key {s} is true, and the architecture has no GDN layer", .{key});
-        return error.BadKeyValue;
-    };
-    if (g.group_count == 0 or g.time_step_rank % g.group_count != 0) {
-        meta.fail("the key {s} is true, and {d} value heads do not split over {d} key heads", .{
-            key, g.time_step_rank, g.group_count,
-        });
-        return error.BadKeyValue;
-    }
-
-    return .{
-        .head_dim = g.state_size,
-        .key_heads = g.group_count,
-        .repeat = g.time_step_rank / g.group_count,
-    };
 }
 
 /// Mark one listed matrix. The file names it once, as a matrix, at a width with a sign vector.
@@ -1844,69 +848,12 @@ fn markOne(
     t.input_rotation = if (regroup != null) .hadamard_after_head_regroup else .hadamard;
 }
 
-/// Whether `name` is `output.weight` or `blk.<layer>.<kind>.weight` with a foldable kind of `arch`.
-fn foldable(arch: Arch, name: []const u8) bool {
-    if (std.mem.eql(u8, name, head_tensor)) return true;
-
-    const prefix = "blk.";
-    const suffix = ".weight";
-    if (!std.mem.startsWith(u8, name, prefix)) return false;
-    if (!std.mem.endsWith(u8, name, suffix)) return false;
-
-    const rest = name[prefix.len..];
-    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return false;
-    if (dot == 0) return false;
-    for (rest[0..dot]) |c| {
-        if (!std.ascii.isDigit(c)) return false;
-    }
-
-    if (rest.len < dot + 1 + suffix.len) return false;
-    const kind = rest[dot + 1 .. rest.len - suffix.len];
-    const kinds: []const []const u8 = switch (arch) {
-        .llama => &llama_foldable,
-        .qwen35 => &qwen35_foldable,
-        .inkling2_loop => &.{},
-    };
-    for (kinds) |k| {
-        if (std.mem.eql(u8, k, kind)) return true;
-    }
-
-    return false;
-}
-
 fn findRef(refs: []TensorRef, name: []const u8) ?*TensorRef {
     for (refs) |*ref| {
         if (std.mem.eql(u8, ref.name, name)) return ref;
     }
 
     return null;
-}
-
-/// The product of two card values, or a refusal when it passes 32 bits.
-fn cardProduct(
-    file: []const u8,
-    comptime refusal_level: std.log.Level,
-    comptime what: []const u8,
-    factors: [2]u32,
-) Error!u32 {
-    return std.math.mul(u32, factors[0], factors[1]) catch {
-        refuse(
-            refusal_level,
-            "{s}: the card product " ++ what ++ " of {d} and {d} passes 32 bits",
-            .{ file, factors[0], factors[1] },
-        );
-        return error.BadKeyValue;
-    };
-}
-
-/// Log one refusal at `level`.
-fn refuse(comptime level: std.log.Level, comptime format: []const u8, args: anytype) void {
-    switch (level) {
-        .err => log.err(format, args),
-        .warn => log.warn(format, args),
-        .info => log.info(format, args),
-        .debug => log.debug(format, args),
-    }
 }
 
 /// The address alignment that a typed in-place view of `t` needs.
@@ -1930,19 +877,6 @@ fn mibOf(bytes: usize) f64 {
     return @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0);
 }
 
-/// Build a prefixed metadata key such as `<arch>.block_count` into `buf`. The key always fits.
-fn pk(buf: []u8, prefix: []const u8, suffix: []const u8) []const u8 {
-    return std.fmt.bufPrint(buf, "{s}{s}", .{ prefix, suffix }) catch unreachable;
-}
-
-fn findMetadata(p: parser.Parsed, key: []const u8) ?*const parser.Value {
-    for (p.metadata) |*pair| {
-        if (std.mem.eql(u8, pair.key, key)) return &pair.value;
-    }
-
-    return null;
-}
-
 fn lookupStringOptional(p: parser.Parsed, key: []const u8) ?[]const u8 {
     const v = findMetadata(p, key) orelse return null;
     return switch (v.*) {
@@ -1963,6 +897,24 @@ fn zeroDim(dims: []const Dim, gdn: ?GdnParams) ?[]const u8 {
     }
 
     return null;
+}
+
+/// Whether `card` holds the params of its `card_params` entry and no others.
+fn holdsItsParams(card: ModelCard) bool {
+    const want = card_params.get(card.arch);
+    return want.gdn == (card.gdn != null) and want.moe == (card.moe != null) and
+        want.inkling == (card.inkling != null);
+}
+
+/// The shared values of `card` that a card check reads. A field of `CardDims` that `ModelCard`
+/// lacks, or holds at another type, fails the build here.
+fn cardDims(card: ModelCard) CardDims {
+    var dims: CardDims = undefined;
+    inline for (@typeInfo(CardDims).@"struct".fields) |f| {
+        @field(dims, f.name) = @field(card, f.name);
+    }
+
+    return dims;
 }
 
 // -- tests ------------------------------------------------------------------
@@ -2005,28 +957,6 @@ test "load and loadWith name their error set" {
     }.of;
     comptime std.debug.assert(returnedSet(@TypeOf(load)) == LoadError);
     comptime std.debug.assert(returnedSet(@TypeOf(loadWith)) == LoadError);
-}
-
-test "MetadataReader.floatOr: an absent key takes the default, and a wrong type refuses" {
-    const key = "llama.rope.freq_base";
-    const readerOf = struct {
-        fn of(metadata: []const parser.MetadataPair) MetadataReader {
-            const parsed: parser.Parsed = .{
-                .header = undefined,
-                .metadata = metadata,
-                .tensors = &.{},
-                .data_offset = 0,
-                .alignment = 1,
-            };
-            return .{ .parsed = parsed, .file = "case.gguf", .level = .debug };
-        }
-    }.of;
-    const absent = readerOf(&.{});
-    const value = readerOf(&.{.{ .key = key, .value = .{ .f32_val = 2.5 } }});
-    const wrong = readerOf(&.{.{ .key = key, .value = .{ .string = "2.5" } }});
-    try std.testing.expectEqual(7.0, try absent.floatOr(key, 7.0));
-    try std.testing.expectEqual(2.5, try value.floatOr(key, 7.0));
-    try std.testing.expectError(error.WrongKeyType, wrong.floatOr(key, 7.0));
 }
 
 test "ropeScalingSupported: the engine loads only the scaling it applies" {
@@ -2091,15 +1021,15 @@ fn smallCard(comptime arch: Arch) ModelCard {
             .log_scale_floor = 16,
             .log_scale_alpha = 0.1,
             .softcap = 30.0,
-            .moe = .{
-                .experts = 8,
-                .experts_used = 2,
-                .expert_ffn = 16,
-                .weights_scale = 8.0,
-                .situ_beta = 4.0,
-                .situ_linear_beta = 25.0,
-            },
             .loop = .{ .start = 2, .stop = 4, .laps = 2, .gate_rank = 4, .block = 2 },
+        };
+        card.moe = .{
+            .experts = 8,
+            .experts_used = 2,
+            .expert_ffn = 16,
+            .weights_scale = 8.0,
+            .situ_beta = 4.0,
+            .situ_linear_beta = 25.0,
         };
     }
 
@@ -2234,12 +1164,12 @@ fn inklingMetadata(
         .{ .key = p ++ ".attention.log_scale_floor", .value = u(k.log_scale_floor) },
         .{ .key = p ++ ".attention.log_scale_alpha", .value = f(k.log_scale_alpha) },
         .{ .key = p ++ ".final_logit_softcapping", .value = f(k.softcap) },
-        .{ .key = p ++ ".expert_count", .value = u(k.moe.experts) },
-        .{ .key = p ++ ".expert_used_count", .value = u(k.moe.experts_used) },
-        .{ .key = p ++ ".expert_feed_forward_length", .value = u(k.moe.expert_ffn) },
-        .{ .key = p ++ ".expert_weights_scale", .value = f(k.moe.weights_scale) },
-        .{ .key = p ++ ".activation.situ_beta", .value = f(k.moe.situ_beta) },
-        .{ .key = p ++ ".activation.situ_linear_beta", .value = f(k.moe.situ_linear_beta) },
+        .{ .key = p ++ ".expert_count", .value = u(card.moe.?.experts) },
+        .{ .key = p ++ ".expert_used_count", .value = u(card.moe.?.experts_used) },
+        .{ .key = p ++ ".expert_feed_forward_length", .value = u(card.moe.?.expert_ffn) },
+        .{ .key = p ++ ".expert_weights_scale", .value = f(card.moe.?.weights_scale) },
+        .{ .key = p ++ ".activation.situ_beta", .value = f(card.moe.?.situ_beta) },
+        .{ .key = p ++ ".activation.situ_linear_beta", .value = f(card.moe.?.situ_linear_beta) },
         .{ .key = p ++ ".loop.start", .value = u(k.loop.start) },
         .{ .key = p ++ ".loop.end", .value = u(k.loop.stop) },
         .{ .key = p ++ ".loop.count", .value = u(k.loop.laps) },
@@ -2289,6 +1219,7 @@ fn expectCardCase(c: CardCase) !void {
     try std.testing.expectEqual(card.n_layers, loaded.n_layers);
     try std.testing.expectEqual(card.nextn_layers, loaded.nextn_layers);
     try std.testing.expectEqual(card.inkling, loaded.inkling);
+    try std.testing.expectEqual(card.moe, loaded.moe);
 }
 
 test "cardFromParsed: each card rule refuses a file value that breaks it" {
@@ -2513,27 +1444,27 @@ fn inklingCardCases() [68]CardCase {
             c.inkling.?.conv_taps = limits.inkling_conv_taps + 1;
         }
         fn expertsZero(c: *ModelCard) void {
-            c.inkling.?.moe.experts = 0;
+            c.moe.?.experts = 0;
         }
         fn expertsPastLimit(c: *ModelCard) void {
-            c.inkling.?.moe.experts = limits.moe_experts_max + 1;
+            c.moe.?.experts = limits.moe_experts_max + 1;
         }
         fn expertsAtLimit(c: *ModelCard) void {
-            c.inkling.?.moe.experts = limits.moe_experts_max;
-            c.inkling.?.moe.experts_used = limits.moe_used_max;
+            c.moe.?.experts = limits.moe_experts_max;
+            c.moe.?.experts_used = limits.moe_used_max;
         }
         fn usedZero(c: *ModelCard) void {
-            c.inkling.?.moe.experts_used = 0;
+            c.moe.?.experts_used = 0;
         }
         fn usedPastExperts(c: *ModelCard) void {
-            c.inkling.?.moe.experts_used = c.inkling.?.moe.experts + 1;
+            c.moe.?.experts_used = c.moe.?.experts + 1;
         }
         fn usedPastLimit(c: *ModelCard) void {
-            c.inkling.?.moe.experts = limits.moe_experts_max;
-            c.inkling.?.moe.experts_used = limits.moe_used_max + 1;
+            c.moe.?.experts = limits.moe_experts_max;
+            c.moe.?.experts_used = limits.moe_used_max + 1;
         }
         fn expertFfnZero(c: *ModelCard) void {
-            c.inkling.?.moe.expert_ffn = 0;
+            c.moe.?.expert_ffn = 0;
         }
         fn gateRankZero(c: *ModelCard) void {
             c.inkling.?.loop.gate_rank = 0;
@@ -2579,13 +1510,13 @@ fn inklingCardCases() [68]CardCase {
             c.inkling.?.softcap = 0;
         }
         fn scaleNegative(c: *ModelCard) void {
-            c.inkling.?.moe.weights_scale = -8.0;
+            c.moe.?.weights_scale = -8.0;
         }
         fn betaInf(c: *ModelCard) void {
-            c.inkling.?.moe.situ_beta = std.math.inf(f32);
+            c.moe.?.situ_beta = std.math.inf(f32);
         }
         fn linearBetaZero(c: *ModelCard) void {
-            c.inkling.?.moe.situ_linear_beta = 0;
+            c.moe.?.situ_linear_beta = 0;
         }
         fn alphaNegative(c: *ModelCard) void {
             c.inkling.?.log_scale_alpha = -0.1;
@@ -2632,10 +1563,10 @@ fn inklingCardCases() [68]CardCase {
             c.inkling.?.loop.gate_rank = limits.loop_gate_rank_max + 1;
         }
         fn expertFfnAtLimit(c: *ModelCard) void {
-            c.inkling.?.moe.expert_ffn = limits.moe_expert_ffn_max;
+            c.moe.?.expert_ffn = limits.moe_expert_ffn_max;
         }
         fn expertFfnPastLimit(c: *ModelCard) void {
-            c.inkling.?.moe.expert_ffn = limits.moe_expert_ffn_max + 1;
+            c.moe.?.expert_ffn = limits.moe_expert_ffn_max + 1;
         }
         fn blockPastLimit(c: *ModelCard) void {
             c.inkling.?.loop.block = limits.max_layers + 1;
@@ -3013,30 +1944,6 @@ fn arrayCard(
     };
     const n_edits: usize = if (block_count == null) 1 else 2;
     return cardWith(arch, card, edits[0..n_edits]);
-}
-
-test "uniformInt: a per-layer array of one 32-bit value gives that value" {
-    const big: u32 = @as(u32, std.math.maxInt(i32)) + 1;
-    const pairs = [_]parser.MetadataPair{
-        .{ .key = "big", .value = .{ .array = .{ .u32s = &.{ big, big } } } },
-        .{ .key = "negative", .value = .{ .array = .{ .i32s = &.{ -1, -1 } } } },
-        .{ .key = "scalar", .value = .{ .u32_val = 7 } },
-    };
-    const meta: MetadataReader = .{
-        .parsed = .{
-            .header = undefined,
-            .metadata = &pairs,
-            .tensors = &.{},
-            .data_offset = 0,
-            .alignment = 1,
-        },
-        .file = "case.gguf",
-        .level = .debug,
-    };
-    try std.testing.expectEqual(big, try meta.uniformInt("big", 2));
-    try std.testing.expectError(error.BadKeyValue, meta.uniformInt("negative", 2));
-    try std.testing.expectEqual(@as(u32, 7), try meta.uniformInt("scalar", 2));
-    try std.testing.expectEqual(@as(u32, 7), try meta.uniformIntOr("missing", 2, 7));
 }
 
 const BindCase = struct {

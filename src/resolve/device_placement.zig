@@ -1210,7 +1210,10 @@ test "clampSession: the cut is recorded once, and a named window passes" {
     card.n_layers = 24;
     card.n_kv_heads = 2;
     card.head_dim = 256;
+    // The KV shape asserts that the params match the arch, and a card without GDN is Llama.
+    card.arch = .llama;
     card.gdn = null;
+    card.moe = null;
     card.inkling = null;
     const run: Window = .{
         .base = 174_592,

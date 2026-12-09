@@ -655,12 +655,12 @@ const RouteProbe = struct {
         const calls = try arena.alloc(u8, keys);
         @memset(calls, 0);
         return .{
-            .logits = try arena.alloc(f32, keys * k.moe.experts),
-            .ids_kept = try arena.alloc(u32, keys * k.moe.experts_used),
+            .logits = try arena.alloc(f32, keys * card.moe.?.experts),
+            .ids_kept = try arena.alloc(u32, keys * card.moe.?.experts_used),
             .calls = calls,
             .n_visits = n_visits,
-            .experts = k.moe.experts,
-            .used = k.moe.experts_used,
+            .experts = card.moe.?.experts,
+            .used = card.moe.?.experts_used,
         };
     }
 
@@ -837,7 +837,7 @@ test "InklingFusedRunner: a probed step keeps the logits bits and sees the route
     var ffn_residuals: u32 = 0;
     const probe: CountProbe = .{
         .routes = &routes,
-        .experts = card.inkling.?.moe.experts,
+        .experts = card.moe.?.experts,
         .bad_ids = &bad,
         .ffn_residuals = &ffn_residuals,
     };

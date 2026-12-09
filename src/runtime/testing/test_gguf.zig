@@ -490,6 +490,14 @@ pub fn inklingCard() loader.ModelCard {
         .bos_token_id = 0,
         .eos_token_id = 1,
         .chat_template = "",
+        .moe = .{
+            .experts = 8,
+            .experts_used = 3,
+            .expert_ffn = 64,
+            .weights_scale = 8.0,
+            .situ_beta = 4.0,
+            .situ_linear_beta = 25.0,
+        },
         .inkling = .{
             .vocab_rows = inkling_vocab_rows,
             .sliding_window = 8,
@@ -502,14 +510,6 @@ pub fn inklingCard() loader.ModelCard {
             .log_scale_floor = 4,
             .log_scale_alpha = 0.5,
             .softcap = 30.0,
-            .moe = .{
-                .experts = 8,
-                .experts_used = 3,
-                .expert_ffn = 64,
-                .weights_scale = 8.0,
-                .situ_beta = 4.0,
-                .situ_linear_beta = 25.0,
-            },
             .loop = .{ .start = 2, .stop = 6, .laps = 3, .gate_rank = 32, .block = 2 },
         },
     };
@@ -576,12 +576,12 @@ pub fn buildInklingHead(arena: Allocator, head_dtype: InklingHeadDtype) !Built {
     try w.keyU32(p ++ ".attention.log_scale_floor", k.log_scale_floor);
     try w.keyF32(p ++ ".attention.log_scale_alpha", k.log_scale_alpha);
     try w.keyF32(p ++ ".final_logit_softcapping", k.softcap);
-    try w.keyU32(p ++ ".expert_count", k.moe.experts);
-    try w.keyU32(p ++ ".expert_used_count", k.moe.experts_used);
-    try w.keyU32(p ++ ".expert_feed_forward_length", k.moe.expert_ffn);
-    try w.keyF32(p ++ ".expert_weights_scale", k.moe.weights_scale);
-    try w.keyF32(p ++ ".activation.situ_beta", k.moe.situ_beta);
-    try w.keyF32(p ++ ".activation.situ_linear_beta", k.moe.situ_linear_beta);
+    try w.keyU32(p ++ ".expert_count", c.moe.?.experts);
+    try w.keyU32(p ++ ".expert_used_count", c.moe.?.experts_used);
+    try w.keyU32(p ++ ".expert_feed_forward_length", c.moe.?.expert_ffn);
+    try w.keyF32(p ++ ".expert_weights_scale", c.moe.?.weights_scale);
+    try w.keyF32(p ++ ".activation.situ_beta", c.moe.?.situ_beta);
+    try w.keyF32(p ++ ".activation.situ_linear_beta", c.moe.?.situ_linear_beta);
     try w.keyU32(p ++ ".loop.start", k.loop.start);
     try w.keyU32(p ++ ".loop.end", k.loop.stop);
     try w.keyU32(p ++ ".loop.count", k.loop.laps);

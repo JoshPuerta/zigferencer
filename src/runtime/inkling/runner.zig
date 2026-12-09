@@ -116,9 +116,9 @@ const Widths = struct {
             .rank = k.rel_rank,
             .taps = @as(u32, inkling.conv_taps) * card.n_kv_heads,
             .table = card.n_heads * (extent + 1),
-            .experts = k.moe.experts,
-            .used = k.moe.experts_used,
-            .ffn = k.moe.expert_ffn,
+            .experts = card.moe.?.experts,
+            .used = card.moe.?.experts_used,
+            .ffn = card.moe.?.expert_ffn,
             .gate_rank = k.loop.gate_rank,
             .depth = plan.depth_count,
             .conv = @as(u32, inkling.conv_taps - 1) * (2 * kv + 2 * d),
@@ -952,7 +952,7 @@ pub const InklingRunner = struct {
         const d = w.d;
         const k = w.used;
         const n = rows.len;
-        const m = self.params.moe;
+        const m = self.card.moe.?;
 
         const router = self.weights.matrix(layer, .ffn_gate_inp);
         self.linear(router, s.ffn_normed[0 .. n * d], s.router, n);

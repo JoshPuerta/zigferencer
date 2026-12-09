@@ -3,7 +3,8 @@
 This directory is the edge between the engine and the outside world. It fetches a model over HTTPS,
 maps the file read-only, and parses it into the typed values that the runtime reads. `download.zig`
 and `mmap.zig` hold the operating-system resources. `gguf/parser.zig` is pure, and `gguf/loader.zig`
-joins the map, the parser, and the semantic checks. The `gguf/` directory has no README of its own.
+joins the map, the parser, and the semantic checks. The card files under `gguf/card/` read and
+check the params of a family. The `gguf/` directory has no README of its own.
 
 ## Files
 
@@ -12,7 +13,12 @@ joins the map, the parser, and the semantic checks. The `gguf/` directory has no
 | `download.zig` | The fetch of a model GGUF to the model store, and the remote size of a file. |
 | `mmap.zig` | `Mapped`, the read-only whole-file map, prefaulted or lazy. |
 | `gguf/parser.zig` | The GGUF v3 byte parser: a byte slice in, `Parsed` out. |
-| `gguf/loader.zig` | `load`: the map, the parser, and the checks joined into `Loaded`. |
+| `gguf/loader.zig` | `load`: the map, the parser, and the checks joined into `Loaded`. `card_params`: the params of each architecture. |
+| `gguf/metadata.zig` | `MetadataReader`, the typed key reads of a card. `Arch`, `CardDims`, and the shared tensor names. |
+| `gguf/card/gdn.zig` | `GdnParams`: the Gated-DeltaNet keys under a prefix, and their checks. |
+| `gguf/card/moe.zig` | `MoeParams`: the mixture-of-experts keys under a prefix. |
+| `gguf/card/inkling.zig` | `InklingParams`, `LoopParams`: the Inkling-2 keys, their checks, and the windowed KV shape. |
+| `gguf/card/hadamard.zig` | `HadamardRotation`: the `prism.hadamard.*` keys and their checks. |
 
 ## How the pieces fit
 
@@ -23,7 +29,7 @@ reads it. The values on the load path are these:
 | --- | --- | --- | --- | --- |
 | `Mapped` | `mmap.zig` | The bytes of the whole file | `openReadOnly`, `openReadOnlyLazy` | `loader`, `runtime/prompt_cache_disk` |
 | `Parsed` | `gguf/parser.zig` | The header, the `MetadataPair` values, the `TensorInfo` entries, the data offset | `parser.parse` | `loader`, `core/tokenizer/vocab` |
-| `ModelCard` | `gguf/loader.zig` | The dimensions, the token ids, the chat template, and the `GdnParams` of Qwen | `loader.load` | `resolve/resolve`, `runtime/`, `cli/` |
+| `ModelCard` | `gguf/loader.zig` | The dimensions, the token ids, the chat template, and the params of the family from `gguf/card/` | `loader.load` | `resolve/resolve`, `runtime/`, `cli/` |
 | `TensorRef` | `gguf/loader.zig` | A tensor name and a `Tensor` that borrows the map | `loader.load` | `runtime/tensor_lookup`, the runners |
 | `Loaded` | `gguf/loader.zig` | The `Mapped`, the `Parsed`, the `ModelCard`, and the `[]TensorRef` | `loader.load` | `cli/`, `dev/`, `resolve/family` |
 

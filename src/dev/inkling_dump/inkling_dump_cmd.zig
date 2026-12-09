@@ -522,11 +522,11 @@ fn dumpRun(
     var files: probe_mod.DumpFiles = undefined;
     try files.create(io, ctx.arena, Io.Dir.cwd(), flags.dump_dir);
     defer files.close(io);
-    var dump: probe_mod.StepDump = .init(ctx.gpa, selection, card.inkling.?.moe.experts_used);
+    var dump: probe_mod.StepDump = .init(ctx.gpa, selection, card.moe.?.experts_used);
     defer dump.deinit();
     var routes: probe_mod.RoutesFile = undefined;
     if (flags.routes_out) |route_path| {
-        const moe = card.inkling.?.moe;
+        const moe = card.moe.?;
         try routes.create(io, ctx.arena, Io.Dir.cwd(), route_path, moe.experts, moe.experts_used);
         dump.routes = &routes;
     }
@@ -994,7 +994,7 @@ fn recordOf(
     defer tmp.cleanup();
     var files: probe_mod.DumpFiles = undefined;
     try files.create(testing.io, arena, tmp.dir, "dump");
-    const ranks = loaded.card.inkling.?.moe.experts_used;
+    const ranks = loaded.card.moe.?.experts_used;
     var dump: probe_mod.StepDump = .init(testing.allocator, selection, ranks);
     defer dump.deinit();
     const summary = try dumpTurn(&runner, turn, &dump, &files, fed);
@@ -1081,7 +1081,7 @@ test "dumpTurn: the routes file holds one record per row and visit, and matches 
     const arena = arena_state.allocator();
     const loaded = try tinyLoaded(arena);
     const card = loaded.card;
-    const moe = card.inkling.?.moe;
+    const moe = card.moe.?;
 
     const prompt = [_]u32{ 1, 4, 2, 7, 0, 3, 5 };
     const forced = [_]u32{ 3, 6 };
@@ -1242,7 +1242,7 @@ fn testDeviceOptions() !limits.DeviceOptions {
 /// One dump of `turn` into `dump/` and `routes.bin` of `dir`. `runner` is any runner with the
 /// probe step.
 fn writeDump(arena: Allocator, dir: Io.Dir, runner: anytype, turn: Turn, fed: []u32) !void {
-    const moe = runner.card.inkling.?.moe;
+    const moe = runner.card.moe.?;
     var files: probe_mod.DumpFiles = undefined;
     try files.create(testing.io, arena, dir, "dump");
     var routes: probe_mod.RoutesFile = undefined;
@@ -1265,7 +1265,7 @@ test "dumpTurn: the GPU dump has the CPU checkpoints except the listed ones, and
     const arena = arena_state.allocator();
     const loaded = try tinyLoaded(arena);
     const card = loaded.card;
-    const moe = card.inkling.?.moe;
+    const moe = card.moe.?;
 
     const prompt = [_]u32{ 1, 4, 2, 7, 0, 3, 5 };
     const forced = [_]u32{ 3, 6 };

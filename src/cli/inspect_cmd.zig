@@ -149,12 +149,17 @@ fn printCard(
     }
 
     if (c.inkling) |k| {
-        try printInkling(w, c.n_layers, k);
+        try printInkling(w, c.n_layers, k, c.moe.?);
     }
 }
 
 /// Print the loop, the attention, and the MoE values of an Inkling-2 card.
-fn printInkling(w: *Io.Writer, n_layers: u32, k: loader.InklingParams) !void {
+fn printInkling(
+    w: *Io.Writer,
+    n_layers: u32,
+    k: loader.InklingParams,
+    m: loader.MoeParams,
+) !void {
     const l = k.loop;
     try w.writeAll("\nloop (inkling2_loop):\n");
     try w.print("  core layers:     {d}..{d}  (laps: {d}, block: {d})\n", .{
@@ -182,7 +187,6 @@ fn printInkling(w: *Io.Writer, n_layers: u32, k: loader.InklingParams) !void {
     try w.print("  logit softcap:   {d}\n", .{k.softcap});
     try w.print("  vocab rows:      {d}  (padded table rows)\n", .{k.vocab_rows});
 
-    const m = k.moe;
     try w.writeAll("\nmixture of experts (inkling2_loop):\n");
     try w.print("  experts:         {d}  (used per row: {d})\n", .{ m.experts, m.experts_used });
     try w.print("  expert ffn dim:  {d}\n", .{m.expert_ffn});

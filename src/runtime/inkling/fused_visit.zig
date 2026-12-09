@@ -133,9 +133,9 @@ pub const Layout = struct {
             .kv_heads = card.n_kv_heads,
             .head_dim = card.head_dim,
             .rank = k.rel_rank,
-            .experts = k.moe.experts,
-            .used = k.moe.experts_used,
-            .ffn = k.moe.expert_ffn,
+            .experts = card.moe.?.experts,
+            .used = card.moe.?.experts_used,
+            .ffn = card.moe.?.expert_ffn,
             .gate_rank = k.loop.gate_rank,
             .depth = depth,
             .visits = k.loop.visits(card.n_layers),
@@ -471,6 +471,7 @@ pub const Program = struct {
     ctx: *const vulkan_ctx.Context,
     layout: Layout,
     params: loader.InklingParams,
+    moe: loader.MoeParams,
     eps: f32,
     plan: *const visits.VisitPlan,
     kernels: *Kernels,
@@ -1129,7 +1130,7 @@ pub const Program = struct {
         const l = self.layout;
         const n = step.n();
         const msgs = visit.messages.len > 0;
-        const m = self.params.moe;
+        const m = self.moe;
         const r = rows_max;
 
         self.kernels.mix.record(cb, sets.mix_ffn, self.mixPush(visit.ffn_blocks, .{
