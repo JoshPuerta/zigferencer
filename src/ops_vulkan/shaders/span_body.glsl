@@ -83,8 +83,8 @@
 #error "GRID_X, OUTPUTS, and ROWS must come from the build (the vulkan_shaders table)"
 #endif
 
-#ifndef INPUT_F32
-#error "INPUT_F32 must come from the build: it is the only input form"
+#if defined(INPUT_F32) == defined(INPUT_Q8)
+#error "exactly one input form must come from the build: INPUT_F32 or INPUT_Q8"
 #endif
 
 #if !defined(SPAN_SETUP) || !defined(SPAN_UNITS) || !defined(SPAN_UNIT) || !defined(SPAN_STORE)

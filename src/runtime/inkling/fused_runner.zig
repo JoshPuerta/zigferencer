@@ -72,6 +72,7 @@ const time = @import("../../core/utils/time.zig");
 const core_log = @import("../../core/utils/log.zig");
 const loader = @import("../../io/gguf/loader.zig");
 const inkling = @import("../../ops/inkling.zig");
+const q8_input = @import("../../ops/q8_input.zig");
 const step_row = @import("../step_row.zig");
 const tensor_lookup = @import("../tensor_lookup.zig");
 const fused_commands = @import("../gpu/fused_commands.zig");
@@ -293,6 +294,13 @@ pub const InklingFusedRunner = struct {
         assert(kv_plan.n_slots <= limits.max_vram_slots);
         assert(options.max_rows >= 1);
         assert(options.max_rows <= rows_max);
+        // The q8 gate-up has no frame form, so a q8 build keeps every expert resident.
+        if (q8_input.build_form == .q8 and options.frames != null) {
+            refuse("expert frames: this build reads the expert gate-up input in the q8 form " ++
+                "(-Dmatmul-input=q8), which has no frame kernel. Run without --expert-frames, " ++
+                "or use a build with -Dmatmul-input=f32", .{});
+            return error.ExpertFramesNeedF32Input;
+        }
 
         const self = try gpa.create(Self);
         errdefer gpa.destroy(self);

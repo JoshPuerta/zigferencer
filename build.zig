@@ -24,6 +24,8 @@
 //!                                            names an integration test)
 //!   zig build -Druntime=vulkan -Dops-backend=vulkan_fused
 //!                                            GPU build (needs glslc and vk.xml)
+//!   zig build -Druntime=vulkan -Dops-backend=vulkan_fused -Dmatmul-input=q8
+//!                                            GPU build with the q8 input form
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -118,13 +120,18 @@ const reduce_defines = [_][]const u8{
 /// The defines of the Q2_0 span matvec at `rows` rows, form A (f32 input). The shader sizes its
 /// arrays by OUTPUTS and ROWS, so those values take no `u` suffix.
 fn spanDefines(comptime rows: u32) [4][]const u8 {
+    return spanDefinesOf(rows, "INPUT_F32");
+}
+
+/// The span defines at `rows` rows with the input form `input`: `INPUT_F32` or `INPUT_Q8`.
+fn spanDefinesOf(comptime rows: u32, comptime input: []const u8) [4][]const u8 {
     std.debug.assert(rows >= 1);
     std.debug.assert(rows <= limits.span_rows_max);
     return .{
         print("GRID_X={d}u", .{limits.reduce_grid_x}),
         print("OUTPUTS={d}", .{limits.span_outputs}),
         print("ROWS={d}", .{rows}),
-        "INPUT_F32",
+        input,
     };
 }
 
@@ -154,11 +161,21 @@ fn spanFamily(
     comptime source: []const u8,
     comptime extra: []const []const u8,
 ) [limits.span_rows_max]Shader {
+    return spanFamilyOf(stem, source, extra, "INPUT_F32");
+}
+
+/// `spanFamily` with the input form `input`.
+fn spanFamilyOf(
+    comptime stem: []const u8,
+    comptime source: []const u8,
+    comptime extra: []const []const u8,
+    comptime input: []const u8,
+) [limits.span_rows_max]Shader {
     // Each blob formats its defines at comptime, which takes more branches than the default quota.
     @setEvalBranchQuota(100_000);
     var family: [limits.span_rows_max]Shader = undefined;
     for (&family, 1..) |*shader, rows| {
-        const defines = spanDefines(rows) ++ extra[0..extra.len].*;
+        const defines = spanDefinesOf(rows, input) ++ extra[0..extra.len].*;
         shader.* = spanVariant(print("{s}_rows{d}", .{ stem, rows }), source, &defines);
     }
     return family;
@@ -282,6 +299,28 @@ const vulkan_shaders = [_]Shader{
     spanFamily("linear_iq4_nl_frames", "linear_iq4_nl_group", &.{frames_define}) ++
     spanFamily("linear_iq2_xxs_situ_frames", "linear_iq2_xxs_group", &.{ "SITU", frames_define });
 
+/// The quantize epilogue of the q8 input form. The mix and control blobs that write an expert
+/// input include it.
+const q8_quantize_includes = [_][]const u8{"q8_quantize.glsl"};
+
+/// The shaders of the q8 input form. Only `-Dmatmul-input=q8` compiles them into the binary, and
+/// the lint compiles them in every build.
+const q8_shaders = [_]Shader{
+    .{
+        .name = "inkling_mix_q8",
+        .source = "inkling_mix",
+        .defines = &.{"Q8"},
+        .includes = &q8_quantize_includes,
+    },
+    .{
+        .name = "inkling_control_q8",
+        .source = "inkling_control",
+        .defines = &.{"Q8"},
+        .includes = &q8_quantize_includes,
+    },
+} ++ spanFamilyOf("linear_iq2_xxs_q8", "linear_iq2_xxs_q8", &.{}, "INPUT_Q8") ++
+    spanFamilyOf("linear_iq2_xxs_q8_situ", "linear_iq2_xxs_q8", &.{"SITU"}, "INPUT_Q8");
+
 // -- constants: integration tests -------------------------------------------
 
 // Integration tests live under tests/ and run the engine against real files on disk. A test finds
@@ -341,8 +380,14 @@ const fused_integration_tests = [_][]const u8{
     "tests/llama_hybrid_serve_test.zig",
 };
 
-const all_integration_tests =
-    cpu_integration_tests ++ vulkan_integration_tests ++ fused_integration_tests;
+/// The tests of the q8 input form. They reference the q8 blobs, so they compile only under
+/// `-Druntime=vulkan -Dmatmul-input=q8`.
+const q8_integration_tests = [_][]const u8{
+    "tests/vulkan_q8_input_test.zig",
+};
+
+const all_integration_tests = cpu_integration_tests ++ vulkan_integration_tests ++
+    fused_integration_tests ++ q8_integration_tests;
 
 // -- constants: option help -------------------------------------------------
 
@@ -359,6 +404,13 @@ const runtime_help = "Dispatch runtime. 'cpu' = the ops/ variants alone. " ++
 const attn_kernel_help = "GPU attention kernel set. " ++
     "'split' (default) = the resident kernels inside one split and the split " ++
     "and merge passes past it. A CPU build ignores it.";
+
+const matmul_input_help = "Input form of the quantized matmuls. " ++
+    "'f32' (default) = every matmul reads f32 inputs. " ++
+    "'q8' = a matmul with a q8 kernel in the build reads its input as 8-bit values in blocks of " ++
+    "32 with one f32 scale each, and every other matmul keeps f32. Today one matmul has a q8 " ++
+    "kernel: the IQ2_XXS expert gate-up of the Inkling runner on vulkan_fused. " ++
+    "A q8 GPU build needs a device with the integer dot product.";
 
 const vk_registry_help = "Path to the Vulkan registry XML (vk.xml). " ++
     "The build reads it only under -Druntime=vulkan. " ++
@@ -391,6 +443,7 @@ const OpsBackendOption = enum { auto, naive, simd, simd_pf, vulkan_fused };
 const OpsBackendResolved = enum { naive, simd, simd_pf, vulkan_fused };
 const RuntimeOption = enum { cpu, vulkan };
 const AttnKernelOption = enum { split };
+const MatmulInputOption = enum { f32, q8 };
 
 /// One entry of `vulkan_shaders`. The import name that source passes to `@embedFile` is
 /// `<name>.spv`, and the file is `src/ops_vulkan/shaders/<source>.comp`.
@@ -415,6 +468,7 @@ const Config = struct {
     runtime: RuntimeOption,
     ops_backend: OpsBackendResolved,
     attn_kernel: AttnKernelOption,
+    matmul_input: MatmulInputOption,
     vk_registry: []const u8,
     trace_hot: bool,
     test_filters: []const []const u8,
@@ -473,6 +527,7 @@ fn readConfig(b: *std.Build) Config {
         .runtime = runtime,
         .ops_backend = resolveOpsBackend(requested_backend, target, runtime),
         .attn_kernel = b.option(AttnKernelOption, "attn-kernel", attn_kernel_help) orelse .split,
+        .matmul_input = b.option(MatmulInputOption, "matmul-input", matmul_input_help) orelse .f32,
         .vk_registry = b.option([]const u8, "vk-registry", vk_registry_help) orelse
             defaultVkRegistry(b),
         .trace_hot = b.option(bool, "trace", trace_help) orelse false,
@@ -622,6 +677,7 @@ fn addBuildOptions(b: *std.Build, config: Config) *Module {
     options.addOption([]const u8, "runtime", @tagName(config.runtime));
     options.addOption(bool, "trace_hot", config.trace_hot);
     options.addOption(AttnKernelOption, "attn_kernel", config.attn_kernel);
+    options.addOption(MatmulInputOption, "matmul_input", config.matmul_input);
     return options.createModule();
 }
 
@@ -764,11 +820,17 @@ fn addTests(b: *std.Build, config: Config, modules: Modules) *Step {
     return test_step;
 }
 
-/// The lists follow the two levels of the Vulkan aliases in `src/main.zig`.
+/// The lists follow the two levels of the Vulkan aliases in `src/main.zig`, and the q8 tests join
+/// a q8 build.
 fn integrationTestPaths(config: Config) []const []const u8 {
     if (config.runtime != .vulkan) return &cpu_integration_tests;
-    if (config.ops_backend == .vulkan_fused) return &all_integration_tests;
-    return &(cpu_integration_tests ++ vulkan_integration_tests);
+    const q8 = config.matmul_input == .q8;
+    const kernel_tests = cpu_integration_tests ++ vulkan_integration_tests;
+    if (config.ops_backend == .vulkan_fused) {
+        const fused_tests = kernel_tests ++ fused_integration_tests;
+        return if (q8) &(fused_tests ++ q8_integration_tests) else &fused_tests;
+    }
+    return if (q8) &(kernel_tests ++ q8_integration_tests) else &kernel_tests;
 }
 
 fn addIntegrationTest(b: *std.Build, config: Config, modules: Modules, path: []const u8) *Compile {
@@ -990,6 +1052,12 @@ fn wireVulkan(b: *std.Build, config: Config, modules: Modules) void {
     for (vulkan_shaders) |shader| {
         addShaderImport(b, exe_mod, shader);
     }
+
+    if (config.matmul_input == .q8) {
+        for (q8_shaders) |shader| {
+            addShaderImport(b, exe_mod, shader);
+        }
+    }
 }
 
 fn addShaderImport(b: *std.Build, exe_mod: *Module, shader: Shader) void {
@@ -1060,7 +1128,7 @@ fn addShaderLint(b: *std.Build, config: Config, test_step: *Step) void {
 
     if (config.runtime != .vulkan) return;
 
-    for (vulkan_shaders) |shader| {
+    for (vulkan_shaders ++ q8_shaders) |shader| {
         const spirv_val = b.addSystemCommand(&.{ "spirv-val", "--target-env", "vulkan1.2" });
         spirv_val.addFileArg(addGlslc(b, shader, true));
         lint_step.dependOn(&spirv_val.step);

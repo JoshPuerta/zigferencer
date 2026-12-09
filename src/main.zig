@@ -74,6 +74,7 @@ pub const ops = @import("ops/naive.zig");
 pub const ops_simd = @import("ops/simd.zig");
 pub const ops_simd_pf = @import("ops/simd_pf.zig");
 pub const quant_decode = @import("ops/quant_decode.zig");
+pub const q8_input = @import("ops/q8_input.zig");
 
 // Build-option aliases: empty namespaces when the build leaves the module out.
 pub const dispatch_list = if (build_options.use_vulkan and log.hot)
@@ -417,6 +418,7 @@ test {
     _ = @import("ops/gated_residual.zig");
     _ = @import("ops/inkling.zig");
     _ = @import("ops/moe.zig");
+    _ = q8_input;
     _ = @import("runtime/inkling/runner.zig");
     _ = @import("runtime/qwen4/runner.zig");
     // A test binary has no `main`, so name `dispatchRelease` here.

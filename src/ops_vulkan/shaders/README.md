@@ -32,6 +32,8 @@ that kernels include.
 | `linear_q2_0_span.comp` | The Q2_0 matvec of 1 to 8 rows in one dispatch: each wave owns 4 outputs over a span of code words. |
 | `span_body.glsl` | The include file with the shared main of the span kernels: the lane map, the k segments, the rows, and the tree. With `GROUPED`, the group slots of a step. With `FRAMES`, the frame lookup of a group slot and one pass 1 loop for each tier. |
 | `linear_iq2_xxs_group.comp` | The IQ2_XXS expert gate-up over the pairs of a step, grouped by expert. With `SITU`, SiTU in the store. |
+| `linear_iq2_xxs_q8.comp` | The expert gate-up of `-Dmatmul-input=q8`: the input of each row as 8-bit values with one scale per 32, and two packed 4 x 8-bit dot products for each grid entry. Its raw outputs equal `linearIq2XxsQ8` of `src/ops/q8_input.zig` bit for bit. With `SITU`, SiTU in the store. |
+| `q8_quantize.glsl` | The include file with the q8 epilogue: a kernel copies its output row to shared memory, and the file writes the 8-bit values and the scale of each block of 32. `inkling_mix` and `inkling_control` include it with `Q8` in a q8 build. |
 | `linear_iq4_nl_group.comp` | The IQ4_NL expert down over the pairs of a step, grouped by expert. The Q2_0 form compiles `linear_q2_0_span.comp` with `GROUPED`. With `FRAMES`, each grouped kernel reads the device part or the host part of the frame of its expert. |
 | `linear_q6_k_span.comp` | The Q6_K head of 1 to 8 rows over the span map. With `SOFTCAP`, the softcap of the file in the store. |
 | `moe_topk.comp` | The router top k of each row and the route weights of its picks. |
@@ -114,6 +116,9 @@ rows share one cache and differ by causal `t_len`. In `attention_multi_stream` t
   each. `attention_merge` reads only f32 records, so it compiles once. `gdn_decode`,
   `gdn_chunk_scan`, and `gdn_chunk_norm` compile a second time with `GROUPED_HEADS`, for a model
   whose folded `ssm_out` reads the value heads in the grouped order.
+- **The q8 input form has a table of its own.** The `q8_shaders` table of `build.zig` holds the q8
+  gate-up and the `Q8` forms of the mix and the control. Only `-Dmatmul-input=q8` embeds them, and
+  `lint-shaders` compiles them in every build. Their blobs live in `../kernels/spirv_q8.zig`.
 - **A loop of float operations unrolls in the source.** The `spirv-opt` loop unroller of `glslc -O`
   drops NoContraction from the copies that it makes of an `[[unroll]]` loop. So a kernel whose bits
   follow from the add order unrolls such a loop with a macro that calls `precise` helpers, as

@@ -7,6 +7,14 @@
 //! that make them again. The GPU picks equal the CPU picks of this build at every position where
 //! the CPU margin between the first and the second logit passes both bounds.
 //!
+//! Input form. In a `-Dmatmul-input=q8` build the GPU gate-up reads each input a within
+//! `q8_input.input_error_max` (delta) of its block max m, and the CPU runner keeps f32. An f32
+//! input errs by u |a|, but m has no bound in |a|: m is at most the sum of the 32 |a| of its block.
+//! So the path model counts the q8 input of each visit as a dot term of `ceil(32 delta / u)`
+//! units. The GPU bound grows by that term, and the CPU bound stays. The pick test lists each pick
+//! that differs, with its position, both ids, and the CPU margin. A flip passes only inside both
+//! bounds.
+//!
 //! Bits. A chunked prefill gives the logits of the decode of each token, bit for bit, at f32 and
 //! f16 KV. A ring that wraps gives the bits of a ring that never wraps. A clone continues as its
 //! source, and a reset slot runs as a fresh one. The chunks stay at 8 rows, inside the per-row
@@ -41,6 +49,7 @@ const StepRow = step_row.StepRow;
 const Runner = zigferencer.family.Of(.inkling2_loop).Fused;
 const CpuRunner = zigferencer.family.Of(.inkling2_loop).Cpu;
 const Context = zigferencer.vulkan_ctx.Context;
+const q8_input = zigferencer.q8_input;
 
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
@@ -206,11 +215,21 @@ fn expectSameBits(want: []const f32, got: []const f32) !void {
     try testing.expect(compared >= vocab);
 }
 
-/// The bound of the logits of a position after `positions` positions: four times the dot lengths
-/// of the longest path, in u, of the largest reference logit.
+/// The units of the q8 input term of the path: one gate-up input of each visit in a q8 build.
+fn q8PathLength(n_visits: u32) u64 {
+    if (q8_input.build_form != .q8) return 0;
+
+    const block: f64 = @floatFromInt(q8_input.block_values);
+    const units: u64 = @intFromFloat(@ceil(block * q8_input.input_error_max / 0x1p-24));
+    return n_visits * units;
+}
+
+/// The bound of the GPU logits of a position after `positions` positions: four times the dot
+/// lengths of the longest path, with the q8 term, in u, of the largest reference logit.
 fn boundOf(card: *const loader.ModelCard, positions: u32, want: []const f64) !f64 {
     const n_visits = card.inkling.?.loop.visits(card.n_layers);
-    const path = zigferencer.inkling_reference.pathLength(card, n_visits, positions);
+    const path = zigferencer.inkling_reference.pathLength(card, n_visits, positions) +
+        q8PathLength(n_visits);
     var scale: f64 = 0;
     for (want) |w| {
         scale = @max(scale, @abs(w));
@@ -285,9 +304,12 @@ test "InklingFusedRunner: the logits stay in the f64 bound, and the picks equal 
     const k = card.inkling.?;
     const n_visits = k.loop.visits(card.n_layers);
     const path = zigferencer.inkling_reference.pathLength(&card, n_visits, sequence.len);
+    const gpu_path = path + q8PathLength(n_visits);
     const u: f64 = std.math.pow(f64, 2, -24);
     var worst: f64 = 0;
+    var worst_share: f64 = 0;
     var compared_picks: u32 = 0;
+    var flips: u32 = 0;
     for (sequence, 0..) |token, pos| {
         const at: u32 = @intCast(pos);
         const got = try r.step(token, at);
@@ -298,25 +320,43 @@ test "InklingFusedRunner: the logits stay in the f64 bound, and the picks equal 
         }
 
         try testing.expect(scale > 0);
-        const bound = 4 * @as(f64, @floatFromInt(path)) * u * scale;
+        const bound = 4 * @as(f64, @floatFromInt(gpu_path)) * u * scale;
+        const cpu_bound = 4 * @as(f64, @floatFromInt(path)) * u * scale;
         for (want, got) |w, g| {
             worst = @max(worst, @abs(w - g) / bound);
-            try testing.expect(@abs(w - g) <= bound);
+            worst_share = @max(worst_share, @abs(w - g) / scale);
+        }
+        if (worst > 1) {
+            const text = "inkling gpu: pos {d} error / bound {e:.3}, " ++
+                "error / largest logit {e:.3}\n";
+            std.debug.print(text, .{ pos, worst, worst_share });
+            return error.TestUnexpectedResult;
         }
 
         // Each pick holds where the CPU margin passes the bound of both runners.
         const cpu_logits = try cpu.step(token, at);
         const cpu_pick = pick(cpu_logits);
-        if (cpu_pick.margin > 2 * bound) {
-            try testing.expectEqual(cpu_pick.id, pick(got).id);
+        const gpu_pick = pick(got);
+        if (cpu_pick.id != gpu_pick.id) {
+            flips += 1;
+            const text = "inkling gpu: flip pos {d} cpu id {d} gpu id {d} cpu margin {e:.3}\n";
+            std.debug.print(text, .{ pos, cpu_pick.id, gpu_pick.id, cpu_pick.margin });
+        }
+        if (cpu_pick.margin > cpu_bound + bound) {
+            try testing.expectEqual(cpu_pick.id, gpu_pick.id);
             compared_picks += 1;
         }
     }
 
-    std.debug.print("inkling gpu: worst error / bound {e:.3}, {d} picks compared\n", .{
-        worst, compared_picks,
-    });
-    try testing.expect(compared_picks >= sequence.len / 2);
+    std.debug.print(
+        "inkling gpu: worst error / bound {e:.3}, worst error / largest logit {e:.3}, " ++
+            "{d} picks compared, {d} flips\n",
+        .{ worst, worst_share, compared_picks, flips },
+    );
+    // The q8 term of the bound passes every margin of the tiny file, so the count holds in f32.
+    if (q8_input.build_form == .f32) {
+        try testing.expect(compared_picks >= sequence.len / 2);
+    }
 }
 
 test "InklingFusedRunner: a chunked prefill gives the logits of the decode of each token" {
@@ -730,11 +770,12 @@ test "InklingFusedRunner: the probe routes equal the CPU routes of the same step
         pos += len;
     }
 
-    // Each runner keeps its router logits within the bound of the exact value, so the two keep
-    // twice that bound, and a key moves by a quarter of its logit.
+    // Each runner keeps its router logits within its bound of the exact value, so the two keep
+    // the sum of the bounds, and a key moves by a quarter of its logit.
     const n_visits = gpu_probe.n_visits;
     const path = zigferencer.inkling_reference.pathLength(&card, n_visits, sequence.len);
-    const rel = 4 * @as(f64, @floatFromInt(path)) * std.math.pow(f64, 2, -24);
+    const gpu_path = path + q8PathLength(n_visits);
+    const rel = 4 * @as(f64, @floatFromInt(path + gpu_path)) * std.math.pow(f64, 2, -24);
     const e = gpu_probe.experts;
     const k = gpu_probe.used;
     var keys: [64]f64 = undefined;
@@ -747,7 +788,7 @@ test "InklingFusedRunner: the probe routes equal the CPU routes of the same step
         for (want) |w| {
             scale = @max(scale, @abs(w));
         }
-        const bound = 2 * rel * scale;
+        const bound = rel * scale;
         for (want, got) |w, g| {
             try testing.expect(@abs(@as(f64, w) - g) <= bound);
         }
@@ -770,7 +811,10 @@ test "InklingFusedRunner: the probe routes equal the CPU routes of the same step
     std.debug.print("inkling gpu: {d} of {d} routes compared\n", .{
         compared, sequence.len * n_visits,
     });
-    try testing.expect(compared >= sequence.len * n_visits / 2);
+    // The q8 term of the bound passes most key gaps of the tiny file, so the count holds in f32.
+    if (q8_input.build_form == .f32) {
+        try testing.expect(compared >= sequence.len * n_visits / 2);
+    }
 }
 
 test "InklingFusedRunner: a weight past the GPU kernels refuses there and runs on the CPU" {

@@ -268,6 +268,14 @@ How the kernels use this:
   loop walks the pairs of that expert, so one dispatch serves all the experts of a step.
   `linear_iq2_xxs_group` keeps the 512 vec4 level grid in 8 KiB of LDS. `linear_iq4_nl_group`
   keeps its 16 levels in 64 bytes of LDS.
+- `linear_iq2_xxs_q8`, the gate-up of `-Dmatmul-input=q8`, gives lane `L` the grid entries `L`,
+  `L + 32`, and so on, of an output row at one segment. So a wave reads 256 adjacent bytes of
+  8-bit input, a quarter of the bytes of the f32 form. The grid sits in 2 KiB of LDS as 8
+  magnitude bytes for each entry. An xor and an add flip the signs of 4 bytes with no carry, and
+  two packed 4 x 8-bit dot products (`VK_KHR_shader_integer_dot_product`) give the exact integer
+  sum of the 8 products. Dozen has no 8-bit storage, so the input packs 4 values in each `uint`.
+  The quantize runs in the epilogue of the kernel that writes the input row, so it adds no
+  dispatch.
 - `moe_topk` gives one workgroup of 128 lanes to a row, with 2 experts to a lane, and ranks
   each key by counting the keys above it. `moe_groups` gives one workgroup to the step, and a
   scan of the lane totals places each pair next to the pairs of its expert.

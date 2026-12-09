@@ -26,11 +26,13 @@
 //     pass 1  squares  each lane forms its z_j and sums their squares
 //     pass 2  tree     8 levels fold the column
 //     pass 3  write    each lane forms its z_j again, in the same order, and writes y_j
+//     pass 4  q8       Q8: the lanes quantize the blocks of the row, one block per lane
 //
 // Memory
 //   LDS: one column of 256 partials. The driver limit is 32 KiB.
 //
 //     lds_sum  [256] f32  1 KiB
+//     lds_row  [4096] f32  16 KiB, Q8: a copy of y for the epilogue
 //
 // Hardware
 //   Waves: 256 lanes are 8 wave32 waves. The workgroups are independent.
@@ -54,14 +56,24 @@
 //                                   forget_off past it
 //   3     readonly   f32  norm_w[]  controller c at c * norm_cstride
 //   4     writeonly  f32  out[]     at c * out_cstride + i * out_rstride
+//   5     writeonly  uint q8[]      Q8: the q8 form of row i at i * (d / 4 + d / 32)
 //   push  uint d, x_off, x_rstride, x_cstride, msg_off, msg_rstride, msg_cstride, gf_off,
 //         gf_rstride, gf_cstride, forget_off, norm_cstride, out_rstride, out_cstride, float eps
+//
+// Defines
+//   Q8  optional. The epilogue of `q8_quantize.glsl` writes the q8 form of y, bit-exact against
+//       `quantizeRow`. The host asserts one controller, d <= Q8_D_MAX, and d % 32 = 0.
 
 #version 450
 
 // -- configuration ----------------------------------------------------------
 // `InklingControl.lanes` holds the same value on the host.
 #define LANES 256u
+
+#ifdef Q8
+// `InklingControl.q8_d_max` holds the same value on the host.
+#define Q8_D_MAX 4096u
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -86,6 +98,13 @@ layout(std430, set = 0, binding = 4) writeonly buffer OutBuf {
     float data[];
 } out_buf;
 
+#ifdef Q8
+layout(std430, set = 0, binding = 5) writeonly buffer Q8Buf {
+    uint data[];
+} q8_buf;
+
+#endif
+
 layout(push_constant) uniform Params {
     uint d;
     uint x_off;
@@ -105,8 +124,16 @@ layout(push_constant) uniform Params {
 } params;
 
 shared float lds_sum[LANES];
+#ifdef Q8
+shared float lds_row[Q8_D_MAX];
+#endif
 
 // -- helpers ----------------------------------------------------------------
+#ifdef Q8
+#define Q8_ROW(j) lds_row[j]
+#include "q8_quantize.glsl"
+#endif
+
 float tanhStable(float v) {
     precise float e = exp(-2.0 * abs(v));
     precise float t = (1.0 - e) / (1.0 + e);
@@ -156,6 +183,19 @@ void main() {
     // Pass 3: the normed result.
     for (uint j = local; j < d; j += LANES) {
         precise float y = controlAt(x_at, g_at, gf_at, j) * r;
+#ifdef Q8
+        precise float v = y * norm_buf.data[w_at + j];
+        out_buf.data[dst + j] = v;
+        lds_row[j] = v;
+#else
         out_buf.data[dst + j] = y * norm_buf.data[w_at + j];
+#endif
     }
+
+#ifdef Q8
+    // Pass 4: the q8 form of the row from its copy in `lds_row`.
+    barrier();
+
+    q8QuantizeRow(row, local, LANES, d);
+#endif
 }

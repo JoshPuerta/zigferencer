@@ -32,6 +32,7 @@
 //     pass 6  squares   each lane sums the squares of its x_j
 //     pass 7  tree      8 levels fold that one column
 //     pass 8  write     each lane forms x_j again, in the same order, and writes x_j or y_j
+//     pass 9  q8        Q8: the lanes quantize the blocks of the row, one block per lane
 //
 //   No count of the schedule depends on the rows, so row i gets the bits of a dispatch of row i
 //   alone.
@@ -45,6 +46,7 @@
 //     lds_w    [STATES_MAX + 1] f32
 //
 //   Registers: a lane keeps 8 x 9 state floats and 9 query or norm weight floats.
+//   Q8 copies the output row to `lds_sum` after the norm factor is read, for the epilogue.
 //
 // Hardware
 //   Waves: 256 lanes are 8 wave32 waves. The rows are independent, so the workgroups need no sync.
@@ -76,11 +78,14 @@
 //   3     readonly   f32  norm_w[]                        output o at o * norm_ostride
 //   4     writeonly  f32  out[]                           output o of row i at
 //                                                          o * out_ostride + i * out_rstride
+//   5     writeonly  uint q8[rows * (d / 4 + d / 32)]     Q8: the q8 form of each output row
 //   push  uvec4 blocks (16 byte indices), uint d, n_blocks, n_queries, depth_rstride, last_off,
 //         last_rstride, out_rstride, out_ostride, norm, norm_ostride, float mix_eps, norm_eps,
 //         score_scale
 //
 // Defines
+//   Q8    optional. The epilogue of `q8_quantize.glsl` writes the q8 form of the output row of
+//         one query, bit-exact against `quantizeRow`. The host asserts d <= 4096 and d % 32 = 0.
 
 #version 450
 
@@ -118,6 +123,13 @@ layout(std430, set = 0, binding = 4) writeonly buffer OutBuf {
     float data[];
 } out_buf;
 
+#ifdef Q8
+layout(std430, set = 0, binding = 5) writeonly buffer Q8Buf {
+    uint data[];
+} q8_buf;
+
+#endif
+
 layout(push_constant) uniform Params {
     uvec4 blocks;
     uint d;
@@ -140,6 +152,11 @@ shared float lds_r[STATES_MAX];
 shared float lds_w[STATES_MAX + 1u];
 
 // -- helpers ----------------------------------------------------------------
+#ifdef Q8
+#define Q8_ROW(j) lds_sum[j]
+#include "q8_quantize.glsl"
+#endif
+
 uint blockIndex(uint k) {
     return (params.blocks[k / 4u] >> (8u * (k % 4u))) & 255u;
 }
@@ -279,6 +296,9 @@ void writeHeld(uint t, uint dst, uint local, float r_out) {
         }
 
         out_buf.data[dst + j] = x;
+#ifdef Q8
+        lds_sum[j] = x;
+#endif
     }
 }
 
@@ -406,6 +426,10 @@ void main() {
         precise float mean = lds_sum[0] / float(d) + params.norm_eps;
         precise float r_out = 1.0 / sqrt(mean);
         uint dst = o * params.out_ostride + row * params.out_rstride;
+#ifdef Q8
+        // Pass 8 writes `lds_sum`, so every lane reads the mean first.
+        barrier();
+#endif
 
         // Pass 8: the output, x_j or its norm.
         if (held_form) {
@@ -425,8 +449,18 @@ void main() {
                 }
 
                 out_buf.data[dst + j] = x;
+#ifdef Q8
+                lds_sum[j] = x;
+#endif
             }
         }
+
+#ifdef Q8
+        // Pass 9: the q8 form of the output row from its copy in `lds_sum`.
+        barrier();
+
+        q8QuantizeRow(row, local, LANES, d);
+#endif
 
         barrier();
     }

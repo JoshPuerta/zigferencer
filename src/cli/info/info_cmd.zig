@@ -15,6 +15,7 @@ const log = @import("../../core/utils/log.zig");
 const hwinfo = @import("../../core/utils/hwinfo.zig");
 const op_requires = @import("../../core/op_requires.zig");
 const naive_ops = @import("../../ops/naive.zig");
+const q8_input = @import("../../ops/q8_input.zig");
 const simd_ops = @import("../../ops/simd.zig");
 const simd_pf_ops = @import("../../ops/simd_pf.zig");
 const thread_policy = @import("../../runtime/thread_policy.zig");
@@ -122,6 +123,8 @@ fn printBuild(w: *Io.Writer, p: style.Palette) !void {
         .{ p.green, build_options.runtime, p.reset },
     );
     try w.print("  ops backend:     {s}{s}{s}\n", .{ p.green, build_options.ops_backend, p.reset });
+    const input = q8_input.bootText(build_options.use_vulkan_fused_ops);
+    try w.print("  matmul input:    {s}{s}{s}\n", .{ p.green, input, p.reset });
 
     // The value echoes byte for byte, so a misspelling stays visible.
     if (log.rawEnv()) |v| {

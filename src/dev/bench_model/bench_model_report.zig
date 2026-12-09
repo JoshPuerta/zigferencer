@@ -34,6 +34,8 @@ pub fn printTable(
     // Print the run header.
     try w.print("model:    {s}\n", .{model_name});
     try w.print("backend:  {s}\n", .{build_options.ops_backend});
+    const input = zigferencer.q8_input.bootText(build_options.use_vulkan_fused_ops);
+    try w.print("matmul input: {s}\n", .{input});
     try w.print(
         "threads:  {d}  (min_parallel_flops={d})\n",
         .{ policy.n_threads, policy.min_parallel_flops },

@@ -22,6 +22,10 @@
 //! part holds one expert at `index * stride`, so the kernel keeps the address arithmetic and the
 //! add order of the resident form, and an output has the same bits for every table. The
 //! bindings of the resident form keep their numbers. The host parts and the table follow them.
+//!
+//! Input form. A q8 quant reads its input rows in the row layout of `ops/q8_input.zig`, and it
+//! exists only in a `-Dmatmul-input=q8` build. It sums at `q8_segments` segments for every shape,
+//! so its bits are a function of k alone and equal `q8_input.linearIq2XxsQ8` at that count.
 
 const std = @import("std");
 const vk = @import("vulkan");
@@ -30,6 +34,7 @@ const core_log = @import("../../core/utils/log.zig");
 const time = @import("../../core/utils/time.zig");
 const op_requires = @import("../../core/op_requires.zig");
 const quant_decode = @import("../../ops/quant_decode.zig");
+const q8_input = @import("../../ops/q8_input.zig");
 const vulkan_ctx = @import("../vulkan_ctx.zig");
 
 const spirv = @import("spirv.zig");
@@ -60,6 +65,10 @@ pub const LinearGroup = struct {
 
     pub const rows_max: u32 = limits.span_rows_max;
 
+    /// The k segments of every q8 quant. One wave sums an output, so the tree has 5 levels. The
+    /// device study of the gate-up measured one segment faster than two at decode.
+    pub const q8_segments: u32 = 1;
+
     /// The bindings of the widest kernel: the IQ2_XXS frame form.
     pub const bindings_max = moe.staged_bindings_max;
 
@@ -68,7 +77,11 @@ pub const LinearGroup = struct {
             .q2_0,        .iq4_nl,        .iq2_xxs,             .iq2_xxs_situ,
             .q2_0_frames, .iq4_nl_frames, .iq2_xxs_situ_frames,
         };
-        for (quants) |quant| {
+        const q8_quants = if (q8_input.build_form == .q8)
+            [_]Quant{ .iq2_xxs_q8, .iq2_xxs_q8_situ }
+        else
+            [_]Quant{};
+        for (quants ++ q8_quants) |quant| {
             std.debug.assert(quant.bindings() <= bindings_max);
             std.debug.assert(quant.weightViews() <= FrameWeight.parts_max);
         }
@@ -80,6 +93,8 @@ pub const LinearGroup = struct {
         kind: Kind,
         /// The frame form: the kernel finds each expert through a frame table.
         frames: bool = false,
+        /// The input form of the kernel. A q8 quant exists only in a q8 build.
+        input: q8_input.Form = .f32,
         spvs: [rows_max][]align(@alignOf(u32)) const u8,
         tolerance: op_requires.Tolerance,
 
@@ -135,6 +150,38 @@ pub const LinearGroup = struct {
             },
             // The tests hold each act within this share of the largest act of SiTU over the f64
             // sums. The device `tanh` and `exp` add to the bound of the sum.
+            .tolerance = .{ .relative = 1e-5 },
+        };
+
+        /// The gate-up linear over the q8 input form, without the activation. Its outputs equal
+        /// `q8_input.linearIq2XxsQ8` at `q8_segments` bit for bit.
+        pub const iq2_xxs_q8: Quant = .{
+            .kind = .iq2_xxs,
+            .input = .q8,
+            .spvs = .{
+                &spirv.q8.linear_iq2_xxs_q8_rows1_spv, &spirv.q8.linear_iq2_xxs_q8_rows2_spv,
+                &spirv.q8.linear_iq2_xxs_q8_rows3_spv, &spirv.q8.linear_iq2_xxs_q8_rows4_spv,
+                &spirv.q8.linear_iq2_xxs_q8_rows5_spv, &spirv.q8.linear_iq2_xxs_q8_rows6_spv,
+                &spirv.q8.linear_iq2_xxs_q8_rows7_spv, &spirv.q8.linear_iq2_xxs_q8_rows8_spv,
+            },
+            .tolerance = .bit_exact,
+        };
+
+        /// The gate-up linear over the q8 input form with SiTU in the store. The tests hold each
+        /// act within this share of the largest act of SiTU over the outputs of `iq2_xxs_q8`.
+        pub const iq2_xxs_q8_situ: Quant = .{
+            .kind = .iq2_xxs_situ,
+            .input = .q8,
+            .spvs = .{
+                &spirv.q8.linear_iq2_xxs_q8_situ_rows1_spv,
+                &spirv.q8.linear_iq2_xxs_q8_situ_rows2_spv,
+                &spirv.q8.linear_iq2_xxs_q8_situ_rows3_spv,
+                &spirv.q8.linear_iq2_xxs_q8_situ_rows4_spv,
+                &spirv.q8.linear_iq2_xxs_q8_situ_rows5_spv,
+                &spirv.q8.linear_iq2_xxs_q8_situ_rows6_spv,
+                &spirv.q8.linear_iq2_xxs_q8_situ_rows7_spv,
+                &spirv.q8.linear_iq2_xxs_q8_situ_rows8_spv,
+            },
             .tolerance = .{ .relative = 1e-5 },
         };
 
@@ -202,6 +249,12 @@ pub const LinearGroup = struct {
         /// a frame, in binding order.
         pub fn weightViews(quant: Quant) u32 {
             return quant.residentBindings() - 5 - @intFromBool(quant.kind != .q2_0);
+        }
+
+        /// Whether the kernel reads the q8 input form. False at comptime in an f32 build, so such
+        /// a build compiles no q8 branch.
+        pub fn readsQ8(quant: Quant) bool {
+            return q8_input.build_form == .q8 and quant.input == .q8;
         }
 
         /// The values of one weight block.
@@ -285,7 +338,12 @@ pub const LinearGroup = struct {
 
         /// The output sets that one workgroup walks.
         pub fn sets(shape: Shape) u32 {
-            const groups = limits.spanGroups(shape.n, shape.segments());
+            return shape.setsAt(shape.segments());
+        }
+
+        /// The output sets that one workgroup walks at `k_segments` segments.
+        pub fn setsAt(shape: Shape, k_segments: u32) u32 {
+            const groups = limits.spanGroups(shape.n, k_segments);
             const count = shape.group_sets orelse limits.groupSets(groups, shape.slots());
             std.debug.assert(count >= 1);
             std.debug.assert(count <= limits.group_sets_max);
@@ -332,7 +390,7 @@ pub const LinearGroup = struct {
 
         var table: DeviceBuffer = .{ .ctx = ctx };
         errdefer table.deinit();
-        try uploadTable(ctx, quant.kind, &table);
+        try uploadTable(ctx, quant, &table);
 
         return .{
             .ctx = ctx,
@@ -373,12 +431,12 @@ pub const LinearGroup = struct {
     ) void {
         assertShape(self.quant, shape);
 
-        const segments = shape.segments();
+        const segments = segmentsOf(self.quant, shape);
         const groups = limits.spanGroups(shape.n, segments);
         // The grouped kernels read the x index alone, so the groups must fit one axis.
         std.debug.assert(groups <= limits.reduce_grid_x);
         std.debug.assert(groups <= max_workgroups_x);
-        const sets = shape.sets();
+        const sets = shape.setsAt(segments);
         const workgroups = std.math.divCeil(u32, groups, sets) catch unreachable;
         std.debug.assert(@as(u64, workgroups) * sets >= groups);
 
@@ -408,20 +466,54 @@ pub const LinearGroup = struct {
         shape: Shape,
         out: []f32,
     ) !void {
+        std.debug.assert(!self.quant.readsQ8());
+        if (input.len % shape.k != 0) return error.InputShapeMismatch;
+        const bytes = std.mem.sliceAsBytes(input);
+        try self.runBytes(weight, bytes, input.len / shape.k, offsets, order, used, shape, out);
+    }
+
+    /// `runOneShot` of a q8 quant: `words` holds the input rows in the q8 row layout.
+    pub fn runOneShotQ8(
+        self: *const LinearGroup,
+        weight: Weight,
+        words: []const u32,
+        offsets: []const u32,
+        order: []const u32,
+        used: []const u32,
+        shape: Shape,
+        out: []f32,
+    ) !void {
+        std.debug.assert(self.quant.readsQ8());
+        const row_words = q8_input.rowWords(shape.k);
+        if (words.len % row_words != 0) return error.InputShapeMismatch;
+        const bytes = std.mem.sliceAsBytes(words);
+        try self.runBytes(weight, bytes, words.len / row_words, offsets, order, used, shape, out);
+    }
+
+    fn runBytes(
+        self: *const LinearGroup,
+        weight: Weight,
+        input: []const u8,
+        input_rows: usize,
+        offsets: []const u32,
+        order: []const u32,
+        used: []const u32,
+        shape: Shape,
+        out: []f32,
+    ) !void {
         assertShape(self.quant, shape);
         if (weight.inFeatures() != shape.k) return error.InputShapeMismatch;
         if (weight.rows() != shape.experts * shape.n) return error.InputShapeMismatch;
-        if (input.len % shape.k != 0) return error.InputShapeMismatch;
         if (offsets.len != shape.experts + 1) return error.InputShapeMismatch;
         if (order.len != shape.rows * shape.used) return error.InputShapeMismatch;
         if (used.len != shape.experts + 1) return error.InputShapeMismatch;
-        try checkGroupArrays(shape, input.len / shape.k, offsets, order, used);
+        try checkGroupArrays(shape, input_rows, offsets, order, used);
         const width = if (self.quant.kind == .iq2_xxs_situ) shape.n / 2 else shape.n;
         if (out.len != order.len * width) return error.OutputShapeMismatch;
 
         var staged: [bindings_max]Staged = undefined; // entries 0..bindings written below
         var at: usize = 0;
-        staged[at] = .{ .host = .{ .in = std.mem.sliceAsBytes(input) } };
+        staged[at] = .{ .host = .{ .in = input } };
         at += 1;
         const views = self.quant.weightViews();
         switch (weight) {
@@ -506,6 +598,12 @@ pub fn checkGroupArrays(
     }
 }
 
+/// The k segments of a dispatch of `quant`: `q8_segments` for a q8 quant, else the shape rule.
+pub fn segmentsOf(quant: LinearGroup.Quant, shape: LinearGroup.Shape) u32 {
+    if (quant.readsQ8()) return LinearGroup.q8_segments;
+    return shape.segments();
+}
+
 // -- helpers ----------------------------------------------------------------
 
 fn assertShape(quant: LinearGroup.Quant, shape: LinearGroup.Shape) void {
@@ -531,13 +629,17 @@ fn assertShape(quant: LinearGroup.Quant, shape: LinearGroup.Shape) void {
     }
 }
 
-/// Upload the decode table of `kind`: the IQ2_XXS grid as 256 entries of 8 f32 magnitudes, or
+/// Upload the decode table of `quant`: the IQ2_XXS grid as 256 entries of 8 f32 magnitudes, or
 /// the 16 IQ4_NL levels as f32. Q2_0 takes one word, because a buffer of zero bytes is not valid.
+/// A q8 quant takes the grid as 256 entries of 8 magnitude bytes.
 fn uploadTable(
     ctx: *const vulkan_ctx.Context,
-    kind: LinearGroup.Quant.Kind,
+    quant: LinearGroup.Quant,
     table: *DeviceBuffer,
 ) !void {
+    if (quant.readsQ8()) return uploadWords(ctx, &q8GridWords(), table);
+
+    const kind = quant.kind;
     var values: [256 * 8]f32 = undefined;
     const count: usize = switch (kind) {
         .q2_0 => 1,
@@ -556,11 +658,28 @@ fn uploadTable(
         },
     }
 
-    const bytes = count * @sizeOf(f32);
+    const words = std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(values[0..count]));
+    try uploadWords(ctx, @alignCast(words), table);
+}
+
+/// The IQ2_XXS grid of the q8 kernels: two words of magnitude bytes per entry.
+fn q8GridWords() [256 * 2]u32 {
+    var words: [256 * 2]u32 = undefined;
+    for (0..256) |index| {
+        const pair = q8_input.gridWords(@intCast(index));
+        words[2 * index] = pair[0];
+        words[2 * index + 1] = pair[1];
+    }
+    return words;
+}
+
+/// Copy `words` to the device buffer `table` through a staging buffer.
+fn uploadWords(ctx: *const vulkan_ctx.Context, words: []const u32, table: *DeviceBuffer) !void {
+    const bytes = words.len * @sizeOf(u32);
     var staging: HostBuffer = .{ .ctx = ctx };
     defer staging.deinit();
     try staging.ensure(bytes);
-    @memcpy(staging.sliceTyped(f32, count), values[0..count]);
+    @memcpy(staging.sliceTyped(u32, words.len), words);
 
     try table.ensure(bytes);
     const copies = [_]Copy{.{ .src = staging.buffer, .dst = table.buffer, .size = bytes }};

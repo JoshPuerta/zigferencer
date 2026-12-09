@@ -24,6 +24,7 @@
 //!   gate, low, gain_forget   3 regions: one per controller, region 0 also for the FFN one
 //!   proj     the outputs of the projections: one stacked row per step row, or 3 regions
 //!   route_logits, route_ids  one region per visit, kept for the whole step
+//!   ffn_q8   a q8 build: the normed FFN input in the q8 row layout, the input of the gate-up
 //!
 //! Aliasing. The prep binds `proj` three times: Q and R read-write, and K, V, and the taps read
 //! only. The Q and R rows and the K and V rows of one step row are disjoint ranges, and
@@ -34,6 +35,11 @@
 //! `row_matvec_max` rows takes the batch kernel or the GEMM, so such a step gives a row other
 //! bits than a step of that row alone. Every other op gives a row the bits of the row alone. The
 //! F32 router takes the F32 reduce (`LinearReduce.Quant.f32`): one dispatch for all rows.
+//!
+//! Input form. A `-Dmatmul-input=q8` build runs the expert gate-up over the q8 form of the FFN
+//! input. The kernel that writes `normed` region 0 also writes `ffn_q8` in its epilogue: the FFN
+//! mix of a visit without messages, and the FFN control of a visit with messages. The router reads
+//! the f32 rows in both builds. An f32 build compiles no q8 branch.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -47,6 +53,7 @@ const limits = @import("../../core/limits.zig");
 const kv_index = @import("../../core/kv_index.zig");
 const loader = @import("../../io/gguf/loader.zig");
 const inkling = @import("../../ops/inkling.zig");
+const q8_input = @import("../../ops/q8_input.zig");
 const layer_kernels = @import("../layer_kernels.zig");
 const fused_commands = @import("../gpu/fused_commands.zig");
 const fused_layer_kernels = @import("../gpu/fused_layer_kernels.zig");
@@ -77,6 +84,9 @@ const refusal_level: std.log.Level = if (builtin.is_test) .debug else .err;
 
 /// The rows of one step: the rows of every scratch buffer.
 pub const rows_max: u32 = 128;
+
+/// Whether the expert gate-up reads the q8 input form.
+const q8 = q8_input.build_form == .q8;
 
 /// The rows of one head dispatch.
 pub const head_rows_max: u32 = kernels.LinearHead.rows_max;
@@ -182,6 +192,7 @@ pub const Buf = enum {
     order,
     used,
     act,
+    ffn_q8,
     downs,
     head_normed,
     head_in,
@@ -209,6 +220,7 @@ pub fn bufElems(l: Layout, b: Buf) u64 {
         .route_weights, .order => r * k,
         .offsets, .used => @as(u64, l.experts) + 1,
         .act => r * k * l.ffn,
+        .ffn_q8 => if (q8) r * q8_input.rowWords(l.d) else 0,
         .downs => r * k * d,
         .logits => @as(u64, l.head_rows) * l.vocab,
     };
@@ -275,6 +287,9 @@ pub const Kernels = struct {
     mix: kernels.InklingMix,
     gate: kernels.InklingGate,
     control: kernels.InklingControl,
+    /// The FFN mix and control with the q8 epilogue, in a q8 build.
+    mix_q8: if (q8) kernels.InklingMix else void,
+    control_q8: if (q8) kernels.InklingControl else void,
     prep: kernels.InklingPrep,
     conv_res: kernels.InklingConvRes,
     sum_conv: kernels.MoeSumConv,
@@ -313,6 +328,10 @@ pub const Kernels = struct {
         errdefer self.gate.deinit();
         self.control = try .init(ctx);
         errdefer self.control.deinit();
+        self.mix_q8 = if (q8) try .initQ8(ctx) else {};
+        errdefer if (q8) self.mix_q8.deinit();
+        self.control_q8 = if (q8) try .initQ8(ctx) else {};
+        errdefer if (q8) self.control_q8.deinit();
         self.prep = try .init(ctx, kv);
         errdefer self.prep.deinit();
         self.conv_res = try .init(ctx);
@@ -323,7 +342,7 @@ pub const Kernels = struct {
         errdefer self.topk.deinit();
         self.groups = try .init(ctx);
         errdefer self.groups.deinit();
-        self.gate_up = try .init(ctx, .iq2_xxs_situ);
+        self.gate_up = try .init(ctx, if (q8) .iq2_xxs_q8_situ else .iq2_xxs_situ);
         errdefer self.gate_up.deinit();
         self.down_iq4 = if (needs.iq4_nl) try .init(ctx, .iq4_nl) else null;
         errdefer if (self.down_iq4) |*g| g.deinit();
@@ -349,6 +368,10 @@ pub const Kernels = struct {
         self.sum_conv.deinit();
         self.conv_res.deinit();
         self.prep.deinit();
+        if (q8) {
+            self.control_q8.deinit();
+            self.mix_q8.deinit();
+        }
         self.control.deinit();
         self.gate.deinit();
         self.mix.deinit();
@@ -661,9 +684,16 @@ pub const Program = struct {
 
         // The FFN input and its controller.
         const ffn_out: Buf = if (msgs) .inputs else .normed;
-        sets.mix_ffn = try b.make(mix_layout, &.{
-            s.whole(.depth), s.whole(.ffn_in), w.ffn_query, w.ffn_norm, s.whole(ffn_out),
-        });
+        if (q8 and !msgs) {
+            sets.mix_ffn = try b.make(k.mix_q8.core.pipeline.set_layout, &.{
+                s.whole(.depth),  s.whole(.ffn_in), w.ffn_query, w.ffn_norm, s.whole(ffn_out),
+                s.whole(.ffn_q8),
+            });
+        } else {
+            sets.mix_ffn = try b.make(mix_layout, &.{
+                s.whole(.depth), s.whole(.ffn_in), w.ffn_query, w.ffn_norm, s.whole(ffn_out),
+            });
+        }
         if (msgs) {
             const c = w.controllers.?[3];
             sets.down_ffn = try b.make(matmul_layout, &.{
@@ -678,10 +708,17 @@ pub const Program = struct {
                 c.gain_forget.quants,
                 s.view(.gain_forget, 0, r * 2 * d),
             });
-            sets.control_ffn = try b.make(k.control.core.pipeline.set_layout, &.{
-                s.whole(.inputs), s.whole(.msgs), s.whole(.gain_forget), w.ffn_norm,
-                s.whole(.normed),
-            });
+            if (q8) {
+                sets.control_ffn = try b.make(k.control_q8.core.pipeline.set_layout, &.{
+                    s.whole(.inputs), s.whole(.msgs),   s.whole(.gain_forget), w.ffn_norm,
+                    s.whole(.normed), s.whole(.ffn_q8),
+                });
+            } else {
+                sets.control_ffn = try b.make(k.control.core.pipeline.set_layout, &.{
+                    s.whole(.inputs), s.whole(.msgs), s.whole(.gain_forget), w.ffn_norm,
+                    s.whole(.normed),
+                });
+            }
         }
 
         // The router, the routes, and the experts.
@@ -717,10 +754,12 @@ pub const Program = struct {
         const k = self.kernels;
         const r: u64 = rows_max;
         const d: u64 = self.layout.d;
+        // The gate-up reads region 0 of `normed`, or its q8 form in a q8 build.
+        const gate_up_in = if (q8) s.whole(.ffn_q8) else s.view(.normed, 0, r * d);
         sets.gate_up = try b.make(k.gate_up.setLayout(), &.{
-            s.view(.normed, 0, r * d), w.gate_up.plane(0), w.gate_up.plane(1),
-            w.gate_up.plane(2),        s.whole(.act),      s.whole(.offsets),
-            s.whole(.order),           s.whole(.used),     k.gate_up.tableView().?,
+            gate_up_in,         w.gate_up.plane(0), w.gate_up.plane(1),
+            w.gate_up.plane(2), s.whole(.act),      s.whole(.offsets),
+            s.whole(.order),    s.whole(.used),     k.gate_up.tableView().?,
         });
         sets.down_group = switch (w.down) {
             .iq4_nl => |*p| try b.make(k.down_iq4.?.setLayout(), &.{
@@ -1219,13 +1258,19 @@ pub const Program = struct {
         const m = self.moe;
         const r = rows_max;
 
-        self.kernels.mix.record(cb, sets.mix_ffn, self.mixPush(visit.ffn_blocks, .{
+        const mix_push = self.mixPush(visit.ffn_blocks, .{
             .n_queries = 1,
             .last_off = 0,
             .last_rstride = l.d,
             .norm = !msgs,
             .norm_ostride = 0,
-        }), n);
+        });
+        // The writer of `normed` region 0 also writes its q8 form in a q8 build.
+        if (q8 and !msgs) {
+            self.kernels.mix_q8.recordQ8(cb, sets.mix_ffn, mix_push, n);
+        } else {
+            self.kernels.mix.record(cb, sets.mix_ffn, mix_push, n);
+        }
         barrierShader(vkd, cb);
         if (msgs) {
             // The FFN message is message 3, and every FFN buffer takes region 0.
@@ -1238,7 +1283,11 @@ pub const Program = struct {
             self.matmul(cb, .q8_0, gf, "loop ctrl gain forget", n, l.gate_rank, 2 * l.d);
             barrierShader(vkd, cb);
             const push = self.controlPush(r * l.d, msg_off, 0);
-            self.kernels.control.record(cb, sets.control_ffn, push, n, 1);
+            if (q8) {
+                self.kernels.control_q8.recordQ8(cb, sets.control_ffn, push, n);
+            } else {
+                self.kernels.control.record(cb, sets.control_ffn, push, n, 1);
+            }
             barrierShader(vkd, cb);
         }
 

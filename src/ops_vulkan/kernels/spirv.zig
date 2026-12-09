@@ -5,6 +5,7 @@
 //! `align(@alignOf(u32))` on the embed. A bare `@embedFile` has alignment 1.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const core_log = @import("../../core/utils/log.zig");
 
 const Allocator = std.mem.Allocator;
@@ -837,9 +838,20 @@ pub const attention_merge_rel_spv: [
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("attention_merge_rel.spv").*;
 
+/// The blobs of the q8 input form, in a build with `-Dmatmul-input=q8` alone.
+pub const q8 = if (build_options.matmul_input == .q8) @import("spirv_q8.zig") else struct {
+    pub const ordered_blobs = [_][]const u8{};
+    pub const spv_name_list = [_]SpvName{};
+};
+
 /// The name of each SPIR-V blob, keyed by its address. A trace build reads it to name the shader
 /// of a recorded dispatch, and a build without trace holds an empty table.
-pub const spv_names: []const SpvName = if (core_log.hot) &.{
+pub const spv_names: []const SpvName = if (core_log.hot)
+    &(base_spv_names ++ q8.spv_name_list)
+else
+    &.{};
+
+const base_spv_names = [_]SpvName{
     .{ .code = &vec_add_spv, .name = "vec_add" },
     .{ .code = &residual_add_spv, .name = "residual_add" },
     .{ .code = &sigmoid_gate_spv, .name = "sigmoid_gate" },
@@ -972,7 +984,7 @@ pub const spv_names: []const SpvName = if (core_log.hot) &.{
     .{ .code = &attention_split_rel_spv, .name = "attention_split_rel" },
     .{ .code = &attention_split_rel_f16_spv, .name = "attention_split_rel_f16" },
     .{ .code = &attention_merge_rel_spv, .name = "attention_merge_rel" },
-} else &.{};
+};
 
 // -- types ------------------------------------------------------------------
 
@@ -1049,21 +1061,25 @@ test "spv_names holds an entry for every SPIR-V blob of this file" {
 
     try std.testing.expect(declared > 0);
     if (core_log.hot) {
-        try std.testing.expectEqual(declared, spv_names.len);
+        try std.testing.expectEqual(declared + q8.spv_name_list.len, spv_names.len);
     }
 }
 
 const OrderedHits = struct { names: usize, prefixes: usize, prefix_at: ?usize };
 
-fn orderedHits(comptime name: []const u8) OrderedHits {
+fn orderedHits(
+    comptime names: []const []const u8,
+    comptime prefixes: []const []const u8,
+    comptime name: []const u8,
+) OrderedHits {
     var hits = OrderedHits{ .names = 0, .prefixes = 0, .prefix_at = null };
-    for (ordered_blobs) |blob| {
+    for (names) |blob| {
         if (std.mem.eql(u8, blob, name)) {
             hits.names += 1;
         }
     }
 
-    for (ordered_prefixes, 0..) |prefix, at| {
+    for (prefixes, 0..) |prefix, at| {
         if (std.mem.startsWith(u8, name, prefix)) {
             hits.prefixes += 1;
             hits.prefix_at = at;
@@ -1074,19 +1090,34 @@ fn orderedHits(comptime name: []const u8) OrderedHits {
 }
 
 test "every blob of ordered_blobs marks each float add and multiply NoContraction" {
-    // The loop walks every declaration of this file at compile time.
+    const parsed = try checkOrdered(@This(), &ordered_blobs, &ordered_prefixes);
+    try std.testing.expect(parsed > ordered_blobs.len);
+    const q8_parsed = try checkOrdered(q8, &q8.ordered_blobs, &.{});
+    try std.testing.expect(q8_parsed >= q8.ordered_blobs.len);
+}
+
+/// Parse every blob of `namespace`, and check that each blob that `names` lists or that a prefix
+/// of `prefixes` matches marks every float add and multiply NoContraction. Each name and each
+/// prefix must match a blob. Returns the count of the parsed blobs.
+fn checkOrdered(
+    comptime namespace: type,
+    comptime names: []const []const u8,
+    comptime prefixes: []const []const u8,
+) !usize {
+    // The loop walks every declaration of the namespace at compile time.
     @setEvalBranchQuota(200_000);
     const gpa = std.testing.allocator;
     var parsed: usize = 0;
     var ordered: usize = 0;
-    var prefix_hits = [_]usize{0} ** ordered_prefixes.len;
-    inline for (@typeInfo(@This()).@"struct".decls) |decl| {
+    var prefix_hits = [_]usize{0} ** prefixes.len;
+    inline for (@typeInfo(namespace).@"struct".decls) |decl| {
         if (comptime !std.mem.endsWith(u8, decl.name, "_spv")) continue;
 
         const name = decl.name[0 .. decl.name.len - "_spv".len];
-        const counts = try floatOps(gpa, std.mem.bytesAsSlice(u32, &@field(@This(), decl.name)));
+        const words = std.mem.bytesAsSlice(u32, &@field(namespace, decl.name));
+        const counts = try floatOps(gpa, words);
         parsed += 1;
-        const hits = comptime orderedHits(name);
+        const hits = comptime orderedHits(names, prefixes, name);
         if (comptime hits.names + hits.prefixes == 0) continue;
 
         ordered += hits.names;
@@ -1095,21 +1126,22 @@ test "every blob of ordered_blobs marks each float add and multiply NoContractio
         }
 
         try std.testing.expect(counts.ops > 0);
-        std.testing.expectEqual(@as(u32, 0), counts.open) catch |err| {
-            std.debug.print("{s}: {d} of {d} float ops lack NoContraction\n", .{
+        if (counts.open != 0) {
+            std.log.err("{s}: {d} of {d} float ops lack NoContraction", .{
                 name,
                 counts.open,
                 counts.ops,
             });
-            return err;
-        };
+            return error.TestExpectedEqual;
+        }
     }
 
-    try std.testing.expect(parsed > ordered_blobs.len);
-    try std.testing.expectEqual(ordered_blobs.len, ordered);
+    try std.testing.expectEqual(names.len, ordered);
     for (prefix_hits) |hits| {
         try std.testing.expect(hits > 0);
     }
+
+    return parsed;
 }
 
 test "floatOps counts the float operations that lack the mark, and refuses a cut module" {

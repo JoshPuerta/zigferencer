@@ -214,6 +214,8 @@ Kernel selection happens at compile time along two options:
    - `simd` / `simd_pf`: vector kernels for AVX2 + FMA or NEON (`simd_pf` adds software prefetching). `auto` selects `simd_pf` on `x86_64` targets with AVX2 and FMA and on `aarch64` targets with NEON, and `naive` otherwise.
    - `vulkan_fused`: records an entire forward step into a single Vulkan command buffer, keeping weights, KV cache, and scratch buffers resident in VRAM.
 
+A third option, `-Dmatmul-input=f32|q8`, names the input form of the quantized matmuls and is orthogonal to the backend. `f32` is the default. Under `q8`, a matmul with a q8 kernel in the build reads its input as 8-bit values in blocks of 32 with one f32 scale each (`src/ops/q8_input.zig` holds the definition), and every other matmul keeps f32. One matmul has a q8 kernel: the IQ2_XXS expert gate-up of the Inkling-2 runner on `vulkan_fused`. The router, the expert downs, and the CPU runners keep f32. A q8 GPU build needs a device with the integer dot product, and it refuses expert frames. `run` logs the form at boot, and `info` prints it.
+
 A GPU binary still needs CPU kernels: for hybrid CPU+GPU execution (`--gpu-layers N`) or fallback to CPU placement (`--gpu-layers 0`). Therefore, a GPU build resolves a companion CPU backend (`simd_pf` if supported by the target, otherwise `naive`).
 
 ```text
@@ -630,6 +632,7 @@ sequenceDiagram
 Every optimization in Zigferencer is gated by a layered verification suite:
 
 - **Scalar reference (`naive`):** The SIMD backends and each GPU kernel struct declare their numerical tolerance relative to `naive` in `OpRequires`. `zig build bench` checks relative error on every kernel and flags failures.
+- **Input forms:** A `-Dmatmul-input=q8` build keeps the bit rules inside the build: a row has the bits of that row alone, and a run repeats its bits. Its q8 kernels equal the scalar definition of `src/ops/q8_input.zig` bit for bit on the software device (`tests/vulkan_q8_input_test.zig`). Against an f32 build, the tests hold the logits inside a bound that adds the 8-bit rounding of each gate-up input to the f32 bound.
 - **Per-kernel GPU checks (`zigferencer-dev gpu-selftest`):** Validates individual Vulkan shaders against CPU reference implementations on randomized shapes and inputs.
 - **Cross-backend and thread-count token hashes (`tools/gate.py`):** `bench-model` computes an FNV-1a hash of the generated greedy token IDs. `gate.py` verifies matching hashes across:
   - `backends`: `naive`, `simd`, and `simd_pf`;

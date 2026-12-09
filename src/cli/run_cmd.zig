@@ -35,6 +35,7 @@ const registry = @import("../core/registry.zig");
 const time = @import("../core/utils/time.zig");
 const vocab_mod = @import("../core/tokenizer/vocab.zig");
 const loader = @import("../io/gguf/loader.zig");
+const q8_input = @import("../ops/q8_input.zig");
 const generate = @import("../runtime/generate.zig");
 const runner_surface = @import("../runtime/runner_surface.zig");
 const thread_policy = @import("../runtime/thread_policy.zig");
@@ -520,9 +521,11 @@ fn logLayerSplit(split: kv_budget.LayerSplit) void {
     log.info("{s}", .{kv_budget.formatLayerSplit(split, &buffer)});
 }
 
-/// Log the op backend of this binary. `zigferencer info` lists every backend and its build flags.
+/// Log the op backend of this binary and the input form of its matmuls. `zigferencer info`
+/// lists every backend and its build flags.
 fn logBackend() void {
     log.info("backend: {s}", .{build_options.ops_backend});
+    log.info("matmul input: {s}", .{q8_input.bootText(fused_build)});
 }
 
 // -- helpers: the turn ------------------------------------------------------
@@ -561,7 +564,7 @@ fn prefillCachedAndStream(runner: anytype, t: *const Turn) !void {
         // The blobs share the namespace of the fused placement of serve.
         const fp = prompt_cache_mod.backendFingerprint(
             prompt_cache_mod.modelFingerprint(b.model.pub_name, b.loaded.fileBytes()),
-            "vulkan_fused",
+            prompt_cache_mod.fused_tag,
         );
         cache_key = prompt_cache_mod.prefixKey(fp, ids);
         cache = PromptCache.init(ctx.gpa, limits.prompt_cache_ram_default);

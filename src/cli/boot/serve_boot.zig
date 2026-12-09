@@ -33,6 +33,7 @@ const registry = @import("../../core/registry.zig");
 const time = @import("../../core/utils/time.zig");
 const vocab_mod = @import("../../core/tokenizer/vocab.zig");
 const loader = @import("../../io/gguf/loader.zig");
+const q8_input = @import("../../ops/q8_input.zig");
 const cpu_ops = @import("../../runtime/cpu_ops.zig");
 const thread_policy = @import("../../runtime/thread_policy.zig");
 const Pool = @import("../../runtime/pool.zig").Pool;
@@ -64,7 +65,8 @@ const mib = 1024 * 1024;
 
 /// Bytes of the widest family tag: the longest family name and the widest KV dtype suffix.
 const cpu_tag = "cpu" ++ cpu_ops.tag_suffix;
-const family_tag_buf_len: usize = @max("vulkan_fused".len, cpu_tag.len) + dtype.kv_tag_suffix_max;
+const fused_tag = prompt_cache_mod.fused_tag;
+const family_tag_buf_len: usize = @max(fused_tag.len, cpu_tag.len) + dtype.kv_tag_suffix_max;
 
 /// The refusal of a thinking budget that no turn can use. It takes the budget and the window.
 const thinking_budget_past_window_fmt = "--thinking-budget {d} is at " ++
@@ -223,7 +225,7 @@ fn schedulerConfig(
 
     // A fused boot starts in the fused namespace, and each placement names its own tag.
     var tag_buffer: [family_tag_buf_len]u8 = undefined;
-    const boot_family = if (fused_build) "vulkan_fused" else cpu_tag;
+    const boot_family = if (fused_build) fused_tag else cpu_tag;
     const boot_tag = familyTag(&tag_buffer, boot_family, b.kvDtype());
 
     var cfg: scheduler_mod.Config = .{
@@ -830,4 +832,28 @@ test "the READY line is one line that names the transport and the address" {
     var unix_w: Io.Writer = .fixed(&unix_buf);
     try printReadyUnix(&unix_w, "/tmp/z.sock");
     try std.testing.expectEqualStrings("READY unix /tmp/z.sock\n", unix_w.buffered());
+}
+
+test "familyTag: the f32 input form keeps the shipped fused tag, and the q8 form has its own" {
+    const f32_name = "vulkan_fused" ++ comptime q8_input.fusedTagSuffix(.f32);
+    const q8_name = "vulkan_fused" ++ comptime q8_input.fusedTagSuffix(.q8);
+    var f32_buf: [q8_name.len + dtype.kv_tag_suffix_max]u8 = undefined;
+    var q8_buf: [q8_name.len + dtype.kv_tag_suffix_max]u8 = undefined;
+
+    // A stored f32 blob stays valid only while these bytes stay the same.
+    try std.testing.expectEqualStrings("vulkan_fused", familyTag(&f32_buf, f32_name, .f32));
+    try std.testing.expectEqualStrings("vulkan_fused:kv=f16", familyTag(&f32_buf, f32_name, .f16));
+
+    const model_fp = prompt_cache_mod.modelFingerprint("m", 1 << 30);
+    for ([_]dtype.KvDtype{ .f32, .f16 }) |kv_dtype| {
+        const f32_tag = familyTag(&f32_buf, f32_name, kv_dtype);
+        const q8_tag = familyTag(&q8_buf, q8_name, kv_dtype);
+        try std.testing.expect(!std.mem.eql(u8, f32_tag, q8_tag));
+        try std.testing.expect(prompt_cache_mod.backendFingerprint(model_fp, f32_tag) !=
+            prompt_cache_mod.backendFingerprint(model_fp, q8_tag));
+    }
+
+    // The boot tag of the build is the tag of its own form.
+    const own_name = if (q8_input.build_form == .q8) q8_name else f32_name;
+    try std.testing.expectEqualStrings(own_name, fused_tag);
 }

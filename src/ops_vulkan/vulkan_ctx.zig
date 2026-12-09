@@ -56,6 +56,10 @@
 //! the device has them. No other path sets the option, so the device of every other path stays
 //! the same.
 //!
+//! Integer dot product. A `-Dmatmul-input=q8` build enables `VK_KHR_shader_integer_dot_product` at
+//! every open, because its q8 kernels call the packed dot product. `init` refuses a device without
+//! the feature. The default build opens the device without the extension.
+//!
 //! One-shot submit. The translation layer makes a native command allocator for each command
 //! buffer, and the paravirtual driver leaks part of it when the buffer is freed. So a one-shot
 //! submit never allocates. It resets `staging_cmd`, and every submit waits before it returns, so
@@ -126,6 +130,7 @@ pub const InitError = error{
     DeviceFunctionsMissing,
     WorkgroupCountBelowMinimum,
     SubgroupSizeUnsupported,
+    IntegerDotProductMissing,
     VulkanLoaderLibraryMissing,
     VulkanLoaderEntryPointMissing,
 } ||
@@ -138,6 +143,9 @@ pub const InitError = error{
 
 /// What a caller states when it opens a context.
 pub const Options = limits.DeviceOptions;
+
+/// Whether the kernels of this build call the packed integer dot product.
+pub const needs_integer_dot = build_options.matmul_input == .q8;
 
 /// The live usage and budget of one memory heap, from VK_EXT_memory_budget.
 pub const HeapBudget = struct {
@@ -273,6 +281,7 @@ pub const Context = struct {
         var has_driver_properties = apiAtLeast12(picked.props.api_version);
         var has_subgroup_size_control = apiAtLeast13(picked.props.api_version);
         var has_pipeline_executable = false;
+        var has_integer_dot = false;
         for (avail_exts) |*ext| {
             const name = std.mem.sliceTo(&ext.extension_name, 0);
             if (std.mem.eql(u8, name, vk.extensions.ext_memory_budget.name)) {
@@ -293,6 +302,10 @@ pub const Context = struct {
 
             if (std.mem.eql(u8, name, vk.extensions.khr_pipeline_executable_properties.name)) {
                 has_pipeline_executable = true;
+            }
+
+            if (std.mem.eql(u8, name, vk.extensions.khr_shader_integer_dot_product.name)) {
+                has_integer_dot = true;
             }
         }
 
@@ -352,8 +365,20 @@ pub const Context = struct {
             return error.WorkgroupCountBelowMinimum;
         }
 
+        // Refuse a device without the integer dot product in a build whose kernels call it.
+        if (comptime needs_integer_dot) {
+            if (!has_integer_dot or !readIntegerDotFeature(vki, picked.device)) {
+                const refusal = "device: this build reads matmul inputs in the q8 form " ++
+                    "(-Dmatmul-input=q8), and its kernels need the integer dot product " ++
+                    "(VK_KHR_shader_integer_dot_product), which the device does not state. " ++
+                    "Use a build with -Dmatmul-input=f32";
+                log.err(refusal, .{});
+                return error.IntegerDotProductMissing;
+            }
+        }
+
         // Create the logical device.
-        var ext_names: [3][*:0]const u8 = undefined;
+        var ext_names: [3 + @as(usize, @intFromBool(needs_integer_dot))][*:0]const u8 = undefined;
         var ext_count: u32 = 0;
         ext_names[ext_count] = vk.extensions.ext_subgroup_size_control.name;
         ext_count += 1;
@@ -374,8 +399,19 @@ pub const Context = struct {
             ext_count += 1;
         }
 
-        const device_info: vk.DeviceCreateInfo = .{
+        // The integer dot struct goes at the head of the chain, so it keeps the links above.
+        var dot_features: vk.PhysicalDeviceShaderIntegerDotProductFeatures = .{
+            .shader_integer_dot_product = .true,
             .p_next = @ptrCast(&v12_features),
+        };
+        if (comptime needs_integer_dot) {
+            ext_names[ext_count] = vk.extensions.khr_shader_integer_dot_product.name;
+            ext_count += 1;
+        }
+        std.debug.assert(ext_count <= ext_names.len);
+
+        const device_info: vk.DeviceCreateInfo = .{
+            .p_next = if (needs_integer_dot) @ptrCast(&dot_features) else @ptrCast(&v12_features),
             .queue_create_info_count = 1,
             .p_queue_create_infos = &queue_create_infos,
             .enabled_extension_count = ext_count,
@@ -850,6 +886,18 @@ fn readPipelineStatsFeature(vki: vk.InstanceWrapper, dev: vk.PhysicalDevice) boo
     };
     vki.getPhysicalDeviceFeatures2(dev, &features2);
     return stats.pipeline_executable_info == .true;
+}
+
+/// Whether the device has the integer dot product. The caller checks that the device states the
+/// extension, because a query of its struct is otherwise invalid.
+fn readIntegerDotFeature(vki: vk.InstanceWrapper, dev: vk.PhysicalDevice) bool {
+    var dot: vk.PhysicalDeviceShaderIntegerDotProductFeatures = .{};
+    var features2: vk.PhysicalDeviceFeatures2 = .{
+        .features = .{},
+        .p_next = @ptrCast(&dot),
+    };
+    vki.getPhysicalDeviceFeatures2(dev, &features2);
+    return dot.shader_integer_dot_product == .true;
 }
 
 /// Refuse a GPU device that cannot run every compute pipeline at the pinned subgroup size. The

@@ -46,6 +46,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const prop = @import("../core/utils/prop.zig");
 const prompt_cache_disk = @import("prompt_cache_disk.zig");
+const q8_input = @import("../ops/q8_input.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.cache);
@@ -65,6 +66,10 @@ const mismatch_level: std.log.Level = if (@import("builtin").is_test) .debug els
 /// Environment variable that relocates the cache directory. A relative path resolves from the
 /// cwd. Unset or empty means `.prompt_cache` under the cwd.
 pub const cache_dir_env = "ZIGFERENCER_CACHE_DIR";
+
+/// The tag of the fused runner family. It names the matmul input form of the build, so a blob of
+/// one form never restores under the other.
+pub const fused_tag = "vulkan_fused" ++ q8_input.fused_tag_suffix;
 
 const default_cache_dir = ".prompt_cache";
 

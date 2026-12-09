@@ -22,11 +22,16 @@
 //! software device, where `precise` keeps every multiply and add apart. Row invariance holds on
 //! any device, because each row runs the same code. Bit parity with the CPU on a hardware
 //! device needs a run on that device, because a compiler can fuse a multiply and an add.
+//!
+//! q8 epilogue. In a `-Dmatmul-input=q8` build the mix and the control have a second blob each
+//! that also writes the q8 form of its output row (`q8_quantize.glsl`) to one more binding. The
+//! runner binds it where the kernel writes the input of the expert gate-up.
 
 const std = @import("std");
 const vk = @import("vulkan");
 const limits = @import("../../core/limits.zig");
 const op_requires = @import("../../core/op_requires.zig");
+const q8_input = @import("../../ops/q8_input.zig");
 const vulkan_ctx = @import("../vulkan_ctx.zig");
 
 const spirv = @import("spirv.zig");
@@ -123,6 +128,48 @@ pub const InklingMix = struct {
     pub fn holds(push: Push) bool {
         assert(push.n_blocks < states_max);
         return push.n_blocks + 1 <= hold_states_max and push.d <= hold_d_max;
+    }
+
+    /// The bindings of the q8 blob: the q8 rows follow `out`.
+    pub const bindings_q8 = bindings + 1;
+
+    /// The widest row of the q8 epilogue: its copy fills `lds_sum`.
+    pub const q8_d_max: u32 = states_max * lanes;
+
+    /// The blob with the q8 epilogue. Only a q8 build has it.
+    pub fn initQ8(ctx: *const vulkan_ctx.Context) InitError!InklingMix {
+        comptime assert(q8_input.build_form == .q8);
+        const spv = &spirv.q8.inkling_mix_q8_spv;
+        return .{ .core = try .init(ctx, spv, bindings_q8, @sizeOf(Push)) };
+    }
+
+    /// `record` of a q8 blob. The caller binds the 6 buffers in `desc_set`.
+    pub fn recordQ8(
+        self: *const InklingMix,
+        cb: vk.CommandBuffer,
+        desc_set: vk.DescriptorSet,
+        push: Push,
+        rows: u32,
+    ) void {
+        assert(self.core.n_bindings == bindings_q8);
+        checkMix(push, rows);
+        checkMixQ8(push);
+        self.core.record(cb, desc_set, std.mem.asBytes(&push), .{ rows, 1, 1 });
+    }
+
+    /// `run` of a q8 blob: stage 5 receives the q8 rows.
+    pub fn runQ8(
+        self: *InklingMix,
+        stages: *const [bindings_q8]Stage,
+        push: Push,
+        rows: u32,
+    ) RunError!void {
+        assert(self.core.n_bindings == bindings_q8);
+        checkMix(push, rows);
+        checkMixQ8(push);
+        checkMixBuffers(stages[0..bindings], push, rows);
+        assert(stages[bindings].bytes.len >= 4 * @as(u64, rows) * q8_input.rowWords(push.d));
+        try self.core.run(stages, std.mem.asBytes(&push), .{ rows, 1, 1 });
     }
 
     pub fn deinit(self: *InklingMix) void {
@@ -273,6 +320,47 @@ pub const InklingControl = struct {
 
     pub fn init(ctx: *const vulkan_ctx.Context) InitError!InklingControl {
         return .{ .core = try .init(ctx, &spirv.inkling_control_spv, bindings, @sizeOf(Push)) };
+    }
+
+    /// The bindings of the q8 blob: the q8 rows follow `out`.
+    pub const bindings_q8 = bindings + 1;
+
+    /// `Q8_D_MAX` of `inkling_control.comp`: the widest row of the q8 epilogue.
+    pub const q8_d_max: u32 = 4096;
+
+    /// The blob with the q8 epilogue. Only a q8 build has it.
+    pub fn initQ8(ctx: *const vulkan_ctx.Context) InitError!InklingControl {
+        comptime assert(q8_input.build_form == .q8);
+        const spv = &spirv.q8.inkling_control_q8_spv;
+        return .{ .core = try .init(ctx, spv, bindings_q8, @sizeOf(Push)) };
+    }
+
+    /// `record` of the q8 blob: one controller, whose rows go to the q8 binding.
+    pub fn recordQ8(
+        self: *const InklingControl,
+        cb: vk.CommandBuffer,
+        desc_set: vk.DescriptorSet,
+        push: Push,
+        rows: u32,
+    ) void {
+        assert(self.core.n_bindings == bindings_q8);
+        checkControl(push, rows, 1);
+        checkControlQ8(push);
+        self.core.record(cb, desc_set, std.mem.asBytes(&push), .{ rows, 1, 1 });
+    }
+
+    /// `run` of the q8 blob: stage 5 receives the q8 rows.
+    pub fn runQ8(
+        self: *InklingControl,
+        stages: *const [bindings_q8]Stage,
+        push: Push,
+        rows: u32,
+    ) RunError!void {
+        assert(self.core.n_bindings == bindings_q8);
+        checkControl(push, rows, 1);
+        checkControlQ8(push);
+        assert(stages[bindings].bytes.len >= 4 * @as(u64, rows) * q8_input.rowWords(push.d));
+        try self.core.run(stages, std.mem.asBytes(&push), .{ rows, 1, 1 });
     }
 
     pub fn deinit(self: *InklingControl) void {
@@ -727,6 +815,19 @@ fn checkMixBuffers(
     const depth_floats = (@as(u64, rows) - 1) * push.depth_rstride +
         (@as(u64, max_block) + 1) * push.d;
     assert(stages[0].bytes.len >= 4 * depth_floats);
+}
+
+/// The q8 epilogue quantizes the row of one query in blocks of 32 from its copy in `lds_sum`.
+fn checkMixQ8(push: InklingMix.Push) void {
+    assert(push.n_queries <= 1);
+    assert(push.d % q8_input.block_values == 0);
+    assert(push.d <= InklingMix.q8_d_max);
+}
+
+/// The q8 epilogue quantizes the row in blocks of 32 from its copy in `lds_row`.
+fn checkControlQ8(push: InklingControl.Push) void {
+    assert(push.d % q8_input.block_values == 0);
+    assert(push.d <= InklingControl.q8_d_max);
 }
 
 fn checkGate(push: InklingGate.Push, rows: u32, ctrls: u32) void {
