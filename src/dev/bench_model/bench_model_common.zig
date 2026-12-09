@@ -21,6 +21,7 @@ const family = zigferencer.family;
 const prefill_chunk = zigferencer.serve_prefill_chunk;
 const build_options = @import("build_options");
 const core_log = zigferencer.log;
+const frames_flags = @import("../expert_frames_flags.zig");
 
 const use_fused = build_options.use_vulkan_fused_ops;
 
@@ -79,6 +80,8 @@ pub const Options = struct {
     force_tokens: ?[]const u8 = null,
     /// Null takes the default of the file.
     draft_max: ?u32 = null,
+    /// The expert frames of the Inkling-2 fused runner. The default keeps every expert resident.
+    frames: frames_flags.Flags = .{},
 
     pub const docs_from = flags_mod.EngineDocs;
     pub const positional = "pub_name";
@@ -372,6 +375,15 @@ fn refuseGpuFlags(io: std.Io, opt: Options) error{UsageError}!void {
         // The device profilers read device timestamps.
         if (opt.profile_prefill) return args.fail(io, "--profile-prefill " ++ need_fused, .{});
         if (opt.profile_decode) return args.fail(io, "--profile-decode " ++ need_fused, .{});
+    }
+
+    if (try frames_flags.budgetOf(io, opt.frames) != null) {
+        if (!use_fused) {
+            return args.fail(io, "the expert frames require -Dops-backend=vulkan_fused", .{});
+        }
+        if (gpu_layers != null) {
+            return args.fail(io, "the expert frames do not combine with --gpu-layers", .{});
+        }
     }
 
     if (gpu_layers != null and (opt.profile_prefill or opt.profile_decode)) {

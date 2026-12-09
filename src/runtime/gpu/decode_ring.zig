@@ -184,6 +184,10 @@ pub const DecodeRing = struct {
         };
         try vkd.queueSubmit(self.ctx.queue, &submits, self.fence);
         self.ring.submit(p.buf, key);
+        // A runner that keeps host state of a recording takes the submit before the next record.
+        if (@hasDecl(@TypeOf(rec), "submitted")) {
+            rec.submitted(p.buf);
+        }
         const t2 = core_log.now();
 
         // Record the predicted next key into the other buffer, which can hold it after a rewind.

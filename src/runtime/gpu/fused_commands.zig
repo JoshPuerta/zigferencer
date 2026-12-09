@@ -117,6 +117,9 @@ pub const FusedCommands = struct {
     wait: record_ring.WaitGuard,
     /// The sum of the submits since `beginProfile`. Null: no profile runs.
     profile: ?ProfileSum,
+    /// The submits of `cmd_buffer` that the queue took. A runner that keeps host state of a
+    /// recording reads it to learn whether a failed step reached the queue.
+    submits: u64 = 0,
 
     /// The value before `initRecording`: empty stages and no command buffer.
     pub fn init(ctx: *const vulkan_ctx.Context, gpu_runner: span.GpuRunner) FusedCommands {
@@ -378,6 +381,7 @@ pub const FusedCommands = struct {
             .{ .command_buffer_count = 1, .p_command_buffers = &cmds },
         };
         try self.ctx.vkd.queueSubmit(self.ctx.queue, &submits, self.fence);
+        self.submits += 1;
     }
 
     /// Wait on the fence of the last submit and store the result in `wait`. A timeout is a broken

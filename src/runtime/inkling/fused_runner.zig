@@ -38,6 +38,20 @@
 //! limits, and a plan past the live device-local budget, each with a typed error and one line,
 //! before the first device allocation. The boot measures the weights with the same walk, so a
 //! weight that no device kernel reads is the same typed refusal there.
+//!
+//! Expert frames. With `Options.frames` the expert matrices live in the frames of a `FrameStore`,
+//! and one `ExpertFrames` table per layer is the control unit. The default is off, and then no
+//! code below touches a table. A step records the prologue of the queued plans before its first
+//! dispatch, and the route ids of each visit into a host stage at its end. After the fence the
+//! host records the picks with `touch`, and `planExchanges` queues the plan of each layer.
+//!
+//! Pending plans. The ring records step t+1 while step t runs, so the plan from the picks of step
+//! t rides in the prologue of step t+2. `held` names the recording that holds the pending plans.
+//! The ring hook `submitted` gives them to the tables when the queue takes that recording. A
+//! recording that the ring drops, resets, or never ends leaves `held` stale, and `syncHeld` then
+//! invalidates the tables and drops the queued plans made on them. So no plan of another epoch
+//! and no second pending plan reaches `record`. A batch step resolves its plans before it returns:
+//! the tables submit when `FusedCommands.submits` moved, and invalidate when it did not.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -68,10 +82,15 @@ const probe_mod = @import("../probe.zig");
 const Checkpoint = @import("checkpoint.zig").Checkpoint;
 const fused_visit = @import("fused_visit.zig");
 const upload = @import("fused_upload.zig");
+const expert_frames = @import("../../core/expert_frames.zig");
+const frame_store = @import("../gpu/frame_store.zig");
+const record_ring = @import("../../core/record_ring.zig");
 
 const ops = @import("../cpu_ops.zig").ops;
 
 const Allocator = std.mem.Allocator;
+const ExpertFrames = expert_frames.ExpertFrames;
+const VramPreflight = fused_commands.VramPreflight;
 const StepRow = step_row.StepRow;
 const StepRowRecord = kernels.StepRowRecord;
 const Layout = fused_visit.Layout;
@@ -83,6 +102,9 @@ const state_lost: u32 = std.math.maxInt(u32);
 const assert = std.debug.assert;
 
 const log = std.log.scoped(.runner);
+
+/// The test runner fails a test that logs an error, and a refusal test expects these lines.
+const refusal_level: std.log.Level = if (builtin.is_test) .debug else .err;
 
 comptime {
     if (!build_options.use_vulkan) {
@@ -144,6 +166,8 @@ pub const InklingFusedRunner = struct {
     probe_kv: []f32,
     /// The position whose decode record fails, so a test can fail a record after a submit.
     fail_record_at: if (builtin.is_test) ?u32 else void,
+    /// The expert frames and their tables. Null: the expert matrices are resident.
+    frames: ?Frames,
 
     /// A reused slot inherits the conv states of the previous conversation unless it is reset.
     pub const has_recurrent_state: bool = true;
@@ -159,7 +183,26 @@ pub const InklingFusedRunner = struct {
         /// The KV rows of each window region. Null: the planner size of the header. A test ring
         /// differs from the plan on purpose, so the VRAM preflight skips such a runner.
         ring_rows: ?u32 = null,
+        /// Null: the expert matrices are resident.
+        frames: ?FramesOption = null,
     };
+
+    /// How init sizes the expert frames.
+    pub const FramesOption = struct {
+        budget: FramesBudget,
+        /// The spare frames of each size class, and the most exchanges of one layer per step.
+        spare_frames: u32 = 8,
+        policy: expert_frames.Policy = .{},
+    };
+
+    pub const FramesBudget = union(enum) {
+        /// Exactly this many device frames per layer, and a host frame for each other expert.
+        device_frames: u32,
+        /// The byte budgets of `planFrames`: device memory and host-visible memory.
+        bytes: struct { device: u64, host: u64 },
+    };
+
+    pub const FramesError = frame_store.PlanError || error{FramesPastExperts};
 
     pub const StepError = step_row.Error || RowError || error{PositionNotNext};
 
@@ -266,11 +309,20 @@ pub const InklingFusedRunner = struct {
         const logit_rows = @min(kv_plan.n_slots, kv_plan.n_streams + 1);
         const layout: Layout = .of(&card, plan.depth_count, logit_rows);
         const kv_layouts = try checkPlan(ctx, &card, &plan, layout, options, ring_rows);
+        const frames_setup: ?FramesSetup = if (options.frames) |fo|
+            try framesSetup(self.arena.allocator(), ctx, loaded, fo)
+        else
+            null;
         if (options.ring_rows == null) {
             const kv_dtype = options.kv_dtype;
             const vram = try vramOf(loaded, layout, kv_plan, kv_dtype, kv_layouts, logit_rows);
             const available = ctx.deviceLocalAvailableBytes();
-            try fused_commands.preflightVram(kv_plan, vram, ctx.driver, available);
+            if (frames_setup) |fs| {
+                const frames_plan = fs.plan(kv_plan);
+                try fused_commands.preflightVram(frames_plan, fs.vram(vram), ctx.driver, available);
+            } else {
+                try fused_commands.preflightVram(kv_plan, vram, ctx.driver, available);
+            }
         } else {
             log.debug("a test ring of {d} rows: the VRAM preflight reads the plan ring only", .{
                 ring_rows,
@@ -310,6 +362,7 @@ pub const InklingFusedRunner = struct {
             .probe_stage = .{ .ctx = ctx },
             .probe_kv = &.{},
             .fail_record_at = if (builtin.is_test) null else {},
+            .frames = null,
         };
         errdefer self.commands.deinit();
         // The weight upload writes the arenas, so they go only after its submits end.
@@ -320,6 +373,10 @@ pub const InklingFusedRunner = struct {
         const needs = downNeeds(loaded);
         try self.kernels.init(ctx, options.kv_dtype, row_matvec_max, needs);
         errdefer self.kernels.deinit();
+        if (frames_setup) |fs| {
+            try self.initFrames(fs, downNeeds(loaded));
+        }
+        errdefer if (kernels.drainStaging(ctx)) self.deinitFrames();
         errdefer self.scratch.deinit();
         try self.scratch.alloc(layout);
         errdefer self.conv.deinit();
@@ -368,6 +425,7 @@ pub const InklingFusedRunner = struct {
         if (!self.commands.drain()) {
             log.err("deinit inkling fused runner: the device objects stay until the process " ++
                 "ends", .{});
+            self.freeFramesHost();
             self.freeHost();
             self.arena.deinit();
             gpa.destroy(self);
@@ -378,6 +436,7 @@ pub const InklingFusedRunner = struct {
         ctx.vkd.destroyDescriptorPool(ctx.device, self.desc_pool, null);
         self.probe_stage.deinit();
         self.freeHost();
+        self.deinitFrames();
         self.memory.deinit();
         if (self.window_kv) |*s| {
             s.deinit();
@@ -430,6 +489,9 @@ pub const InklingFusedRunner = struct {
             return err;
         };
         self.next_pos[0] = pos + 1;
+        if (self.frames) |*f| {
+            try self.notePicks(f, 1);
+        }
 
         const vocab = self.card.vocab_size;
         const t0 = core_log.now();
@@ -456,7 +518,21 @@ pub const InklingFusedRunner = struct {
             }
             const records = [1]StepRowRecord{r.record(0, key.pos)};
             const one: fused_visit.Step = .{ .records = &records, .first_logit = 0 };
-            try r.recordInto(cb, prof, one, null, key.opts.one_time);
+            try r.recordInto(cb, prof, one, null, key.opts.one_time, .{ .ring = key });
+        }
+
+        /// The ring took the recording of `buf`. The tables take the plans that it holds before
+        /// the ring records the next step.
+        pub fn submitted(self: DecodeRec, buf: record_ring.Buf) void {
+            const r = self.runner;
+            const f = if (r.frames) |*f| f else return;
+            const held = f.held orelse return;
+            switch (held) {
+                .batch => unreachable, // A batch step resolves its plans before it returns.
+                .ring => |h| if (h.buf != buf) return,
+            }
+
+            r.submitHeld(f);
         }
     };
 
@@ -486,12 +562,19 @@ pub const InklingFusedRunner = struct {
         const copies: ?fused_visit.ProbeCopies = if (active) try self.probeCopies() else null;
         const copies_ptr: ?*const fused_visit.ProbeCopies = if (copies) |*c| c else null;
         const cb = self.commands.cmd_buffer;
-        try self.recordInto(cb, &self.commands.prof, s, copies_ptr, true);
-        try self.commands.submitWait(.decode_batch);
+        if (self.frames) |*f| {
+            try self.commands.invalidateDecode();
+            self.syncHeld(f);
+        }
+        try self.recordInto(cb, &self.commands.prof, s, copies_ptr, true, .batch);
+        try self.submitStep(.decode_batch, false);
 
         const n_floats = @as(usize, n_logits) * self.card.vocab_size;
         @memcpy(self.logits[0..n_floats], self.commands.stage_out.sliceTyped(f32, n_floats));
         step_row.noteEnds(rows, self.next_pos);
+        if (self.frames) |*f| {
+            try self.notePicks(f, @intCast(rows.len));
+        }
         if (active) {
             try self.deliverProbe(rows, &copies.?, probe);
         }
@@ -575,6 +658,9 @@ pub const InklingFusedRunner = struct {
 
         // Raise the timestamps to `phases` for this call. The ring holds no recording after it.
         try self.commands.invalidateDecode();
+        if (self.frames) |*f| {
+            self.syncHeld(f);
+        }
         const level = self.commands.prof.level;
         try self.commands.prof.reserve(.phases);
         self.commands.prof.setLevel(.phases);
@@ -587,11 +673,14 @@ pub const InklingFusedRunner = struct {
         var records: [rows_max]StepRowRecord = undefined;
         const s = self.stepOf(rows, &records);
         const t0 = std.Io.Clock.Timestamp.now(io, .awake);
-        try self.recordInto(self.commands.cmd_buffer, &self.commands.prof, s, null, true);
+        try self.recordInto(self.commands.cmd_buffer, &self.commands.prof, s, null, true, .batch);
         const t_rec = std.Io.Clock.Timestamp.now(io, .awake);
-        try self.commands.submitWaitUntimed();
+        try self.submitStep(label, true);
         const t_wait = std.Io.Clock.Timestamp.now(io, .awake);
         step_row.noteEnds(rows, self.next_pos);
+        if (self.frames) |*f| {
+            try self.notePicks(f, @intCast(rows.len));
+        }
         const n_floats = @as(usize, n_logits) * self.card.vocab_size;
         @memcpy(self.logits[0..n_floats], self.commands.stage_out.sliceTyped(f32, n_floats));
 
@@ -739,7 +828,8 @@ pub const InklingFusedRunner = struct {
         ops.embedLookup(self.embed.*, token, d, row);
     }
 
-    /// Record the step `s` into `cb` with the timestamps of `prof`.
+    /// Record the step `s` into `cb` with the timestamps of `prof`. With frames on, the prologue
+    /// of the queued plans comes first, and the copy of the route ids comes last.
     fn recordInto(
         self: *Self,
         cb: vk.CommandBuffer,
@@ -747,16 +837,47 @@ pub const InklingFusedRunner = struct {
         s: fused_visit.Step,
         probe: ?*const fused_visit.ProbeCopies,
         one_time: bool,
+        at: Recording,
     ) !void {
         assert(self.sets_fixed);
+        // A batch recording that fails leaves no submit, so its plans go with it.
+        errdefer if (at == .batch) self.abandonBatch();
         const vkd = self.commands.ctx.vkd;
         try vkd.resetCommandBuffer(cb, .{});
         try vkd.beginCommandBuffer(cb, &.{ .flags = .{ .one_time_submit_bit = one_time } });
         prof.begin(cb);
+        if (self.frames) |*f| {
+            self.recordPlans(f, cb, at);
+        }
         const prog = self.program();
         try prog.recordStep(cb, prof, s, probe);
+        if (self.frames) |*f| {
+            fused_visit.recordRouteCopy(&prog, cb, f.route_stage.buffer, @intCast(s.records.len));
+        }
         prof.end(cb);
         try vkd.endCommandBuffer(cb);
+    }
+
+    /// Submit `cmd_buffer` and wait. With frames on, the tables take the plans of the recording
+    /// when the queue took it, and drop them when it did not, also when the step fails.
+    fn submitStep(self: *Self, label: span.GpuLabel, comptime untimed: bool) !void {
+        const before = self.commands.submits;
+        const result = if (untimed)
+            self.commands.submitWaitUntimed()
+        else
+            self.commands.submitWait(label);
+        if (self.frames) |*f| {
+            if (f.held) |held| {
+                assert(held == .batch);
+                if (self.commands.submits != before) {
+                    self.submitHeld(f);
+                } else {
+                    self.dropPlans(f);
+                }
+            }
+        }
+
+        return result;
     }
 
     fn program(self: *Self) fused_visit.Program {
@@ -781,6 +902,7 @@ pub const InklingFusedRunner = struct {
             .stage_out = self.commands.stage_out.buffer,
             .visit_sets = self.visit_sets,
             .shared = &self.shared,
+            .frame_kernels = if (self.frames) |*f| &f.kernels else null,
         };
     }
 
@@ -911,6 +1033,278 @@ pub const InklingFusedRunner = struct {
         return self.probe_kv;
     }
 
+    // -- expert frames --------------------------------------------------
+
+    /// The sum of the counters of every layer. Null: frames are off.
+    pub fn framesTotal(self: *const Self) ?FrameCounters {
+        const f = if (self.frames) |*f| f else return null;
+        var total: FrameCounters = .{};
+        for (f.counters) |c| {
+            total.add(c);
+        }
+
+        // Every layer steps every row, so the rows of the sum are the rows of one layer.
+        total.rows = f.counters[0].rows;
+        return total;
+    }
+
+    /// Write the counters of the expert frames to `w`: the sum, then one line per layer. The
+    /// caller owns the stream and flushes it.
+    pub fn printFrames(self: *const Self, w: *std.Io.Writer) !void {
+        const f = if (self.frames) |*f| f else return;
+        const total = self.framesTotal().?;
+        try w.print("expert frames: device_frames={d} host_frames={d} layers={d} ", .{
+            f.store.dev, f.store.host, f.counters.len,
+        });
+        try total.print(w);
+        for (f.counters, 0..) |c, layer| {
+            try w.print("expert frames layer {d}: ", .{layer});
+            try c.print(w);
+        }
+    }
+
+    /// Drop the ring recordings and the pending plans, then read every frame and every frame
+    /// table back against `source.part(layer, part, expert)`. For tests, between steps.
+    pub fn scrubFrames(self: *Self, source: anytype) !frame_store.Scrub {
+        assert(self.frames != null);
+        const f = &self.frames.?;
+        try self.commands.invalidateDecode();
+        self.syncHeld(f);
+        assert(f.held == null);
+        return f.store.scrub(f.tables, source);
+    }
+
+    /// Give the pending plans of every table to the table: the queue took their recording.
+    fn submitHeld(self: *Self, f: *Frames) void {
+        _ = self;
+        assert(f.held != null);
+        for (f.tables, f.counters) |*table, *c| {
+            if (!table.pending.held) continue;
+
+            const before = table.counters.exchanges;
+            // `held` names this recording, and only it holds the pending plans.
+            table.submit() catch unreachable;
+            c.exchanges += table.counters.exchanges - before;
+        }
+
+        f.held = null;
+    }
+
+    /// Drop the pending plans of every table: their recording never reaches the queue. A queued
+    /// plan of such a layer was made on the dropped view, so it goes too.
+    fn dropPlans(self: *Self, f: *Frames) void {
+        _ = self;
+        assert(f.held != null);
+        for (f.tables, f.queued, f.counters) |*table, *queued, *c| {
+            if (!table.pending.held) continue;
+
+            table.invalidate();
+            c.dropped += 1;
+            if (queued.* != null) {
+                queued.* = null;
+                c.dropped += 1;
+            }
+        }
+
+        f.held = null;
+    }
+
+    /// Drop the pending plans of a ring recording that the ring no longer holds: a reset of its
+    /// buffer, an invalidation, or a failed step dropped it. A submit clears `held` in the hook.
+    fn syncHeld(self: *Self, f: *Frames) void {
+        const held = f.held orelse return;
+        switch (held) {
+            .batch => unreachable, // A batch step resolves its plans before it returns.
+            .ring => |h| if (self.commands.decode.ring.holds(h.buf, h.key)) return,
+        }
+
+        self.dropPlans(f);
+    }
+
+    /// Drop the plans of a batch recording that failed before its submit.
+    fn abandonBatch(self: *Self) void {
+        const f = if (self.frames) |*f| f else return;
+        const held = f.held orelse return;
+        assert(held == .batch);
+        self.dropPlans(f);
+    }
+
+    /// Record the queued plan of each layer into `cb`, before the first dispatch of the step. A
+    /// plan stays queued while another live recording holds the pending plans.
+    fn recordPlans(self: *Self, f: *Frames, cb: vk.CommandBuffer, at: Recording) void {
+        if (f.held) |held| {
+            assert(held == .ring);
+            self.syncHeld(f);
+            if (f.held != null) return;
+        }
+
+        const holder: Held = switch (at) {
+            .batch => .batch,
+            .ring => |key| .{ .ring = .{ .buf = self.ringBuf(cb), .key = key } },
+        };
+        for (f.tables, f.queued, f.counters, 0..) |*table, *queued, *c, layer| {
+            const plan = queued.* orelse continue;
+            queued.* = null;
+            f.store.recordPlan(cb, @intCast(layer), table, plan) catch |err| {
+                log.warn("expert frames: layer {d} refused a plan: {t}", .{ layer, err });
+                c.refused += 1;
+                continue;
+            };
+            assert(table.pending.held);
+            f.held = holder;
+        }
+    }
+
+    /// The ring buffer of the decode command buffer `cb`.
+    fn ringBuf(self: *const Self, cb: vk.CommandBuffer) record_ring.Buf {
+        const cbs = self.commands.decode.cbs;
+        assert(cb == cbs[0] or cb == cbs[1]);
+        return if (cb == cbs[0]) .a else .b;
+    }
+
+    /// Record the picks of the step that the fence ended, and queue the plan of each layer. The
+    /// table equals the device of that step here: its submit came before, and no later submit.
+    fn notePicks(self: *Self, f: *Frames, n: u32) error{RouteIdOutOfRange}!void {
+        assert(n >= 1);
+        assert(n <= self.max_rows);
+        const l = self.layout;
+        const stride = @as(usize, rows_max) * l.used;
+        const ids = f.route_stage.sliceTyped(u32, l.visits * stride);
+        // The ids come from the device, and a bad id indexes past a table.
+        for (self.plan.visits, 0..) |_, v| {
+            for (ids[v * stride ..][0 .. n * l.used]) |e| {
+                if (e >= l.experts) return error.RouteIdOutOfRange;
+            }
+        }
+
+        self.syncHeld(f);
+        const budget = f.option.spare_frames;
+        for (f.tables, f.queued, f.counters, 0..) |*table, *queued, *c, layer| {
+            var gathered: usize = 0;
+            for (self.plan.visits, 0..) |visit, v| {
+                if (visit.layer != layer) continue;
+
+                const picks = ids[v * stride ..][0 .. n * l.used];
+                c.picks += picks.len;
+                c.host_reads += table.misses(picks);
+                table.touch(picks);
+                @memcpy(f.gather[gathered..][0..picks.len], picks);
+                gathered += picks.len;
+            }
+
+            c.rows += n;
+            if (gathered == 0) continue;
+
+            const distinct = expert_frames.unionOf(f.gather[0..gathered], f.distinct);
+            const plan = table.planExchanges(distinct, f.pairs[layer * budget ..][0..budget]);
+            c.deferred += plan.deferred();
+            queued.* = if (plan.pairs.len > 0) plan else null;
+        }
+    }
+
+    fn initFrames(self: *Self, fs: FramesSetup, needs: fused_visit.Kernels.Needs) !void {
+        const gpa = self.gpa;
+        const ctx = self.commands.ctx;
+        const m = self.card.moe.?;
+        const n_layers = self.card.n_layers;
+        const budget = fs.option.spare_frames;
+
+        var fk: fused_visit.FrameKernels = try .init(ctx, needs);
+        errdefer fk.deinit();
+        var store: frame_store.FrameStore = try .init(gpa, ctx, .{
+            .experts = m.experts,
+            .plan = fs.frame_plan,
+            .spare_frames = budget,
+            .layers = fs.strides,
+        });
+        errdefer store.deinit();
+
+        const tables = try gpa.alloc(ExpertFrames, n_layers);
+        var made: usize = 0;
+        errdefer {
+            for (tables[0..made]) |*t| {
+                t.deinit(gpa);
+            }
+            gpa.free(tables);
+        }
+        while (made < n_layers) : (made += 1) {
+            tables[made] = try .init(gpa, .{
+                .experts = m.experts,
+                .frames = m.experts,
+                .dev = fs.frame_plan.dev,
+                .protocol = .read_through,
+                .policy = fs.option.policy,
+                .exchange_budget = budget,
+                .row_picks = m.experts_used,
+            });
+        }
+
+        const queued = try gpa.alloc(?expert_frames.Plan, n_layers);
+        errdefer gpa.free(queued);
+        @memset(queued, null);
+        const pairs = try gpa.alloc(expert_frames.Pair, @as(usize, n_layers) * budget);
+        errdefer gpa.free(pairs);
+        const counters = try gpa.alloc(FrameCounters, n_layers);
+        errdefer gpa.free(counters);
+        @memset(counters, .{});
+
+        // The ids of one layer in one step: its visits times the rows times the picks of a row.
+        var visits_max: usize = 0;
+        for (0..n_layers) |layer| {
+            var count: usize = 0;
+            for (self.plan.visits) |visit| {
+                count += @intFromBool(visit.layer == layer);
+            }
+            visits_max = @max(visits_max, count);
+        }
+        const gather = try gpa.alloc(u32, visits_max * self.max_rows * m.experts_used);
+        errdefer gpa.free(gather);
+        const distinct = try gpa.alloc(u32, m.experts);
+        errdefer gpa.free(distinct);
+        var route_stage: kernels.HostBuffer = .{ .ctx = ctx };
+        errdefer route_stage.deinit();
+        try route_stage.ensure(4 * @as(u64, self.layout.visits) * rows_max * m.experts_used);
+
+        self.frames = .{
+            .option = fs.option,
+            .kernels = fk,
+            .store = store,
+            .tables = tables,
+            .queued = queued,
+            .pairs = pairs,
+            .held = null,
+            .route_stage = route_stage,
+            .gather = gather,
+            .distinct = distinct,
+            .counters = counters,
+        };
+    }
+
+    /// Free the frames. The caller drained every submit.
+    fn deinitFrames(self: *Self) void {
+        const f = if (self.frames) |*f| f else return;
+        f.route_stage.deinit();
+        f.store.deinit();
+        f.kernels.deinit();
+        self.freeFramesHost();
+    }
+
+    /// Free the host memory of the frames alone. After a failed drain the device objects stay.
+    fn freeFramesHost(self: *Self) void {
+        const f = if (self.frames) |*f| f else return;
+        const gpa = self.gpa;
+        for (f.tables) |*t| {
+            t.deinit(gpa);
+        }
+        gpa.free(f.tables);
+        gpa.free(f.queued);
+        gpa.free(f.pairs);
+        gpa.free(f.counters);
+        gpa.free(f.gather);
+        gpa.free(f.distinct);
+        self.frames = null;
+    }
+
     // -- helpers: init --------------------------------------------------
 
     fn allocHost(self: *Self) !void {
@@ -947,7 +1341,10 @@ pub const InklingFusedRunner = struct {
     /// Size the arenas in a dry run of the walk, then upload every weight through one stage.
     fn uploadWeights(self: *Self, loaded: *const loader.Loaded) !void {
         const ctx = self.commands.ctx;
-        const largest = try upload.planArenas(&self.memory, &self.card, loaded.tensors);
+        const largest = if (self.frames != null)
+            try upload.planResidentArenas(&self.memory, &self.card, loaded.tensors, .on_demand)
+        else
+            try upload.planArenas(&self.memory, &self.card, loaded.tensors);
         const bytes = gpu_weights.stageBytes(
             .{ .small = largest.small, .quants = largest.quants },
             self.commands.swap_chunk_bytes,
@@ -964,11 +1361,18 @@ pub const InklingFusedRunner = struct {
             .stage = &stage,
             .layers = self.layers,
             .head = &self.head,
+            .on_demand = if (self.frames) |*f| .{ .store = &f.store, .tables = f.tables } else null,
         };
         defer sink.deinit();
         self.head.zero_bias = null;
         try upload.walk(&self.card, loaded.tensors, &sink);
-        self.memory.assertFull(try upload.weightBytes(&self.card, loaded.tensors));
+        if (self.frames) |*f| {
+            try f.store.finishFill(f.tables);
+            const homes = try upload.homeBytes(&self.card, loaded.tensors, .on_demand);
+            self.memory.assertFull(homes.resident);
+        } else {
+            self.memory.assertFull(try upload.weightBytes(&self.card, loaded.tensors));
+        }
         if (sink.past_range > 0) {
             log.info("{d} weight views pass the reported storage range", .{sink.past_range});
         }
@@ -999,6 +1403,177 @@ pub const InklingFusedRunner = struct {
         log.debug("inkling fused runner: {d} sets, {d} descriptors", counts);
     }
 };
+
+/// The counters of the expert frames of one layer. They only count up.
+pub const FrameCounters = struct {
+    /// The rows that the layer stepped.
+    rows: u64 = 0,
+    /// The (row, rank) picks of every visit: the expert reads of the grouped linears.
+    picks: u64 = 0,
+    /// The picks that a kernel read from a host frame. The other picks read a device frame.
+    host_reads: u64 = 0,
+    exchanges: u64 = 0,
+    /// The host picks that the exchange budget left in their host frames.
+    deferred: u64 = 0,
+    /// The plans that `record` refused. The sequence of the header keeps it at zero.
+    refused: u64 = 0,
+    /// The pending plans and the queued plans that a dropped recording took with it.
+    dropped: u64 = 0,
+
+    pub fn add(self: *FrameCounters, other: FrameCounters) void {
+        inline for (std.meta.fields(FrameCounters)) |field| {
+            @field(self, field.name) += @field(other, field.name);
+        }
+    }
+
+    fn print(self: FrameCounters, w: *std.Io.Writer) !void {
+        try w.print(
+            "rows={d} picks={d} host_reads={d} exchanges={d} deferred={d} refused={d} " ++
+                "dropped={d}\n",
+            .{
+                self.rows,     self.picks,   self.host_reads, self.exchanges,
+                self.deferred, self.refused, self.dropped,
+            },
+        );
+    }
+};
+
+/// The recording that holds the pending plans of the tables.
+const Held = union(enum) {
+    /// The batch recording of `cmd_buffer`. It resolves before its step returns.
+    batch,
+    /// The ring buffer and the key of its recording.
+    ring: struct { buf: record_ring.Buf, key: gpu_profile.DecodeKey },
+};
+
+/// The kind of a recording, for `recordInto`.
+const Recording = union(enum) {
+    batch,
+    ring: gpu_profile.DecodeKey,
+};
+
+/// The expert frames of a runner: the bytes, the tables, and the plans between the steps.
+const Frames = struct {
+    option: InklingFusedRunner.FramesOption,
+    kernels: fused_visit.FrameKernels,
+    store: frame_store.FrameStore,
+    /// The frame table of each layer: the control unit.
+    tables: []ExpertFrames,
+    /// The plan of each layer from the picks of the last fenced step, not yet recorded.
+    queued: []?expert_frames.Plan,
+    /// The pairs of the queued plans: `spare_frames` per layer.
+    pairs: []expert_frames.Pair,
+    /// The recording that holds the pending plans. Null: no table holds a pending plan.
+    held: ?Held,
+    /// The expert ids of each visit of the last step, at the scratch layout of `route_ids`.
+    route_stage: kernels.HostBuffer,
+    /// The ids of one layer over its visits in one step, and their distinct ids.
+    gather: []u32,
+    distinct: []u32,
+    counters: []FrameCounters,
+};
+
+/// The frame plan of a file and the device bytes that it adds to the preflight.
+const FramesSetup = struct {
+    option: InklingFusedRunner.FramesOption,
+    frame_plan: expert_frames.FramePlan,
+    /// The part strides of each layer, in the arena of the runner.
+    strides: []const []const u64,
+    /// The resident weights, the device frames, the spare frames, and the frame tables.
+    weights: u64,
+
+    fn vram(self: FramesSetup, resident: VramPreflight) VramPreflight {
+        var out = resident;
+        out.weights = self.weights;
+        return out;
+    }
+
+    /// The KV plan with the weights of the frames in place of the resident weights. The planner
+    /// sized the window with every expert resident, so the window keeps a margin.
+    fn plan(self: FramesSetup, kv_plan: kv_budget.KvPlan) kv_budget.KvPlan {
+        var out = kv_plan;
+        out.vram.weights = self.weights;
+        return out;
+    }
+};
+
+/// The frame plan of `option` on the file, or the typed refusal with one line. Each budget form
+/// maps through `planFrames`, so a short budget refuses before the first allocation.
+fn framesSetup(
+    arena: Allocator,
+    ctx: *const vulkan_ctx.Context,
+    loaded: *const loader.Loaded,
+    option: InklingFusedRunner.FramesOption,
+) !FramesSetup {
+    const card = &loaded.card;
+    const m = card.moe.?;
+    const n_layers = card.n_layers;
+    if (option.spare_frames > limits.moe_experts_max) {
+        refuse("expert frames: {d} spare frames, and the most is {d}", .{
+            option.spare_frames, limits.moe_experts_max,
+        });
+        return error.FramesPastExperts;
+    }
+
+    const shapes = try arena.alloc(upload.FrameShape, n_layers);
+    try upload.frameShapes(card, loaded.tensors, shapes);
+    const frame_bytes = try arena.alloc(u64, n_layers);
+    const strides = try arena.alloc([]const u64, n_layers);
+    var row_bytes: u64 = 0;
+    var class_bytes: u64 = 0;
+    for (shapes, frame_bytes, strides, 0..) |*shape, *bytes, *parts, layer| {
+        bytes.* = shape.frameBytes();
+        parts.* = shape.parts();
+        row_bytes += bytes.*;
+        if (std.mem.indexOfScalar(u64, frame_bytes[0..layer], bytes.*) == null) {
+            class_bytes += bytes.*;
+        }
+    }
+
+    // A count of device frames is the byte budgets that give exactly that count.
+    const device_bytes: u64, const host_bytes: u64 = switch (option.budget) {
+        .device_frames => |dev| blk: {
+            if (dev > m.experts) {
+                refuse(
+                    "expert frames: {d} device frames per layer, and the file has {d} experts",
+                    .{ dev, m.experts },
+                );
+                return error.FramesPastExperts;
+            }
+            const spare = option.spare_frames * class_bytes;
+            break :blk .{ spare + dev * row_bytes, (m.experts - dev) * row_bytes };
+        },
+        .bytes => |b| .{ b.device, b.host },
+    };
+    const plan = try frame_store.planOrRefuse(.{
+        .frame_bytes = frame_bytes,
+        .experts = m.experts,
+        .device_bytes = device_bytes,
+        .host_bytes = host_bytes,
+        .spare_frames = option.spare_frames,
+        .protocol = .read_through,
+        .row_picks = m.experts_used,
+    });
+    if (option.budget == .device_frames) assert(plan.dev == option.budget.device_frames);
+
+    const homes = try upload.homeBytes(card, loaded.tensors, .on_demand);
+    const stride = frame_store.tableStride(m.experts, ctx.buffer_limits.offset_alignment);
+    const table_bytes = n_layers * stride;
+    return .{
+        .option = option,
+        .frame_plan = plan,
+        .strides = strides,
+        .weights = homes.resident + plan.device_bytes + table_bytes,
+    };
+}
+
+/// Log a refusal line at the level of `refusal_level`.
+fn refuse(comptime fmt: []const u8, args: anytype) void {
+    switch (refusal_level) {
+        .err => log.err(fmt, args),
+        else => log.debug(fmt, args),
+    }
+}
 
 /// The KV layouts of a plan: the global regions and the window regions. Null: no visit takes it.
 const KvLayouts = struct {

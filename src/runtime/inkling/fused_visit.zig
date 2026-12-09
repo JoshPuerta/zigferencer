@@ -370,6 +370,45 @@ pub const Kernels = struct {
     }
 };
 
+/// The frame forms of the grouped expert linears. A runner with expert frames builds them.
+pub const FrameKernels = struct {
+    gate_up: kernels.LinearGroup,
+    down_iq4: ?kernels.LinearGroup,
+    down_q2: ?kernels.LinearGroup,
+
+    pub fn init(ctx: *const vulkan_ctx.Context, needs: Kernels.Needs) !FrameKernels {
+        var gate_up: kernels.LinearGroup = try .init(ctx, .iq2_xxs_situ_frames);
+        errdefer gate_up.deinit();
+        var down_iq4: ?kernels.LinearGroup = if (needs.iq4_nl)
+            try .init(ctx, .iq4_nl_frames)
+        else
+            null;
+        errdefer if (down_iq4) |*g| g.deinit();
+        const down_q2: ?kernels.LinearGroup = if (needs.q2_0)
+            try .init(ctx, .q2_0_frames)
+        else
+            null;
+        return .{ .gate_up = gate_up, .down_iq4 = down_iq4, .down_q2 = down_q2 };
+    }
+
+    pub fn deinit(self: *FrameKernels) void {
+        if (self.down_q2) |*g| {
+            g.deinit();
+        }
+        if (self.down_iq4) |*g| {
+            g.deinit();
+        }
+        self.gate_up.deinit();
+    }
+
+    fn down(self: *const FrameKernels, quant: upload.DownQuant) *const kernels.LinearGroup {
+        return switch (quant) {
+            .iq4_nl => &self.down_iq4.?,
+            .q2_0 => &self.down_q2.?,
+        };
+    }
+};
+
 /// The sets of one visit. A null handle: the visit records no such dispatch.
 pub const VisitSets = struct {
     mix_attn: vk.DescriptorSet = .null_handle,
@@ -491,6 +530,8 @@ pub const Program = struct {
     stage_out: vk.Buffer,
     visit_sets: []VisitSets,
     shared: *SharedSets,
+    /// The frame forms of the expert linears. Null: the expert matrices are resident.
+    frame_kernels: ?*const FrameKernels = null,
 
     // -- sets ---------------------------------------------------------------
 
@@ -654,6 +695,28 @@ pub const Program = struct {
         sets.topk = try b.make(k.topk.pipeline.set_layout, &.{
             s.whole(.route_logits), w.bias, s.whole(.route_ids), s.whole(.route_weights),
         });
+        if (w.frames) |*f| {
+            try self.bindFrames(b, sets, f);
+        } else {
+            try self.bindResident(b, sets, w);
+        }
+        sets.sum_conv = try b.make(k.sum_conv.core.pipeline.set_layout, &.{
+            s.whole(.rows),   s.whole(.downs), s.whole(.route_weights), w.ffn_post_conv, self.conv,
+            s.whole(.ffn_in), s.whole(.cur),   s.whole(.depth),
+        });
+    }
+
+    /// The sets of the resident expert linears of a visit.
+    fn bindResident(
+        self: *const Program,
+        b: *Binder,
+        sets: *VisitSets,
+        w: *const upload.LayerWeights,
+    ) !void {
+        const s = self.scratch;
+        const k = self.kernels;
+        const r: u64 = rows_max;
+        const d: u64 = self.layout.d;
         sets.gate_up = try b.make(k.gate_up.setLayout(), &.{
             s.view(.normed, 0, r * d), w.gate_up.plane(0), w.gate_up.plane(1),
             w.gate_up.plane(2),        s.whole(.act),      s.whole(.offsets),
@@ -669,10 +732,33 @@ pub const Program = struct {
                 s.whole(.offsets), s.whole(.order), s.whole(.used),
             }),
         };
-        sets.sum_conv = try b.make(k.sum_conv.core.pipeline.set_layout, &.{
-            s.whole(.rows),   s.whole(.downs), s.whole(.route_weights), w.ffn_post_conv, self.conv,
-            s.whole(.ffn_in), s.whole(.cur),   s.whole(.depth),
+    }
+
+    /// The sets of the frame forms of the expert linears of a visit. The binding order of a frame
+    /// quant is the order of its resident quant, then the host parts, then the frame table. The
+    /// views do not move after the boot, so the sets stay valid over every exchange.
+    fn bindFrames(
+        self: *const Program,
+        b: *Binder,
+        sets: *VisitSets,
+        f: *const upload.LayerFrames,
+    ) !void {
+        const s = self.scratch;
+        const fk = self.frame_kernels.?;
+        const r: u64 = rows_max;
+        const d: u64 = self.layout.d;
+        const gate_up = &fk.gate_up;
+        const gate_up_infos = frameInfos(gate_up, &f.gate_up, .{
+            s.view(.normed, 0, r * d), s.whole(.act),  s.whole(.offsets),
+            s.whole(.order),           s.whole(.used),
         });
+        sets.gate_up = try b.make(gate_up.setLayout(), gate_up_infos.slice());
+        const down = fk.down(f.down_quant);
+        const down_infos = frameInfos(down, &f.down, .{
+            s.whole(.act),   s.whole(.downs), s.whole(.offsets),
+            s.whole(.order), s.whole(.used),
+        });
+        sets.down_group = try b.make(down.setLayout(), down_infos.slice());
     }
 
     /// The K and V regions of the visit: every slot of its region index.
@@ -1177,7 +1263,12 @@ pub const Program = struct {
         // The router, the picks, and the groups close on `ffn_norm`, so the `gate_up_proj` line
         // times the expert linear alone.
         prof.mark(cb, .initOne(.ffn_norm), null);
-        self.kernels.gate_up.recordInto(cb, sets.gate_up, .{
+        const frames = self.layers[visit.layer].frames;
+        const gate_up = if (frames != null)
+            &self.frame_kernels.?.gate_up
+        else
+            &self.kernels.gate_up;
+        gate_up.recordInto(cb, sets.gate_up, .{
             .k = l.d,
             .n = 2 * l.ffn,
             .experts = l.experts,
@@ -1198,9 +1289,13 @@ pub const Program = struct {
             .used = l.used,
             .pair_div = 1,
         };
-        switch (self.layers[visit.layer].down) {
-            .iq4_nl => self.kernels.down_iq4.?.recordInto(cb, sets.down_group, down),
-            .q2_0 => self.kernels.down_q2.?.recordInto(cb, sets.down_group, down),
+        if (frames) |f| {
+            self.frame_kernels.?.down(f.down_quant).recordInto(cb, sets.down_group, down);
+        } else {
+            switch (self.layers[visit.layer].down) {
+                .iq4_nl => self.kernels.down_iq4.?.recordInto(cb, sets.down_group, down),
+                .q2_0 => self.kernels.down_q2.?.recordInto(cb, sets.down_group, down),
+            }
         }
         barrierShader(vkd, cb);
         prof.mark(cb, .initOne(.down_proj), null);
@@ -1323,6 +1418,72 @@ pub const Program = struct {
         fused_layer_kernels.recordMatmul(cb, &self.kernels.linear, quant, set, name, shape);
     }
 };
+
+/// The bindings of one set of a frame quant, at most `LinearGroup.bindings_max`.
+const FrameInfos = struct {
+    infos: [kernels.LinearGroup.bindings_max]View,
+    len: u32,
+
+    fn slice(self: *const FrameInfos) []const View {
+        return self.infos[0..self.len];
+    }
+};
+
+/// The bindings of a frame quant: the input, the device parts, the four step buffers (the output,
+/// the offsets, the order, the used list), the decode table of an IQ quant, the host parts, and
+/// the frame table.
+fn frameInfos(
+    kernel: *const kernels.LinearGroup,
+    w: *const kernels.LinearGroup.FrameWeight,
+    step: [5]View,
+) FrameInfos {
+    assert(kernel.quant.frames);
+    const parts = kernel.quant.weightViews();
+    var out: FrameInfos = .{ .infos = undefined, .len = 0 };
+    const add = struct {
+        fn one(o: *FrameInfos, v: View) void {
+            o.infos[o.len] = v;
+            o.len += 1;
+        }
+    }.one;
+    add(&out, step[0]);
+    for (w.device[0..parts]) |v| {
+        add(&out, v);
+    }
+    for (step[1..]) |v| {
+        add(&out, v);
+    }
+    if (kernel.tableView()) |v| {
+        add(&out, v);
+    }
+    for (w.host[0..parts]) |v| {
+        add(&out, v);
+    }
+    add(&out, w.table);
+    assert(out.len == kernel.quant.bindings());
+    return out;
+}
+
+/// Copy the expert ids of the first `n` rows of each visit into `stage`, at the scratch layout:
+/// visit v at `v * rows_max * used` ids. One copy call holds a region per visit.
+pub fn recordRouteCopy(prog: *const Program, cb: vk.CommandBuffer, stage: vk.Buffer, n: u32) void {
+    const l = prog.layout;
+    assert(n >= 1);
+    assert(n <= rows_max);
+    assert(l.visits <= limits.max_layer_visits);
+    var regions: [limits.max_layer_visits]vk.BufferCopy = undefined;
+    const visit_bytes = 4 * @as(u64, rows_max) * l.used;
+    for (regions[0..l.visits], 0..) |*region, v| {
+        region.* = .{
+            .src_offset = v * visit_bytes,
+            .dst_offset = v * visit_bytes,
+            .size = 4 * @as(u64, n) * l.used,
+        };
+    }
+
+    barrierShaderToTransfer(prog.ctx.vkd, cb);
+    prog.ctx.vkd.cmdCopyBuffer(cb, prog.scratch.buffer(.route_ids), stage, regions[0..l.visits]);
+}
 
 /// The offsets and the row strides of the projection outputs of a visit in `proj`. One input:
 /// each row holds the whole stack. Three inputs: part p of every row sits in region p, and the

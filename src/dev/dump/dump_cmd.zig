@@ -58,6 +58,7 @@ const StepRow = step_row.StepRow;
 
 const dump_probe = @import("dump_probe.zig");
 const logits_file = @import("../bench_model/bench_model_logits.zig");
+const frames_flags = @import("../expert_frames_flags.zig");
 
 const log = std.log.scoped(.dump);
 
@@ -95,6 +96,8 @@ const Flags = struct {
     prefill_chunk: u32 = limits.max_prefill_chunk,
     kv_dtype: dtype.KvDtype = .f32,
     threads: ?u32 = null,
+    /// The expert frames of the GPU runner. The default keeps every expert resident.
+    frames: frames_flags.Flags = .{},
 
     pub const positional = "model";
     pub const help: args.Help = .{
@@ -220,6 +223,9 @@ pub fn run(ctx: context.Context) !void {
     }
     if (flags.backend == .gpu and !fused_build) {
         return args.fail(io, "--backend gpu needs a build with -Dops-backend=vulkan_fused", .{});
+    }
+    if (try frames_flags.budgetOf(io, flags.frames) != null and flags.backend != .gpu) {
+        return args.fail(io, "the expert frames need --backend gpu", .{});
     }
 
     const visits = try visitsOf(io, flags);
@@ -562,13 +568,23 @@ fn runGpu(
         const ctxp = try boot_resources.openDevice(ctx);
         defer ctxp.deinit();
         const total: u32 = @intCast(turn.prompt.len + turn.fed);
+        const frames = try frames_flags.budgetOf(ctx.io, flags.frames);
         const runner = try GpuRunner.initOptions(ctx.gpa, ctxp, loaded, .{
             .plan = try gpuPlan(ctx.io, loaded, ctxp, flags.kv_dtype, total),
             .kv_dtype = flags.kv_dtype,
             .max_rows = turn.prefill_chunk,
+            .frames = if (frames) |budget| .{
+                .budget = frames_flags.runnerBudget(GpuRunner.FramesBudget, budget),
+            } else null,
         });
         defer runner.deinit();
         try dumpRun(D, ctx, flags, path, loaded, selection, turn, runner, 0);
+        if (frames != null) {
+            var buf: [256]u8 = undefined;
+            var fw: Io.File.Writer = .initStreaming(.stdout(), ctx.io, &buf);
+            try runner.printFrames(&fw.interface);
+            try fw.interface.flush();
+        }
     }
 }
 
@@ -1491,6 +1507,68 @@ test "dumpTurn: the GPU dump has the CPU checkpoints except the listed ones, and
             want[ids_at..][0 .. 4 * moe.experts_used],
             got[ids_at..][0 .. 4 * moe.experts_used],
         );
+    }
+}
+
+test "dumpTurn: a GPU dump with expert frames writes the bytes of a dump with frames off" {
+    if (comptime !fused_build) return error.SkipZigTest;
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const loaded = try tinyLoaded(arena);
+
+    const prompt = [_]u32{ 1, 4, 2, 7, 0, 3, 5 };
+    const forced = [_]u32{ 3, 6, 2, 2, 5 };
+    const total: u32 = prompt.len + forced.len;
+    const targets = [_]u32{ 3, total - 1 };
+    const turn: Turn = .{
+        .prompt = &prompt,
+        .forced = &forced,
+        .fed = forced.len,
+        .prefill_chunk = 4,
+        .targets = &targets,
+    };
+
+    const options = try testDeviceOptions();
+    var ctx = zigferencer.vulkan_ctx.Context.init(testing.allocator, options) catch |e| switch (e) {
+        error.NoVulkanDevice,
+        error.NoComputeQueue,
+        error.InitializationFailed,
+        error.IncompatibleDriver,
+        error.FeatureNotPresent,
+        => return error.SkipZigTest,
+        else => return e,
+    };
+    defer ctx.deinit();
+
+    // Frames off, then every expert on the device, then no device frame at all.
+    const counts = [_]?u32{ null, loaded.card.moe.?.experts, 0 };
+    var files: [counts.len][2][]const u8 = undefined;
+    for (counts, &files) |count, *out| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const runner = try GpuRunner.initOptions(testing.allocator, &ctx, &loaded, .{
+            .plan = try gpuPlan(testing.io, &loaded, &ctx, .f32, total),
+            .kv_dtype = .f32,
+            .max_rows = turn.prefill_chunk,
+            .frames = if (count) |n| .{ .budget = .{ .device_frames = n } } else null,
+        });
+        defer runner.deinit();
+        var fed: [forced.len]u32 = undefined;
+        try writeDump(arena, tmp.dir, runner, turn, &fed);
+        const limit: Io.Limit = .limited(1 << 22);
+        out[0] = try tmp.dir.readFileAlloc(testing.io, "dump/data.bin", arena, limit);
+        out[1] = try tmp.dir.readFileAlloc(testing.io, "routes.bin", arena, limit);
+        if (count == 0) {
+            const c = runner.framesTotal().?;
+            try testing.expectEqual(c.picks, c.host_reads);
+        }
+    }
+
+    for (files[1..]) |got| {
+        try testing.expectEqualSlices(u8, files[0][0], got[0]);
+        try testing.expectEqualSlices(u8, files[0][1], got[1]);
     }
 }
 

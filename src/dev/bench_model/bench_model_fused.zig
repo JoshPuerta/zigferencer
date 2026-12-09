@@ -18,6 +18,8 @@ const draft_round = zigferencer.draft_round;
 const limits = zigferencer.limits;
 const StepRow = zigferencer.step_row.StepRow;
 const device_placement = zigferencer.resolve.device_placement;
+const args = zigferencer.cli.args;
+const frames_flags = @import("../expert_frames_flags.zig");
 
 comptime {
     if (!build_options.use_vulkan_fused_ops) {
@@ -52,11 +54,16 @@ pub fn bench(comptime Family: type, b: *const Bench) !void {
         ctxp,
         false,
     );
-    const runner = if (comptime zigferencer.runner_surface.hasDraftEntries(Family.Fused))
+    const frames = try frames_flags.budgetOf(ctx.io, opt.frames);
+    const runner = if (frames) |budget|
+        try initFrames(Family.Fused, b, ctxp, f.plan, budget)
+    else if (comptime zigferencer.runner_surface.hasDraftEntries(Family.Fused))
         try Family.Fused.initDrafts(ctx.gpa, ctxp, b.loaded, f.plan, kv_dtype, draft_rows)
     else
         try Family.Fused.init(ctx.gpa, ctxp, b.loaded, f.plan, kv_dtype);
     defer runner.deinit();
+    // The counters of the expert frames follow the report of the runs or of the profile.
+    defer if (frames != null) printFrames(runner, ctx.io);
 
     const v = try vocab_mod.buildFromParsed(ctx.arena, b.loaded.parsed);
     const prompt_ids = try exec.promptIds(b, &v, runner.max_seq);
@@ -84,6 +91,37 @@ pub fn place(b: *const Bench, ctxp: *vulkan_ctx_mod.Context) !device_placement.F
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/// The runner with the expert frames of `budget`, or a usage error for a runner without them.
+fn initFrames(
+    comptime Runner: type,
+    b: *const Bench,
+    ctxp: *vulkan_ctx_mod.Context,
+    plan: zigferencer.kv_budget.KvPlan,
+    budget: frames_flags.Budget,
+) !*Runner {
+    if (comptime !@hasDecl(Runner, "FramesOption")) {
+        const io = b.ctx.io;
+        return args.fail(io, "the expert frames run on the Inkling-2 fused runner alone", .{});
+    } else {
+        return Runner.initOptions(b.ctx.gpa, ctxp, b.loaded, .{
+            .plan = plan,
+            .kv_dtype = b.kvDtype(),
+            .frames = .{ .budget = frames_flags.runnerBudget(Runner.FramesBudget, budget) },
+        });
+    }
+}
+
+/// Print the counters of the expert frames. A failed write of a report line is not a failure of
+/// the bench, and this runs in a `defer`.
+fn printFrames(runner: anytype, io: Io) void {
+    if (comptime @hasDecl(std.meta.Child(@TypeOf(runner)), "printFrames")) {
+        var buf: [256]u8 = undefined;
+        var fw: Io.File.Writer = .initStreaming(.stdout(), io, &buf);
+        runner.printFrames(&fw.interface) catch {};
+        fw.interface.flush() catch {};
+    }
+}
 
 /// One prefill chunk and one decode step before the timed runs. The two profile
 /// flags print the stage breakdown of these dispatches, and the runs follow.

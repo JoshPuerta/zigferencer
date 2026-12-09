@@ -31,6 +31,7 @@ test {
     _ = @import("gpu_selftest/gpu_selftest_rate.zig");
     _ = @import("dump/dump_cmd.zig");
     _ = @import("dump/dump_probe.zig");
+    _ = @import("expert_frames_flags.zig");
     _ = @import("gpu_selftest/gpu_selftest_roof.zig");
     _ = @import("gpu_selftest/gpu_selftest_span.zig");
     _ = @import("gpu_selftest/gpu_selftest_moe.zig");
