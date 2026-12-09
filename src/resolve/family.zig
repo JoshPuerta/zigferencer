@@ -36,6 +36,7 @@ const cpu_profile = @import("../runtime/cpu_profile.zig");
 const InklingRunner = @import("../runtime/inkling/runner.zig").InklingRunner;
 const inkling_weights = @import("../runtime/inkling/weights.zig");
 const qwen4_weights = @import("../runtime/qwen4/weights.zig");
+const Qwen4Runner = @import("../runtime/qwen4/runner.zig").Qwen4Runner;
 const weight_check = @import("../runtime/weight_check.zig");
 const layer_kernels = @import("../runtime/layer_kernels.zig");
 const llama_layer = @import("../runtime/llama_layer.zig");
@@ -47,6 +48,10 @@ const fused_build = build_options.use_vulkan_fused_ops;
 const fused_runner = if (fused_build) @import("../runtime/gpu/fused_runner.zig") else void;
 const inkling_fused = if (fused_build) @import("../runtime/inkling/fused_runner.zig") else void;
 const hybrid_runner = if (fused_build) @import("../runtime/hybrid_runner.zig") else void;
+
+// The SIMD GDN has no sigmoid output gate, so the Qwen4 runner takes the scalar backend alone. A
+// GPU build runs its CPU runners on the SIMD backend.
+const naive_cpu = !build_options.cpu_ops_simd and !build_options.cpu_ops_simd_pf and !fused_build;
 
 const log = std.log.scoped(.family);
 
@@ -139,6 +144,16 @@ pub fn refuseNoRunner(arch: loader.Arch) error{UnsupportedArchitecture} {
     switch (refusal_level) {
         .err => log.err(fmt, .{arch}),
         else => log.debug(fmt, .{arch}),
+    }
+
+    // An entry can state the builds that hold its runner.
+    switch (arch) {
+        inline else => |a| if (comptime @hasDecl(Of(a), "runner_builds")) {
+            switch (refusal_level) {
+                .err => log.err("{s}", .{Of(a).runner_builds}),
+                else => log.debug("{s}", .{Of(a).runner_builds}),
+            }
+        },
     }
 
     return error.UnsupportedArchitecture;
@@ -344,10 +359,22 @@ const Inkling = struct {
 
 const Qwen4 = struct {
     pub const name = "qwen4";
-    // The loader, the card, and the weight table exist, and the runners do not.
-    pub const Cpu = void;
+    pub const Cpu = if (naive_cpu) Qwen4Runner else void;
     pub const Fused = void;
     pub const Hybrid = void;
+    pub const profile_family: cpu_profile.Family = .qwen;
+
+    /// The line of the refusal of a build without the runner.
+    pub const runner_builds = "the qwen4exp runner runs on the scalar CPU backend alone. " ++
+        "Build with -Dops-backend=naive to run the file";
+
+    // A build that names the entry checks its runner. The runner holds the recurrent states.
+    comptime {
+        if (Cpu != void) {
+            runner_surface.requireSurface(Cpu, kv_budget.KvPlan);
+            runner_surface.requireRecurrentState(Cpu);
+        }
+    }
 
     pub const fused_warmup = false;
 
@@ -506,9 +533,14 @@ test "wholeModelLayers: a looped family takes every layer or none, and a split r
 }
 
 test "no runner: a family with a card and no runner refuses every boot, and the others pass" {
-    try std.testing.expect(!hasCpuRunner(Of(.qwen4exp)));
+    // The Qwen4 runner exists on the scalar backend alone, and no build holds its GPU runner.
+    try std.testing.expectEqual(naive_cpu, hasCpuRunner(Of(.qwen4exp)));
     try std.testing.expect(!hasGpuRunner(Of(.qwen4exp)));
-    try std.testing.expectError(error.UnsupportedArchitecture, checkCpuRunner(.qwen4exp));
+    if (naive_cpu) {
+        try checkCpuRunner(.qwen4exp);
+    } else {
+        try std.testing.expectError(error.UnsupportedArchitecture, checkCpuRunner(.qwen4exp));
+    }
     inline for (.{ loader.Arch.llama, loader.Arch.qwen35, loader.Arch.inkling2_loop }) |arch| {
         try std.testing.expect(hasCpuRunner(Of(arch)));
         try checkCpuRunner(arch);

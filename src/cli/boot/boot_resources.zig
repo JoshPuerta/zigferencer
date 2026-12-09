@@ -178,7 +178,7 @@ pub fn openModel(
     }
 
     const path = try registry.resolveLoadPath(ctx.arena, ctx.io, ctx.models_root, model.*);
-    var loaded = try loader.load(ctx.io, ctx.arena, path);
+    var loaded = try loader.loadWith(ctx.io, ctx.arena, path, .{ .prefault = model.prefault });
     errdefer loaded.close();
 
     // A device placement needs its context to state the device.

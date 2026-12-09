@@ -1,8 +1,9 @@
-//! Figures of the whole process: the name of the OS, the process id, the resident memory, and the
-//! open-file count.
+//! Figures of the whole process: the name of the OS, the process id, the resident memory, the
+//! resident memory of one map, and the open-file count.
 //!
-//! Platforms. Linux reads the process id from the kernel, and the resident memory and the open
-//! files from `/proc/self`. Another OS has process id 1 and gives null for the last two figures.
+//! Platforms. Linux reads the process id from the kernel, and the resident memory, the maps, and
+//! the open files from `/proc/self`. Another OS has process id 1 and gives null for the other
+//! figures.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -12,6 +13,9 @@ const Io = std.Io;
 
 /// Bytes of `/proc/self/status` that the read keeps. The file is about 1.5 KiB.
 const status_text_max: usize = 4096;
+
+/// Bytes of `/proc/self/smaps` that the read keeps: about 1 KiB a map, for 16 K maps.
+const smaps_text_max: usize = 1 << 24;
 
 // -- api --------------------------------------------------------------------
 
@@ -31,6 +35,16 @@ pub const residentKib = switch (builtin.os.tag) {
     .linux => residentKibLinux,
     else => residentKibNone,
 };
+
+/// The resident memory in KiB of the map of this process that starts at `address`: the pages that
+/// this process touched or that the map read in advance. Null when the read fails or no map
+/// starts there.
+pub fn mapResidentKib(io: Io, gpa: std.mem.Allocator, address: usize) ?u64 {
+    return switch (builtin.os.tag) {
+        .linux => mapResidentKibLinux(io, gpa, address),
+        else => null,
+    };
+}
 
 /// The open file descriptors of this process, at most `count_max`, or null when the walk fails.
 /// The walk holds one descriptor of its own, which the count leaves out.
@@ -78,6 +92,38 @@ fn statusKib(text: []const u8, key: []const u8) ?u64 {
     return null;
 }
 
+fn mapResidentKibLinux(io: Io, gpa: std.mem.Allocator, address: usize) ?u64 {
+    // A proc file states a size of 0, so the read streams to the end.
+    const file = Io.Dir.cwd().openFile(io, "/proc/self/smaps", .{}) catch return null;
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buf);
+    const text = reader.interface.allocRemaining(gpa, .limited(smaps_text_max)) catch return null;
+    defer gpa.free(text);
+    return smapsRssKib(text, address);
+}
+
+/// The `Rss` value of the block of a `/proc/<pid>/smaps` text whose range starts at `address`. The
+/// kernel prints a range as at least 8 lowercase hex digits, then a dash.
+fn smapsRssKib(text: []const u8, address: usize) ?u64 {
+    var prefix_buf: [2 * @sizeOf(usize) + 1]u8 = undefined;
+    // The buffer holds every address in hex and the dash.
+    const prefix = std.fmt.bufPrint(&prefix_buf, "{x:0>8}-", .{address}) catch unreachable;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var in_block = false;
+    while (lines.next()) |line| {
+        if (in_block) {
+            if (statusKib(line, "Rss")) |kib| return kib;
+            // A block holds its `Rss` line before the next range line, which has no colon.
+            if (std.mem.findScalar(u8, line, ':') == null) return null;
+        } else if (std.mem.startsWith(u8, line, prefix)) {
+            in_block = true;
+        }
+    }
+
+    return null;
+}
+
 fn openFileCountLinux(io: Io, comptime count_max: u32) ?u32 {
     var dir = Io.Dir.cwd().openDir(io, "/proc/self/fd", .{ .iterate = true }) catch return null;
     defer dir.close(io);
@@ -117,6 +163,18 @@ test "residentKib: reads the live status of this process" {
     try std.testing.expect(text.len < buf.len);
     const kib = residentKib(std.testing.io) orelse return error.TestUnexpectedResult;
     try std.testing.expect(kib >= 1);
+}
+
+test "smapsRssKib: reads the Rss of the block that starts at the address only" {
+    const text = "7f00aa000000-7f00aa100000 r--s 00000000 08:30 12 /m/a.gguf\n" ++
+        "Size:               1024 kB\nRss:                  64 kB\nPss:   64 kB\n" ++
+        "7f00ab000000-7f00ab004000 r--s 00000000 08:30 13 /m/b.gguf\n" ++
+        "Size:                 16 kB\nRss:                  16 kB\n" ++
+        "00400000-00401000 r-xp 00000000 08:30 14 /bin/x\nRss:  4 kB\n";
+    try std.testing.expectEqual(@as(?u64, 64), smapsRssKib(text, 0x7f00aa000000));
+    try std.testing.expectEqual(@as(?u64, 16), smapsRssKib(text, 0x7f00ab000000));
+    try std.testing.expectEqual(@as(?u64, 4), smapsRssKib(text, 0x400000));
+    try std.testing.expectEqual(@as(?u64, null), smapsRssKib(text, 0x7f00aa100000));
 }
 
 test "openFileCount: counts open descriptors and leaves out its own" {

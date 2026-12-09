@@ -191,14 +191,19 @@ const models = [_]Model{
         .chat_template_kind = .inkling,
     },
     // A mixture of experts with residual streams, sparse attention, and an n-gram table, in two
-    // shard files. The second shard holds the n-gram table alone. The family has a card and a
-    // weight table and no runner. The URL pins one repo commit.
+    // shard files. The second shard holds the n-gram table alone. The URL pins one repo commit.
+    // A step reads 8 of 256 experts and 16 table entries a layer, and the file is larger than the
+    // RAM of a common host, so the load reads no page in advance. The dense attention of the CPU
+    // runner equals the definition up to 2051 positions, the window ceiling.
     .{
         .pub_name = "Qwen4-35B-A3B-UD-Q4_K_XL",
         .local_path = "unsloth_Qwen4-35B-A3B-GGUF",
         .file_name = "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
         .shard_count = 2,
         .download_url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        .chat_template_kind = .{ .chatml_qwen4 = .on },
+        .context_limit = 2051,
+        .prefault = false,
     },
 };
 
@@ -282,6 +287,9 @@ pub const Model = struct {
     context_limit: ?u32 = null,
     /// The sampling the model card recommends. Null keeps a client greedy.
     sampling: ?SamplingCard = null,
+    /// The load reads every page of the file before the first step, so a step takes no page
+    /// fault. A model whose step reads a small part of a file larger than the RAM sets false.
+    prefault: bool = true,
 };
 
 // -- api --------------------------------------------------------------------
@@ -414,6 +422,7 @@ test "the KV and context defaults match each entry's verification record" {
     // Every entry the list omits keeps the context its file declares.
     const limited = [_]struct { name: []const u8, limit: u32 }{
         .{ .name = "Meta-Llama-3.1-8B-Instruct-Q4_0", .limit = 8192 },
+        .{ .name = "Qwen4-35B-A3B-UD-Q4_K_XL", .limit = 2051 },
     };
     for (all()) |m| {
         var want: dtype.KvDtype = .f32;
@@ -432,6 +441,13 @@ test "the KV and context defaults match each entry's verification record" {
         }
 
         try std.testing.expectEqual(want_limit, m.context_limit);
+    }
+}
+
+test "every entry reads its file in advance, except the one larger than a common RAM" {
+    for (all()) |m| {
+        const sparse = std.mem.eql(u8, m.pub_name, "Qwen4-35B-A3B-UD-Q4_K_XL");
+        try std.testing.expectEqual(!sparse, m.prefault);
     }
 }
 

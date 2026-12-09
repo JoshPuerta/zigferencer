@@ -201,6 +201,9 @@ const Meta = struct {
     threads: u32,
 };
 
+/// The file of a model and its load rule.
+const ModelPath = struct { path: []const u8, prefault: bool };
+
 pub const Summary = struct {
     steps: u32,
     dumped: u32,
@@ -230,8 +233,9 @@ pub fn run(ctx: context.Context) !void {
 
     const visits = try visitsOf(io, flags);
 
-    const path = try modelPath(ctx, flags.model);
-    var loaded = try loader.load(io, ctx.arena, path);
+    const model = try modelPath(ctx, flags.model);
+    const path = model.path;
+    var loaded = try loader.loadWith(io, ctx.arena, path, .{ .prefault = model.prefault });
     defer loaded.close();
     try boot_resources.checkLoaded(&loaded);
 
@@ -788,14 +792,16 @@ fn firstVisitFrom(set: dump_probe.VisitSet, count: u32) ?u32 {
     return null;
 }
 
-/// The file of `name`: a path that ends in `.gguf`, or the file of a registry name.
-fn modelPath(ctx: context.Context, name: ?[]const u8) ![]const u8 {
+/// The file of `name` and its load rule: a path that ends in `.gguf`, or the file of a registry
+/// name. A path outside the registry reads every page in advance, as the registry default does.
+fn modelPath(ctx: context.Context, name: ?[]const u8) !ModelPath {
     if (name) |n| {
-        if (std.mem.endsWith(u8, n, ".gguf")) return n;
+        if (std.mem.endsWith(u8, n, ".gguf")) return .{ .path = n, .prefault = true };
     }
 
     const model = try select.model(ctx, name);
-    return registry.resolveLoadPath(ctx.arena, ctx.io, ctx.models_root, model.*);
+    const path = try registry.resolveLoadPath(ctx.arena, ctx.io, ctx.models_root, model.*);
+    return .{ .path = path, .prefault = model.prefault };
 }
 
 /// The fed ids of a logits file. The file must hold the run of these prompt ids.

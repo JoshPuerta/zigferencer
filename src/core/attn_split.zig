@@ -803,6 +803,7 @@ test "fits: every registry model at its declared context fits the spec-minimum l
             .head_dim = 128,
             .ctx = 262_144,
         },
+        .{ .name = "Qwen4-35B-A3B-UD-Q4_K_XL", .n_heads = 16, .head_dim = 256, .ctx = 262_144 },
     };
     try testing.expectEqual(registry.all().len, pinned.len);
     for (registry.all()) |m| {

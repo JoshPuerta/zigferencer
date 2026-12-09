@@ -42,6 +42,7 @@ const loader = @import("../io/gguf/loader.zig");
 const naive = @import("../ops/naive.zig");
 const hadamard = @import("../ops/hadamard.zig");
 const GdnDims = @import("../ops/gdn.zig").Dims;
+const gated_attention = @import("../ops/gated_attention.zig");
 const KvCache = @import("kv_cache.zig").KvCache;
 const parallel = @import("parallel.zig");
 const thread_policy = @import("thread_policy.zig");
@@ -166,19 +167,18 @@ pub const CpuLayerKernels = struct {
         const sp = span.begin(.ofOps(.initOne(.qk_norm)));
         defer sp.end();
 
+        const dims: gated_attention.Dims = .{
+            .n_heads = c.n_heads,
+            .n_kv_heads = c.n_kv_heads,
+            .head_dim = hd,
+            .rope_dim = c.rope_dim_count,
+        };
         for (0..self.rows.len) |i| {
-            // Each head of `q_gate` holds its query, then its gate, `head_dim` elements each.
             const q = self.stripe(.q, i);
-            const gate_row = self.stripe(.gate, i);
-            const qg = self.stripe(.q_gate, i);
-            var h: u32 = 0;
-            while (h < c.n_heads) : (h += 1) {
-                @memcpy(q[h * hd ..][0..hd], qg[h * 2 * hd ..][0..hd]);
-                @memcpy(gate_row[h * hd ..][0..hd], qg[h * 2 * hd + hd ..][0..hd]);
-            }
+            gated_attention.splitQGate(dims, self.stripe(.q_gate, i), q, self.stripe(.gate, i));
 
             // Norm each head of q and of k over `head_dim`.
-            h = 0;
+            var h: u32 = 0;
             while (h < c.n_heads) : (h += 1) {
                 const qh = q[h * hd ..][0..hd];
                 ops.rmsnorm(qh, q_norm, eps, qh);

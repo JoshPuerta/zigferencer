@@ -26,8 +26,7 @@ pub fn costVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_budget.KvC
         .llama => llamaCostVector(card, kv_dtype),
         .qwen35 => qwenCostVector(card, kv_dtype),
         .inkling2_loop => inklingCostVector(card, kv_dtype),
-        // The family has no runner, and every boot refuses it before a plan.
-        .qwen4exp => unreachable,
+        .qwen4exp => qwen4CostVector(card, kv_dtype),
     };
 }
 
@@ -88,6 +87,25 @@ pub fn inklingCostVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_bud
     }
 
     validate(vector, card, kv_dtype);
+    return vector;
+}
+
+/// The Qwen4 vector: the Qwen3.5 vector of its attention and GDN layers, plus the engram state of
+/// a slot on the engram layer: the conv inputs of every stream and the token history.
+pub fn qwen4CostVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_budget.KvCostVector {
+    const q = card.qwen4.?;
+    const e = q.engram;
+    var vector = qwenCostVector(card, kv_dtype);
+    const state: u64 = @as(u64, q.streams) * card.embedding_length;
+    const conv: u64 = @as(u64, e.conv_kernel - 1) * e.convDilation() * state * @sizeOf(f32);
+    const history: u64 = @as(u64, e.ngram_size - 1) * @sizeOf(u32);
+    var it = e.layers.iterator(.{});
+    while (it.next()) |li| {
+        const layer: u32 = @intCast(li);
+        const entry = vector.layers()[layer];
+        vector.set(layer, entry.kv_bytes_per_token, entry.fixed_bytes_per_slot + conv + history);
+    }
+
     return vector;
 }
 

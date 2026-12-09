@@ -288,6 +288,9 @@ const Qwen4Spec = struct {
     /// The dims, first dim first. A trailing 0 is an absent dim.
     dims: [3]u64,
     dtype: dtype.GgmlType,
+    /// The value class of an f32 tensor, and its sign.
+    fill: FillKind = .query,
+    negative: bool = false,
 };
 
 /// The split keys of one Qwen4 shard, and whether it is the first shard, which holds the card.
@@ -823,6 +826,9 @@ fn qwen4Specs(
                 .name = name,
                 .dims = qwen4_weights.roleDims(c, role),
                 .dtype = qwen4Dtype(role),
+                .fill = qwen4Fill(role),
+                // The file holds `-exp(A_log)`, so every decay is below 1.
+                .negative = role == .ssm_a,
             });
         }
     }
@@ -833,7 +839,12 @@ fn qwen4Specs(
         .{ .name = "blk.4.nextn.enorm.weight", .dims = .{ d, 0, 0 }, .dtype = .f32 },
         .{ .name = loader.embed_tensor, .dims = .{ d, c.vocab_size, 0 }, .dtype = .iq4_nl },
         .{ .name = loader.head_tensor, .dims = .{ d, c.vocab_size, 0 }, .dtype = .q8_0 },
-        .{ .name = qwen4_weights.output_mix_norm_tensor, .dims = .{ state, 0, 0 }, .dtype = .f32 },
+        .{
+            .name = qwen4_weights.output_mix_norm_tensor,
+            .dims = .{ state, 0, 0 },
+            .dtype = .f32,
+            .fill = .norm,
+        },
         .{
             .name = qwen4_weights.output_mix_down_tensor,
             .dims = .{ state, q.mix_rank, 0 },
@@ -860,6 +871,27 @@ fn qwen4Dtype(role: qwen4_weights.Role) dtype.GgmlType {
         .indexer_q_proj, .indexer_k_proj, .ple_key, .ple_value => .bf16,
         .ple_conv1d => .f16,
         else => .f32,
+    };
+}
+
+/// The value class of an f32 role of the Qwen4 file. A norm weight holds `1 + w` near 1, and a
+/// conv weight and a decay take the small classes, so a step of the tiny model stays finite.
+fn qwen4Fill(role: qwen4_weights.Role) FillKind {
+    return switch (role) {
+        .hc_attn_norm,
+        .hc_ffn_norm,
+        .ssm_norm,
+        .attn_q_norm,
+        .attn_k_norm,
+        .indexer_q_norm,
+        .indexer_k_norm,
+        .ple_norm_key,
+        .ple_norm_query,
+        .ple_norm_conv,
+        => .norm,
+        .ssm_conv1d => .conv,
+        .ssm_a => .scale,
+        else => .query,
     };
 }
 
@@ -1004,7 +1036,8 @@ fn writeQwen4Data(w: Writer, sp: Qwen4Spec, seed: usize) !void {
     const n_bytes = qwen4SpecBytes(sp);
     switch (sp.dtype) {
         .f32 => for (0..n_bytes / 4) |i| {
-            try w.int(u32, @bitCast(fillValue(.query, seed, i)));
+            const value = fillValue(sp.fill, seed, i);
+            try w.int(u32, @bitCast(if (sp.negative) -value else value));
         },
         // The high bits fix a small exponent, so each half value is finite and below 1.
         .bf16 => for (0..n_bytes / 2) |i| {

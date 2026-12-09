@@ -19,6 +19,10 @@
 //!
 //! Other tensors. A tensor that no role names gets one debug line and no refusal, as in the other
 //! families. The next-token blocks past the trunk stay unread.
+//!
+//! Bind. `bind` checks the table, then keeps a pointer to each tensor of each layer and a 2-D view
+//! of each expert of the three expert tensors. A runner calls it after the half widen, so every
+//! vector it reads is f32.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -29,7 +33,9 @@ const loader = @import("../../io/gguf/loader.zig");
 const card_qwen4 = @import("../../io/gguf/card/qwen4.zig");
 const tensor_lookup = @import("../tensor_lookup.zig");
 const weight_check = @import("../weight_check.zig");
+const inkling_weights = @import("../inkling/weights.zig");
 
+const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 const log = std.log.scoped(.runner);
@@ -159,6 +165,42 @@ pub const Kind = enum {
 /// The layer kinds that hold a role.
 const Holder = enum { every, gdn, attention, engram };
 
+/// The weights of one layer, by role. Null: the layer holds no such role.
+pub const LayerTensors = std.EnumArray(Role, ?*const Tensor);
+
+/// The three expert tensors of a layer.
+pub const ExpertPart = enum { gate, up, down };
+
+/// The bound weights of a file.
+pub const Weights = struct {
+    embed: *const Tensor,
+    head: Tensor,
+    output_mix_norm: []const f32,
+    output_mix_down: Tensor,
+    output_mix_up: Tensor,
+    /// The n-gram table. Null: the card names no engram layer.
+    engram_table: ?Tensor,
+    layers: []LayerTensors,
+    /// The expert views of each part, `experts` per layer, at `layer * experts + e`.
+    experts_of: std.EnumArray(ExpertPart, []Tensor),
+    experts: u32,
+
+    pub fn matrix(self: *const Weights, layer: u32, role: Role) Tensor {
+        assert(role.kind() == .matrix);
+        return self.layers[layer].get(role).?.*;
+    }
+
+    pub fn vector(self: *const Weights, layer: u32, role: Role) []const f32 {
+        assert(role.kind() == .vector);
+        return tensor_lookup.fp32View(self.layers[layer].get(role).?.*);
+    }
+
+    pub fn expert(self: *const Weights, layer: u32, part: ExpertPart, e: u32) Tensor {
+        assert(e < self.experts);
+        return self.experts_of.get(part)[@as(usize, layer) * self.experts + e];
+    }
+};
+
 // -- api --------------------------------------------------------------------
 
 /// Refuse a card of another family.
@@ -270,6 +312,70 @@ pub fn checkWeights(card: *const loader.ModelCard, refs: []const loader.TensorRe
             log.debug("tensor {s}: no role of the qwen4exp table reads it", .{r.name});
         }
     }
+}
+
+/// Check the table, then bind every role of every layer and the expert views. Every vector must be
+/// f32, so the half widen runs first.
+pub fn bind(
+    arena: Allocator,
+    card: *const loader.ModelCard,
+    refs: []const loader.TensorRef,
+) (Error || Allocator.Error)!Weights {
+    try checkWeights(card, refs);
+    const experts = card.moe.?.experts;
+    const n_views = @as(usize, card.n_layers) * experts;
+    var experts_of: std.EnumArray(ExpertPart, []Tensor) = undefined;
+    for (std.enums.values(ExpertPart)) |part| {
+        experts_of.set(part, try arena.alloc(Tensor, n_views));
+    }
+
+    const layers = try arena.alloc(LayerTensors, card.n_layers);
+    for (layers, 0..) |*lt, li| {
+        const layer: u32 = @intCast(li);
+        lt.* = .initFill(null);
+        for (std.enums.values(Role)) |role| {
+            if (!holds(card, role, layer)) continue;
+
+            var buf: [name_bytes_max]u8 = undefined;
+            const t = tensor_lookup.find(refs, roleName(&buf, role, layer)).?;
+            if (role.kind() == .vector) assert(t.dtype == .f32);
+            lt.set(role, t);
+        }
+
+        const parts = [_]struct { ExpertPart, Role }{
+            .{ .gate, .ffn_gate_exps },
+            .{ .up, .ffn_up_exps },
+            .{ .down, .ffn_down_exps },
+        };
+        for (parts) |p| {
+            const t = lt.get(p[1]).?;
+            const views = experts_of.get(p[0])[li * experts ..][0..experts];
+            for (views, 0..) |*view, e| {
+                view.* = inkling_weights.expertView(t.*, @intCast(e));
+            }
+        }
+    }
+
+    const q = card.qwen4.?;
+    const weights: Weights = .{
+        .embed = tensor_lookup.find(refs, loader.embed_tensor).?,
+        .head = tensor_lookup.find(refs, loader.head_tensor).?.*,
+        .output_mix_norm = tensor_lookup.fp32View(
+            tensor_lookup.find(refs, output_mix_norm_tensor).?.*,
+        ),
+        .output_mix_down = tensor_lookup.find(refs, output_mix_down_tensor).?.*,
+        .output_mix_up = tensor_lookup.find(refs, output_mix_up_tensor).?.*,
+        .engram_table = if (q.engram.layers.count() > 0)
+            tensor_lookup.find(refs, engram_table_tensor).?.*
+        else
+            null,
+        .layers = layers,
+        .experts_of = experts_of,
+        .experts = experts,
+    };
+    assert(weights.head.shape[1] == card.vocab_size);
+    assert(weights.output_mix_norm.len == q.streams * card.embedding_length);
+    return weights;
 }
 
 // -- helpers ----------------------------------------------------------------

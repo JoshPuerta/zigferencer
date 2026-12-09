@@ -1,9 +1,13 @@
 //! Role. The tests of a Qwen4 model in shard files: the load of one table over two shards, the
 //! single file on the same path, each split refusal, the unmap of every shard on each path, the
-//! weight table, the half widen, and the header read of the real file.
+//! weight table, the half widen, the load rule of the registry entry, and the header read of the
+//! real file.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const loader = @import("../../io/gguf/loader.zig");
+const registry = @import("../../core/registry.zig");
+const process = @import("../../os/process.zig");
 const widen = @import("../../io/gguf/widen.zig");
 const test_fixtures = @import("../../core/test_fixtures.zig");
 const test_gguf = @import("../testing/test_gguf.zig");
@@ -15,6 +19,10 @@ const assert = std.debug.assert;
 // -- constants --------------------------------------------------------------
 
 const two_names = [_][]const u8{ "m-00001-of-00002.gguf", "m-00002-of-00002.gguf" };
+
+/// The trailing bytes of the first shard of the load-rule test: 32 MiB. A file read can map a
+/// large page cache unit of up to 2 MiB at one fault, so the map must be much larger than that.
+const pad = 32 << 20;
 
 /// Two files whose names count three shards, so the first file and its name disagree.
 const three_names = [_][]const u8{ "m-00001-of-00003.gguf", "m-00002-of-00003.gguf" };
@@ -343,4 +351,44 @@ test "the real Qwen4 file: two shards, 912 tensors, the card, and the weight tab
         try std.testing.expectEqual(layer % 4 == 3, q.isAttention(@intCast(layer)));
     }
     try weights.checkWeights(&c, loaded.tensors);
+}
+
+test "the Qwen4 entry maps its shards without a page read in advance, and the default reads all" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var folder = try Folder.init(arena);
+    defer folder.deinit();
+    const files = try test_gguf.buildQwen4(arena, .{});
+
+    // Trailing bytes past the last tensor make the first shard much larger than the pages that a
+    // read of its header maps, so the two rules give apart counts.
+    const first = files[0].bytes;
+    const padded = try arena.alignedAlloc(u8, .fromByteUnits(test_gguf.alignment), first.len + pad);
+    @memcpy(padded[0..first.len], first);
+    @memset(padded[first.len..], 0);
+    files[0].bytes = padded;
+    const path = try folder.write(arena, files, &two_names);
+
+    const rule = registry.lookup("Qwen4-35B-A3B-UD-Q4_K_XL").?.prefault;
+    try std.testing.expect(!rule);
+    const io = std.testing.io;
+    for ([_]bool{ rule, true }) |prefault| {
+        var loaded = try loader.loadWith(io, arena, path, .{ .prefault = prefault, .quiet = true });
+        defer loaded.close();
+
+        // The first shard holds the weights. The load reads a few pages around its header.
+        const map = loaded.shards[0].map.bytes();
+        const map_kib = std.mem.alignForward(usize, map.len, std.heap.pageSize()) / 1024;
+        const kib = process.mapResidentKib(io, arena, @intFromPtr(map.ptr)) orelse
+            return error.SkipZigTest;
+        if (prefault) {
+            try std.testing.expectEqual(map_kib, kib);
+        } else {
+            try std.testing.expect(kib < map_kib / 8);
+        }
+    }
 }
