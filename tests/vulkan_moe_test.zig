@@ -338,6 +338,7 @@ fn rowBytes(kind: kernels.LinearGroup.Quant.Kind, k: usize) usize {
         .q2_0 => k / 64 * kernels.q2_0_block_bytes,
         .iq4_nl => k / 32 * 18,
         .iq2_xxs, .iq2_xxs_situ => k / 256 * 66,
+        .q4_k_swiglu, .q5_k_swiglu, .q5_k, .q6_k => unreachable,
     };
 }
 
@@ -347,6 +348,7 @@ fn fillWeight(r: std.Random, kind: kernels.LinearGroup.Quant.Kind, bytes: []u8) 
         .q2_0 => kernels.q2_0_block_bytes,
         .iq4_nl => 18,
         .iq2_xxs, .iq2_xxs_situ => 66,
+        .q4_k_swiglu, .q5_k_swiglu, .q5_k, .q6_k => unreachable,
     };
     std.debug.assert(bytes.len % block_bytes == 0);
     r.bytes(bytes);
@@ -370,6 +372,7 @@ fn weightValue(kind: kernels.LinearGroup.Quant.Kind, row: []const u8, i: usize) 
         .iq2_xxs, .iq2_xxs_situ => {
             return quant_decode.iq2XxsValue(row[i / 256 * 66 ..][0..66], i % 256);
         },
+        .q4_k_swiglu, .q5_k_swiglu, .q5_k, .q6_k => unreachable,
     }
 }
 
@@ -573,6 +576,8 @@ fn checkGroupCase(ctx: *const Context, gpa: std.mem.Allocator, case: GroupCase, 
             planes = try .initInArenas(ctx, &stage, &small, &quants, form, bytes, case.k, rows_all);
             break :blk .{ .planes = &planes };
         },
+        // The K-quants run the frame form alone, in `vulkan_kquant_group_test.zig`.
+        .q4_k_swiglu, .q5_k_swiglu, .q5_k, .q6_k => unreachable,
     };
     defer switch (case.quant.kind) {
         .q2_0 => q20.deinit(),

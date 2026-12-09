@@ -22,17 +22,46 @@ const Recorded = submit.Recorded;
 
 // -- constants --------------------------------------------------------------
 
-/// The most bindings of one staged dispatch: the frame form of the IQ2_XXS grouped linear.
-pub const staged_bindings_max = 13;
+/// The most bindings of one staged dispatch: the frame form of the Q6_K grouped linear.
+pub const staged_bindings_max = 14;
 
 // -- types ------------------------------------------------------------------
 
 /// The router top k of each row of a step, with the weights of the picks, as `moe.routeTopK` and
-/// `moe.routeWeights`. One workgroup owns one row.
+/// `moe.routeWeights`, or as `moe.routeTopKSoftmax` under the softmax form. One workgroup owns
+/// one row.
 pub const MoeTopK = struct {
     ctx: *const vulkan_ctx.Context,
+    form: Form,
     pipeline: Pipeline,
 
+    /// The router of the model: the keys and the weights.
+    pub const Form = enum {
+        /// `sigmoid(z) + bias` ranks the experts. The weights come from the sigmoid alone.
+        sigmoid,
+        /// The logits rank the experts, with no bias. The weights are `exp(z_i - z_top)` over
+        /// their sum, in rank order: the picks alone, with no full softmax.
+        softmax,
+
+        /// The bound of the weights against `routeWeights`, as a share of the largest weight
+        /// of the row. The softmax form takes the device `exp` of the logit gaps. The worst of
+        /// its lavapipe test rows is 3.0e-7, so its bound leaves a factor of 3.
+        pub fn tolerance(form: Form) op_requires.Tolerance {
+            return switch (form) {
+                .sigmoid => requires.tolerance,
+                .softmax => .{ .relative = 1e-6 },
+            };
+        }
+
+        fn spv(form: Form) []align(@alignOf(u32)) const u8 {
+            return switch (form) {
+                .sigmoid => &spirv.moe_topk_spv,
+                .softmax => &spirv.experts.moe_topk_softmax_spv,
+            };
+        }
+    };
+
+    /// The target needs of the sigmoid form.
     pub const requires: op_requires.OpRequires = .{
         .arch = .any,
         .runtime = .vulkan,
@@ -53,6 +82,13 @@ pub const MoeTopK = struct {
         logits_off: u32 = 0,
         ids_off: u32 = 0,
         weights_off: u32 = 0,
+        /// The logits of one row and the outputs after them. Null takes `experts`. The softmax
+        /// form reads it: a router row can hold more outputs than the experts.
+        logits_stride: ?u32 = null,
+
+        fn stride(shape: Shape) u32 {
+            return shape.logits_stride orelse shape.experts;
+        }
     };
 
     /// Must match the `Params` block of `moe_topk.comp`.
@@ -63,13 +99,19 @@ pub const MoeTopK = struct {
         logits_off: u32,
         ids_off: u32,
         weights_off: u32,
+        logits_stride: u32,
     };
 
     pub const InitError = Pipeline.InitError;
 
+    /// The sigmoid form.
     pub fn init(ctx: *const vulkan_ctx.Context) InitError!MoeTopK {
-        const p = try Pipeline.init(ctx, &spirv.moe_topk_spv, bindings, @sizeOf(PushConsts));
-        return .{ .ctx = ctx, .pipeline = p };
+        return initForm(ctx, .sigmoid);
+    }
+
+    pub fn initForm(ctx: *const vulkan_ctx.Context, form: Form) InitError!MoeTopK {
+        const p = try Pipeline.init(ctx, form.spv(), bindings, @sizeOf(PushConsts));
+        return .{ .ctx = ctx, .form = form, .pipeline = p };
     }
 
     pub fn deinit(self: *MoeTopK) void {
@@ -90,6 +132,11 @@ pub const MoeTopK = struct {
         std.debug.assert(shape.used >= 1);
         std.debug.assert(shape.used <= @min(shape.experts, limits.moe_used_max));
         std.debug.assert(std.math.isFinite(shape.scale));
+        std.debug.assert(shape.stride() >= shape.experts);
+        // The sigmoid form reads rows of `experts` logits.
+        if (self.form == .sigmoid) std.debug.assert(shape.stride() == shape.experts);
+        const logits_end = @as(u64, shape.logits_off) + @as(u64, shape.rows) * shape.stride();
+        std.debug.assert(logits_end <= limits.max_kv_index_elems);
 
         const pc: PushConsts = .{
             .experts = shape.experts,
@@ -98,13 +145,15 @@ pub const MoeTopK = struct {
             .logits_off = shape.logits_off,
             .ids_off = shape.ids_off,
             .weights_off = shape.weights_off,
+            .logits_stride = shape.stride(),
         };
         recordPipeline(self.ctx, cb, &self.pipeline, set, std.mem.asBytes(&pc));
         self.ctx.vkd.cmdDispatch(cb, shape.rows, 1, 1);
     }
 
     /// Run one dispatch on host data and wait: the picks of each row into `ids` and their weights
-    /// into `weights`, `used` per row. For the per-op tests.
+    /// into `weights`, `used` per row. The softmax form reads no bias, so `bias` is empty there.
+    /// For the per-op tests.
     pub fn runOneShot(
         self: *const MoeTopK,
         logits: []const f32,
@@ -116,8 +165,9 @@ pub const MoeTopK = struct {
         std.debug.assert(shape.logits_off == 0);
         std.debug.assert(shape.ids_off == 0);
         std.debug.assert(shape.weights_off == 0);
-        if (logits.len != shape.rows * shape.experts) return error.InputShapeMismatch;
-        if (bias.len != shape.experts) return error.InputShapeMismatch;
+        if (logits.len != shape.rows * shape.stride()) return error.InputShapeMismatch;
+        const bias_len: usize = if (self.form == .sigmoid) shape.experts else 0;
+        if (bias.len != bias_len) return error.InputShapeMismatch;
         if (ids.len != shape.rows * shape.used) return error.OutputShapeMismatch;
         if (weights.len != ids.len) return error.OutputShapeMismatch;
 

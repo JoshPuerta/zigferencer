@@ -1,0 +1,272 @@
+// linear_q5_k_group: the Q5_K expert matvec over the pairs of a step, grouped by expert. The
+// gate-up form applies SwiGLU in the store, and the down form stores the raw sums.
+//
+// What
+//   This is the gate-up linear of the Q5_K expert layers under SWIGLU, and their down linear
+//   without it. Each grid row y is one used expert, and its pairs run in chunks of ROWS through
+//   the span map of `span_body.glsl`. Under SWIGLU the weights of an expert are one matrix of n
+//   outputs: the gate outputs, then the up outputs. Output group w holds the gate outputs 2w,
+//   2w + 1 and the up outputs n / 2 + 2w, n / 2 + 2w + 1, and the store writes silu(gate) * up.
+//
+// Math
+//   A block holds 256 elements in 176 bytes, 44 words. The upload keeps the block whole: word 0
+//   holds d (low half) and dmin (high half), words 1..3 hold the 12 scale bytes, words 4..11 hold
+//   qh, and words 12..43 hold qs. Input vec4 v holds elements 4v + b of block v / 64. With
+//   w = v % 64:
+//
+//     sub = w / 8,  q = w % 8,  half = w / 16,  nib = (w / 8) % 2
+//     qs word 12 + 8 half + q of the block, byte b, nibble nib: the low 4 bits of q_b
+//     qh word 4 + q of the block, byte b, bit sub: bit 4 of q_b
+//     scale sc and min m of sub-block sub from words 1..3, the map of `q4kScaleMin`
+//
+//   The element is d sc q_b - dmin m, so the term of one vec4 folds the min:
+//
+//     dot(r, j, v)     = sum_b q_b * x4[r][v].b, b ascending
+//     term(r, j, v)    = (d * sc) * dot - (dmin * m) * (x.b0 + x.b1 + x.b2 + x.b3)
+//     partial(r, j, L) = sum of term over the vec4s of lane L, ascending, then the tree sum
+//     act[p][2w + o]   = silu(g) * u under SWIGLU, with g and u the outputs 2w + o, n / 2 + 2w + o
+//
+// Schedule
+//   grid       (ceil(spanGroups(n, segments) / sets), slots, 1). Workgroup (x, y) owns the output
+//              sets x * sets .. x * sets + sets - 1 for the expert of group slot y.
+//   workgroup  128 lanes as 4 waves of 32, with the map of `span_body.glsl`.
+//   lane       Lane L of a wave owns the vec4s L, L + 32, ... of its k segment.
+//
+// Memory
+//   LDS: the lines of `span_body.glsl` and the pairs of a chunk.
+//
+//     lds_partials  [OUTPUTS * ROWS * 132] f32  16.5 KiB at ROWS = 8
+//     lds_pairs     [ROWS] u32                  the pairs of the chunk
+//
+// Hardware
+//   Pass 1: a wave step reads 32 adjacent input vec4s, 512 bytes of a row. For each output it
+//   reads 16 adjacent qs words (each for 2 lanes), 8 qh words (each for 4 lanes), the head word,
+//   and the scale words of 4 sub-blocks. Eight adjacent lanes share one scale and one min.
+//   Tails: an output past n reads the codes of output n - 1 and writes nothing.
+//
+// Numerics
+//   Tolerance: `LinearGroup.Quant.q5_k_swiglu_frames` declares `.relative = 1e-6` against SwiGLU
+//   of the f64 sums, as a share of the largest gate times the largest up of the pair, and
+//   `q5_k_frames` the same share of the largest f64 sum. Every multiply and add is `precise`.
+//   The products d * sc and dmin * m are exact in f32: 11 significant bits times 6. A code times
+//   an input rounds once. The min term moves the rounding against the CPU sum, so the bound is
+//   measured. A pair has the bits of its row alone.
+//
+// Bindings
+//   0     readonly   vec4  input[rows_in * k / 4]
+//   1     readonly   uint  weight[frames * n * k / 256 * 44], the device frames
+//   2     writeonly  f32   act[pairs * n / 2] under SWIGLU, else out[pairs * n]
+//   3     readonly   u32   offsets[experts + 1]
+//   4     readonly   u32   order[pairs]
+//   5     readonly   u32   used[1 + experts]
+//   6     readonly   uint  weight[frames * n * k / 256 * 44], the host frames
+//   7     readonly   u32   frames[1 + experts], the frame table of the layer
+//   push  uint k, uint n, uint segments, uint pair_div, uint sets
+//
+// Defines
+//   GRID_X, OUTPUTS, ROWS, INPUT_F32  as `linear_q2_0_span.comp`, OUTPUTS must be 4
+//   SWIGLU     the gate-up form: the store applies SwiGLU to the gate and up pair of each output
+//   FRAMES     the frame form of `span_body.glsl`, the only form of the build
+
+#version 450
+
+// -- configuration ----------------------------------------------------------
+#define GROUPED
+#define BLOCK_WORDS 44u
+
+// Under SWIGLU the output group holds 2 gate outputs and 2 up outputs.
+#if OUTPUTS != 4
+#error "OUTPUTS must be 4: an output group holds 2 gate outputs and 2 up outputs"
+#endif
+
+#if !defined(FRAMES)
+#error "FRAMES must come from the build: the frame form is the only form"
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    vec4 data[];
+} input_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer WeightBuf {
+    uint data[];
+} weight_buf;
+
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf {
+    float data[];
+} out_buf;
+
+layout(std430, set = 0, binding = 3) readonly buffer OffsetsBuf {
+    uint data[];
+} offsets_buf;
+
+layout(std430, set = 0, binding = 4) readonly buffer OrderBuf {
+    uint data[];
+} order_buf;
+
+layout(std430, set = 0, binding = 5) readonly buffer UsedBuf {
+    uint data[];
+} used_buf;
+
+layout(std430, set = 0, binding = 6) readonly buffer WeightHost {
+    uint data[];
+} weight_host;
+
+layout(std430, set = 0, binding = 7) readonly buffer FramesBuf {
+    uint data[];
+} frames_buf;
+
+layout(push_constant) uniform Params {
+    uint k;
+    uint n;
+    uint segments;
+    uint pair_div;
+    uint sets;
+} params;
+
+// -- helpers ----------------------------------------------------------------
+
+// The weight output of output j. Under SWIGLU output group j / 4 holds 2 gate outputs, then 2 up
+// outputs.
+uint paired_row(uint j) {
+#ifdef SWIGLU
+    uint w = j / 4u;
+    uint o = j % 4u;
+    return o < 2u ? 2u * w + o : params.n / 2u + 2u * w + (o - 2u);
+#else
+    return j;
+#endif
+}
+
+// Byte `at` of the 12 scale bytes in the words s0, s1, s2.
+uint scale_byte(uvec3 s, uint at) {
+    return bitfieldExtract(s[at / 4u], int(8u * (at % 4u)), 8);
+}
+
+// The scale and the min of sub-block `sub`, the map of `q4kScaleMin`.
+uvec2 scale_min(uvec3 s, uint sub) {
+    if (sub < 4u) {
+        return uvec2(scale_byte(s, sub) & 63u, scale_byte(s, sub + 4u) & 63u);
+    }
+    uint low = scale_byte(s, sub + 4u);
+    uint sc = (low & 15u) | ((scale_byte(s, sub - 4u) >> 6u) << 4u);
+    uint m = (low >> 4u) | ((scale_byte(s, sub) >> 6u) << 4u);
+    return uvec2(sc, m);
+}
+
+// The 4 codes of a qs word at nibble `nib` and a qh word at bit `sub`, one code from each byte,
+// as floats.
+vec4 codes_at(uint qs, uint qh, int nib, int sub) {
+    return vec4(
+        bitfieldExtract(qs, 4 * nib, 4) | (bitfieldExtract(qh, sub, 1) << 4u),
+        bitfieldExtract(qs, 8 + 4 * nib, 4) | (bitfieldExtract(qh, 8 + sub, 1) << 4u),
+        bitfieldExtract(qs, 16 + 4 * nib, 4) | (bitfieldExtract(qh, 16 + sub, 1) << 4u),
+        bitfieldExtract(qs, 24 + 4 * nib, 4) | (bitfieldExtract(qh, 24 + sub, 1) << 4u));
+}
+
+// The sum of 4 codes times 4 inputs, in element order.
+float code_dot4(vec4 c, vec4 a) {
+    precise float sum = c.x * a.x;
+    sum += c.y * a.y;
+    sum += c.z * a.z;
+    sum += c.w * a.w;
+    return sum;
+}
+
+// The sum of the 4 inputs, in element order.
+float input_sum4(vec4 a) {
+    precise float sum = a.x + a.y;
+    sum += a.z;
+    sum += a.w;
+    return sum;
+}
+
+// The partial after the term of one vec4: `scale` times its dot less `offset` times its sum.
+float add_term(float partial, float scale, float dot, float offset, float input_sum) {
+    precise float term = scale * dot;
+    precise float low = offset * input_sum;
+    term = term - low;
+    precise float sum = partial;
+    sum += term;
+    return sum;
+}
+
+// The product of an f16 factor and a 6-bit factor. Both are exact in f32, and so is the product.
+float exact_product(float half_value, uint six_bits) {
+    precise float product = half_value * float(six_bits);
+    return product;
+}
+
+#ifdef SWIGLU
+// SwiGLU of one gate and up pair, in the order of `swiglu` of `ops/naive.zig`.
+float swiglu(float gate, float up) {
+    precise float e = exp(-gate);
+    precise float denom = 1.0 + e;
+    precise float silu = gate / denom;
+    precise float act = silu * up;
+    return act;
+}
+#endif
+
+// -- main -------------------------------------------------------------------
+#define SPAN_SETUP \
+    uint vecs = params.k / 4u; \
+    uint blocks = params.k / 256u;
+
+#define SPAN_UNITS vecs
+
+// The decode of input vec4 v for each output, then the terms of each chunk row.
+#define SPAN_UNIT(v, TIER) \
+    uint block_at = v / 64u; \
+    uint w = v % 64u; \
+    uint sub = w / 8u; \
+    uint qs_at = 12u + 8u * (w / 16u) + w % 8u; \
+    uint qh_at = 4u + w % 8u; \
+    int nib = int(sub % 2u); \
+    vec4 codes[OUTPUTS]; \
+    float scale[OUTPUTS]; \
+    float offset[OUTPUTS]; \
+    for (uint o = 0u; o < OUTPUTS; ++o) { \
+        uint row = SPAN_FRAME * params.n + paired_row(min(j0 + o, params.n - 1u)); \
+        uint base = (row * blocks + block_at) * BLOCK_WORDS; \
+        vec2 head = unpackHalf2x16(weight_##TIER.data[base]); \
+        uvec3 s = uvec3( \
+            weight_##TIER.data[base + 1u], \
+            weight_##TIER.data[base + 2u], \
+            weight_##TIER.data[base + 3u]); \
+        uvec2 pair = scale_min(s, sub); \
+        scale[o] = exact_product(head.x, pair.x); \
+        offset[o] = exact_product(head.y, pair.y); \
+        uint qs = weight_##TIER.data[base + qs_at]; \
+        uint qh = weight_##TIER.data[base + qh_at]; \
+        codes[o] = codes_at(qs, qh, nib, int(sub)); \
+    } \
+    for (uint r = 0u; r < ROWS; ++r) { \
+        vec4 a = input_buf.data[(lds_pairs[r] / params.pair_div) * vecs + v]; \
+        float a_sum = input_sum4(a); \
+        for (uint o = 0u; o < OUTPUTS; ++o) { \
+            float dot = code_dot4(codes[o], a); \
+            partial[r][o] = add_term(partial[r][o], scale[o], dot, offset[o], a_sum); \
+        } \
+    }
+
+#ifdef SWIGLU
+// Line `local` of output o < 2 holds a gate, and line `local + 2` holds its up.
+#define SPAN_STORE(g, r, o) \
+    uint j = (wg * groups + g) * OUTPUTS + o; \
+    if (j < params.n && r < chunk_rows && o < 2u) { \
+        float gate = lds_partials[local * line_len]; \
+        float act = swiglu(gate, lds_partials[(local + 2u) * line_len]); \
+        out_buf.data[lds_pairs[r] * (params.n / 2u) + 2u * (j / 4u) + o] = act; \
+    }
+#else
+#define SPAN_STORE(g, r, o) \
+    uint j = (wg * groups + g) * OUTPUTS + o; \
+    if (j < params.n && r < chunk_rows) { \
+        out_buf.data[lds_pairs[r] * params.n + j] = lds_partials[local * line_len]; \
+    }
+#endif
+
+#include "span_body.glsl"

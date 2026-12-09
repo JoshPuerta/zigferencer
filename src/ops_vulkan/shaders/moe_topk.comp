@@ -3,13 +3,14 @@
 // What
 //   This is `routeTopK` and `routeWeights` of `ops/moe.zig` for the rows of a step. A row takes
 //   the sigmoid of its router logits, adds the bias to make the keys, and picks the first k
-//   experts of the rank order. The weights come from the unbiased probabilities.
+//   experts of the rank order. The weights come from the unbiased probabilities. Under SOFTMAX
+//   it is `routeTopKSoftmax` and `routeWeights` at scale 1: the key of an expert is its logit,
+//   and the weights come from the picks alone.
 //
 // Math
 //   For expert e of a row, with logit z_e and bias b_e:
 //
-//     p_e     = 1 / (1 + exp(-z_e))
-//     key_e   = p_e + b_e
+//     p_e     = 1 / (1 + exp(-z_e)),  key_e = p_e + b_e,  or key_e = z_e under SOFTMAX
 //     rank(e) = #{j : key_j > key_e} + #{j < e : key_j == key_e}
 //
 //   The rank order puts a higher key first and, on equal keys, the lower id first. That is the
@@ -21,10 +22,12 @@
 //   only in a row where the number of picks exceeds the number of non-NaN keys. The lane then
 //   writes NaN weights for that pick, and no read leaves its array.
 //
-//   Expert e with rank(e) < k writes ids[rank(e)] = e. The weights, in rank order:
+//   Expert e with rank(e) < k writes ids[rank(e)] = e. The weights, in rank order, left to right:
 //
-//     sum  = p_ids[0] + p_ids[1] + ... + p_ids[k - 1]    left to right
-//     w_i  = p_ids[i] / (sum + 1e-20) * scale
+//     sum = p_ids[0] + ... + p_ids[k - 1],    w_i = p_ids[i] / (sum + 1e-20) * scale
+//     SOFTMAX: q_i = exp(z_ids[i] - z_ids[0]),  sum = q_0 + ... + q_(k-1),  w_i = q_i / sum * scale
+//
+//   The softmax is strictly monotone, so the picks alone give the renormalized weights.
 //
 // Schedule
 //   grid       (rows, 1, 1). Workgroup r owns row r.
@@ -51,17 +54,23 @@
 //   key with the CPU bits gives the CPU ids. `exp` of the device differs from the CPU `@exp`,
 //   so p can differ by some ulp. The weights then differ by the same order.
 //   Tolerance: `MoeTopK` declares `.relative = 1e-6` on the weights against `routeWeights`.
+//   SOFTMAX: the logits are the keys, so the ids need no `exp`. Equal logits keep the lower id
+//   first on both sides. Two logits that round to one CPU probability can pick another expert:
+//   the CPU takes the lower id, the device the higher logit. `MoeTopK.Form` states the bound.
 //
 // Bindings
-//   0     readonly   f32   logits[logits_off + rows * experts]
-//   1     readonly   f32   bias[experts]
+//   0     readonly   f32   logits[logits_off + rows * experts], under SOFTMAX with the row
+//                          stride `logits_stride`
+//   1     readonly   f32   bias[experts], not read under SOFTMAX
 //   2     writeonly  u32   ids[ids_off + rows * used]
 //   3     writeonly  f32   weights[weights_off + rows * used]
-//   push  uint experts, uint used, float scale, uint logits_off, uint ids_off, uint weights_off
+//   push  uint experts, uint used, float scale, uint logits_off, uint ids_off, uint weights_off,
+//         and uint logits_stride under SOFTMAX
 //
 // Defines
 //   EXPERTS_MAX  the most experts, from `limits.moe_experts_max`, 2 per lane at most
 //   USED_MAX     the most picks of a row, from `limits.moe_used_max`
+//   SOFTMAX      the softmax router: rank the logits, weights from the picks
 
 #version 450
 
@@ -82,9 +91,11 @@ layout(std430, set = 0, binding = 0) readonly buffer LogitsBuf {
     float data[];
 } logits_buf;
 
+#ifndef SOFTMAX
 layout(std430, set = 0, binding = 1) readonly buffer BiasBuf {
     float data[];
 } bias_buf;
+#endif
 
 layout(std430, set = 0, binding = 2) writeonly buffer IdsBuf {
     uint data[];
@@ -101,10 +112,15 @@ layout(push_constant) uniform Params {
     uint logits_off;
     uint ids_off;
     uint weights_off;
+#ifdef SOFTMAX
+    uint logits_stride;
+#endif
 } params;
 
 shared float lds_keys[EXPERTS_MAX];
+#ifndef SOFTMAX
 shared float lds_probs[EXPERTS_MAX];
+#endif
 shared uint lds_nan[EXPERTS_MAX];
 shared uint lds_ids[USED_MAX];
 
@@ -123,11 +139,17 @@ void main() {
     // Pass 1: the probability and the key of each expert of this lane. A NaN key is stored as
     // the lowest key with a flag, so the compare of pass 2 never sees a NaN.
     for (uint e = local; e < experts; e += LANES) {
+#ifdef SOFTMAX
+        float key = logits_buf.data[params.logits_off + row * params.logits_stride + e];
+#else
         precise float denom = 1.0 + exp(-logits_buf.data[params.logits_off + row * experts + e]);
         precise float p = 1.0 / denom;
         precise float key = p + bias_buf.data[e];
+#endif
         bool is_nan = isnan(key);
+#ifndef SOFTMAX
         lds_probs[e] = p;
+#endif
         lds_keys[e] = is_nan ? -1.0 / 0.0 : key;
         lds_nan[e] = is_nan ? 1u : 0u;
     }
@@ -155,7 +177,26 @@ void main() {
     }
     barrier();
 
-    // Pass 3: the sum of the picked p in rank order, then each weight.
+    // Pass 3: the sum of the picked p, or of the picked q under SOFTMAX, in rank order, then each
+    // weight. A NaN logit gives a NaN weight.
+#ifdef SOFTMAX
+    if (local == 0u) {
+        uint base = params.logits_off + row * params.logits_stride;
+        float top = logits_buf.data[base + lds_ids[0]];
+        precise float sum = 0.0;
+        for (uint i = 0u; i < used; ++i) {
+            precise float q = exp(logits_buf.data[base + lds_ids[i]] - top);
+            sum += q;
+        }
+
+        for (uint i = 0u; i < used; ++i) {
+            precise float q = exp(logits_buf.data[base + lds_ids[i]] - top);
+            precise float w = q / sum;
+            w = w * params.scale;
+            weights_buf.data[params.weights_off + row * used + i] = w;
+        }
+    }
+#else
     if (local == 0u) {
         precise float sum = 0.0;
         for (uint i = 0u; i < used; ++i) {
@@ -169,4 +210,5 @@ void main() {
             weights_buf.data[params.weights_off + row * used + i] = w;
         }
     }
+#endif
 }

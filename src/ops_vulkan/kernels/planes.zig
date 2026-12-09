@@ -1,5 +1,5 @@
-//! The resident IQ2_XXS and IQ4_NL weights of the grouped expert linears and the Q6_K weight of
-//! the head, split into planes.
+//! The device weights of the grouped expert linears and of the Q6_K head, in planes or in whole
+//! blocks.
 //!
 //! Planes. The upload splits each block field into its own array, a plane, and keeps every byte.
 //! A plane holds the field of every block in block order, so the field of block b of row j sits
@@ -12,6 +12,14 @@
 //!   IQ4_NL   18 bytes per 32 values: d plane 2, code plane 16
 //!   Q6_K     210 bytes per 256 values: d plane 2 (block bytes 208..209), ql plane 128 (bytes
 //!            0..127), qh plane 64 (bytes 128..191), scale plane 16 (bytes 192..207)
+//!
+//! Whole blocks. A block whose byte count is a multiple of 4 stays whole: the form has one part,
+//! and the part holds the file bytes unchanged. Each field of such a block starts at a word, so a
+//! lane reads it with a `uint` index, and the boot needs no split pass. Any other block splits
+//! into planes, because its `uint` reads cannot stay aligned in a run of blocks.
+//!
+//!   Q4_K     144 bytes per 256 values, 36 words: one part
+//!   Q5_K     176 bytes per 256 values, 44 words: one part
 //!
 //! Each plane of a tensor is one view. A view starts at a multiple of the storage offset
 //! alignment, so a plane keeps the 4-byte alignment that its `uint` reads need.
@@ -41,11 +49,13 @@ pub const PlaneForm = enum {
     iq2_xxs,
     iq4_nl,
     q6_k,
+    q4_k,
+    q5_k,
 
     /// The values of one block.
     pub fn blockValues(form: PlaneForm) usize {
         return switch (form) {
-            .iq2_xxs, .q6_k => 256,
+            .iq2_xxs, .q6_k, .q4_k, .q5_k => 256,
             .iq4_nl => 32,
         };
     }
@@ -56,23 +66,35 @@ pub const PlaneForm = enum {
             .iq2_xxs => 66,
             .iq4_nl => 18,
             .q6_k => 210,
+            .q4_k => 144,
+            .q5_k => 176,
         };
     }
 
-    /// The bytes of each plane for one block, d plane first. The sum is the block size.
+    /// Whether a block of the form stays whole: its bytes are a whole number of words.
+    pub fn isWhole(form: PlaneForm) bool {
+        return form.blockBytes() % 4 == 0;
+    }
+
+    /// The bytes of each part for one block: the planes, d plane first, or the one whole block.
+    /// The sum is the block size.
     pub fn planeBytes(form: PlaneForm) []const usize {
         return switch (form) {
             .iq2_xxs => &.{ 2, 32, 32 },
             .iq4_nl => &.{ 2, 16 },
             .q6_k => &.{ 2, 128, 64, 16 },
+            .q4_k => &.{144},
+            .q5_k => &.{176},
         };
     }
 
-    /// The offset of the d field in a block of the file.
+    /// The offset of the d field in a block of the file. A whole form has no d plane.
     fn dOffset(form: PlaneForm) usize {
+        std.debug.assert(!form.isWhole());
         return switch (form) {
             .iq2_xxs, .iq4_nl => 0,
             .q6_k => 208,
+            .q4_k, .q5_k => unreachable,
         };
     }
 };
@@ -85,6 +107,12 @@ comptime {
         }
         std.debug.assert(sum == form.blockBytes());
         std.debug.assert(form.planeBytes().len <= planes_max);
+        if (form.isWhole()) {
+            std.debug.assert(form.planeBytes().len == 1);
+        } else {
+            std.debug.assert(form.planeBytes().len >= 2);
+            std.debug.assert(form.planeBytes()[0] == 2);
+        }
     }
 }
 
@@ -205,10 +233,12 @@ pub const PlaneWeight = struct {
         for (sizes[1..]) |bytes| {
             quant_row_bytes += row_blocks * bytes;
         }
-        const rows_max = @min(
-            stage.small.capacity / (row_blocks * sizes[0]),
-            stage.quants.capacity / quant_row_bytes,
-        );
+        // A whole form has no part after the first, so the quants stage takes no bytes.
+        const small_rows = stage.small.capacity / (row_blocks * sizes[0]);
+        const rows_max = if (quant_row_bytes == 0)
+            small_rows
+        else
+            @min(small_rows, stage.quants.capacity / quant_row_bytes);
         std.debug.assert(rows_max >= 1);
 
         var walk = kv_budget.ChunkWalk.init(rows, rows_max);
@@ -287,7 +317,8 @@ pub const PlaneWeight = struct {
 // -- api --------------------------------------------------------------------
 
 /// Split the blocks of `src` into the planes `outs`, d plane first. Block b puts field i at
-/// `outs[i][b * planeBytes()[i] ..]`. Every byte of `src` lands in one plane once.
+/// `outs[i][b * planeBytes()[i] ..]`. Every byte of `src` lands in one plane once. A whole form
+/// copies `src` into its one part.
 pub fn splitPlanes(form: PlaneForm, src: []const u8, outs: []const []u8) void {
     const sizes = form.planeBytes();
     std.debug.assert(outs.len == sizes.len);
@@ -295,6 +326,11 @@ pub fn splitPlanes(form: PlaneForm, src: []const u8, outs: []const []u8) void {
     const blocks = src.len / form.blockBytes();
     for (outs, sizes) |out, bytes| {
         std.debug.assert(out.len == blocks * bytes);
+    }
+
+    if (form.isWhole()) {
+        @memcpy(outs[0], src);
+        return;
     }
 
     for (0..blocks) |b| {
@@ -312,6 +348,7 @@ pub fn splitPlanes(form: PlaneForm, src: []const u8, outs: []const []u8) void {
                 outs[2][b * 64 ..][0..64].* = block[128..192].*;
                 outs[3][b * 16 ..][0..16].* = block[192..208].*;
             },
+            .q4_k, .q5_k => unreachable,
         }
     }
 }
@@ -323,6 +360,8 @@ pub fn planeSource(form: PlaneForm, i: usize, at: usize) struct { block: usize, 
     std.debug.assert(i < sizes.len);
     const block = at / sizes[i];
     const within = at % sizes[i];
+    if (form.isWhole()) return .{ .block = block, .offset = within };
+
     const offset = switch (i) {
         0 => form.dOffset() + within,
         else => switch (form) {
@@ -333,6 +372,7 @@ pub fn planeSource(form: PlaneForm, i: usize, at: usize) struct { block: usize, 
                 2 => 128,
                 else => 192,
             }) + within,
+            .q4_k, .q5_k => unreachable,
         },
     };
     std.debug.assert(offset < form.blockBytes());

@@ -2,11 +2,11 @@
 // weight to (R, N) f32, in one dispatch, with an optional softcap in the store.
 //
 // What
-//   This is the head of the Inkling-2 files. Lane L of a wave owns the input vec4s L, L + 32,
-//   ... of one k segment, for each output of its output group: the span map of `span_body.glsl`.
-//   The upload splits each block into planes, so the lanes of a wave read adjacent plane bytes.
-//   A lane decodes each vec4 once for all the rows, so the weights cross the bus once a step.
-//   Under SOFTCAP the store writes `cap * tanh(z / cap)`, else the raw sum.
+//   This is the head of the Q6_K files, and under GROUPED the expert down of the Q6_K layers.
+//   Lane L of a wave owns the input vec4s L, L + 32, ... of one k segment, for each output of its
+//   output group. The planes let the lanes of a wave read adjacent bytes. A lane decodes each vec4
+//   once for all the rows, so the weights cross the bus once a step. Under SOFTCAP the store
+//   writes `cap * tanh(z / cap)`, else the raw sum.
 //
 // Math
 //   A block holds 256 elements in 210 bytes: ql 128, qh 64, 16 int8 scales, and an f16 d. The
@@ -29,7 +29,8 @@
 //     out[r][j]        = the tree sum of `span_body.glsl` over the partials of j
 //
 // Schedule
-//   grid       (min(G, GRID_X), ceil(G / GRID_X), 1), with G = ceil(n / (4 / segments * OUTPUTS))
+//   grid       (min(G, GRID_X), ceil(G / GRID_X), 1), with G = ceil(n / (4 / segments * OUTPUTS)).
+//              Under GROUPED: (ceil(G / sets), slots, 1).
 //   workgroup  128 lanes as 4 waves of 32, with the map of `span_body.glsl`.
 //   lane       Lane L of a wave owns the vec4s L, L + 32, ... of its k segment.
 //
@@ -47,7 +48,8 @@
 //   Tails: an output past n reads the planes of output n - 1 and writes nothing.
 //
 // Numerics
-//   Tolerance: `LinearHead.Variant.plain` declares `.relative = 1e-5` against the f64 sum.
+//   Tolerance: `LinearHead.Variant.plain` declares `.relative = 1e-5` against the f64 sum, and
+//   `LinearGroup.Quant.q6_k_frames` declares a measured bound.
 //   Every multiply and add is `precise`. The product d * scale is exact in f32: 11 significant
 //   bits times at most 8. A level times an input rounds once, and the scale multiplies the dot
 //   of 4 terms. With the segments from k and n alone, row r gets the one-row bits.
@@ -55,13 +57,21 @@
 //   device tanh adds its own error, and `LinearHead.Variant.softcap` states the bound.
 //
 // Bindings
-//   0     readonly   vec4  input[ROWS * k / 4]
+//   0     readonly   vec4  input[ROWS * k / 4], or input[rows_in * k / 4] under GROUPED
 //   1     readonly   f16   d[weight_rows * k / 256], the d plane
 //   2     readonly   uint  ql[weight_rows * k / 8], the ql plane
 //   3     readonly   uint  qh[weight_rows * k / 16], the qh plane
 //   4     readonly   uint  scales[weight_rows * k / 64], the scale plane
-//   5     writeonly  f32   out[ROWS * n]
-//   push  uint k, uint n, uint segments, float cap
+//   5     writeonly  f32   out[ROWS * n], or out[pairs * n] under GROUPED
+//   6     readonly   u32   offsets[experts + 1], GROUPED only
+//   7     readonly   u32   order[pairs], GROUPED only
+//   8     readonly   u32   used[1 + experts], GROUPED only
+//   9     readonly   f16   FRAMES: the d plane of the host frames
+//   10    readonly   uint  FRAMES: the ql plane of the host frames
+//   11    readonly   uint  FRAMES: the qh plane of the host frames
+//   12    readonly   uint  FRAMES: the scale plane of the host frames
+//   13    readonly   u32   FRAMES: frames[1 + experts], the frame table of the layer
+//   push  uint k, uint n, uint segments, and float cap, or uint pair_div, uint sets under GROUPED
 //
 // Defines
 //   GRID_X     workgroups on the x axis, from `limits.reduce_grid_x`
@@ -69,6 +79,8 @@
 //   ROWS       rows of one dispatch, 1 to `limits.span_rows_max`, one blob for each count
 //   INPUT_F32  the f32 input form, the only input form of the build
 //   SOFTCAP    the store writes `cap * tanh(z / cap)`
+//   GROUPED    the grouped form of `span_body.glsl` for the expert down. FRAMES is its frame
+//              form: bindings 1 to 4 hold the device frames
 
 #version 450
 #extension GL_EXT_shader_16bit_storage : require
@@ -101,12 +113,58 @@ layout(std430, set = 0, binding = 5) writeonly buffer OutBuf {
     float data[];
 } out_buf;
 
+#ifdef GROUPED
+layout(std430, set = 0, binding = 6) readonly buffer OffsetsBuf {
+    uint data[];
+} offsets_buf;
+
+layout(std430, set = 0, binding = 7) readonly buffer OrderBuf {
+    uint data[];
+} order_buf;
+
+layout(std430, set = 0, binding = 8) readonly buffer UsedBuf {
+    uint data[];
+} used_buf;
+
+#endif
+#ifdef FRAMES
+layout(std430, set = 0, binding = 9) readonly buffer DHost {
+    float16_t data[];
+} d_host;
+
+layout(std430, set = 0, binding = 10) readonly buffer QlHost {
+    uint data[];
+} ql_host;
+
+layout(std430, set = 0, binding = 11) readonly buffer QhHost {
+    uint data[];
+} qh_host;
+
+layout(std430, set = 0, binding = 12) readonly buffer ScalesHost {
+    uint data[];
+} scales_host;
+
+layout(std430, set = 0, binding = 13) readonly buffer FramesBuf {
+    uint data[];
+} frames_buf;
+
+#endif
+#ifdef GROUPED
+layout(push_constant) uniform Params {
+    uint k;
+    uint n;
+    uint segments;
+    uint pair_div;
+    uint sets;
+} params;
+#else
 layout(push_constant) uniform Params {
     uint k;
     uint n;
     uint segments;
     float cap;
 } params;
+#endif
 
 // -- helpers ----------------------------------------------------------------
 
@@ -151,6 +209,15 @@ float head_value(float z) {
 }
 
 // -- main -------------------------------------------------------------------
+// The weight row of output j, and the input row of chunk row r.
+#ifdef GROUPED
+#define WEIGHT_ROW(j) (SPAN_FRAME * params.n + (j))
+#define INPUT_ROW(r) (lds_pairs[r] / params.pair_div)
+#else
+#define WEIGHT_ROW(j) (j)
+#define INPUT_ROW(r) (r)
+#endif
+
 #define SPAN_SETUP \
     uint vecs = params.k / 4u; \
     uint blocks = params.k / 256u;
@@ -173,12 +240,12 @@ float head_value(float z) {
     vec4 levels[OUTPUTS]; \
     float scale[OUTPUTS]; \
     for (uint o = 0u; o < OUTPUTS; ++o) { \
-        uint row = min(j0 + o, params.n - 1u); \
-        uint ql = ql_buf.data[row * (params.k / 8u) + ql_at]; \
-        uint qh = qh_buf.data[row * (params.k / 16u) + qh_at]; \
-        uint scales = scales_buf.data[row * (params.k / 64u) + scale_at]; \
+        uint row = WEIGHT_ROW(min(j0 + o, params.n - 1u)); \
+        uint ql = ql_##TIER.data[row * (params.k / 8u) + ql_at]; \
+        uint qh = qh_##TIER.data[row * (params.k / 16u) + qh_at]; \
+        uint scales = scales_##TIER.data[row * (params.k / 64u) + scale_at]; \
         int s = bitfieldExtract(int(scales), scale_shift, 8); \
-        scale[o] = run_scale(d_buf.data[row * blocks + block_at], s); \
+        scale[o] = run_scale(d_##TIER.data[row * blocks + block_at], s); \
         levels[o] = vec4( \
             level_at(ql, qh, 0, low_shift, high_shift), \
             level_at(ql, qh, 1, low_shift, high_shift), \
@@ -186,16 +253,24 @@ float head_value(float z) {
             level_at(ql, qh, 3, low_shift, high_shift)); \
     } \
     for (uint r = 0u; r < ROWS; ++r) { \
-        vec4 a = input_buf.data[r * vecs + v]; \
+        vec4 a = input_buf.data[INPUT_ROW(r) * vecs + v]; \
         for (uint o = 0u; o < OUTPUTS; ++o) { \
             partial[r][o] = add_term(partial[r][o], scale[o], level_dot4(levels[o], a)); \
         } \
     }
 
+#ifdef GROUPED
+#define SPAN_STORE(g, r, o) \
+    uint j = (wg * groups + g) * OUTPUTS + o; \
+    if (j < params.n && r < chunk_rows) { \
+        out_buf.data[lds_pairs[r] * params.n + j] = lds_partials[local * line_len]; \
+    }
+#else
 #define SPAN_STORE(g, r, o) \
     uint j = (wg * groups + g) * OUTPUTS + o; \
     if (j < params.n) { \
         out_buf.data[r * params.n + j] = head_value(lds_partials[local * line_len]); \
     }
+#endif
 
 #include "span_body.glsl"

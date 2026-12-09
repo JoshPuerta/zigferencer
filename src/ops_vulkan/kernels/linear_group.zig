@@ -46,6 +46,7 @@ const Copy = @import("submit.zig").Copy;
 const runStagingCopies = @import("submit.zig").runStagingCopies;
 const Q80Weight = @import("weights.zig").Q80Weight;
 const PlaneWeight = @import("planes.zig").PlaneWeight;
+const PlaneForm = @import("planes.zig").PlaneForm;
 const planes_max = @import("planes.zig").planes_max;
 const moe = @import("moe.zig");
 const Staged = moe.Staged;
@@ -69,13 +70,14 @@ pub const LinearGroup = struct {
     /// device study of the gate-up measured one segment faster than two at decode.
     pub const q8_segments: u32 = 1;
 
-    /// The bindings of the widest kernel: the IQ2_XXS frame form.
+    /// The bindings of the widest kernel: the Q6_K frame form.
     pub const bindings_max = moe.staged_bindings_max;
 
     comptime {
         const quants = [_]Quant{
-            .q2_0,        .iq4_nl,        .iq2_xxs,             .iq2_xxs_situ,
-            .q2_0_frames, .iq4_nl_frames, .iq2_xxs_situ_frames,
+            .q2_0,               .iq4_nl,        .iq2_xxs,             .iq2_xxs_situ,
+            .q2_0_frames,        .iq4_nl_frames, .iq2_xxs_situ_frames, .q4_k_swiglu_frames,
+            .q5_k_swiglu_frames, .q5_k_frames,   .q6_k_frames,
         };
         const q8_quants = if (q8_input.build_form == .q8)
             [_]Quant{ .iq2_xxs_q8, .iq2_xxs_q8_situ }
@@ -84,7 +86,10 @@ pub const LinearGroup = struct {
         for (quants ++ q8_quants) |quant| {
             std.debug.assert(quant.bindings() <= bindings_max);
             std.debug.assert(quant.weightViews() <= FrameWeight.parts_max);
+            // A K-quant expert runs the frame form alone: a file that fits takes D = E.
+            if (quant.isKQuant()) std.debug.assert(quant.frames);
         }
+        std.debug.assert(Quant.q6_k_frames.bindings() == bindings_max);
     }
 
     /// The SPIR-V of one quant at each chunk row count, its bindings, and its bound against the
@@ -98,7 +103,18 @@ pub const LinearGroup = struct {
         spvs: [rows_max][]align(@alignOf(u32)) const u8,
         tolerance: op_requires.Tolerance,
 
-        pub const Kind = enum { q2_0, iq4_nl, iq2_xxs, iq2_xxs_situ };
+        /// The weight format and the store. A SwiGLU kind reads an expert matrix of the gate
+        /// outputs, then the up outputs, and stores `silu(gate) * up`.
+        pub const Kind = enum {
+            q2_0,
+            iq4_nl,
+            iq2_xxs,
+            iq2_xxs_situ,
+            q4_k_swiglu,
+            q5_k_swiglu,
+            q5_k,
+            q6_k,
+        };
 
         /// The expert down linear of the Q2_0 layers.
         pub const q2_0: Quant = .{
@@ -228,13 +244,109 @@ pub const LinearGroup = struct {
             .tolerance = iq2_xxs_situ.tolerance,
         };
 
+        /// The expert gate-up linear of the Q4_K layers, SwiGLU in the store: `act` of width
+        /// n / 2 per pair. The tests hold each act within this share of the largest gate times
+        /// the largest up of the f64 sums of its pair. The worst of the lavapipe test shapes is
+        /// 1.9e-7, so the bound leaves a factor of 5.
+        pub const q4_k_swiglu_frames: Quant = .{
+            .kind = .q4_k_swiglu,
+            .frames = true,
+            .spvs = .{
+                &spirv.experts.linear_q4_k_swiglu_frames_rows1_spv,
+                &spirv.experts.linear_q4_k_swiglu_frames_rows2_spv,
+                &spirv.experts.linear_q4_k_swiglu_frames_rows3_spv,
+                &spirv.experts.linear_q4_k_swiglu_frames_rows4_spv,
+                &spirv.experts.linear_q4_k_swiglu_frames_rows5_spv,
+                &spirv.experts.linear_q4_k_swiglu_frames_rows6_spv,
+                &spirv.experts.linear_q4_k_swiglu_frames_rows7_spv,
+                &spirv.experts.linear_q4_k_swiglu_frames_rows8_spv,
+            },
+            .tolerance = .{ .relative = 1e-6 },
+        };
+
+        /// The expert gate-up linear of the Q5_K layers, SwiGLU in the store, with the bound
+        /// rule of `q4_k_swiglu_frames`. The worst of the lavapipe test shapes is 2.0e-7.
+        pub const q5_k_swiglu_frames: Quant = .{
+            .kind = .q5_k_swiglu,
+            .frames = true,
+            .spvs = .{
+                &spirv.experts.linear_q5_k_swiglu_frames_rows1_spv,
+                &spirv.experts.linear_q5_k_swiglu_frames_rows2_spv,
+                &spirv.experts.linear_q5_k_swiglu_frames_rows3_spv,
+                &spirv.experts.linear_q5_k_swiglu_frames_rows4_spv,
+                &spirv.experts.linear_q5_k_swiglu_frames_rows5_spv,
+                &spirv.experts.linear_q5_k_swiglu_frames_rows6_spv,
+                &spirv.experts.linear_q5_k_swiglu_frames_rows7_spv,
+                &spirv.experts.linear_q5_k_swiglu_frames_rows8_spv,
+            },
+            .tolerance = .{ .relative = 1e-6 },
+        };
+
+        /// The expert down linear of the Q5_K layers. The tests hold each output within this
+        /// share of the largest output of the f64 sum. The worst of the lavapipe test shapes is
+        /// 2.6e-7, so the bound leaves a factor of 4.
+        pub const q5_k_frames: Quant = .{
+            .kind = .q5_k,
+            .frames = true,
+            .spvs = .{
+                &spirv.experts.linear_q5_k_frames_rows1_spv,
+                &spirv.experts.linear_q5_k_frames_rows2_spv,
+                &spirv.experts.linear_q5_k_frames_rows3_spv,
+                &spirv.experts.linear_q5_k_frames_rows4_spv,
+                &spirv.experts.linear_q5_k_frames_rows5_spv,
+                &spirv.experts.linear_q5_k_frames_rows6_spv,
+                &spirv.experts.linear_q5_k_frames_rows7_spv,
+                &spirv.experts.linear_q5_k_frames_rows8_spv,
+            },
+            .tolerance = .{ .relative = 1e-6 },
+        };
+
+        /// The expert down linear of the Q6_K layers, the grouped form of the head kernel. The
+        /// tests hold each output within this share of the largest output of the f64 sum. The
+        /// worst of the lavapipe test shapes is 2.0e-7, so the bound leaves a factor of 5.
+        pub const q6_k_frames: Quant = .{
+            .kind = .q6_k,
+            .frames = true,
+            .spvs = .{
+                &spirv.experts.linear_q6_k_frames_rows1_spv,
+                &spirv.experts.linear_q6_k_frames_rows2_spv,
+                &spirv.experts.linear_q6_k_frames_rows3_spv,
+                &spirv.experts.linear_q6_k_frames_rows4_spv,
+                &spirv.experts.linear_q6_k_frames_rows5_spv,
+                &spirv.experts.linear_q6_k_frames_rows6_spv,
+                &spirv.experts.linear_q6_k_frames_rows7_spv,
+                &spirv.experts.linear_q6_k_frames_rows8_spv,
+            },
+            .tolerance = .{ .relative = 1e-6 },
+        };
+
         /// The bindings of the resident form: the input, the weight views, the output, the
         /// offsets, the order, the used list, and the decode table of an IQ quant.
         fn residentBindings(quant: Quant) u32 {
+            return 1 + quant.weightViews() + 4 + @intFromBool(quant.hasTable());
+        }
+
+        /// Whether the kernel reads a decode table: the IQ quants alone.
+        fn hasTable(quant: Quant) bool {
             return switch (quant.kind) {
-                .q2_0 => 7,
-                .iq4_nl => 8,
-                .iq2_xxs, .iq2_xxs_situ => 9,
+                .iq4_nl, .iq2_xxs, .iq2_xxs_situ => true,
+                .q2_0, .q4_k_swiglu, .q5_k_swiglu, .q5_k, .q6_k => false,
+            };
+        }
+
+        /// Whether the quant is a K-quant: its block decodes with no table.
+        pub fn isKQuant(quant: Quant) bool {
+            return switch (quant.kind) {
+                .q4_k_swiglu, .q5_k_swiglu, .q5_k, .q6_k => true,
+                .q2_0, .iq4_nl, .iq2_xxs, .iq2_xxs_situ => false,
+            };
+        }
+
+        /// Whether the store pairs a gate and an up output into one act: n / 2 acts per pair.
+        pub fn halvesOutputs(quant: Quant) bool {
+            return switch (quant.kind) {
+                .iq2_xxs_situ, .q4_k_swiglu, .q5_k_swiglu => true,
+                .q2_0, .iq4_nl, .iq2_xxs, .q5_k, .q6_k => false,
             };
         }
 
@@ -245,10 +357,27 @@ pub const LinearGroup = struct {
             return if (quant.frames) resident + quant.weightViews() + 1 else resident;
         }
 
-        /// The weight views of the quant: scales and codes, or the planes. They are the parts of
-        /// a frame, in binding order.
+        /// The weight views of the quant: scales and codes, the planes, or one whole block part.
+        /// They are the parts of a frame, in binding order.
         pub fn weightViews(quant: Quant) u32 {
-            return quant.residentBindings() - 5 - @intFromBool(quant.kind != .q2_0);
+            return switch (quant.kind) {
+                .q2_0, .iq4_nl => 2,
+                .iq2_xxs, .iq2_xxs_situ => 3,
+                .q4_k_swiglu, .q5_k_swiglu, .q5_k => 1,
+                .q6_k => 4,
+            };
+        }
+
+        /// The plane form of the weight views. Q2_0 has its own scales and codes.
+        pub fn planeForm(quant: Quant) ?PlaneForm {
+            return switch (quant.kind) {
+                .q2_0 => null,
+                .iq4_nl => .iq4_nl,
+                .iq2_xxs, .iq2_xxs_situ => .iq2_xxs,
+                .q4_k_swiglu => .q4_k,
+                .q5_k_swiglu, .q5_k => .q5_k,
+                .q6_k => .q6_k,
+            };
         }
 
         /// Whether the kernel reads the q8 input form. False at comptime in an f32 build, so such
@@ -262,7 +391,7 @@ pub const LinearGroup = struct {
             return switch (quant.kind) {
                 .q2_0 => 64,
                 .iq4_nl => 32,
-                .iq2_xxs, .iq2_xxs_situ => 256,
+                .iq2_xxs, .iq2_xxs_situ, .q4_k_swiglu, .q5_k_swiglu, .q5_k, .q6_k => 256,
             };
         }
     };
@@ -278,8 +407,8 @@ pub const LinearGroup = struct {
         /// The outputs of every expert.
         rows: u32,
 
-        /// The most parts of one grouped weight.
-        pub const parts_max = planes_max - 1;
+        /// The most parts of one grouped weight: the 4 planes of Q6_K.
+        pub const parts_max = planes_max;
     };
 
     /// The weight of one dispatch: the resident Q2_0 weight, the planes of an IQ weight, or the
@@ -351,8 +480,8 @@ pub const LinearGroup = struct {
         }
     };
 
-    /// Must match the `Params` block of the grouped kernels. The Q2_0 and IQ4_NL kernels read the
-    /// first five words, and the push range covers all seven.
+    /// Must match the `Params` block of the grouped kernels. Every kernel but the IQ2_XXS one
+    /// reads the first five words, and the push range covers all seven.
     const PushConsts = extern struct {
         k: u32,
         n: u32,
@@ -413,9 +542,10 @@ pub const LinearGroup = struct {
         return self.pipelines[0].set_layout;
     }
 
-    /// The view of the decode table, the last binding of an IQ quant. Q2_0 has none.
+    /// The view of the decode table, the last binding of an IQ quant. Q2_0 and the K-quants have
+    /// none.
     pub fn tableView(self: *const LinearGroup) ?vk.DescriptorBufferInfo {
-        if (self.quant.kind == .q2_0) return null;
+        if (!self.quant.hasTable()) return null;
 
         return .{ .buffer = self.table.buffer, .offset = 0, .range = self.table.capacity };
     }
@@ -508,7 +638,7 @@ pub const LinearGroup = struct {
         if (order.len != shape.rows * shape.used) return error.InputShapeMismatch;
         if (used.len != shape.experts + 1) return error.InputShapeMismatch;
         try checkGroupArrays(shape, input_rows, offsets, order, used);
-        const width = if (self.quant.kind == .iq2_xxs_situ) shape.n / 2 else shape.n;
+        const width = if (self.quant.halvesOutputs()) shape.n / 2 else shape.n;
         if (out.len != order.len * width) return error.OutputShapeMismatch;
 
         var staged: [bindings_max]Staged = undefined; // entries 0..bindings written below
@@ -627,11 +757,15 @@ fn assertShape(quant: LinearGroup.Quant, shape: LinearGroup.Shape) void {
         std.debug.assert(std.math.isFinite(shape.beta) and shape.beta > 0);
         std.debug.assert(std.math.isFinite(shape.linear_beta) and shape.linear_beta > 0);
     }
+    if (quant.halvesOutputs()) {
+        // An output group holds 2 gate outputs and 2 up outputs.
+        std.debug.assert(shape.n % 4 == 0);
+    }
 }
 
 /// Upload the decode table of `quant`: the IQ2_XXS grid as 256 entries of 8 f32 magnitudes, or
-/// the 16 IQ4_NL levels as f32. Q2_0 takes one word, because a buffer of zero bytes is not valid.
-/// A q8 quant takes the grid as 256 entries of 8 magnitude bytes.
+/// the 16 IQ4_NL levels as f32. A quant with no table takes one word, because a buffer of zero
+/// bytes is not valid. A q8 quant takes the grid as 256 entries of 8 magnitude bytes.
 fn uploadTable(
     ctx: *const vulkan_ctx.Context,
     quant: LinearGroup.Quant,
@@ -642,12 +776,12 @@ fn uploadTable(
     const kind = quant.kind;
     var values: [256 * 8]f32 = undefined;
     const count: usize = switch (kind) {
-        .q2_0 => 1,
+        .q2_0, .q4_k_swiglu, .q5_k_swiglu, .q5_k, .q6_k => 1,
         .iq4_nl => 16,
         .iq2_xxs, .iq2_xxs_situ => 256 * 8,
     };
     switch (kind) {
-        .q2_0 => values[0] = 0,
+        .q2_0, .q4_k_swiglu, .q5_k_swiglu, .q5_k, .q6_k => values[0] = 0,
         .iq4_nl => for (values[0..16], quant_decode.iq4nl_levels) |*v, level| {
             v.* = @floatFromInt(level);
         },

@@ -1,5 +1,10 @@
-//! The MoE check of `gpu-selftest`: the grouped expert linears of Inkling-2-Mini at a decode step
-//! and at a prefill chunk, the F32 reduce in its two forms, and the margin of the router picks.
+//! The MoE check of `gpu-selftest`: the grouped expert linears of Inkling-2-Mini and of
+//! Qwen4-35B-A3B at a decode step and at a prefill chunk, the F32 reduce in its two forms, and the
+//! margin of the router picks.
+//!
+//! K-quant lines. The Qwen4 expert linears run the frame form alone, so their lines bind one
+//! frame table with every expert in a device frame (D = E) and in boot order. The tier views of
+//! the host bind the device views, because no frame names them.
 //!
 //! Expert lines. A decode step has 1 row of 8 picks, so the dispatch holds 8 group slots of 1
 //! pair. Its lines sweep the output sets of a workgroup, and `rule_sets` names the count that
@@ -34,6 +39,7 @@ const context = zigferencer.cli.context;
 const limits = zigferencer.limits;
 const moe = zigferencer.moe;
 const quant_decode = zigferencer.quant_decode;
+const naive = zigferencer.ops;
 const rate_mod = @import("gpu_selftest_rate.zig");
 const gpu_selftest_roof = @import("gpu_selftest_roof.zig");
 // These imports resolve to `void` on a CPU build, so the file still compiles there.
@@ -48,6 +54,14 @@ const experts: u32 = 128;
 const used: u32 = 8;
 const width: u32 = 2304;
 const expert_width: u32 = 1152;
+
+/// The expert shape of Qwen4-35B-A3B: 256 experts, 8 picks, width 2048, expert width 512.
+const qwen4_experts: u32 = 256;
+const qwen4_width: u32 = 2048;
+const qwen4_expert_width: u32 = 512;
+
+/// The most experts of a line: the size of the group arrays.
+const experts_max: u32 = qwen4_experts;
 
 /// The F32 reduce shapes of one decode row. The router line keeps its name, so a log of an
 /// earlier run compares line for line.
@@ -98,12 +112,26 @@ const pick_margin_bound: f32 = 4e-6;
 
 const bytes_per_mib: f64 = 1 << 20;
 
-/// The grouped expert linears of Inkling-2-Mini.
+/// The bindings of the widest grouped kernel, the Q6_K frame form.
+const bindings_max = 14;
+
+/// The grouped expert linears of Inkling-2-Mini, then the K-quant expert linears of Qwen4.
 const linears = [_]Linear{
     .{ .name = "gate_up", .kind = .iq2_xxs_situ, .k = width, .n = 2 * expert_width },
     .{ .name = "down", .kind = .iq4_nl, .k = expert_width, .n = width },
     .{ .name = "down", .kind = .q2_0, .k = expert_width, .n = width },
+    qwen4Linear("gate_up", .q4_k_swiglu, qwen4_width, 2 * qwen4_expert_width),
+    qwen4Linear("gate_up", .q5_k_swiglu, qwen4_width, 2 * qwen4_expert_width),
+    qwen4Linear("down", .q5_k, qwen4_expert_width, qwen4_width),
+    qwen4Linear("down", .q6_k, qwen4_expert_width, qwen4_width),
 };
+
+comptime {
+    for (linears) |linear| {
+        std.debug.assert(linear.experts <= experts_max);
+        std.debug.assert(linear.k <= width);
+    }
+}
 
 // -- types ------------------------------------------------------------------
 
@@ -113,7 +141,7 @@ pub const Options = struct {
     seed: u64,
 };
 
-const Kind = enum { q2_0, iq4_nl, iq2_xxs_situ };
+const Kind = enum { q2_0, iq4_nl, iq2_xxs_situ, q4_k_swiglu, q5_k_swiglu, q5_k, q6_k };
 
 /// One grouped expert linear: `n` outputs of `k` inputs per expert.
 const Linear = struct {
@@ -121,9 +149,13 @@ const Linear = struct {
     kind: Kind,
     k: u32,
     n: u32,
+    experts: u32 = experts,
 
     fn gateUp(self: Linear) bool {
-        return self.kind == .iq2_xxs_situ;
+        return switch (self.kind) {
+            .iq2_xxs_situ, .q4_k_swiglu, .q5_k_swiglu => true,
+            .q2_0, .iq4_nl, .q5_k, .q6_k => false,
+        };
     }
 
     /// The outputs of one pair: n raw outputs, or n / 2 acts under SiTU.
@@ -138,40 +170,54 @@ const Linear = struct {
 
     /// The file bytes of every expert matrix.
     fn weightBytes(self: Linear) u64 {
-        return @as(u64, experts) * self.n * self.rowBytes();
+        return @as(u64, self.experts) * self.n * self.rowBytes();
     }
 };
 
 /// The groups of one step on the host: the CPU arrays of `ExpertGroups`, and the used list.
 const Groups = struct {
-    offsets: [experts + 1]u32,
+    offsets_store: [experts_max + 1]u32,
     order: [prefill_rows * used]u32,
-    used_list: [experts + 1]u32,
+    used_store: [experts_max + 1]u32,
     pairs: u32,
+    experts: u32,
 
-    fn init(ids: []const u32) Groups {
+    fn init(ids: []const u32, expert_count: u32) Groups {
         std.debug.assert(ids.len >= 1);
         std.debug.assert(ids.len <= prefill_rows * used);
+        std.debug.assert(expert_count >= 1);
+        std.debug.assert(expert_count <= experts_max);
         var g: Groups = undefined;
         g.pairs = @intCast(ids.len);
-        const groups = moe.ExpertGroups.init(ids, &g.offsets, g.order[0..ids.len]);
+        g.experts = expert_count;
+        const offs = g.offsets_store[0 .. expert_count + 1];
+        const groups = moe.ExpertGroups.init(ids, offs, g.order[0..ids.len]);
         var count: u32 = 0;
-        @memset(&g.used_list, 0);
-        for (0..experts) |e| {
+        @memset(&g.used_store, 0);
+        for (0..expert_count) |e| {
             if (groups.pairs(@intCast(e)).len == 0) continue;
 
-            g.used_list[1 + count] = @intCast(e);
+            g.used_store[1 + count] = @intCast(e);
             count += 1;
         }
-        g.used_list[0] = count;
+        g.used_store[0] = count;
         return g;
+    }
+
+    fn offsets(self: *const Groups) []const u32 {
+        return self.offsets_store[0 .. self.experts + 1];
+    }
+
+    fn usedList(self: *const Groups) []const u32 {
+        return self.used_store[0 .. self.experts + 1];
     }
 
     /// The expert matrix bytes that a step reads: each used expert once for each chunk.
     fn readBytes(self: *const Groups, row_bytes: u64, n: u32, chunk_rows: u32) u64 {
+        const offs = self.offsets();
         var bytes: u64 = 0;
-        for (0..experts) |e| {
-            const count = self.offsets[e + 1] - self.offsets[e];
+        for (0..self.experts) |e| {
+            const count = offs[e + 1] - offs[e];
             const chunks = std.math.divCeil(u32, count, chunk_rows) catch unreachable;
             bytes += @as(u64, chunks) * n * row_bytes;
         }
@@ -215,16 +261,53 @@ const Bits = struct {
     diffs: u32,
 };
 
-/// The device weight of one copy.
+/// The device weight of one copy. A frame weight holds every expert in a device frame.
 const Weight = union(enum) {
     q2_0: kernels.Q80Weight,
     planes: kernels.PlaneWeight,
+    frames: Frames,
 
     fn deinit(self: *Weight) void {
         switch (self.*) {
             .q2_0 => |*w| w.deinit(),
             .planes => |*w| w.deinit(),
+            .frames => |*f| f.deinit(),
         }
+    }
+};
+
+/// The frames of one copy at D = E: the experts in boot order in one device weight, and the
+/// frame table of the layer.
+const Frames = struct {
+    planes: kernels.PlaneWeight,
+    table: kernels.DeviceBuffer,
+
+    fn init(
+        ctxp: *const vulkan_ctx.Context,
+        rate: *rate_mod.Rate,
+        linear: Linear,
+        host: []const u8,
+    ) !Frames {
+        const form = quantOf(linear.kind).planeForm().?;
+        const rows_all = linear.experts * linear.n;
+        var planes: kernels.PlaneWeight = try .initOwned(ctxp, form, host, linear.k, rows_all);
+        errdefer planes.deinit();
+
+        var words: [experts_max + 1]u32 = undefined;
+        words[0] = linear.experts;
+        for (words[1..][0..linear.experts], 0..) |*word, e| {
+            word.* = @intCast(e);
+        }
+        var table: kernels.DeviceBuffer = .{ .ctx = ctxp };
+        errdefer table.deinit();
+        try table.ensure((linear.experts + 1) * @sizeOf(u32));
+        try rate.upload(&table, words[0 .. linear.experts + 1]);
+        return .{ .planes = planes, .table = table };
+    }
+
+    fn deinit(self: *Frames) void {
+        self.table.deinit();
+        self.planes.deinit();
     }
 };
 
@@ -245,9 +328,9 @@ const Buffers = struct {
     }
 
     fn upload(self: *Buffers, rate: *rate_mod.Rate, g: *const Groups) !void {
-        try rate.upload(&self.offsets, &g.offsets);
+        try rate.upload(&self.offsets, g.offsets());
         try rate.upload(&self.order, g.order[0..g.pairs]);
-        try rate.upload(&self.used_list, &g.used_list);
+        try rate.upload(&self.used_list, g.usedList());
     }
 };
 
@@ -301,7 +384,7 @@ pub fn blockValues(kind: Kind) u32 {
     return switch (kind) {
         .q2_0 => 64,
         .iq4_nl => 32,
-        .iq2_xxs_situ => 256,
+        .iq2_xxs_situ, .q4_k_swiglu, .q5_k_swiglu, .q5_k, .q6_k => 256,
     };
 }
 
@@ -311,6 +394,9 @@ pub fn blockBytes(kind: Kind) u32 {
         .q2_0 => 18,
         .iq4_nl => 18,
         .iq2_xxs_situ => 66,
+        .q4_k_swiglu => 144,
+        .q5_k_swiglu, .q5_k => 176,
+        .q6_k => 210,
     };
 }
 
@@ -327,7 +413,27 @@ pub fn weightValue(kind: Kind, row: []const u8, i: usize) f64 {
         },
         .iq4_nl => quant_decode.iq4NlValue(block[0..18], i % values),
         .iq2_xxs_situ => quant_decode.iq2XxsValue(block[0..66], i % values),
+        .q4_k_swiglu => quant_decode.q4kValue(block[0..144], i % values),
+        .q5_k_swiglu, .q5_k => quant_decode.q5kValue(block[0..176], i % values),
+        .q6_k => q6kValue(block[0..210], i % values),
     };
+}
+
+/// The value of Q6_K element `i` of one block, at the place of `q6kPlaceOf`.
+pub fn q6kValue(block: *const [210]u8, i: usize) f64 {
+    std.debug.assert(i < 256);
+    const place = naive.q6kPlaceOf(i);
+    const low = (block[place.ql_byte] >> (@as(u3, place.ql_nibble) * 4)) & 0x0F;
+    const high = (block[128 + @as(usize, place.qh_byte)] >> place.qh_shift) & 3;
+    const level: i32 = @as(i32, low | (high << 4)) - 32;
+    const scale: i8 = @bitCast(block[192 + @as(usize, place.scale)]);
+    const d: f16 = @bitCast(std.mem.readInt(u16, block[208..210], .little));
+    return @as(f64, d) * @as(f64, @floatFromInt(scale)) * @as(f64, @floatFromInt(level));
+}
+
+/// SwiGLU of one gate and up pair in f64.
+pub fn swigluExact(gate: f64, up: f64) f64 {
+    return gate / (1 + @exp(-gate)) * up;
 }
 
 /// SiTU of one gate and up pair in f64.
@@ -349,14 +455,15 @@ pub fn pickMargin(keys: []const f32, k: u32, scratch: []f32) f32 {
 
 // -- helpers ----------------------------------------------------------------
 
-/// Pick `used` distinct experts for each row.
-fn fillIds(random: std.Random, ids: []u32) void {
+/// Pick `used` distinct experts of `expert_count` for each row.
+fn fillIds(random: std.Random, ids: []u32, expert_count: u32) void {
     std.debug.assert(ids.len % used == 0);
+    std.debug.assert(expert_count >= used);
     for (0..ids.len / used) |row| {
         const picks = ids[row * used ..][0..used];
         for (picks, 0..) |*id, i| {
             pick: while (true) {
-                id.* = random.uintLessThan(u32, experts);
+                id.* = random.uintLessThan(u32, expert_count);
                 for (picks[0..i]) |other| {
                     if (other == id.*) continue :pick;
                 }
@@ -366,14 +473,24 @@ fn fillIds(random: std.Random, ids: []u32) void {
     }
 }
 
-/// Fill a weight: random code bytes, and an f16 scale in [0.005, 0.025) at the head of each block.
+/// Fill a weight: random code bytes, and an f16 scale in [0.005, 0.025) in the d field of each
+/// block. A Q4_K or Q5_K block also takes an f16 dmin in [0.001, 0.011).
 fn fillWeight(random: std.Random, kind: Kind, bytes: []u8) void {
     const block_bytes = blockBytes(kind);
     std.debug.assert(bytes.len % block_bytes == 0);
     random.bytes(bytes);
+    const d_at: usize = if (kind == .q6_k) 208 else 0;
     for (0..bytes.len / block_bytes) |b| {
+        const block = bytes[b * block_bytes ..][0..block_bytes];
         const scale: f16 = @floatCast(0.005 + 0.02 * random.float(f32));
-        std.mem.writeInt(u16, bytes[b * block_bytes ..][0..2], @bitCast(scale), .little);
+        std.mem.writeInt(u16, block[d_at..][0..2], @bitCast(scale), .little);
+        switch (kind) {
+            .q4_k_swiglu, .q5_k_swiglu, .q5_k => {
+                const dmin: f16 = @floatCast(0.001 + 0.01 * random.float(f32));
+                std.mem.writeInt(u16, block[2..4], @bitCast(dmin), .little);
+            },
+            .q2_0, .iq4_nl, .iq2_xxs_situ, .q6_k => {},
+        }
     }
 }
 
@@ -382,7 +499,16 @@ fn quantOf(kind: Kind) kernels.LinearGroup.Quant {
         .q2_0 => kernels.LinearGroup.Quant.q2_0,
         .iq4_nl => kernels.LinearGroup.Quant.iq4_nl,
         .iq2_xxs_situ => kernels.LinearGroup.Quant.iq2_xxs_situ,
+        .q4_k_swiglu => kernels.LinearGroup.Quant.q4_k_swiglu_frames,
+        .q5_k_swiglu => kernels.LinearGroup.Quant.q5_k_swiglu_frames,
+        .q5_k => kernels.LinearGroup.Quant.q5_k_frames,
+        .q6_k => kernels.LinearGroup.Quant.q6_k_frames,
     };
+}
+
+/// The activation of a gate and up pair of `kind` in f64.
+fn activationExact(kind: Kind, gate: f64, up: f64) f64 {
+    return if (kind == .iq2_xxs_situ) situExact(gate, up) else swigluExact(gate, up);
 }
 
 /// The largest error of the checked outputs of `pairs` pairs against their f64 sums.
@@ -405,10 +531,9 @@ fn exactError(
         var c: u32 = 0;
         while (c < pw) : (c += exact_stride) {
             const sum = rowSum(linear, host, ids[p], c, x);
-            const want = if (linear.gateUp())
-                situExact(sum, rowSum(linear, host, ids[p], linear.n / 2 + c, x))
-            else
-                sum;
+            const up_at = linear.n / 2 + c;
+            const up = if (linear.gateUp()) rowSum(linear, host, ids[p], up_at, x) else 0;
+            const want = if (linear.gateUp()) activationExact(linear.kind, sum, up) else sum;
             const got: f32 = @bitCast(words[p * pw + c]);
             scale_max = @max(scale_max, @abs(want));
             err_max = @max(err_max, @abs(@as(f64, got) - want));
@@ -432,12 +557,13 @@ fn rowSum(linear: Linear, host: []const u8, e: u32, j: u32, x: []const f32) f64 
 }
 
 /// The bindings of one copy in the order of the kernel: the input, the weight views, the output,
-/// the offsets, the order, the used list, and the table of an IQ quant.
+/// the offsets, the order, the used list, and the table of an IQ quant. A frame weight then
+/// binds the host views and the frame table.
 fn bindingsOf(
     kernel: *const kernels.LinearGroup,
     weight: *const Weight,
     b: *const Buffers,
-    out: *[9]vk.DescriptorBufferInfo,
+    out: *[bindings_max]vk.DescriptorBufferInfo,
 ) []const vk.DescriptorBufferInfo {
     var at: usize = 0;
     out[at] = whole(&b.input);
@@ -454,6 +580,12 @@ fn bindingsOf(
                 at += 1;
             }
         },
+        .frames => |*f| {
+            for (f.planes.form.planeBytes(), 0..) |_, i| {
+                out[at] = f.planes.plane(i);
+                at += 1;
+            }
+        },
     }
     out[at] = whole(&b.output);
     out[at + 1] = whole(&b.offsets);
@@ -463,6 +595,17 @@ fn bindingsOf(
     if (kernel.tableView()) |view| {
         out[at] = view;
         at += 1;
+    }
+    switch (weight.*) {
+        .q2_0, .planes => {},
+        .frames => |*f| {
+            for (f.planes.form.planeBytes(), 0..) |_, i| {
+                out[at] = f.planes.plane(i);
+                at += 1;
+            }
+            out[at] = whole(&f.table);
+            at += 1;
+        },
     }
     std.debug.assert(at == kernel.quant.bindings());
     return out[0..at];
@@ -502,7 +645,7 @@ fn runLinear(
     }
     const ids = try ctx.gpa.alloc(u32, pairs_max);
     defer ctx.gpa.free(ids);
-    fillIds(random, ids);
+    fillIds(random, ids, linear.experts);
 
     const copies = copyCount(linear.weightBytes());
     var weights: [copies_max]Weight = undefined; // `built` entries hold a weight
@@ -510,12 +653,15 @@ fn runLinear(
     defer for (weights[0..built]) |*wt| {
         wt.deinit();
     };
-    const rows_all = experts * linear.n;
+    const rows_all = linear.experts * linear.n;
     while (built < copies) : (built += 1) {
         weights[built] = switch (linear.kind) {
             .q2_0 => .{ .q2_0 = try kernels.Q80Weight.initQ20(ctxp, host, k, rows_all) },
             .iq4_nl => .{ .planes = try .initOwned(ctxp, .iq4_nl, host, k, rows_all) },
             .iq2_xxs_situ => .{ .planes = try .initOwned(ctxp, .iq2_xxs, host, k, rows_all) },
+            .q4_k_swiglu, .q5_k_swiglu, .q5_k, .q6_k => .{
+                .frames = try .init(ctxp, rate, linear, host),
+            },
         };
     }
 
@@ -535,12 +681,12 @@ fn runLinear(
     defer b.deinit();
     try b.input.ensure(input.len * @sizeOf(f32));
     try b.output.ensure(@as(u64, pairs_max) * pw * @sizeOf(f32));
-    try b.offsets.ensure((experts + 1) * @sizeOf(u32));
+    try b.offsets.ensure((linear.experts + 1) * @sizeOf(u32));
     try b.order.ensure(pairs_max * @sizeOf(u32));
-    try b.used_list.ensure((experts + 1) * @sizeOf(u32));
+    try b.used_list.ensure((linear.experts + 1) * @sizeOf(u32));
     try rate.upload(&b.input, @ptrCast(input));
 
-    var info_store: [copies_max][9]vk.DescriptorBufferInfo = undefined;
+    var info_store: [copies_max][bindings_max]vk.DescriptorBufferInfo = undefined;
     var copy_infos: [copies_max][]const vk.DescriptorBufferInfo = undefined;
     for (weights[0..copies], 0..) |*wt, i| {
         copy_infos[i] = bindingsOf(&kernel, wt, &b, &info_store[i]);
@@ -556,7 +702,7 @@ fn runLinear(
     var bad: u32 = 0;
 
     // Decode: the picks of row 0, so 8 slots of 1 pair.
-    const decode_groups: Groups = .init(ids[0..used]);
+    const decode_groups: Groups = .init(ids[0..used], linear.experts);
     try b.upload(rate, &decode_groups);
     const decode_bytes = decode_groups.readBytes(linear.rowBytes(), linear.n, 1);
     for (sets_sweep, 0..) |sets, t| {
@@ -578,7 +724,7 @@ fn runLinear(
     }
 
     // Prefill: one chunk of 128 rows at the sets of the rule.
-    const prefill_groups: Groups = .init(ids);
+    const prefill_groups: Groups = .init(ids, linear.experts);
     try b.upload(rate, &prefill_groups);
     const chunk = limits.span_rows_max;
     const prefill_bytes = prefill_groups.readBytes(linear.rowBytes(), linear.n, chunk);
@@ -598,7 +744,7 @@ fn runLinear(
         const in_rows: u32 = if (linear.gateUp()) 1 else used;
         const first_row = if (linear.gateUp()) row else row * used;
         try rate.upload(&b.input, @ptrCast(input[first_row * k ..][0 .. in_rows * k]));
-        const groups: Groups = .init(row_ids);
+        const groups: Groups = .init(row_ids, linear.experts);
         try b.upload(rate, &groups);
         const one_shape = shapeOf(linear, 1, null);
         const blank = no_want[0 .. used * pw];
@@ -620,7 +766,7 @@ fn shapeOf(linear: Linear, rows: u32, sets: ?u32) kernels.LinearGroup.Shape {
     return .{
         .k = linear.k,
         .n = linear.n,
-        .experts = experts,
+        .experts = linear.experts,
         .rows = rows,
         .used = used,
         .pair_div = if (linear.gateUp()) used else 1,
@@ -628,6 +774,11 @@ fn shapeOf(linear: Linear, rows: u32, sets: ?u32) kernels.LinearGroup.Shape {
         .linear_beta = situ_linear_beta,
         .group_sets = sets,
     };
+}
+
+/// A Qwen4 expert linear.
+fn qwen4Linear(name: []const u8, kind: Kind, k: u32, n: u32) Linear {
+    return .{ .name = name, .kind = kind, .k = k, .n = n, .experts = qwen4_experts };
 }
 
 /// The copies of one weight: enough to hold `rotate_bytes`, from 1 to `copies_max`.
