@@ -512,4 +512,5 @@ fn refuse(comptime format: []const u8, args: anytype) void {
 
 test {
     _ = @import("load_test.zig");
+    _ = @import("../testing/test_gguf.zig");
 }

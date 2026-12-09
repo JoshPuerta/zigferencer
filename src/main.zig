@@ -517,6 +517,9 @@ test {
         _ = &family.Of(.qwen35).Fused.init;
         // The Inkling GPU runner tests are device-free and run only through this pull.
         _ = @import("runtime/inkling/fused_runner.zig");
+        _ = @import("runtime/gpu/frame_plans.zig");
+        _ = @import("runtime/gpu/fused_head.zig");
+        _ = @import("runtime/qwen4/fused_upload.zig");
         _ = &family.Of(.inkling2_loop).Fused.init;
     }
 }

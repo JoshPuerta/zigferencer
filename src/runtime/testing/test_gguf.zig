@@ -37,6 +37,13 @@
 //! block. With two shards the engram table lies alone in the second file, as in the real model,
 //! and the split keys hold the types of the real file.
 //!
+//! Device-shaped Qwen4 file. `buildQwen4Device` writes the card of `qwen4DeviceCard` with the
+//! quant types of the real file: Q8_0 matrices, an F32 router, BF16 and F16 engram weights, a Q6_K
+//! head, and K-quant experts. Its widths keep the shape rules of the device kernels: 4 streams, a
+//! mix rank of 256, a width of 256, a GDN head of 128, and expert widths of whole K-quant blocks.
+//! Layers 0 and 1 hold Q4_K gate and up experts with Q5_K down experts, layers 2 and 3 hold Q4_K
+//! and Q6_K, and layers 4 and 5 hold Q5_K and Q6_K, so each frame class of the real file occurs.
+//!
 //! Device shape. `Shape.device` holds the widths that the GPU kernels and the GPU rotation take:
 //! a head of 256, a GDN head of 128, and every rotated width a multiple of 1024. Its three sign
 //! widths differ, so a wrong sign vector changes the output.
@@ -281,6 +288,9 @@ pub const Qwen4Options = struct {
     /// The second shard also holds the token table, a name of the first shard.
     repeat_name: bool = false,
 };
+
+/// The two Qwen4 files: the tiny CPU file and the device-shaped file.
+const Qwen4Shape = enum { tiny, device };
 
 /// One tensor of the Qwen4 file before the write.
 const Qwen4Spec = struct {
@@ -769,12 +779,63 @@ pub fn qwen4Card() loader.ModelCard {
     };
 }
 
+/// The card of the device-shaped Qwen4 file: six layers, layers 2 and 5 attention layers, layer
+/// 1 the engram layer, and no next-token block. The GDN interval of 3 places the attention layers.
+pub fn qwen4DeviceCard() loader.ModelCard {
+    var c = qwen4Card();
+    var attention: std.bit_set.IntegerBitSet(limits.max_layers) = .initEmpty();
+    attention.set(2);
+    attention.set(5);
+    c.n_layers = 6;
+    c.nextn_layers = 0;
+    c.n_heads = 2;
+    c.n_kv_heads = 1;
+    c.head_dim = 256;
+    c.embedding_length = 256;
+    c.feed_forward_length = 256;
+    c.rope_dim_count = 64;
+    c.gdn = .{
+        .conv_kernel = 4,
+        .state_size = 128,
+        .group_count = 2,
+        .inner_size = 4 * 128,
+        .time_step_rank = 4,
+        .full_attention_interval = 3,
+    };
+    c.moe.?.experts = 8;
+    c.moe.?.experts_used = 3;
+    c.moe.?.expert_ffn = 256;
+    c.moe.?.shared_ffn = 256;
+    c.qwen4.?.streams = 4;
+    c.qwen4.?.mix_rank = 256;
+    c.qwen4.?.rope_sections = .{ 12, 10, 10, 0 };
+    c.qwen4.?.attention_layers = attention;
+    c.qwen4.?.indexer = .{ .heads = 2, .key_width = 128, .budget = 8, .group = 4 };
+    c.qwen4.?.engram.entry_width = 64;
+    return c;
+}
+
 /// Write the tiny Qwen4 model of `qwen4Card`, one `Built` per shard. The arena owns every file.
 pub fn buildQwen4(arena: Allocator, options: Qwen4Options) ![]Built {
+    return buildQwen4Of(arena, .tiny, options);
+}
+
+/// Write the device-shaped Qwen4 model of `qwen4DeviceCard`, one `Built` per shard. The arena owns
+/// every file.
+pub fn buildQwen4Device(arena: Allocator, options: Qwen4Options) ![]Built {
+    return buildQwen4Of(arena, .device, options);
+}
+
+// -- helpers ----------------------------------------------------------------
+
+fn buildQwen4Of(arena: Allocator, shape: Qwen4Shape, options: Qwen4Options) ![]Built {
     std.debug.assert(options.shards == 1 or options.shards == 2);
-    const c = qwen4Card();
+    const c = switch (shape) {
+        .tiny => qwen4Card(),
+        .device => qwen4DeviceCard(),
+    };
     var specs: std.ArrayList(Qwen4Spec) = .empty;
-    try qwen4Specs(arena, &c, &specs);
+    try qwen4Specs(arena, &c, shape, &specs);
 
     // The engram table is the last spec. With two shards it moves to the second file.
     const n_first = if (options.shards == 2) specs.items.len - 1 else specs.items.len;
@@ -805,13 +866,12 @@ pub fn buildQwen4(arena: Allocator, options: Qwen4Options) ![]Built {
     return files;
 }
 
-// -- helpers ----------------------------------------------------------------
-
 /// The tensors of the Qwen4 file in the order of the real file: the layers, one tensor of the
-/// next-token block, the model tensors, and the engram table last.
+/// next-token block of the tiny file, the model tensors, and the engram table last.
 fn qwen4Specs(
     arena: Allocator,
     c: *const loader.ModelCard,
+    shape: Qwen4Shape,
     specs: *std.ArrayList(Qwen4Spec),
 ) !void {
     const q = c.qwen4.?;
@@ -825,7 +885,10 @@ fn qwen4Specs(
             try specs.append(arena, .{
                 .name = name,
                 .dims = qwen4_weights.roleDims(c, role),
-                .dtype = qwen4Dtype(role),
+                .dtype = switch (shape) {
+                    .tiny => qwen4Dtype(role),
+                    .device => qwen4DeviceDtype(role, layer),
+                },
                 .fill = qwen4Fill(role),
                 // The file holds `-exp(A_log)`, so every decay is below 1.
                 .negative = role == .ssm_a,
@@ -835,10 +898,22 @@ fn qwen4Specs(
 
     const d: u64 = c.embedding_length;
     const state = q.streams * d;
+    const device = shape == .device;
+    if (c.nextn_layers > 0) {
+        try specs.append(arena, .{
+            .name = "blk.4.nextn.enorm.weight",
+            .dims = .{ d, 0, 0 },
+            .dtype = .f32,
+        });
+    }
+    const mix_dtype: dtype.GgmlType = if (device) .q8_0 else .f32;
     const model = [_]Qwen4Spec{
-        .{ .name = "blk.4.nextn.enorm.weight", .dims = .{ d, 0, 0 }, .dtype = .f32 },
         .{ .name = loader.embed_tensor, .dims = .{ d, c.vocab_size, 0 }, .dtype = .iq4_nl },
-        .{ .name = loader.head_tensor, .dims = .{ d, c.vocab_size, 0 }, .dtype = .q8_0 },
+        .{
+            .name = loader.head_tensor,
+            .dims = .{ d, c.vocab_size, 0 },
+            .dtype = if (device) .q6_k else .q8_0,
+        },
         .{
             .name = qwen4_weights.output_mix_norm_tensor,
             .dims = .{ state, 0, 0 },
@@ -848,12 +923,12 @@ fn qwen4Specs(
         .{
             .name = qwen4_weights.output_mix_down_tensor,
             .dims = .{ state, q.mix_rank, 0 },
-            .dtype = .f32,
+            .dtype = mix_dtype,
         },
         .{
             .name = qwen4_weights.output_mix_up_tensor,
             .dims = .{ q.mix_rank, state, 0 },
-            .dtype = .f32,
+            .dtype = mix_dtype,
         },
         .{
             .name = qwen4_weights.engram_table_tensor,
@@ -871,6 +946,21 @@ fn qwen4Dtype(role: qwen4_weights.Role) dtype.GgmlType {
         .indexer_q_proj, .indexer_k_proj, .ple_key, .ple_value => .bf16,
         .ple_conv1d => .f16,
         else => .f32,
+    };
+}
+
+/// The dtype of a role in the device-shaped Qwen4 file: the dtype of the real file, and the
+/// expert quants of the frame class of `layer` (the header states the classes).
+fn qwen4DeviceDtype(role: qwen4_weights.Role, layer: u32) dtype.GgmlType {
+    const class = layer / 2;
+    return switch (role) {
+        .ffn_gate_exps, .ffn_up_exps => if (class < 2) .q4_k else .q5_k,
+        .ffn_down_exps => if (class < 1) .q5_k else .q6_k,
+        .ffn_gate_inp => .f32,
+        else => {
+            const tiny = qwen4Dtype(role);
+            return if (role.kind() == .matrix and tiny == .f32) .q8_0 else tiny;
+        },
     };
 }
 
@@ -1053,7 +1143,17 @@ fn writeQwen4Data(w: Writer, sp: Qwen4Spec, seed: usize) !void {
                 try w.out.append(w.arena, @truncate(hash(seed, b * block_bytes + i)));
             }
         },
-        else => unreachable, // The file holds the 5 types above.
+        .q4_k, .q5_k, .q6_k => for (0..n_bytes / dtype.bytesPerBlock(sp.dtype)) |b| {
+            const block_bytes = dtype.bytesPerBlock(sp.dtype);
+            var block: [210]u8 = undefined;
+            const bytes = block[0..block_bytes];
+            for (bytes, 0..) |*x, i| {
+                x.* = @truncate(hash(seed, b * block_bytes + i));
+            }
+            kquantScales(sp.dtype, bytes);
+            try w.out.appendSlice(w.arena, bytes);
+        },
+        else => unreachable, // The file holds the 8 types above.
     }
 }
 
@@ -1521,10 +1621,122 @@ fn fillValue(fill: FillKind, seed: usize, i: usize) f32 {
     };
 }
 
+/// Set the scales of a K-quant block of hashed bytes to small values, so the step of the device
+/// file stays finite. A Q4_K or Q5_K block takes `d` = 2^-10, `dmin` = 2^-11, and 6-bit scales and
+/// mins of at most 7. A Q6_K block takes signed scales in -8..7 and `d` = 2^-10.
+fn kquantScales(d: dtype.GgmlType, bytes: []u8) void {
+    switch (d) {
+        .q4_k, .q5_k => {
+            std.mem.writeInt(u16, bytes[0..2], scale_2_10, .little);
+            std.mem.writeInt(u16, bytes[2..4], scale_2_11, .little);
+            for (bytes[4..16]) |*x| {
+                x.* &= 0x07;
+            }
+        },
+        .q6_k => {
+            for (bytes[192..208]) |*x| {
+                x.* = @bitCast(@as(i8, @intCast(x.* % 16)) - 8);
+            }
+            std.mem.writeInt(u16, bytes[208..210], scale_2_10, .little);
+        },
+        else => unreachable, // A K-quant block of the three expert types.
+    }
+}
+
 /// A hash of the tensor and the element, the splitmix64 finalizer.
 fn hash(seed: usize, i: usize) u64 {
     var z: u64 = (@as(u64, seed) << 32) ^ @as(u64, i) +% 0x9e3779b97f4a7c15;
     z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
     z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
     return z ^ (z >> 31);
+}
+
+// -- tests ------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// The greedy tokens of the device-shaped file on the CPU runner: a prompt, then the argmax of each
+/// step, up to the dense bound of the card. Every CPU backend gives this hash.
+const qwen4_device_tokens_hash: u64 = 0x099dd146e515ec53;
+
+test "buildQwen4Device: two shards load, the weight table takes them, and the CPU runner steps" {
+    const Qwen4Runner = @import("../qwen4/runner.zig").Qwen4Runner;
+    const Pool = @import("../pool.zig").Pool;
+    const kv_budget = @import("../../core/kv_budget.zig");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const files = try buildQwen4Device(arena, .{});
+    const names = [2][]const u8{ "d-00001-of-00002.gguf", "d-00002-of-00002.gguf" };
+    for (files, names) |f, name| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = f.bytes });
+    }
+    const root = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const path = try std.Io.Dir.path.join(arena, &.{ root, names[0] });
+    const options: loader.LoadOptions = .{ .prefault = false, .quiet = true };
+    var loaded = try loader.loadWith(testing.io, arena, path, options);
+    defer loaded.close();
+
+    // The card of the file is the card of the builder.
+    const want = qwen4DeviceCard();
+    const c = loaded.card;
+    try testing.expectEqual(@as(usize, 2), loaded.shards.len);
+    try testing.expectEqual(want.n_layers, c.n_layers);
+    try testing.expectEqual(want.embedding_length, c.embedding_length);
+    try testing.expectEqual(want.head_dim, c.head_dim);
+    try testing.expectEqual(want.gdn.?, c.gdn.?);
+    try testing.expectEqual(want.moe.?, c.moe.?);
+    try testing.expectEqual(want.qwen4.?.streams, c.qwen4.?.streams);
+    try testing.expectEqual(want.qwen4.?.mix_rank, c.qwen4.?.mix_rank);
+    try testing.expectEqual(want.qwen4.?.indexer, c.qwen4.?.indexer);
+    try testing.expect(want.qwen4.?.attention_layers.eql(c.qwen4.?.attention_layers));
+    try testing.expect(want.qwen4.?.engram.layers.eql(c.qwen4.?.engram.layers));
+    try qwen4_weights.checkWeights(&c, loaded.tensors);
+
+    // The three frame classes: the expert types of layers 0, 2, and 4.
+    const classes = [3][2]dtype.GgmlType{ .{ .q4_k, .q5_k }, .{ .q4_k, .q6_k }, .{ .q5_k, .q6_k } };
+    for (classes, 0..) |types, class| {
+        var buf: [tensor_lookup.role_name_bytes_max]u8 = undefined;
+        const layer: u32 = @intCast(2 * class);
+        const gate = qwen4_weights.roleName(&buf, .ffn_gate_exps, layer);
+        try testing.expectEqual(types[0], tensor_lookup.find(loaded.tensors, gate).?.dtype);
+        const down = qwen4_weights.roleName(&buf, .ffn_down_exps, layer + 1);
+        try testing.expectEqual(types[1], tensor_lookup.find(loaded.tensors, down).?.dtype);
+    }
+
+    // A greedy run up to the dense bound of the card.
+    const window = 11;
+    var pool: Pool = undefined;
+    try pool.init(testing.io, 1, 0);
+    defer pool.deinit();
+    var runner = try Qwen4Runner.init(arena, &loaded, .{
+        .plan = kv_budget.pinned(1, window),
+        .max_rows = 4,
+        .pool = &pool,
+        .policy = .{ .n_threads = 1, .min_parallel_flops = 0 },
+        .kv_dtype = .f32,
+    });
+    const prompt = [_]u32{ 3, 1, 4, 1, 5 };
+    var seq: [window]u32 = undefined;
+    @memcpy(seq[0..prompt.len], &prompt);
+    for (0..window - 1) |pos| {
+        const logits = try runner.step(seq[pos], @intCast(pos));
+        var best: u32 = 0;
+        for (logits, 0..) |x, i| {
+            try testing.expect(std.math.isFinite(x));
+            if (x > logits[best]) {
+                best = @intCast(i);
+            }
+        }
+        if (pos + 1 >= prompt.len) {
+            seq[pos + 1] = best;
+        }
+    }
+
+    const got = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(seq[prompt.len..]));
+    try testing.expectEqual(qwen4_device_tokens_hash, got);
 }
