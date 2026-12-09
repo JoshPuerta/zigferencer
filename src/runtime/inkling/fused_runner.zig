@@ -832,41 +832,41 @@ pub const InklingFusedRunner = struct {
 
         const d = l.d;
         for (rows, 0..) |r, i| {
-            const embd = self.commands.stage_in.sliceTyped(f32, (i + 1) * d)[i * d ..];
-            probe.floats(.embd, null, r, 0, embd);
+            const embed = self.commands.stage_in.sliceTyped(f32, (i + 1) * d)[i * d ..];
+            probe.floats(.embed, null, r, 0, embed);
         }
 
-        probe.floats(.norm, null, last, 0, at(copies, stage, .norm, null, d));
+        probe.floats(.embed_norm, null, last, 0, at(copies, stage, .embed_norm, null, d));
         const ids_bytes = std.mem.sliceAsBytes(stage[copies.route_ids_off..]);
         const ids_all = std.mem.bytesAsSlice(u32, ids_bytes);
         for (0..self.plan.visits.len) |vi| {
             const v: u32 = @intCast(vi);
-            probe.floats(.q_cur, v, last, 0, at(copies, stage, .q_cur, v, l.q));
-            probe.floats(.k_cur, v, last, 0, self.kvRow(at(copies, stage, .k_cur, v, l.kv)));
-            probe.floats(.v_cur, v, last, 0, self.kvRow(at(copies, stage, .v_cur, v, l.kv)));
-            probe.floats(.r_cur, v, last, 0, at(copies, stage, .r_cur, v, l.heads * l.rank));
-            probe.floats(.attn_out, v, last, 0, at(copies, stage, .attn_out, v, d));
-            probe.floats(.ffn_inp, v, last, 0, at(copies, stage, .ffn_inp, v, d));
+            probe.floats(.attn_q, v, last, 0, at(copies, stage, .attn_q, v, l.q));
+            probe.floats(.attn_k, v, last, 0, self.kvRow(at(copies, stage, .attn_k, v, l.kv)));
+            probe.floats(.attn_v, v, last, 0, self.kvRow(at(copies, stage, .attn_v, v, l.kv)));
+            probe.floats(.attn_rel, v, last, 0, at(copies, stage, .attn_rel, v, l.heads * l.rank));
+            probe.floats(.attn_post, v, last, 0, at(copies, stage, .attn_post, v, d));
+            probe.floats(.attn_residual, v, last, 0, at(copies, stage, .attn_residual, v, d));
             for (rows, 0..) |r, i| {
                 const route = (@as(u64, v) * rows_max + i);
                 const logits = stage[copies.route_logits_off + route * l.experts ..][0..l.experts];
-                probe.floats(.ffn_moe_logits, v, r, 0, logits);
-                probe.ids(.ffn_moe_topk, v, r, 0, ids_all[route * l.used ..][0..l.used]);
+                probe.floats(.ffn_router_logits, v, r, 0, logits);
+                probe.ids(.ffn_expert_ids, v, r, 0, ids_all[route * l.used ..][0..l.used]);
                 if (i + 1 == n) {
-                    const w = at(copies, stage, .ffn_moe_weights_scaled, v, l.used);
-                    probe.floats(.ffn_moe_weights_scaled, v, r, 0, w);
+                    const w = at(copies, stage, .ffn_route_weights, v, l.used);
+                    probe.floats(.ffn_route_weights, v, r, 0, w);
                 }
             }
 
-            const act = at(copies, stage, .ffn_moe_situ, v, l.used * l.ffn);
-            const downs = at(copies, stage, .ffn_moe_down, v, l.used * d);
+            const act = at(copies, stage, .ffn_situ, v, l.used * l.ffn);
+            const downs = at(copies, stage, .ffn_down_proj, v, l.used * d);
             for (0..l.used) |rank| {
                 const part: u32 = @intCast(rank);
-                probe.floats(.ffn_moe_situ, v, last, part, act[rank * l.ffn ..][0..l.ffn]);
-                probe.floats(.ffn_moe_down, v, last, part, downs[rank * d ..][0..d]);
+                probe.floats(.ffn_situ, v, last, part, act[rank * l.ffn ..][0..l.ffn]);
+                probe.floats(.ffn_down_proj, v, last, part, downs[rank * d ..][0..d]);
             }
 
-            probe.floats(.l_out, v, last, 0, at(copies, stage, .l_out, v, d));
+            probe.floats(.ffn_residual, v, last, 0, at(copies, stage, .ffn_residual, v, d));
         }
 
         // The device built the expert groups and ran on them. This check of the last visit is a
@@ -886,12 +886,12 @@ pub const InklingFusedRunner = struct {
         const first = step_row.wantLogitsFirst(rows);
         if (first == n) return;
         if (last.want_logits) {
-            probe.floats(.result_norm, null, last, 0, at(copies, stage, .result_norm, null, d));
+            probe.floats(.final_norm, null, last, 0, at(copies, stage, .final_norm, null, d));
         }
 
         const vocab = self.card.vocab_size;
         for (rows[first..], 0..) |r, j| {
-            probe.floats(.result_output, null, r, 0, self.logits[j * vocab ..][0..vocab]);
+            probe.floats(.logits, null, r, 0, self.logits[j * vocab ..][0..vocab]);
         }
     }
 

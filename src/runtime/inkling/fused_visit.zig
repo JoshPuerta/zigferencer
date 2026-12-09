@@ -753,7 +753,7 @@ pub const Program = struct {
         barrierShaderToTransferWrite(vkd, cb);
         self.copyDepthRows(cb, 0, n);
         if (probe) |pc| {
-            pc.copyRow(self, cb, .norm, null, .depth, 0, n - 1, l.d);
+            pc.copyRow(self, cb, .embed_norm, null, .depth, 0, n - 1, l.d);
         }
         barrierTransferToShader(vkd, cb);
         prof.mark(cb, .initOne(.embed), null);
@@ -792,7 +792,7 @@ pub const Program = struct {
         const sets = &self.visit_sets[v];
         const msgs = visit.messages.len > 0;
 
-        // A lap start reads the prelude output from its depth buffer.
+        // A lap start reads the prologue output from its depth buffer.
         if (v > 0 and !visit.input.eql(.{ .out = v - 1 })) {
             barrierShaderToTransferWrite(vkd, cb);
             self.copyDepthRows(cb, self.plan.depthOf(visit.input), n);
@@ -833,9 +833,9 @@ pub const Program = struct {
             .norm_ostride = if (global) l.d else 0,
         }), n);
         if (msgs) {
-            const bank = visit.messages[0 .. visit.messages.len - 1];
-            const last = self.plan.depthOf(visit.messages[bank.len]);
-            self.kernels.mix.record(cb, sets.mix_msg, self.mixPush(bank, .{
+            const previous_blocks = visit.messages[0 .. visit.messages.len - 1];
+            const last = self.plan.depthOf(visit.messages[previous_blocks.len]);
+            self.kernels.mix.record(cb, sets.mix_msg, self.mixPush(previous_blocks, .{
                 .n_queries = 4,
                 .last_off = last * l.d,
                 .last_rstride = l.depth * l.d,
@@ -1106,8 +1106,8 @@ pub const Program = struct {
         if (probe) |pc| {
             const last = n - 1;
             barrierShaderToTransfer(vkd, cb);
-            pc.copyRow(self, cb, .attn_out, v, .post, 0, last, l.d);
-            pc.copyRow(self, cb, .ffn_inp, v, .ffn_in, 0, last, l.d);
+            pc.copyRow(self, cb, .attn_post, v, .post, 0, last, l.d);
+            pc.copyRow(self, cb, .attn_residual, v, .ffn_in, 0, last, l.d);
             barrierTransferToShader(vkd, cb);
         }
         prof.mark(cb, .initOne(.mixer_residual), null);
@@ -1222,7 +1222,7 @@ pub const Program = struct {
         barrierShader(vkd, cb);
         if (probe) |pc| {
             barrierShaderToTransfer(vkd, cb);
-            pc.copyRow(self, cb, .l_out, v, .cur, 0, n - 1, l.d);
+            pc.copyRow(self, cb, .ffn_residual, v, .cur, 0, n - 1, l.d);
             barrierTransferToShader(vkd, cb);
         }
         prof.mark(cb, .initOne(.ffn_residual), null);
@@ -1266,7 +1266,7 @@ pub const Program = struct {
             m * row_bytes,
         );
         if (probe) |pc| {
-            pc.copyRow(self, cb, .result_norm, null, .head_normed, 0, n - 1, l.d);
+            pc.copyRow(self, cb, .final_norm, null, .head_normed, 0, n - 1, l.d);
         }
         barrierTransferToShader(vkd, cb);
         prof.mark(cb, .initOne(.final_norm), null);
@@ -1401,18 +1401,18 @@ fn refuseAttention(err: anytype, v: u32, step: Step) @TypeOf(err) {
 /// The checkpoints that a probed step copies back: those of the last row, and the routes of every
 /// row. Each lands at its own offset in the host stage of the probe.
 pub const ProbePoint = enum {
-    norm,
-    q_cur,
-    k_cur,
-    v_cur,
-    r_cur,
-    attn_out,
-    ffn_inp,
-    ffn_moe_weights_scaled,
-    ffn_moe_situ,
-    ffn_moe_down,
-    l_out,
-    result_norm,
+    embed_norm,
+    attn_q,
+    attn_k,
+    attn_v,
+    attn_rel,
+    attn_post,
+    attn_residual,
+    ffn_route_weights,
+    ffn_situ,
+    ffn_down_proj,
+    ffn_residual,
+    final_norm,
 };
 
 /// The copies of a probed step into the host stage of the probe, and the layout of that stage.
@@ -1436,16 +1436,16 @@ pub const ProbeCopies = struct {
     pub fn of(l: Layout, kv_dtype: dtype.KvDtype) ProbeCopies {
         var at: std.EnumArray(ProbePoint, u64) = .initFill(0);
         const widths = [_]struct { p: ProbePoint, w: u64 }{
-            .{ .p = .q_cur, .w = l.q },
-            .{ .p = .k_cur, .w = l.kv },
-            .{ .p = .v_cur, .w = l.kv },
-            .{ .p = .r_cur, .w = @as(u64, l.heads) * l.rank },
-            .{ .p = .attn_out, .w = l.d },
-            .{ .p = .ffn_inp, .w = l.d },
-            .{ .p = .ffn_moe_weights_scaled, .w = l.used },
-            .{ .p = .ffn_moe_situ, .w = @as(u64, l.used) * l.ffn },
-            .{ .p = .ffn_moe_down, .w = @as(u64, l.used) * l.d },
-            .{ .p = .l_out, .w = l.d },
+            .{ .p = .attn_q, .w = l.q },
+            .{ .p = .attn_k, .w = l.kv },
+            .{ .p = .attn_v, .w = l.kv },
+            .{ .p = .attn_rel, .w = @as(u64, l.heads) * l.rank },
+            .{ .p = .attn_post, .w = l.d },
+            .{ .p = .attn_residual, .w = l.d },
+            .{ .p = .ffn_route_weights, .w = l.used },
+            .{ .p = .ffn_situ, .w = @as(u64, l.used) * l.ffn },
+            .{ .p = .ffn_down_proj, .w = @as(u64, l.used) * l.d },
+            .{ .p = .ffn_residual, .w = l.d },
         };
         var off: u64 = 0;
         for (widths) |e| {
@@ -1475,8 +1475,8 @@ pub const ProbeCopies = struct {
     /// The float offset of `p` of visit `v` (null: outside the visits) in the stage.
     pub fn offsetOf(self: *const ProbeCopies, p: ProbePoint, v: ?u32) u64 {
         return switch (p) {
-            .norm => 0,
-            .result_norm => self.result_off,
+            .embed_norm => 0,
+            .final_norm => self.result_off,
             else => self.visits_off + @as(u64, v.?) * self.per_visit + self.at.get(p),
         };
     }
@@ -1533,17 +1533,17 @@ pub const ProbeCopies = struct {
         const proj = prog.scratch.buffer(.proj);
         const row: u64 = @as(u64, last) * views.stride;
         barrierShaderToTransfer(prog.ctx.vkd, cb);
-        self.copyBytes(prog, cb, proj, 4 * (row + stack.q), self.offsetOf(.q_cur, v), 4 * l.q);
+        self.copyBytes(prog, cb, proj, 4 * (row + stack.q), self.offsetOf(.attn_q, v), 4 * l.q);
         const r_floats = @as(u64, l.heads) * l.rank;
         const r_at = 4 * (row + stack.rel);
-        self.copyBytes(prog, cb, proj, r_at, self.offsetOf(.r_cur, v), 4 * r_floats);
+        self.copyBytes(prog, cb, proj, r_at, self.offsetOf(.attn_rel, v), 4 * r_floats);
 
         const rec = step.records[last];
         const global = visit.region.kind == .global;
         const store = if (global) prog.global_kv.? else prog.window_kv.?;
         const at = if (global) rec.pos else rec.pos % prog.ring_rows;
         const bytes = l.kv * self.kv_elem;
-        for ([_]ProbePoint{ .k_cur, .v_cur }, [_]kv_index.KvKind{ .k, .v }) |p, t| {
+        for ([_]ProbePoint{ .attn_k, .attn_v }, [_]kv_index.KvKind{ .k, .v }) |p, t| {
             const src = store.rowAt(visit.region.index, t, rec.slot, at);
             self.copyBytes(prog, cb, src.buffer, src.offset, self.offsetOf(p, v), bytes);
         }
@@ -1563,13 +1563,13 @@ pub const ProbeCopies = struct {
         const s = prog.scratch;
         const k: u64 = l.used;
         barrierShaderToTransfer(prog.ctx.vkd, cb);
-        const w_at = self.offsetOf(.ffn_moe_weights_scaled, v);
+        const w_at = self.offsetOf(.ffn_route_weights, v);
         self.copyBytes(prog, cb, s.buffer(.route_weights), 4 * last * k, w_at, 4 * k);
         const act = k * l.ffn;
-        const act_at = self.offsetOf(.ffn_moe_situ, v);
+        const act_at = self.offsetOf(.ffn_situ, v);
         self.copyBytes(prog, cb, s.buffer(.act), 4 * last * act, act_at, 4 * act);
         const downs = k * l.d;
-        const downs_at = self.offsetOf(.ffn_moe_down, v);
+        const downs_at = self.offsetOf(.ffn_down_proj, v);
         self.copyBytes(prog, cb, s.buffer(.downs), 4 * last * downs, downs_at, 4 * downs);
         barrierTransferToShader(prog.ctx.vkd, cb);
     }

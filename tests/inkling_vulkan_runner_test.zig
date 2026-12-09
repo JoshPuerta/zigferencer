@@ -591,15 +591,15 @@ test "InklingFusedRunner: a step of 12 slots and 9 logits rows stays in the f64 
     }
 }
 
-/// A probe that counts the routes of each (position, visit) and keeps the ids and the l_out of
-/// the last row.
+/// A probe that counts the routes of each (position, visit) and keeps the ids and the
+/// `ffn_residual` of the last row.
 const CountProbe = struct {
     pub const active = true;
 
     routes: *[sequence.len][64]u8,
     experts: u32,
     bad_ids: *u32,
-    l_outs: *u32,
+    ffn_residuals: *u32,
 
     const Checkpoint = zigferencer.inkling_probe.Checkpoint;
 
@@ -612,8 +612,8 @@ const CountProbe = struct {
         x: []const f32,
     ) void {
         switch (cp) {
-            .ffn_moe_logits => self.routes[r.pos][v.?] += 1,
-            .l_out => self.l_outs.* += 1,
+            .ffn_router_logits => self.routes[r.pos][v.?] += 1,
+            .ffn_residual => self.ffn_residuals.* += 1,
             else => {},
         }
 
@@ -625,7 +625,7 @@ const CountProbe = struct {
     }
 
     pub fn ids(self: CountProbe, cp: Checkpoint, v: ?u32, r: StepRow, _: u32, x: []const u32) void {
-        assert(cp == .ffn_moe_topk);
+        assert(cp == .ffn_expert_ids);
         self.routes[r.pos][v.?] += 1;
         for (x) |id| {
             if (id >= self.experts) {
@@ -672,13 +672,13 @@ const RouteProbe = struct {
         _: u32,
         x: []const f32,
     ) void {
-        if (cp != .ffn_moe_logits) return;
+        if (cp != .ffn_router_logits) return;
         const at = r.pos * self.n_visits + v.?;
         @memcpy(self.logits[at * self.experts ..][0..self.experts], x);
     }
 
     pub fn ids(self: RouteProbe, cp: Checkpoint, v: ?u32, r: StepRow, _: u32, x: []const u32) void {
-        assert(cp == .ffn_moe_topk);
+        assert(cp == .ffn_expert_ids);
         const at = r.pos * self.n_visits + v.?;
         @memcpy(self.ids_kept[at * self.used ..][0..self.used], x);
         self.calls[at] += 1;
@@ -834,12 +834,12 @@ test "InklingFusedRunner: a probed step keeps the logits bits and sees the route
     defer r.deinit();
     var routes: [sequence.len][64]u8 = @splat(@splat(0));
     var bad: u32 = 0;
-    var l_outs: u32 = 0;
+    var ffn_residuals: u32 = 0;
     const probe: CountProbe = .{
         .routes = &routes,
         .experts = card.inkling.?.moe.experts,
         .bad_ids = &bad,
-        .l_outs = &l_outs,
+        .ffn_residuals = &ffn_residuals,
     };
     var probed: Logits = undefined;
     @memset(&probed, std.math.nan(f32));
@@ -870,5 +870,5 @@ test "InklingFusedRunner: a probed step keeps the logits bits and sees the route
     }
 
     try testing.expectEqual(@as(u32, 0), bad);
-    try testing.expectEqual(@as(u32, @intCast(chunks.len * n_visits)), l_outs);
+    try testing.expectEqual(@as(u32, @intCast(chunks.len * n_visits)), ffn_residuals);
 }

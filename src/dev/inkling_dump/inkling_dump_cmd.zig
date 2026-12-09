@@ -1,17 +1,17 @@
 //! `zigferencer-dev inkling-dump <model> --prompt TEXT`: run the Inkling-2 runner with a file
-//! probe and write the checkpoints of chosen positions in the reference dump format
-//! (`inkling_dump_probe.zig`). A compare script then finds the first checkpoint where the
-//! two engines differ.
+//! probe and write the checkpoints of chosen positions to the dump files `DIR/data.bin` and
+//! `DIR/index.tsv` (`inkling_dump_probe.zig`). A compare script then finds the first checkpoint
+//! where two dumps differ.
 //!
 //! Run. The command prefills the raw prompt from position 0, then feeds `-n` ids, one per step:
 //! the ids of `--force-tokens`, or the argmax of the logits before each step. A prompt step takes
-//! at most `--ub` rows, and it ends at each dump position. So a dump position is always the last
-//! row of its step, and the probe writes that row alone.
+//! at most `--prefill-chunk` rows, and it ends at each dump position. So a dump position is always
+//! the last row of its step, and the probe writes that row alone.
 //!
 //! Steps. The runner gives each row the bits of its solo call, whatever the step shape. So
-//! `--ub` changes only the step count, not one value of the dump. The default is the widest
-//! prefill step, which streams each weight the fewest times. `--ub 1` is the one-row step form
-//! that proves the rule on a real file.
+//! `--prefill-chunk` changes only the step count, not one value of the dump. The default is the
+//! widest prefill step, which streams each weight the fewest times. `--prefill-chunk 1` is the
+//! one-row step form that proves the rule on a real file.
 //!
 //! Backends. `--backend cpu` runs the CPU runner. `--backend gpu` runs the fused GPU runner
 //! through the same probe and the same dump format, and only a fused build takes it. The GPU
@@ -90,7 +90,7 @@ const Flags = struct {
     routes_out: ?[]const u8 = null,
     tokens: []const u8 = "end",
     backend: Backend = .cpu,
-    ub: u32 = limits.max_prefill_chunk,
+    prefill_chunk: u32 = limits.max_prefill_chunk,
     kv_dtype: dtype.KvDtype = .f32,
     threads: ?u32 = null,
 
@@ -99,10 +99,10 @@ const Flags = struct {
         .usage = "zigferencer-dev inkling-dump <model> --prompt TEXT [flags]",
         .about =
         \\Run an Inkling-2 file on the CPU and write the checkpoints of chosen positions
-        \\in the reference dump format: DIR/data.bin and DIR/index.tsv. <model> is a
-        \\registry name or a path that ends in .gguf. A name ends in -v for visit v in
-        \\the forward order. embd holds every row of each step. Every other checkpoint
-        \\holds the dump position of its step alone.
+        \\to the dump files DIR/data.bin and DIR/index.tsv. <model> is a registry name
+        \\or a path that ends in .gguf. A name ends in -v for visit v in the forward
+        \\order. embed holds every row of each step. Every other checkpoint holds the
+        \\dump position of its step alone.
         \\
         ,
         .footer =
@@ -110,7 +110,8 @@ const Flags = struct {
         \\  zigferencer-dev inkling-dump Inkling-2-Mini-Uncensored-AD-IQ2_M \
         \\      --prompt "The capital of France is" --dump-dir p1-ours
         \\  zigferencer-dev inkling-dump Inkling-2-Mini-Uncensored-AD-IQ2_M --prompt "$P" \
-        \\      --force-tokens ref.bin -n 36 --tokens end+35 --checkpoints l_out,ffn_moe_topk
+        \\      --force-tokens ref.bin -n 36 --tokens end+35 \
+        \\      --checkpoints ffn_residual,ffn_expert_ids
         \\
         ,
     };
@@ -132,13 +133,13 @@ const Flags = struct {
         .checkpoints = args.Doc{
             .text = "keep these checkpoints, comma-separated, or none. The names:\n" ++
                 checkpoint_names_help ++ ".\n" ++
-                "embd is written for every step, whatever the selection",
+                "embed is written for every step, whatever the selection",
             .value = "LIST",
             .default = "every checkpoint",
         },
         .visits = args.Doc{
             .text = "keep these visits, comma-separated. A checkpoint outside the visits\n" ++
-                "(embd, norm, result_norm, result_output) takes no visit",
+                "(embed, embed_norm, final_norm, logits) takes no visit",
             .value = "LIST",
             .default = "every visit",
         },
@@ -159,7 +160,7 @@ const Flags = struct {
             ),
             .value = "LIST",
         },
-        .ub = args.Doc{
+        .prefill_chunk = args.Doc{
             .text = std.fmt.comptimePrint(
                 "prompt rows per step, 1..{d}. The values of the dump do not change",
                 .{limits.max_prefill_chunk},
@@ -179,7 +180,7 @@ pub const Turn = struct {
     /// Null feeds the argmax ids.
     forced: ?[]const u32,
     fed: u32,
-    ub: u32,
+    prefill_chunk: u32,
     /// The dump positions, ascending, each below `prompt.len + fed`.
     targets: []const u32,
 };
@@ -201,8 +202,8 @@ pub fn run(ctx: context.Context) !void {
     const io = ctx.io;
     const flags = try args.parseInto(Flags, ctx) orelse return;
     const prompt = flags.prompt orelse return args.fail(io, "--prompt is required", .{});
-    if (flags.ub == 0 or flags.ub > limits.max_prefill_chunk) {
-        return args.fail(io, "--ub must be in 1..{d}", .{limits.max_prefill_chunk});
+    if (flags.prefill_chunk == 0 or flags.prefill_chunk > limits.max_prefill_chunk) {
+        return args.fail(io, "--prefill-chunk must be in 1..{d}", .{limits.max_prefill_chunk});
     }
     if (flags.backend == .gpu and !fused_build) {
         return args.fail(io, "--backend gpu needs a build with -Dops-backend=vulkan_fused", .{});
@@ -259,7 +260,7 @@ pub fn run(ctx: context.Context) !void {
         .prompt = ids,
         .forced = forced,
         .fed = fed,
-        .ub = flags.ub,
+        .prefill_chunk = flags.prefill_chunk,
         .targets = targets,
     };
     switch (flags.backend) {
@@ -281,7 +282,7 @@ pub fn dumpTurn(
     const total = prompt_len + turn.fed;
     assert(prompt_len >= 1);
     assert(fed_out.len == turn.fed);
-    assert(turn.ub >= 1 and turn.ub <= limits.max_prefill_chunk);
+    assert(turn.prefill_chunk >= 1 and turn.prefill_chunk <= limits.max_prefill_chunk);
     if (turn.forced) |f| assert(f.len >= turn.fed);
     for (turn.targets) |t| {
         assert(t < total);
@@ -296,7 +297,7 @@ pub fn dumpTurn(
     while (pos < total) {
         // Each step takes at least one row, so the loop runs at most `total` times.
         assert(summary.steps < total);
-        const end = stepEnd(pos, prompt_len, turn.ub, turn.targets);
+        const end = stepEnd(pos, prompt_len, turn.prefill_chunk, turn.targets);
         const tokens = if (pos < prompt_len) turn.prompt[pos..end] else blk: {
             const k = pos - prompt_len;
             one[0] = if (turn.forced) |f| f[k] else pick.?;
@@ -326,14 +327,14 @@ pub fn dumpTurn(
     return summary;
 }
 
-/// The end (exclusive) of the step that starts at `pos`. A prompt step takes at most `ub` rows,
-/// stops at the prompt end, and stops after the first target it holds. A step past the prompt
-/// takes one row.
-pub fn stepEnd(pos: u32, prompt_len: u32, ub: u32, targets: []const u32) u32 {
-    assert(ub >= 1);
+/// The end (exclusive) of the step that starts at `pos`. A prompt step takes at most
+/// `prefill_chunk` rows, stops at the prompt end, and stops after the first target it holds. A
+/// step past the prompt takes one row.
+pub fn stepEnd(pos: u32, prompt_len: u32, prefill_chunk: u32, targets: []const u32) u32 {
+    assert(prefill_chunk >= 1);
     if (pos >= prompt_len) return pos + 1;
 
-    var end = @min(pos + ub, prompt_len);
+    var end = @min(pos + prefill_chunk, prompt_len);
     // The targets ascend, so the first one in the step is the lowest.
     for (targets) |t| {
         if (t >= pos and t < end) {
@@ -343,7 +344,7 @@ pub fn stepEnd(pos: u32, prompt_len: u32, ub: u32, targets: []const u32) u32 {
     }
 
     assert(end > pos);
-    assert(end - pos <= ub);
+    assert(end - pos <= prefill_chunk);
     return end;
 }
 
@@ -411,7 +412,7 @@ pub fn parseCheckpoints(
         const item = std.mem.trim(u8, raw, " ");
         if (item.len == 0) return error.BadCheckpoints;
         if (std.mem.eql(u8, item, "none")) return error.BadCheckpoints;
-        set.insert(checkpointOf(item) orelse {
+        set.insert(std.meta.stringToEnum(Checkpoint, item) orelse {
             bad.* = item;
             return error.UnknownCheckpoint;
         });
@@ -464,7 +465,7 @@ fn runCpu(
     const total: u32 = @intCast(turn.prompt.len + turn.fed);
     var runner = try Runner.init(ctx.arena, loaded, .{
         .plan = kv_budget.pinned(1, total),
-        .max_rows = turn.ub,
+        .max_rows = turn.prefill_chunk,
         .pool = &pool,
         .policy = policy,
         .kv_dtype = flags.kv_dtype,
@@ -485,11 +486,11 @@ fn runGpu(
         unreachable;
     } else {
         var turn = turn_in;
-        if (turn.ub > GpuRunner.prefill_rows_max) {
-            log.info("--ub {d} is past the GPU step of {d} rows: the run takes {d}", .{
-                turn.ub, GpuRunner.prefill_rows_max, GpuRunner.prefill_rows_max,
+        if (turn.prefill_chunk > GpuRunner.prefill_rows_max) {
+            log.info("--prefill-chunk {d} is past the GPU step of {d} rows: the run takes {d}", .{
+                turn.prefill_chunk, GpuRunner.prefill_rows_max, GpuRunner.prefill_rows_max,
             });
-            turn.ub = GpuRunner.prefill_rows_max;
+            turn.prefill_chunk = GpuRunner.prefill_rows_max;
         }
 
         const ctxp = try boot_resources.openDevice(ctx);
@@ -498,7 +499,7 @@ fn runGpu(
         const runner = try GpuRunner.initOptions(ctx.gpa, ctxp, loaded, .{
             .plan = try gpuPlan(ctx.io, loaded, ctxp, flags.kv_dtype, total),
             .kv_dtype = flags.kv_dtype,
-            .max_rows = turn.ub,
+            .max_rows = turn.prefill_chunk,
         });
         defer runner.deinit();
         try dumpRun(ctx, flags, path, loaded, selection, turn, runner, 0);
@@ -537,9 +538,9 @@ fn dumpRun(
     if (dump.routes != null) {
         try routes.flush();
     }
-    // Each step writes one `embd` tensor, so any other tensor came from the selection.
+    // Each step writes one `embed` tensor, so any other tensor came from the selection.
     var asked = selection.checkpoints;
-    asked.remove(.embd);
+    asked.remove(.embed);
     if (asked.count() > 0 and files.event == summary.steps) {
         log.warn("the selection matched no checkpoint of the dump", .{});
     }
@@ -640,7 +641,7 @@ fn namesText(comptime width: usize) []const u8 {
     comptime var text: []const u8 = "";
     comptime var line: usize = 0;
     inline for (comptime std.enums.values(Checkpoint), 0..) |cp, i| {
-        const name = comptime cp.dumpName();
+        const name = comptime @tagName(cp);
         if (i > 0 and line + 1 + name.len > width) {
             text = text ++ "\n";
             line = 0;
@@ -652,14 +653,6 @@ fn namesText(comptime width: usize) []const u8 {
         line += name.len;
     }
     return text;
-}
-
-fn checkpointOf(name: []const u8) ?Checkpoint {
-    for (std.enums.values(Checkpoint)) |cp| {
-        if (std.mem.eql(u8, name, cp.dumpName())) return cp;
-    }
-
-    return null;
 }
 
 /// The first visit of `set` at or past `count`, or null when every visit lies below it.
@@ -733,12 +726,16 @@ fn writeMeta(
     const w = &fw.interface;
 
     try w.print("model\t{s}\nprompt_tokens\t{d}\nfed\t{d}\n", .{ path, turn.prompt.len, turn.fed });
-    try w.print("ub\t{d}\nkv_dtype\t{t}\nthreads\t{d}\n", .{ turn.ub, flags.kv_dtype, threads });
+    try w.print("prefill_chunk\t{d}\nkv_dtype\t{t}\nthreads\t{d}\n", .{
+        turn.prefill_chunk,
+        flags.kv_dtype,
+        threads,
+    });
     try w.print("backend\t{t}\n", .{flags.backend});
     if (flags.backend == .gpu) {
         try w.writeAll("missing\t");
         for (probe_mod.gpu_missing, 0..) |cp, i| {
-            try w.print("{s}{s}", .{ if (i == 0) "" else " ", cp.dumpName() });
+            try w.print("{s}{s}", .{ if (i == 0) "" else " ", @tagName(cp) });
         }
         try w.writeAll("\n");
     }
@@ -746,7 +743,7 @@ fn writeMeta(
     var cps = selection.checkpoints.iterator();
     var first = true;
     while (cps.next()) |cp| {
-        try w.print("{s}{s}", .{ if (first) "" else " ", cp.dumpName() });
+        try w.print("{s}{s}", .{ if (first) "" else " ", @tagName(cp) });
         first = false;
     }
     try w.writeAll("\nvisits\t");
@@ -784,7 +781,7 @@ test "stepEnd: the steps cover each position once, and each target ends its step
     while (round < 500) : (round += 1) {
         const prompt_len = rand.intRangeAtMost(u32, 1, 600);
         const fed = rand.uintAtMost(u32, 5);
-        const ub = rand.intRangeAtMost(u32, 1, limits.max_prefill_chunk);
+        const prefill_chunk = rand.intRangeAtMost(u32, 1, limits.max_prefill_chunk);
         var buf: [positions_max]u32 = undefined;
         var n: usize = 0;
         var p = rand.uintAtMost(u32, 3);
@@ -797,9 +794,9 @@ test "stepEnd: the steps cover each position once, and each target ends its step
         var pos: u32 = 0;
         var ends_at_target: usize = 0;
         while (pos < prompt_len + fed) {
-            const end = stepEnd(pos, prompt_len, ub, targets);
+            const end = stepEnd(pos, prompt_len, prefill_chunk, targets);
             try testing.expect(end > pos);
-            try testing.expect(end - pos <= ub);
+            try testing.expect(end - pos <= prefill_chunk);
             // A step never holds rows on both sides of the prompt end.
             try testing.expect(end <= prompt_len or pos >= prompt_len);
             for (targets) |t| {
@@ -837,22 +834,23 @@ test "parsePositions: forms, order, repeats, and refusals" {
 
 test "parseCheckpoints: names, none, and refusals that name the unknown item" {
     var bad: []const u8 = "";
-    const set = try parseCheckpoints("l_out, Qcur,l_out", &bad);
+    const set = try parseCheckpoints("ffn_residual, attn_q,ffn_residual", &bad);
     try testing.expectEqual(@as(usize, 2), set.count());
-    try testing.expect(set.contains(.l_out));
-    try testing.expect(set.contains(.q_cur));
+    try testing.expect(set.contains(.ffn_residual));
+    try testing.expect(set.contains(.attn_q));
     try testing.expectEqual(@as(usize, 0), (try parseCheckpoints("none", &bad)).count());
 
-    // The flag takes the dump names alone, so the enum spelling is unknown.
-    try testing.expectError(error.UnknownCheckpoint, parseCheckpoints("l_out,q_cur", &bad));
-    try testing.expectEqualStrings("q_cur", bad);
-    try testing.expectError(error.UnknownCheckpoint, parseCheckpoints("l_out-3", &bad));
-    try testing.expectError(error.BadCheckpoints, parseCheckpoints("none,l_out", &bad));
-    try testing.expectError(error.BadCheckpoints, parseCheckpoints("l_out,,norm", &bad));
+    const unknown = parseCheckpoints("ffn_residual,attn_query", &bad);
+    try testing.expectError(error.UnknownCheckpoint, unknown);
+    try testing.expectEqualStrings("attn_query", bad);
+    try testing.expectError(error.UnknownCheckpoint, parseCheckpoints("ffn_residual-3", &bad));
+    try testing.expectError(error.BadCheckpoints, parseCheckpoints("none,ffn_residual", &bad));
+    const empty_item = parseCheckpoints("ffn_residual,,embed_norm", &bad);
+    try testing.expectError(error.BadCheckpoints, empty_item);
     try testing.expectError(error.BadCheckpoints, parseCheckpoints("", &bad));
     for (std.enums.values(Checkpoint)) |cp| {
-        try testing.expect(std.mem.indexOf(u8, checkpoint_names, cp.dumpName()) != null);
-        try testing.expect((try parseCheckpoints(cp.dumpName(), &bad)).contains(cp));
+        try testing.expect(std.mem.indexOf(u8, checkpoint_names, @tagName(cp)) != null);
+        try testing.expect((try parseCheckpoints(@tagName(cp), &bad)).contains(cp));
     }
     var lines = std.mem.splitScalar(u8, checkpoint_names_help, '\n');
     while (lines.next()) |line| {
@@ -896,12 +894,12 @@ test "dumpTurn: a selection writes the checkpoints of the full dump that it name
         .prompt = &prompt,
         .forced = &forced,
         .fed = forced.len,
-        .ub = 4,
+        .prefill_chunk = 4,
         .targets = &targets,
     };
     var bad: []const u8 = "";
     var some: Selection = .{
-        .checkpoints = try parseCheckpoints("l_out,ffn_moe_topk,result_output", &bad),
+        .checkpoints = try parseCheckpoints("ffn_residual,ffn_expert_ids,logits", &bad),
         .visits = try parseVisits("0"),
     };
     some.visits.set(visit_count - 1);
@@ -922,17 +920,17 @@ test "dumpTurn: a selection writes the checkpoints of the full dump that it name
         const name = line[0..std.mem.indexOfScalar(u8, line, ' ').?];
         const dash = std.mem.lastIndexOfScalar(u8, name, '-');
         const stem = if (dash) |d| name[0..d] else name;
-        const cp = checkpointOf(stem).?;
+        const cp = std.meta.stringToEnum(Checkpoint, stem).?;
         const visit: ?u32 = if (dash) |d| try std.fmt.parseInt(u32, name[d + 1 ..], 10) else null;
         if (!some.keeps(cp, visit)) continue;
         try want.print(arena, "{s}\n", .{line});
     }
     try testing.expectEqualStrings(want.items, picked);
-    // Each position holds l_out and ffn_moe_topk at two visits, and the head output.
+    // Each position holds ffn_residual and ffn_expert_ids at two visits, and the head output.
     try testing.expectEqual(targets.len * 5, std.mem.count(u8, picked, "\n"));
 }
 
-/// The index lines of a dump without the embd lines, with the graph and offset columns cut, and
+/// The index lines of a dump without the embed lines, with the graph and offset columns cut, and
 /// the values of each line after it. Two dumps of one sequence then compare as text.
 fn dumpRecord(arena: Allocator, dir: Io.Dir) ![]const u8 {
     const index = try dir.readFileAlloc(testing.io, "dump/index.tsv", arena, .limited(1 << 22));
@@ -947,7 +945,7 @@ fn dumpRecord(arena: Allocator, dir: Io.Dir) ![]const u8 {
         for (&cols) |*c| {
             c.* = it.next().?;
         }
-        if (std.mem.eql(u8, cols[2], "embd")) continue;
+        if (std.mem.eql(u8, cols[2], @tagName(Checkpoint.embed))) continue;
 
         const offset = try std.fmt.parseInt(usize, cols[9], 10);
         const count = try std.fmt.parseInt(usize, cols[5], 10);
@@ -986,7 +984,7 @@ fn recordOf(
     defer pool.deinit();
     var runner = try Runner.init(arena, loaded, .{
         .plan = kv_budget.pinned(1, total),
-        .max_rows = turn.ub,
+        .max_rows = turn.prefill_chunk,
         .pool = &pool,
         .policy = .{ .n_threads = 2, .min_parallel_flops = 0 },
         .kv_dtype = .f32,
@@ -1018,13 +1016,13 @@ test "dumpTurn: one-row steps and wide steps dump the same bits on the tiny file
     const total: u32 = prompt.len + forced.len;
     const targets = [_]u32{ 4, prompt.len - 1, total - 1 };
     var records: [2][]const u8 = undefined;
-    for ([_]u32{ 8, 1 }, &records) |ub, *record| {
+    for ([_]u32{ 8, 1 }, &records) |prefill_chunk, *record| {
         var fed: [forced.len]u32 = undefined;
         const turn: Turn = .{
             .prompt = &prompt,
             .forced = &forced,
             .fed = forced.len,
-            .ub = ub,
+            .prefill_chunk = prefill_chunk,
             .targets = &targets,
         };
         record.* = try recordOf(arena, &loaded, turn, &fed, .all);
@@ -1032,19 +1030,19 @@ test "dumpTurn: one-row steps and wide steps dump the same bits on the tiny file
     }
 
     try testing.expectEqualStrings(records[0], records[1]);
-    // Each dump position holds the l_out of every visit and the head output.
+    // Each dump position holds the ffn_residual of every visit and the head output.
     const visits = runner_visits: {
         var n: usize = 0;
         var it = std.mem.splitScalar(u8, records[0], '\n');
         while (it.next()) |line| {
-            n += @intFromBool(std.mem.startsWith(u8, line, "l_out-"));
+            n += @intFromBool(std.mem.startsWith(u8, line, "ffn_residual-"));
         }
         break :runner_visits n;
     };
     const k = card.inkling.?.loop;
     const visit_count = card.n_layers + (k.laps - 1) * (k.stop - k.start);
     try testing.expectEqual(targets.len * visit_count, visits);
-    try testing.expect(std.mem.count(u8, records[0], "result_output ") == targets.len);
+    try testing.expect(std.mem.count(u8, records[0], "logits ") == targets.len);
 }
 
 test "dumpTurn: the argmax path feeds its own picks, and a forced run of them dumps the same" {
@@ -1061,7 +1059,7 @@ test "dumpTurn: the argmax path feeds its own picks, and a forced run of them du
         .prompt = &prompt,
         .forced = null,
         .fed = fed_n,
-        .ub = 4,
+        .prefill_chunk = 4,
         .targets = &targets,
     };
     const argmax_record = try recordOf(arena, &loaded, argmax_turn, &argmax_fed, .all);
@@ -1094,7 +1092,7 @@ test "dumpTurn: the routes file holds one record per row and visit, and matches 
         .prompt = &prompt,
         .forced = &forced,
         .fed = forced.len,
-        .ub = 4,
+        .prefill_chunk = 4,
         .targets = &targets,
     };
 
@@ -1103,7 +1101,7 @@ test "dumpTurn: the routes file holds one record per row and visit, and matches 
     defer pool.deinit();
     var runner = try Runner.init(arena, &loaded, .{
         .plan = kv_budget.pinned(1, total),
-        .max_rows = turn.ub,
+        .max_rows = turn.prefill_chunk,
         .pool = &pool,
         .policy = .{ .n_threads = 2, .min_parallel_flops = 0 },
         .kv_dtype = .f32,
@@ -1143,7 +1141,7 @@ test "dumpTurn: the routes file holds one record per row and visit, and matches 
 
         const ids_at = off + 8 + 4 * @as(usize, moe.experts);
         var want: std.ArrayList(u8) = .empty;
-        try want.print(arena, "ffn_moe_topk-{d} i32 {d}:", .{ visit, moe.experts_used });
+        try want.print(arena, "ffn_expert_ids-{d} i32 {d}:", .{ visit, moe.experts_used });
         for (bytes[ids_at..][0 .. 4 * moe.experts_used]) |b| {
             try want.print(arena, "{x:0>2}", .{b});
         }
@@ -1160,7 +1158,7 @@ const DumpItem = struct {
     bytes: []const u8,
 };
 
-/// Every tensor of the dump in `dump/` of `dir`, without the `embd` tensors.
+/// Every tensor of the dump in `dump/` of `dir`, without the `embed` tensors.
 fn loadDump(arena: Allocator, dir: Io.Dir) ![]const DumpItem {
     const index = try dir.readFileAlloc(testing.io, "dump/index.tsv", arena, .limited(1 << 22));
     const data = try dir.readFileAlloc(testing.io, "dump/data.bin", arena, .limited(1 << 26));
@@ -1174,7 +1172,7 @@ fn loadDump(arena: Allocator, dir: Io.Dir) ![]const DumpItem {
         for (&cols) |*c| {
             c.* = it.next().?;
         }
-        if (std.mem.eql(u8, cols[2], "embd")) continue;
+        if (std.mem.eql(u8, cols[2], @tagName(Checkpoint.embed))) continue;
 
         var count: usize = 1;
         for (cols[5..9]) |c| {
@@ -1203,7 +1201,7 @@ fn findItem(items: []const DumpItem, name: []const u8) ?DumpItem {
 fn isGpuMissing(name: []const u8) bool {
     const stem = name[0 .. std.mem.lastIndexOfScalar(u8, name, '-') orelse name.len];
     for (probe_mod.gpu_missing) |cp| {
-        if (std.mem.eql(u8, stem, cp.dumpName())) return true;
+        if (std.mem.eql(u8, stem, @tagName(cp))) return true;
     }
 
     return false;
@@ -1277,7 +1275,7 @@ test "dumpTurn: the GPU dump has the CPU checkpoints except the listed ones, and
         .prompt = &prompt,
         .forced = &forced,
         .fed = forced.len,
-        .ub = 4,
+        .prefill_chunk = 4,
         .targets = &targets,
     };
 
@@ -1289,7 +1287,7 @@ test "dumpTurn: the GPU dump has the CPU checkpoints except the listed ones, and
         defer pool.deinit();
         var runner = try Runner.init(arena, &loaded, .{
             .plan = kv_budget.pinned(1, total),
-            .max_rows = turn.ub,
+            .max_rows = turn.prefill_chunk,
             .pool = &pool,
             .policy = .{ .n_threads = 2, .min_parallel_flops = 0 },
             .kv_dtype = .f32,
@@ -1316,7 +1314,7 @@ test "dumpTurn: the GPU dump has the CPU checkpoints except the listed ones, and
         const runner = try GpuRunner.initOptions(testing.allocator, &ctx, &loaded, .{
             .plan = try gpuPlan(testing.io, &loaded, &ctx, .f32, total),
             .kv_dtype = .f32,
-            .max_rows = turn.ub,
+            .max_rows = turn.prefill_chunk,
         });
         defer runner.deinit();
         var fed: [forced.len]u32 = undefined;

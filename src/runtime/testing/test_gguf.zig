@@ -465,9 +465,9 @@ pub fn matrixValue(salt: usize, e: usize) f32 {
 /// The card of the tiny Inkling-2 file: 8 layers, a core of layers 2 to 5 for 3 laps, blocks
 /// of 2 layers, a window of 8, and the odd layers global.
 pub fn inklingCard() loader.ModelCard {
-    // So the prelude, every lap, and the coda hold a global layer, and a global layer reads
+    // So the prologue, every lap, and the epilogue hold a global layer, and a global layer reads
     // messages. A global row past the relative extent of 6 reads the pad entry of its table.
-    // A core of two blocks gives a lap past the first a bank of one source.
+    // A core of two blocks gives a lap past the first one previous block.
     var window_layers: std.bit_set.IntegerBitSet(limits.max_layers) = .initEmpty();
     for (0..inkling_layers) |layer| {
         window_layers.setValue(layer, layer % 2 == 0);

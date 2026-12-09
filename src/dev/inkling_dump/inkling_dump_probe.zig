@@ -1,18 +1,16 @@
-//! The file probe of `inkling-dump` and the dump files it fills: `data.bin` and `index.tsv` in
-//! the reference dump format. So a compare script reads the dump of each engine the same way.
+//! The file probe of `inkling-dump` and the dump files it fills: `data.bin` and `index.tsv`.
 //!
 //! Format. `data.bin` holds the elements of each tensor as little-endian f32 or i32 values, one
 //! tensor after another. `index.tsv` holds one line per tensor with the columns `event`, `graph`,
 //! `name`, `op`, `type`, `ne0` to `ne3`, and `offset` (the byte offset into `data.bin`). `ne0` is
-//! the fastest axis. A graph is one runner step.
+//! the fastest axis. The column `graph` holds the step, one runner call.
 //!
-//! Rows. `embd` holds every row of a step, `[d, rows]`, because a reader counts the rows of a
+//! Rows. `embed` holds every row of a step, `[d, rows]`, because a reader counts the rows of a
 //! step from it. Every other checkpoint holds only the dump row of its step, and only when the
 //! step has one. The dump row is the last row of the step, so the tensor is the row of a pruned
 //! output: `[values, 1, 1, 1]`. A reader then finds no token axis and takes the last row.
 //!
-//! Names. A checkpoint name is the dump name of `Checkpoint`, then `-v` for visit v. The visit
-//! counts the forward order, not the cache layer of the reference. The compare script maps it.
+//! Names. A checkpoint name is its tag in `Checkpoint`, then `-v` for visit v, in forward order.
 //!
 //! Routes. `RoutesFile` is a second output, `--routes-out`. It holds the router logits and the
 //! expert ids of every visit of every row of every step, with no dump position and no selection.
@@ -71,7 +69,7 @@ const Entry = struct {
 };
 
 /// The checkpoints that the GPU runner cannot dump: the fused kernels keep no buffer for them.
-pub const gpu_missing = [_]Checkpoint{ .kqv_out, .ffn_moe_gate_up, .ffn_moe_out, .ffn_out };
+pub const gpu_missing = [_]Checkpoint{ .attn_heads, .ffn_gate_up_proj, .ffn_expert_sum, .ffn_post };
 
 /// The magic word of the first field of a routes file.
 pub const routes_magic = "zfroutes1";
@@ -147,10 +145,10 @@ pub const DumpFiles = struct {
         try self.index_writer.interface.flush();
     }
 
-    /// Append one tensor of `graph`. `bits` holds the raw 32-bit values in `ne` order.
+    /// Append one tensor of `step`. `bits` holds the raw 32-bit values in `ne` order.
     fn tensor(
         self: *DumpFiles,
-        graph: u32,
+        step: u32,
         name: []const u8,
         kind: Kind,
         ne: [4]u64,
@@ -168,7 +166,7 @@ pub const DumpFiles = struct {
 
         try self.index_writer.interface.print(
             "{d}\t{d}\t{s}\tprobe\t{t}\t{d}\t{d}\t{d}\t{d}\t{d}\n",
-            .{ self.event, graph, name, kind, ne[0], ne[1], ne[2], ne[3], self.offset },
+            .{ self.event, step, name, kind, ne[0], ne[1], ne[2], ne[3], self.offset },
         );
         self.event += 1;
         self.offset += 4 * @as(u64, bits.len);
@@ -237,13 +235,13 @@ pub const RoutesFile = struct {
         if (self.failed != null) return;
 
         switch (cp) {
-            .ffn_moe_logits => {
+            .ffn_router_logits => {
                 assert(self.waiting == null);
                 assert(bits.len == self.experts);
                 @memcpy(std.mem.sliceAsBytes(self.logits), std.mem.sliceAsBytes(bits));
                 self.waiting = .{ .pos = pos, .visit = visit };
             },
-            .ffn_moe_topk => {
+            .ffn_expert_ids => {
                 const w = self.waiting.?;
                 assert(w.pos == pos and w.visit == visit);
                 assert(bits.len == self.used);
@@ -276,19 +274,19 @@ pub const RoutesFile = struct {
 /// The checkpoints of one step, held until `finish` writes them. `begin` opens a step.
 pub const StepDump = struct {
     gpa: Allocator,
-    /// `embd` is outside it: every step writes `embd`.
+    /// `embed` is outside it: every step writes `embed`.
     selection: Selection,
     /// The expert ranks of a row: the `ranks` of a per-expert checkpoint.
     ranks: u32,
     /// The routes output, or null for none. It sees every row, whatever the target and selection.
     routes: ?*RoutesFile = null,
 
-    graph: u32 = 0,
+    step: u32 = 0,
     rows: u32 = 0,
     /// The position of the dump row of this step, or null for a step with none.
     target: ?u32 = null,
-    embd_width: u32 = 0,
-    embd: std.ArrayList(u32) = .empty,
+    embed_width: u32 = 0,
+    embed: std.ArrayList(u32) = .empty,
     values: std.ArrayList(u32) = .empty,
     entries: std.ArrayList(Entry) = .empty,
     /// The first allocation failure of a step. A probe call cannot return an error, so `finish`
@@ -302,29 +300,29 @@ pub const StepDump = struct {
     }
 
     pub fn deinit(self: *StepDump) void {
-        self.embd.deinit(self.gpa);
+        self.embed.deinit(self.gpa);
         self.values.deinit(self.gpa);
         self.entries.deinit(self.gpa);
     }
 
-    /// Open step `graph` of `rows` rows. `target` is the position of its last row when the step
+    /// Open step `step` of `rows` rows. `target` is the position of its last row when the step
     /// dumps that row.
-    pub fn begin(self: *StepDump, graph: u32, rows: u32, target: ?u32) void {
+    pub fn begin(self: *StepDump, step: u32, rows: u32, target: ?u32) void {
         assert(rows >= 1);
         assert(self.entries.items.len == 0);
-        assert(self.embd.items.len == 0);
+        assert(self.embed.items.len == 0);
 
-        self.graph = graph;
+        self.step = step;
         self.rows = rows;
         self.target = target;
-        self.embd_width = 0;
+        self.embed_width = 0;
         self.failed = null;
     }
 
     /// Write the tensors of the open step to `files` and clear the step.
     pub fn finish(self: *StepDump, files: *DumpFiles) (StepError || Io.Writer.Error)!void {
         defer {
-            self.embd.clearRetainingCapacity();
+            self.embed.clearRetainingCapacity();
             self.values.clearRetainingCapacity();
             self.entries.clearRetainingCapacity();
         }
@@ -334,22 +332,22 @@ pub const StepDump = struct {
             assert(rf.waiting == null);
         }
 
-        // The runner notes `embd` for every row, so the reader can count the rows of the step.
-        assert(self.embd_width >= 1);
-        assert(self.embd.items.len == @as(usize, self.embd_width) * self.rows);
+        // The runner notes `embed` for every row, so the reader can count the rows of the step.
+        assert(self.embed_width >= 1);
+        assert(self.embed.items.len == @as(usize, self.embed_width) * self.rows);
         // A missing rank would write zeros, so the check runs before the first write.
         for (self.entries.items) |e| {
             if (@popCount(e.arrived) != e.ranks) return error.RankMissing;
         }
 
-        const ne_embd: [4]u64 = .{ self.embd_width, self.rows, 1, 1 };
-        try files.tensor(self.graph, "embd", .f32, ne_embd, self.embd.items);
+        const ne_embed: [4]u64 = .{ self.embed_width, self.rows, 1, 1 };
+        try files.tensor(self.step, @tagName(Checkpoint.embed), .f32, ne_embed, self.embed.items);
 
         var name_buf: [name_bytes_max]u8 = undefined;
         for (self.entries.items) |e| {
             const bits = self.values.items[e.start..][0..e.len()];
             const name = nameOf(&name_buf, e.cp, e.visit);
-            try files.tensor(self.graph, name, e.kind, .{ e.len(), 1, 1, 1 }, bits);
+            try files.tensor(self.step, name, e.kind, .{ e.len(), 1, 1, 1 }, bits);
         }
     }
 
@@ -365,13 +363,13 @@ pub const StepDump = struct {
         assert(bits.len >= 1);
         if (self.failed != null) return;
 
-        if (cp == .embd) {
+        if (cp == .embed) {
             assert(rank == 0);
-            if (self.embd_width == 0) {
-                self.embd_width = @intCast(bits.len);
+            if (self.embed_width == 0) {
+                self.embed_width = @intCast(bits.len);
             }
-            assert(bits.len == self.embd_width);
-            self.embd.appendSlice(self.gpa, bits) catch |err| {
+            assert(bits.len == self.embed_width);
+            self.embed.appendSlice(self.gpa, bits) catch |err| {
                 self.failed = err;
             };
             return;
@@ -379,7 +377,7 @@ pub const StepDump = struct {
 
         if (self.routes) |rf| {
             switch (cp) {
-                .ffn_moe_logits, .ffn_moe_topk => rf.note(cp, visit.?, r.pos, bits),
+                .ffn_router_logits, .ffn_expert_ids => rf.note(cp, visit.?, r.pos, bits),
                 else => {},
             }
         }
@@ -477,7 +475,7 @@ pub const Probe = struct {
 
 /// The dump name of `cp` at `visit`: the bare name outside the visits.
 pub fn nameOf(buf: *[name_bytes_max]u8, cp: Checkpoint, visit: ?u32) []const u8 {
-    const base = cp.dumpName();
+    const base = @tagName(cp);
     const v = visit orelse return base;
     return std.fmt.bufPrint(buf, "{s}-{d}", .{ base, v }) catch unreachable;
 }
@@ -486,7 +484,7 @@ pub fn nameOf(buf: *[name_bytes_max]u8, cp: Checkpoint, visit: ?u32) []const u8 
 
 fn perExpert(cp: Checkpoint) bool {
     return switch (cp) {
-        .ffn_moe_gate_up, .ffn_moe_situ, .ffn_moe_down => true,
+        .ffn_gate_up_proj, .ffn_situ, .ffn_down_proj => true,
         else => false,
     };
 }
@@ -497,11 +495,11 @@ const testing = std.testing;
 
 comptime {
     for (std.enums.values(Checkpoint)) |cp| {
-        assert(cp.dumpName().len + 1 + 10 <= name_bytes_max);
+        assert(@tagName(cp).len + 1 + 10 <= name_bytes_max);
     }
 }
 
-test "StepDump: embd keeps every row, the dump row keeps its ranks in rank order" {
+test "StepDump: embed keeps every row, the dump row keeps its ranks in rank order" {
     var dump: StepDump = .init(testing.allocator, .all, 2);
     defer dump.deinit();
     const probe: Probe = .{ .dump = &dump };
@@ -513,13 +511,13 @@ test "StepDump: embd keeps every row, the dump row keeps its ranks in rank order
     };
     for (rows, 0..) |r, i| {
         const x: f32 = @floatFromInt(i);
-        probe.floats(.embd, null, r, 0, &.{ x, x });
+        probe.floats(.embed, null, r, 0, &.{ x, x });
     }
     // Rank 1 arrives first, as an expert of a lower id.
     for (rows) |r| {
-        probe.floats(.ffn_moe_down, 3, r, 1, &.{ 7, 8, 9 });
-        probe.floats(.ffn_moe_down, 3, r, 0, &.{ 4, 5, 6 });
-        probe.ids(.ffn_moe_topk, 3, r, 0, &.{ 11, 2 });
+        probe.floats(.ffn_down_proj, 3, r, 1, &.{ 7, 8, 9 });
+        probe.floats(.ffn_down_proj, 3, r, 0, &.{ 4, 5, 6 });
+        probe.ids(.ffn_expert_ids, 3, r, 0, &.{ 11, 2 });
     }
 
     var tmp = testing.tmpDir(.{});
@@ -536,9 +534,9 @@ test "StepDump: embd keeps every row, the dump row keeps its ranks in rank order
     const index = try tmp.dir.readFileAlloc(testing.io, "dump/index.tsv", arena, .limited(4096));
     try testing.expectEqualStrings(
         "event\tgraph\tname\top\ttype\tne0\tne1\tne2\tne3\toffset\n" ++
-            "0\t0\tembd\tprobe\tf32\t2\t2\t1\t1\t0\n" ++
-            "1\t0\tffn_moe_down-3\tprobe\tf32\t6\t1\t1\t1\t16\n" ++
-            "2\t0\tffn_moe_topk-3\tprobe\ti32\t2\t1\t1\t1\t40\n",
+            "0\t0\tembed\tprobe\tf32\t2\t2\t1\t1\t0\n" ++
+            "1\t0\tffn_down_proj-3\tprobe\tf32\t6\t1\t1\t1\t16\n" ++
+            "2\t0\tffn_expert_ids-3\tprobe\ti32\t2\t1\t1\t1\t40\n",
         index,
     );
     const data = try tmp.dir.readFileAlloc(testing.io, "dump/data.bin", arena, .limited(4096));
@@ -548,42 +546,42 @@ test "StepDump: embd keeps every row, the dump row keeps its ranks in rank order
     try testing.expectEqual(@as(u32, 11), std.mem.readInt(u32, data[40..44], .little));
 }
 
-test "StepDump: a step with no dump row writes embd alone, and the selection drops checkpoints" {
-    var selection: Selection = .{ .checkpoints = .initOne(.l_out), .visits = .initFull() };
+test "StepDump: a step with no dump row writes embed alone, and the selection drops checkpoints" {
+    var selection: Selection = .{ .checkpoints = .initOne(.ffn_residual), .visits = .initFull() };
     var dump: StepDump = .init(testing.allocator, selection, 1);
     defer dump.deinit();
     const probe: Probe = .{ .dump = &dump };
     const r: StepRow = .{ .slot = 0, .token = 1, .pos = 0, .want_logits = true };
 
     dump.begin(0, 1, null);
-    probe.floats(.embd, null, r, 0, &.{1});
-    probe.floats(.l_out, 0, r, 0, &.{2});
+    probe.floats(.embed, null, r, 0, &.{1});
+    probe.floats(.ffn_residual, 0, r, 0, &.{2});
     try testing.expectEqual(@as(usize, 0), dump.entries.items.len);
-    dump.embd.clearRetainingCapacity();
+    dump.embed.clearRetainingCapacity();
 
     dump.begin(1, 1, 0);
-    probe.floats(.embd, null, r, 0, &.{1});
-    probe.floats(.l_out, 0, r, 0, &.{2});
-    probe.floats(.ffn_out, 0, r, 0, &.{3});
+    probe.floats(.embed, null, r, 0, &.{1});
+    probe.floats(.ffn_residual, 0, r, 0, &.{2});
+    probe.floats(.ffn_post, 0, r, 0, &.{3});
     try testing.expectEqual(@as(usize, 1), dump.entries.items.len);
-    try testing.expectEqual(Checkpoint.l_out, dump.entries.items[0].cp);
+    try testing.expectEqual(Checkpoint.ffn_residual, dump.entries.items[0].cp);
     dump.entries.clearRetainingCapacity();
     dump.values.clearRetainingCapacity();
-    dump.embd.clearRetainingCapacity();
+    dump.embed.clearRetainingCapacity();
 
     // A visit outside the set drops a visited checkpoint. A checkpoint without a visit stays.
-    selection.checkpoints.insert(.result_norm);
+    selection.checkpoints.insert(.final_norm);
     selection.visits = .initEmpty();
     selection.visits.set(2);
     dump.selection = selection;
     dump.begin(2, 1, 0);
-    probe.floats(.embd, null, r, 0, &.{1});
-    probe.floats(.l_out, 1, r, 0, &.{2});
-    probe.floats(.l_out, 2, r, 0, &.{3});
-    probe.floats(.result_norm, null, r, 0, &.{4});
+    probe.floats(.embed, null, r, 0, &.{1});
+    probe.floats(.ffn_residual, 1, r, 0, &.{2});
+    probe.floats(.ffn_residual, 2, r, 0, &.{3});
+    probe.floats(.final_norm, null, r, 0, &.{4});
     try testing.expectEqual(@as(usize, 2), dump.entries.items.len);
     try testing.expectEqual(@as(?u32, 2), dump.entries.items[0].visit);
-    try testing.expectEqual(Checkpoint.result_norm, dump.entries.items[1].cp);
+    try testing.expectEqual(Checkpoint.final_norm, dump.entries.items[1].cp);
 }
 
 test "StepDump: a missing rank and a repeated rank are errors, not zeros" {
@@ -601,20 +599,20 @@ test "StepDump: a missing rank and a repeated rank are errors, not zeros" {
     defer files.close(testing.io);
 
     dump.begin(0, 1, 0);
-    probe.floats(.embd, null, r, 0, &.{1});
-    probe.floats(.ffn_moe_down, 0, r, 1, &.{ 4, 5 });
+    probe.floats(.embed, null, r, 0, &.{1});
+    probe.floats(.ffn_down_proj, 0, r, 1, &.{ 4, 5 });
     try testing.expectError(error.RankMissing, dump.finish(&files));
     try testing.expectEqual(@as(u64, 0), files.event);
 
     dump.begin(1, 1, 0);
-    probe.floats(.embd, null, r, 0, &.{1});
-    probe.floats(.ffn_moe_down, 0, r, 0, &.{ 4, 5 });
-    probe.floats(.ffn_moe_down, 0, r, 0, &.{ 4, 5 });
+    probe.floats(.embed, null, r, 0, &.{1});
+    probe.floats(.ffn_down_proj, 0, r, 0, &.{ 4, 5 });
+    probe.floats(.ffn_down_proj, 0, r, 0, &.{ 4, 5 });
     try testing.expectError(error.RankRepeated, dump.finish(&files));
 
     dump.begin(2, 1, 0);
-    probe.floats(.embd, null, r, 0, &.{1});
-    probe.floats(.ffn_moe_down, 0, r, 2, &.{ 4, 5 });
+    probe.floats(.embed, null, r, 0, &.{1});
+    probe.floats(.ffn_down_proj, 0, r, 2, &.{ 4, 5 });
     try testing.expectError(error.RankOutOfRange, dump.finish(&files));
 }
 
@@ -642,14 +640,14 @@ test "RoutesFile: every row and visit becomes one record, with no target and no 
         .{ .slot = 0, .token = 2, .pos = 7, .want_logits = true },
     };
     for (rows) |r| {
-        probe.floats(.embd, null, r, 0, &.{ 0, 0 });
+        probe.floats(.embed, null, r, 0, &.{ 0, 0 });
     }
     for ([_]u32{ 0, 1 }) |visit| {
         for (rows) |r| {
             const base: f32 = @floatFromInt(10 * visit + r.pos);
-            probe.floats(.ffn_moe_logits, visit, r, 0, &.{ base, base + 0.5, base + 0.25 });
-            probe.ids(.ffn_moe_topk, visit, r, 0, &.{ 2, visit });
-            probe.floats(.ffn_moe_weights_scaled, visit, r, 0, &.{ 1, 1 });
+            probe.floats(.ffn_router_logits, visit, r, 0, &.{ base, base + 0.5, base + 0.25 });
+            probe.ids(.ffn_expert_ids, visit, r, 0, &.{ 2, visit });
+            probe.floats(.ffn_route_weights, visit, r, 0, &.{ 1, 1 });
         }
     }
     try dump.finish(&files);
@@ -669,6 +667,6 @@ test "RoutesFile: every row and visit becomes one record, with no target and no 
     try testing.expectEqual(@as(f32, 16), first);
     try testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, r2[20..24], .little));
     try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, r2[24..28], .little));
-    // The empty selection and the missing target keep the dump itself empty but for embd.
+    // The empty selection and the missing target keep the dump itself empty but for embed.
     try testing.expectEqual(@as(usize, 0), dump.entries.items.len);
 }

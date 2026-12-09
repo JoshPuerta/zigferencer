@@ -14,39 +14,28 @@ const StepRow = @import("../step_row.zig").StepRow;
 
 // -- types ------------------------------------------------------------------
 
-/// The checkpoints of one row, in forward order. `dumpName` gives the name of the dump format.
+/// The checkpoints of one row, in forward order. The tag is the name in a dump.
 pub const Checkpoint = enum {
-    embd,
-    norm,
-    q_cur,
-    k_cur,
-    v_cur,
-    r_cur,
-    kqv_out,
-    attn_out,
-    ffn_inp,
-    ffn_moe_logits,
-    ffn_moe_topk,
-    ffn_moe_weights_scaled,
-    ffn_moe_gate_up,
-    ffn_moe_situ,
-    ffn_moe_down,
-    ffn_moe_out,
-    ffn_out,
-    l_out,
-    result_norm,
-    result_output,
-
-    /// The name of the checkpoint in the dump format, before the visit suffix.
-    pub fn dumpName(self: Checkpoint) []const u8 {
-        return switch (self) {
-            .q_cur => "Qcur",
-            .k_cur => "Kcur",
-            .v_cur => "Vcur",
-            .r_cur => "Rcur",
-            else => @tagName(self),
-        };
-    }
+    embed,
+    embed_norm,
+    attn_q,
+    attn_k,
+    attn_v,
+    attn_rel,
+    attn_heads,
+    attn_post,
+    attn_residual,
+    ffn_router_logits,
+    ffn_expert_ids,
+    ffn_route_weights,
+    ffn_gate_up_proj,
+    ffn_situ,
+    ffn_down_proj,
+    ffn_expert_sum,
+    ffn_post,
+    ffn_residual,
+    final_norm,
+    logits,
 };
 
 /// The probe of every product build: no call, no copy.
@@ -89,12 +78,9 @@ pub fn isActive(comptime P: type) bool {
 
 // -- tests ------------------------------------------------------------------
 
-test "NoProbe is inactive, and every checkpoint has a dump name" {
+test "NoProbe is inactive, and the checkpoints run from the embedding to the logits" {
     try std.testing.expect(!isActive(NoProbe));
-    for (std.enums.values(Checkpoint)) |cp| {
-        try std.testing.expect(cp.dumpName().len >= 1);
-    }
-
-    try std.testing.expectEqualStrings("Qcur", Checkpoint.q_cur.dumpName());
-    try std.testing.expectEqualStrings("l_out", Checkpoint.l_out.dumpName());
+    const all = std.enums.values(Checkpoint);
+    try std.testing.expectEqual(Checkpoint.embed, all[0]);
+    try std.testing.expectEqual(Checkpoint.logits, all[all.len - 1]);
 }

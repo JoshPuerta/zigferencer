@@ -545,15 +545,15 @@ pub const InklingRunner = struct {
         for (rows, 0..) |r, i| {
             const cur = s.cur[i * d ..][0..d];
             ops.embedLookup(self.weights.embed.*, r.token, d, cur);
-            note(probe, .embd, null, r, 0, cur);
+            note(probe, .embed, null, r, 0, cur);
             const h0 = self.depthRow(i, 0);
             ops.rmsnorm(cur, self.weights.embed_norm, self.card.rms_norm_eps, h0);
             @memcpy(cur, h0);
-            note(probe, .norm, null, r, 0, h0);
+            note(probe, .embed_norm, null, r, 0, h0);
         }
     }
 
-    /// One visit over all rows. The order follows the forward graph of the model.
+    /// One visit over all rows.
     fn visitRows(
         self: *Self,
         comptime E: type,
@@ -566,7 +566,7 @@ pub const InklingRunner = struct {
         const d = self.widths.d;
         const n = rows.len;
 
-        // A lap start reads the prelude output from its depth buffer.
+        // A lap start reads the prologue output from its depth buffer.
         if (v > 0 and !visit.input.eql(.{ .out = v - 1 })) {
             const buffer = self.plan.depthOf(visit.input);
             for (0..n) |i| {
@@ -623,7 +623,7 @@ pub const InklingRunner = struct {
         }
     }
 
-    /// The four messages of each row from the bank and the output of the lap before.
+    /// The four messages of each row from the previous blocks and the output of the lap before.
     fn messageRows(self: *Self, n: usize, visit: *const Visit) void {
         const s = &self.scratch;
         const d = self.widths.d;
@@ -632,9 +632,9 @@ pub const InklingRunner = struct {
         assert(visit.messages.len >= 1);
         for (0..n) |i| {
             var states: [mix_states_max][]const f32 = undefined;
-            const bank = visit.messages[0 .. visit.messages.len - 1];
-            const last = self.depthRow(i, self.plan.depthOf(visit.messages[bank.len]));
-            const list = self.gatherStates(&states, i, bank, last);
+            const previous_blocks = visit.messages[0 .. visit.messages.len - 1];
+            const last = self.depthRow(i, self.plan.depthOf(visit.messages[previous_blocks.len]));
+            const list = self.gatherStates(&states, i, previous_blocks, last);
             inkling.depthMix(list, query, s.msgs[i * 4 * d ..][0 .. 4 * d]);
         }
     }
@@ -724,10 +724,10 @@ pub const InklingRunner = struct {
 
         self.clipRows(rows, layer, global);
         for (rows, 0..) |r, i| {
-            note(probe, .q_cur, v, r, 0, s.q[i * w.q ..][0..w.q]);
-            note(probe, .k_cur, v, r, 0, s.k[i * w.kv ..][0..w.kv]);
-            note(probe, .v_cur, v, r, 0, s.v[i * w.kv ..][0..w.kv]);
-            note(probe, .r_cur, v, r, 0, s.r[i * w.heads * w.rank ..][0 .. w.heads * w.rank]);
+            note(probe, .attn_q, v, r, 0, s.q[i * w.q ..][0..w.q]);
+            note(probe, .attn_k, v, r, 0, s.k[i * w.kv ..][0..w.kv]);
+            note(probe, .attn_v, v, r, 0, s.v[i * w.kv ..][0..w.kv]);
+            note(probe, .attn_rel, v, r, 0, s.r[i * w.heads * w.rank ..][0 .. w.heads * w.rank]);
         }
 
         // The bias table of each row holds the sink logit folded in.
@@ -747,7 +747,7 @@ pub const InklingRunner = struct {
         self.commitKv(E, rows, visit);
         self.attendRows(E, rows, visit, extent);
         for (rows, 0..) |r, i| {
-            note(probe, .kqv_out, v, r, 0, s.attn[i * w.q ..][0..w.q]);
+            note(probe, .attn_heads, v, r, 0, s.attn[i * w.q ..][0..w.q]);
         }
 
         // Gate the output, project it, and convolve it.
@@ -765,7 +765,7 @@ pub const InklingRunner = struct {
         for (rows, 0..) |r, i| {
             const out = s.ffn_in[i * d ..][0..d];
             const post = s.post[i * d ..][0..d];
-            note(probe, .attn_out, v, r, 0, post);
+            note(probe, .attn_post, v, r, 0, post);
             if (visit.block_start) {
                 @memcpy(out, post);
             } else {
@@ -774,7 +774,7 @@ pub const InklingRunner = struct {
                 }
             }
 
-            note(probe, .ffn_inp, v, r, 0, out);
+            note(probe, .attn_residual, v, r, 0, out);
         }
     }
 
@@ -939,8 +939,8 @@ pub const InklingRunner = struct {
                 c.* = f + y;
             }
 
-            note(probe, .ffn_out, v, r, 0, s.ffn_out[i * d ..][0..d]);
-            note(probe, .l_out, v, r, 0, cur);
+            note(probe, .ffn_post, v, r, 0, s.ffn_out[i * d ..][0..d]);
+            note(probe, .ffn_residual, v, r, 0, cur);
         }
     }
 
@@ -964,9 +964,9 @@ pub const InklingRunner = struct {
             const weights = s.route_weights[i * k ..][0..k];
             moe.routeTopK(logits, bias, probs, ids);
             moe.routeWeights(probs, ids, m.weights_scale, weights);
-            note(probe, .ffn_moe_logits, v, r, 0, logits);
-            noteIds(probe, .ffn_moe_topk, v, r, ids);
-            note(probe, .ffn_moe_weights_scaled, v, r, 0, weights);
+            note(probe, .ffn_router_logits, v, r, 0, logits);
+            noteIds(probe, .ffn_expert_ids, v, r, ids);
+            note(probe, .ffn_route_weights, v, r, 0, weights);
         }
 
         const groups: moe.ExpertGroups = .init(s.ids[0 .. n * k], s.offsets, s.order[0 .. n * k]);
@@ -998,9 +998,9 @@ pub const InklingRunner = struct {
                     const r = rows[p / k];
                     const part = p % k;
                     const gate_up = s.gather_gate_up[j * 2 * w.ffn ..][0 .. 2 * w.ffn];
-                    probe.floats(.ffn_moe_gate_up, v, r, part, gate_up);
-                    probe.floats(.ffn_moe_situ, v, r, part, s.gather_act[j * w.ffn ..][0..w.ffn]);
-                    probe.floats(.ffn_moe_down, v, r, part, s.gather_down[j * d ..][0..d]);
+                    probe.floats(.ffn_gate_up_proj, v, r, part, gate_up);
+                    probe.floats(.ffn_situ, v, r, part, s.gather_act[j * w.ffn ..][0..w.ffn]);
+                    probe.floats(.ffn_down_proj, v, r, part, s.gather_down[j * d ..][0..d]);
                 }
             }
         }
@@ -1010,7 +1010,7 @@ pub const InklingRunner = struct {
             const downs = s.downs[i * k * d ..][0 .. k * d];
             const out = s.moe_out[i * d ..][0..d];
             moe.sumExperts(downs, s.route_weights[i * k ..][0..k], out);
-            note(probe, .ffn_moe_out, v, r, 0, out);
+            note(probe, .ffn_expert_sum, v, r, 0, out);
         }
     }
 
@@ -1031,7 +1031,7 @@ pub const InklingRunner = struct {
             inkling.depthMix(list, self.weights.output_res_query, mixed);
             const normed = s.head_normed[i * d ..][0..d];
             ops.rmsnorm(mixed, self.weights.output_norm, self.card.rms_norm_eps, normed);
-            note(probe, .result_norm, null, r, 0, normed);
+            note(probe, .final_norm, null, r, 0, normed);
         }
         sp_norm.end();
 
@@ -1045,7 +1045,7 @@ pub const InklingRunner = struct {
         const logits = self.logits[0 .. n_logits * vocab];
         inkling.softcap(logits, self.params.softcap);
         for (rows[first..], 0..) |r, j| {
-            note(probe, .result_output, null, r, 0, logits[j * vocab ..][0..vocab]);
+            note(probe, .logits, null, r, 0, logits[j * vocab ..][0..vocab]);
         }
     }
 
@@ -1353,7 +1353,7 @@ const RecordProbe = struct {
 
     fn put(self: RecordProbe, cp: Checkpoint, v: ?u32, r: StepRow, part: u32, b: []const u8) void {
         const head_visit: u32 = 999;
-        const visit: u32 = if (v) |x| x + 1 else if (cp == .result_norm or cp == .result_output)
+        const visit: u32 = if (v) |x| x + 1 else if (cp == .final_norm or cp == .logits)
             head_visit
         else
             0;
@@ -1445,7 +1445,7 @@ test "InklingRunner: the visit plan of the tiny file" {
     try testing.expect(plan.visits[6].input.eql(.{ .out = 1 }));
     try testing.expect(plan.visits[10].input.eql(.{ .out = 1 }));
 
-    // A lap past the first reads a bank of one source, then the output of the lap before.
+    // A lap past the first reads one previous block, then the output of the lap before.
     const want_messages = [_][2]visits.Src{
         .{ .{ .out = 3 }, .{ .out = 5 } },
         .{ .{ .out = 7 }, .{ .out = 9 } },
@@ -1504,7 +1504,7 @@ test "InklingRunner: a chunked prefill gives the logits of the decode of each to
             // The stop rule asks for the first differing checkpoint, not a tolerance.
             if (try diagnose(arena, &loaded, setup, setup)) |k| {
                 const text = "first differing checkpoint: pos {d}, visit {d}, {s}, part {d}\n";
-                std.debug.print(text, .{ k.pos, k.visit, k.cp.dumpName(), k.part });
+                std.debug.print(text, .{ k.pos, k.visit, @tagName(k.cp), k.part });
             }
             return err;
         };

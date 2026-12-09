@@ -19,7 +19,7 @@ module holds no path back, so the release binary cannot hold a file of this dire
 | `dispatch_list_cmd.zig` | `dispatch-list`: the Vulkan commands of seven runner sections. |
 | `compare_logits_cmd.zig` | `compare-logits REF CAND`: the entry-by-entry distance of the logits files of a reference run and a candidate run. |
 | `inkling_dump/inkling_dump_cmd.zig` | `inkling-dump`: the flags, the step plan, and the run of an Inkling-2 file with a file probe. |
-| `inkling_dump/inkling_dump_probe.zig` | The file probe, the selection of `--checkpoints` and `--visits`, and the dump files in the reference dump format: `data.bin` and `index.tsv`. |
+| `inkling_dump/inkling_dump_probe.zig` | The file probe, the selection of `--checkpoints` and `--visits`, and the dump files: `data.bin` and `index.tsv`. |
 | `bench_model/bench_model_cmd.zig` | `bench-model`: the flags, the load, and the choice of path. |
 | `bench_model/bench_model_common.zig` | `Options`, `Bench`, `loadAndRun`, and the other shared values. |
 | `bench_model/bench_model_host.zig` | The path of the CPU backends. |

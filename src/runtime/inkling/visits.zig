@@ -1,8 +1,9 @@
 //! The visit plan of an Inkling-2 card: a pure table, built once at init, that the step walks.
 //!
-//! Visits. A token runs the prelude layers `[0, start)` once, the core layers `[start, stop)` for
-//! `laps` laps, and the coda layers `[stop, n_layers)` once. Visit v runs one physical layer in one
-//! lap. Each visit reads the weights of its layer and owns its KV region and its conv state.
+//! Visits. A token runs the prologue layers `[0, start)` once, the core layers `[start, stop)`
+//! for `laps` laps, and the epilogue layers `[stop, n_layers)` once. Visit v runs one physical
+//! layer in one lap. Each visit reads the weights of its layer and owns its KV region and its conv
+//! state.
 //!
 //! Depth sources. The model mixes earlier residual streams with learned queries. A source is the
 //! normed embedding (`embed`) or the output of an earlier visit (`out`). The builder runs the
@@ -10,9 +11,9 @@
 //!
 //!   1. A layer with `layer % block == 0` starts a block. Its input joins the blocks after its
 //!      attention, and its residual restarts from the attention output.
-//!   2. Each lap starts from the prelude output with the blocks of the prelude.
+//!   2. Each lap starts from the prologue output with the blocks of the prologue.
 //!   3. A lap past the first reads messages from the lap before: the blocks that lap added after
-//!      its first block start (the bank), then its output.
+//!      its first block start (the previous blocks), then its output.
 //!   4. The output mix reads the blocks after the last visit, then the last output.
 //!
 //! So the plan names every source of every mix, and the step holds no list state across laps.
@@ -59,7 +60,7 @@ pub const Visit = struct {
     /// The lap of a core visit. Zero outside the core.
     lap: u32,
     region: KvRegion,
-    /// The output of the visit before, or the prelude output at the start of a lap past the first.
+    /// The output of the visit before, or the prologue output at the start of a lap past the first.
     input: Src,
     /// The layer holds an attention query. Layer 0 has none, so its attention reads its input.
     attn_mix: bool,
@@ -69,7 +70,7 @@ pub const Visit = struct {
     block_start: bool,
     /// The blocks that the FFN mix reads before the FFN input.
     ffn_blocks: []const Src,
-    /// The message sources: the bank, then the output of the lap before. Empty: no messages.
+    /// The message sources: the previous blocks, then the output of the lap before. Empty: none.
     messages: []const Src,
     /// The depth buffer that keeps the output. Null: no reader.
     keep: ?u32,
@@ -221,26 +222,26 @@ pub fn visitPlan(arena: Allocator, card: *const loader.ModelCard) Allocator.Erro
     const visits = try arena.alloc(Visit, n_visits);
     var b: Builder = .{ .arena = arena, .k = k, .visits = visits };
 
-    // The prelude.
+    // The prologue.
     var layer: u32 = 0;
     while (layer < l.start) : (layer += 1) {
         try b.visit(layer, 0, &.{});
     }
 
-    // The laps. Each lap past the first restarts from the prelude output.
-    const prelude_out = b.cur;
-    const prelude_blocks = b.blocks;
+    // The laps. Each lap past the first restarts from the prologue output.
+    const prologue_out = b.cur;
+    const prologue_blocks = b.blocks;
     var lap: u32 = 0;
     while (lap < l.laps) : (lap += 1) {
         var messages: []const Src = &.{};
         if (lap > 0) {
-            const bank = b.blocks.slice()[prelude_blocks.len + 1 ..];
-            const list = try arena.alloc(Src, bank.len + 1);
-            @memcpy(list[0..bank.len], bank);
-            list[bank.len] = b.cur;
+            const previous_blocks = b.blocks.slice()[prologue_blocks.len + 1 ..];
+            const list = try arena.alloc(Src, previous_blocks.len + 1);
+            @memcpy(list[0..previous_blocks.len], previous_blocks);
+            list[previous_blocks.len] = b.cur;
             messages = list;
-            b.cur = prelude_out;
-            b.blocks = prelude_blocks;
+            b.cur = prologue_out;
+            b.blocks = prologue_blocks;
         }
 
         layer = l.start;
@@ -249,7 +250,7 @@ pub fn visitPlan(arena: Allocator, card: *const loader.ModelCard) Allocator.Erro
         }
     }
 
-    // The coda.
+    // The epilogue.
     layer = l.stop;
     while (layer < n_layers) : (layer += 1) {
         try b.visit(layer, 0, &.{});
@@ -398,7 +399,7 @@ test "visitPlan: the 48 visits of the mini file follow the driver of the model" 
     try testing.expectEqual(8, plan.global_count);
     try testing.expectEqual(40, plan.window_count);
 
-    // The order: prelude 0..5, three laps of 6..17, coda 18..23.
+    // The order: prologue 0..5, three laps of 6..17, epilogue 18..23.
     for (plan.visits, 0..) |v, i| {
         const want_layer: u32 = if (i < 6) @intCast(i) else if (i < 42)
             @intCast(6 + (i - 6) % 12)
@@ -423,7 +424,7 @@ test "visitPlan: the 48 visits of the mini file follow the driver of the model" 
     try expectSrcs(&.{ .embed, out(5), out(23) }, plan.visits[24].ffn_blocks);
     try expectSrcs(&.{ .embed, out(5), out(35), out(41) }, plan.visits[42].ffn_blocks);
 
-    // Laps 1 and 2 restart from the prelude output and read the bank of the lap before.
+    // Laps 1 and 2 restart from the prologue output and read the previous blocks of the lap before.
     try testing.expect(plan.visits[18].input.eql(out(5)));
     try testing.expect(plan.visits[30].input.eql(out(5)));
     try expectSrcs(&.{ out(11), out(17) }, plan.visits[18].messages);
