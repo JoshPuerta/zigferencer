@@ -20,6 +20,7 @@ const simd_ops = @import("../../ops/simd.zig");
 const simd_pf_ops = @import("../../ops/simd_pf.zig");
 const thread_policy = @import("../../runtime/thread_policy.zig");
 const limits = @import("../../core/limits.zig");
+const host_memory = @import("../../os/host_memory.zig");
 const vulkan_ctx = if (build_options.use_vulkan)
     @import("../../ops_vulkan/vulkan_ctx.zig")
 else
@@ -52,8 +53,9 @@ const Flags = struct {
         \\(optimize, asserts, runtime, ops backend + per-host eligibility), the
         \\active $ZIGFERENCER_LOG trace level, the threading defaults, and the
         \\architecture / op-backend support matrix ([+] marks this backend).
-        \\A Vulkan build also prints the device storage-buffer limits and the
-        \\range that $ZIGFERENCER_VK_STORAGE_RANGE sets. Takes no flags.
+        \\A Vulkan build also prints the device storage-buffer limits, the
+        \\range that $ZIGFERENCER_VK_STORAGE_RANGE sets, the free VRAM, and the
+        \\free bytes of the host frame heap. Takes no flags.
         \\
         ,
     };
@@ -70,7 +72,7 @@ pub fn run(ctx: context.Context) !void {
 
     const w = &ctx.stdout.interface;
 
-    try printHost(w, p, card);
+    try printHost(w, p, card, host_memory.availableBytes(ctx.io));
     try printSimd(w, p, card.simd);
     try printBuild(w, p);
     try printBackends(w, p, card);
@@ -86,7 +88,7 @@ pub fn run(ctx: context.Context) !void {
 
 // -- helpers ----------------------------------------------------------------
 
-fn printHost(w: *Io.Writer, p: style.Palette, card: hwinfo.HwCard) !void {
+fn printHost(w: *Io.Writer, p: style.Palette, card: hwinfo.HwCard, ram_free: ?u64) !void {
     try w.print("{s}Host:{s}\n", .{ p.bold, p.reset });
     try w.print("  arch:      {s}\n", .{card.arch});
     try w.print("  os:        {s}\n", .{card.os});
@@ -99,6 +101,9 @@ fn printHost(w: *Io.Writer, p: style.Palette, card: hwinfo.HwCard) !void {
         try w.print("  ram:       {d:.1} GiB\n", .{
             @as(f64, @floatFromInt(r)) / (1024.0 * 1024.0 * 1024.0),
         });
+    }
+    if (ram_free) |r| {
+        try w.print("  ram free:  {d} bytes\n", .{r});
     }
 
     const gpu_c = if (card.gpu.present) p.green else p.dim;
@@ -210,6 +215,16 @@ fn printBufferLimits(ctx: context.Context, w: *std.Io.Writer, p: style.Palette) 
     try w.print("  reported storage range: {d} bytes\n", .{vc.reported_storage_range});
     try w.print("  allocation size:        {d} bytes\n", .{lim.allocation_size});
     try w.print("  offset alignment:       {d} bytes\n", .{lim.offset_alignment});
+    // The boot plans the expert frames on these two figures.
+    const live = if (vc.has_memory_budget) "live budget less usage" else "heap size";
+    try w.print("  vram free:              {d} bytes ({s})\n", .{
+        vc.deviceLocalAvailableBytes(), live,
+    });
+    if (vc.hostFrameHeapBytes()) |heap| {
+        try w.print("  host frame heap free:   {d} bytes ({s})\n", .{ heap, live });
+    } else {
+        try w.print("  host frame heap free:   none\n", .{});
+    }
     if (ctx.vk_options.storage_range_override != null) {
         try w.print(
             "  storage-buffer range {s}{d}{s} bytes (reported {d}, set by " ++

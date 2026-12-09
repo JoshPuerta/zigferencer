@@ -1170,6 +1170,7 @@ const capture_device: DeviceCapacity = .{
         .allocation_size = 2 << 30,
         .offset_alignment = 16,
     },
+    .host_heap = null,
 };
 
 /// One case of the device boot-log oracle: the command, its flags, the storage
@@ -1787,10 +1788,12 @@ test "choosePlacement: a model with frame needs plans its frames beside the KV p
             try std.testing.expectEqual(@as(u32, 16), frames.plan.dev);
         }
         if (flag == .auto) {
-            // One more device frame of each layer does not fit beside the plan.
+            // The plan keeps one frame row free, and a second free row does not fit beside it.
             const used = f.plan.vram.weights + f.plan.vram.kv + f.plan.vram.logits +
                 f.plan.vram.scratch;
-            try std.testing.expect(used + x.rowBytes() > limits.vramUsable(.other, 16 << 30));
+            const usable = limits.vramUsable(.other, 16 << 30);
+            try std.testing.expect(used + x.rowBytes() <= usable);
+            try std.testing.expect(used + 2 * x.rowBytes() > usable);
         }
     }
 }

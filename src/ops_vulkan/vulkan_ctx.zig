@@ -591,6 +591,19 @@ pub const Context = struct {
         return self.mem_props.memory_heaps[heap].size;
     }
 
+    /// Host-visible bytes free now in the heap of the host frame type: budget - usage when live,
+    /// else the static heap size. Null when no memory type can hold host frames. The pick reads
+    /// every memory type, because the boot plans before it creates a buffer.
+    pub fn hostFrameHeapBytes(self: *const Context) ?u64 {
+        const all_type_bits: u32 = std.math.maxInt(u32);
+        const memory_type = pickHostFrameType(self.mem_props, all_type_bits) orelse return null;
+        const heap = self.mem_props.memory_types[memory_type].heap_index;
+        std.debug.assert(heap < self.mem_props.memory_heap_count);
+
+        if (self.heapBudget(heap)) |b| return b.budget -| b.usage;
+        return self.mem_props.memory_heaps[heap].size;
+    }
+
     /// Refuse a step buffer of `n` blocks of `block_elems` f32 elements that breaks a device buffer
     /// limit, before any allocation. `what` names the buffer in the log line.
     pub fn guardStepBuffer(

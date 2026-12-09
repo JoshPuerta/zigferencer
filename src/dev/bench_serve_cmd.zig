@@ -437,6 +437,7 @@ fn fusedCurve(comptime Family: type, c: *const Curve) !void {
         .vram = vram,
         .driver = ctxp.driver,
         .buffer_limits = ctxp.buffer_limits,
+        .host_heap = ctxp.hostFrameHeapBytes(),
     };
     const resources: resolve_mod.Resources = .{
         .ram_free = c.device_input.ramFree(ctx.io),

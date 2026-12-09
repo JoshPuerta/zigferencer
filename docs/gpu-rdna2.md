@@ -87,10 +87,11 @@ Expert frames keep a part of the experts of a mixture-of-experts model in host-v
 ([architecture.md](architecture.md), section 6). On this driver a probe placed 7936 MiB of
 host-visible memory, and its allocation at 8192 MiB removed the device. So the boot does not
 probe for the capacity. `--expert-frames auto` plans the host frames under a fixed cap,
-`limits.host_frames_max_vulkan_on_d3d12` of 7 GiB, and under 7/8 of the free RAM less the RAM
-plan of the boot. A plan past the lower figure refuses with the need and the budget before any
-allocation. The cap is part of the Vulkan-on-D3D12 entry of `limits.host_frames_max`. The
-default entry has no cap of its own, and the free RAM sets its budget.
+`limits.host_frames_max_vulkan_on_d3d12` of 7 GiB, under 7/8 of the free RAM less the RAM plan
+of the boot, and under 7/8 of the free bytes of the host heap. A plan past the lowest figure
+refuses with the need and the budget before any allocation. The cap is part of the Vulkan-on-D3D12
+entry of `limits.host_frames_max`. The default entry has no cap of its own, so the free RAM and
+the host heap set its budget.
 
 ### Native Windows driver
 

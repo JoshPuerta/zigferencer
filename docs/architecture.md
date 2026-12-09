@@ -519,17 +519,17 @@ A fused runner that declares the two static functions `residentVramBytes` and `f
 | `--expert-frames` | Device budget of the frames | Host budget | Refusal |
 | --- | --- | --- | --- |
 | none or `all` | every expert, plus the spare frames | none | `expert_frames_needed` when the need is past the plan line |
-| `auto` | the plan line less the KV, the logits, the scratch, the resident weights, and the tables | the host budget below | `expert_frames_short`, with the line of `frame_store.refusalLine` |
+| `auto` | the plan line less the KV, the logits, the scratch, the resident weights, the tables, and one frame row | the host budget below | `expert_frames_short`, with the line of `frame_store.refusalLine` |
 | `N` | `N` device frames per layer, plus the spare frames | a host frame for each other expert | `expert_frames_past_experts` for `N` past the experts |
 
-The refusal of a model that does not fit is one line before any allocation. It names the need with every expert on the device, the plan line, and `--expert-frames auto`. A plan prints the line `expert frames: device_frames= host_frames= device= host=`. `run`, `bench-model`, and `dump` take `--expert-frames`. `bench-model` and `dump` also take the developer byte budgets `--expert-device-mib` and `--expert-host-mib`. `serve` does not take it, so `serve` keeps every expert on the device or refuses.
+`auto` keeps one frame row of the plan line free, because the runner checks its bytes against a second reading of the live budget. The refusal of a model that does not fit is one line before any allocation. It names the need with every expert on the device, the plan line, and `--expert-frames auto`. A plan prints the line `expert frames: device_frames= host_frames= device= host=`. `run`, `bench-model`, and `dump` take `--expert-frames`. `bench-model` and `dump` also take the developer byte budgets `--expert-device-mib` and `--expert-host-mib`. `serve` does not take it, so `serve` keeps every expert on the device or refuses.
 
 The host budget of the frames depends on the driver entry (`limits.host_frames_max`):
 
 | Driver entry | Host budget |
 | --- | --- |
-| `other` | 7/8 of the free RAM (`limits.ramUsable`) less the RAM plan of the boot |
-| `vulkan_on_d3d12` | the lower of that figure and `limits.host_frames_max_vulkan_on_d3d12` (7 GiB) |
+| `other` | the lower of 7/8 of the free RAM (`limits.ramUsable`) less the RAM plan of the boot, and 7/8 of the free bytes of the host frame heap |
+| `vulkan_on_d3d12` | the lower of those figures and `limits.host_frames_max_vulkan_on_d3d12` (7 GiB) |
 
 The Inkling-2 fused runner declares no frame needs. It takes `--expert-frames N` and the byte budgets, plans its own frames at init, and refuses `auto`.
 

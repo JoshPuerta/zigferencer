@@ -42,13 +42,15 @@
 //!   flag   device budget            host budget          refusal
 //!   none   spare + experts * row    0                    expert_frames_needed
 //!   all    the same as none
-//!   auto   usable - fixed           `hostFramesBudget`   expert_frames_short
+//!   auto   usable - fixed - row     `hostFramesBudget`   expert_frames_short
 //!   N      spare + N * row          (experts - N) * row  expert_frames_past_experts
 //!
 //! `fixed` holds the resident weights, the tables, the KV, the logits, and the scratch. The need
 //! with every expert on the device counts the spare frames, because the runner allocates them at
 //! every frame count. The KV plan reserves the frames that the flag fixes, so `auto` alone sizes
-//! its device frames from the VRAM that the KV plan leaves. `serve` takes no flag.
+//! its device frames from the VRAM that the KV plan leaves. The runner checks its bytes against a
+//! second reading of the live budget, so `auto` keeps one frame row of the plan line free for a
+//! budget that falls between the two readings. `serve` takes no flag.
 //!
 //! Per-kind rules.
 //!
@@ -127,6 +129,9 @@ pub const DeviceCapacity = struct {
     /// The driver, which picks the usable share of `vram`.
     driver: limits.Driver,
     buffer_limits: limits.BufferLimits,
+    /// The free bytes of the heap of the host frame memory type, live or the heap size. Null when
+    /// no device states it.
+    host_heap: ?u64,
 };
 
 /// A default window that the device buffer limits cut, with the figures of its log line.
@@ -426,7 +431,7 @@ pub fn framesPreflight(in: FramesInput) Result(Frames) {
             }
             break :blk expert_frames.planFrames(x.budgetInput(spare + x.experts * row, 0));
         },
-        .auto => expert_frames.planFrames(x.budgetInput(in.usable -| in.fixed, in.host)),
+        .auto => expert_frames.planFrames(x.budgetInput(in.usable -| in.fixed -| row, in.host)),
         .count => |n| blk: {
             if (n > x.experts) {
                 return .{ .refused = .{
@@ -450,21 +455,30 @@ pub fn framesPreflight(in: FramesInput) Result(Frames) {
     std.debug.assert(plan.dev + plan.host == x.experts);
     switch (in.flag orelse .all) {
         .all => std.debug.assert(plan.dev == x.experts),
-        .auto => std.debug.assert(in.fixed + plan.device_bytes <= in.usable),
+        .auto => std.debug.assert(in.fixed + plan.device_bytes + row <= in.usable),
         .count => |n| std.debug.assert(plan.dev == n),
     }
     return .{ .ok = .{ .plan = plan, .row_bytes = row } };
 }
 
-/// The host-visible bytes that the host frames of a boot can take: the usable share of the free
-/// RAM less the RAM plan of the boot, under the cap of the driver entry. An unknown free RAM leaves
-/// the cap of the driver alone, as the RAM check is off then.
-pub fn hostFramesBudget(driver: limits.Driver, ram_free: ?u64, ram_plan_bytes: u64) u64 {
-    const ram = if (ram_free) |free|
-        limits.ramUsable(free) -| ram_plan_bytes
-    else
-        std.math.maxInt(u64);
-    return @min(ram, limits.host_frames_max.get(driver));
+/// The host-visible bytes that the host frames of a boot can take: the lowest of the usable RAM
+/// less the RAM plan, the cap of the driver entry, and the usable share of the host frame heap.
+/// An unknown free RAM or heap drops its bound, as the RAM check is off then.
+pub fn hostFramesBudget(
+    driver: limits.Driver,
+    ram_free: ?u64,
+    ram_plan_bytes: u64,
+    host_heap: ?u64,
+) u64 {
+    // The heap bound holds before any allocation, so no path learns the heap from a failure.
+    const unknown = std.math.maxInt(u64);
+    const ram = if (ram_free) |free| limits.ramUsable(free) -| ram_plan_bytes else unknown;
+    // The host frame heap is host memory, so it takes the share rule of the free RAM.
+    const heap = if (host_heap) |bytes| limits.ramUsable(bytes) else unknown;
+    const budget = @min(ram, limits.host_frames_max.get(driver), heap);
+    std.debug.assert(budget <= limits.host_frames_max.get(driver));
+    if (host_heap) |bytes| std.debug.assert(budget <= bytes);
+    return budget;
 }
 
 /// The slots a hybrid placement can hold.
@@ -978,7 +992,7 @@ fn withFrames(
         .flag = flag,
         .fixed = m.resident +| tables +| vram.kv +| vram.logits +| vram.scratch,
         .usable = limits.vramUsable(d.driver, d.vram),
-        .host = hostFramesBudget(d.driver, ram_free, ram_plan),
+        .host = hostFramesBudget(d.driver, ram_free, ram_plan, d.host_heap),
     })) {
         .ok => |f| f,
         .refused => |r| return r,
@@ -1655,7 +1669,7 @@ fn qwen4Frames(
         .flag = flag,
         .fixed = qwen4_fixed,
         .usable = limits.vramUsable(driver, vram_mib << 20),
-        .host = hostFramesBudget(driver, 24 << 30, 0),
+        .host = hostFramesBudget(driver, 24 << 30, 0, null),
     });
 }
 
@@ -1674,19 +1688,25 @@ test "framesPreflight: the real Qwen4 file on 16 GB refuses with no flag and pla
     }
 
     // Auto on the `other` entry: the idle figure under WSL, then the heap of the native driver.
+    // Each plan keeps one frame row of the plan line free. Without it, the plans hold 138 and 144
+    // device frames, with 48 MiB and 46 MiB of the plan line left.
     const wsl = qwen4Frames(.auto, 256, .other, 15_568).ok;
-    try std.testing.expectEqual(@as(u32, 138), wsl.plan.dev);
-    try std.testing.expectEqual(@as(u32, 118), wsl.plan.host);
+    try std.testing.expectEqual(@as(u32, 137), wsl.plan.dev);
+    try std.testing.expectEqual(@as(u32, 119), wsl.plan.host);
     try std.testing.expectEqual(row, wsl.row_bytes);
-    try std.testing.expectEqual(x.spareBytes() + 138 * row, wsl.plan.device_bytes);
+    try std.testing.expectEqual(x.spareBytes() + 137 * row, wsl.plan.device_bytes);
+    const wsl_usable = limits.vramUsable(.other, 15_568 << 20);
+    try std.testing.expect(qwen4_fixed + wsl.plan.device_bytes + row <= wsl_usable);
+    try std.testing.expect(qwen4_fixed + wsl.plan.device_bytes + 2 * row > wsl_usable);
     const native = qwen4Frames(.auto, 256, .other, 16_112).ok;
-    try std.testing.expectEqual(@as(u32, 144), native.plan.dev);
-    try std.testing.expectEqual(@as(u32, 112), native.plan.host);
+    try std.testing.expectEqual(@as(u32, 143), native.plan.dev);
+    try std.testing.expectEqual(@as(u32, 113), native.plan.host);
+    try std.testing.expectEqual(@as(u64, 9_442_099_200), native.plan.host_bytes);
 
-    // Auto on the vulkan_on_d3d12 entry: 142 host frames need 11.05 GiB, over its 7 GiB cap.
+    // Auto on the vulkan_on_d3d12 entry: 143 host frames need 11.13 GiB, over its 7 GiB cap.
     const short = qwen4Frames(.auto, 256, .vulkan_on_d3d12, 15_568).refused.expert_frames_short;
     try std.testing.expectEqual(
-        expert_frames.Shortfall{ .need = 142 * row, .budget = 7 << 30 },
+        expert_frames.Shortfall{ .need = 143 * row, .budget = 7 << 30 },
         short.host_short,
     );
 
@@ -1735,19 +1755,77 @@ test "framesPreflight: a file that fits keeps every expert on the device, spare 
     try std.testing.expectEqual(need_all, refusal.need_all);
     try std.testing.expectEqual(Kind.bench, refusal.kind);
 
-    // Auto on a file that fits gives the same plan as no flag.
+    // Auto on a file that fits with one frame row free gives the same plan as no flag.
     in.flag = .auto;
-    in.usable = need_all;
+    in.usable = need_all + x.rowBytes();
     try std.testing.expectEqual(@as(u32, 64), framesPreflight(in).ok.plan.dev);
+
+    // A file that fits only without that row: no flag keeps every expert on the device, and auto
+    // moves one frame row to the host, or refuses when the host budget cannot hold it.
+    in.usable = need_all + x.rowBytes() - 1;
+    in.flag = null;
+    try std.testing.expectEqual(@as(u32, 64), framesPreflight(in).ok.plan.dev);
+    in.flag = .auto;
+    in.host = x.rowBytes();
+    const moved = framesPreflight(in).ok.plan;
+    try std.testing.expectEqual(@as(u32, 63), moved.dev);
+    try std.testing.expectEqual(@as(u32, 1), moved.host);
+    in.host = x.rowBytes() - 1;
+    const host_short = framesPreflight(in).refused.expert_frames_short.host_short;
+    try std.testing.expectEqual(x.rowBytes(), host_short.need);
 }
 
-test "hostFramesBudget: the usable RAM less the RAM plan, under the cap of the driver entry" {
+test "hostFramesBudget: the lowest of the usable RAM, the cap of the driver, and the heap" {
     const free: u64 = 16 << 30;
-    try std.testing.expectEqual(@as(u64, 14 << 30), hostFramesBudget(.other, free, 0));
-    try std.testing.expectEqual(@as(u64, 13 << 30), hostFramesBudget(.other, free, 1 << 30));
-    try std.testing.expectEqual(@as(u64, 7 << 30), hostFramesBudget(.vulkan_on_d3d12, free, 0));
-    const tight = hostFramesBudget(.vulkan_on_d3d12, 8 << 30, 1 << 30);
+    try std.testing.expectEqual(@as(u64, 14 << 30), hostFramesBudget(.other, free, 0, null));
+    const planned = hostFramesBudget(.other, free, 1 << 30, null);
+    try std.testing.expectEqual(@as(u64, 13 << 30), planned);
+    const capped = hostFramesBudget(.vulkan_on_d3d12, free, 0, null);
+    try std.testing.expectEqual(@as(u64, 7 << 30), capped);
+    const tight = hostFramesBudget(.vulkan_on_d3d12, 8 << 30, 1 << 30, null);
     try std.testing.expectEqual(@as(u64, 6 << 30), tight);
-    try std.testing.expectEqual(@as(u64, 0), hostFramesBudget(.other, free, 15 << 30));
-    try std.testing.expectEqual(std.math.maxInt(u64), hostFramesBudget(.other, null, 0));
+    try std.testing.expectEqual(@as(u64, 0), hostFramesBudget(.other, free, 15 << 30, null));
+    const unknown = hostFramesBudget(.other, null, 0, null);
+    try std.testing.expectEqual(std.math.maxInt(u64), unknown);
+
+    // Each bound is the lowest once: the RAM, the cap of the driver, and the heap.
+    const heap: u64 = 16_356 << 20;
+    const by_ram = hostFramesBudget(.other, 8 << 30, 0, heap);
+    try std.testing.expectEqual(limits.ramUsable(8 << 30), by_ram);
+    const by_cap = hostFramesBudget(.vulkan_on_d3d12, 28 << 30, 0, heap);
+    try std.testing.expectEqual(limits.host_frames_max_vulkan_on_d3d12, by_cap);
+    const by_heap = hostFramesBudget(.other, 28 << 30, 0, heap);
+    try std.testing.expectEqual(limits.ramUsable(heap), by_heap);
+    try std.testing.expectEqual(@as(u64, 15_006_695_424), by_heap);
+
+    // An unknown free RAM leaves the heap bound, and an unknown heap leaves the RAM bound.
+    try std.testing.expectEqual(limits.ramUsable(heap), hostFramesBudget(.other, null, 0, heap));
+    const no_heap = hostFramesBudget(.other, 28 << 30, 0, null);
+    try std.testing.expectEqual(limits.ramUsable(28 << 30), no_heap);
+}
+
+test "framesPreflight: a count of the real Qwen4 file takes the bound of the host frame heap" {
+    // 28 GiB of free RAM under the 16356 MiB host heap of the native driver: the heap binds.
+    const host = hostFramesBudget(.other, 28 << 30, 0, 16_356 << 20);
+    const row = qwen4FrameNeeds(256).rowBytes();
+    var in: FramesInput = .{
+        .kind = .bench,
+        .needs = qwen4FrameNeeds(256),
+        .flag = .{ .count = 8 },
+        .fixed = qwen4_fixed,
+        .usable = limits.vramUsable(.other, 16_112 << 20),
+        .host = host,
+    };
+
+    // 248 host frames need 19.30 GiB, over the 13.98 GiB share of the heap.
+    const short = framesPreflight(in).refused.expert_frames_short.host_short;
+    try std.testing.expectEqual(@as(u64, 20_722_483_200), short.need);
+    try std.testing.expectEqual(host, short.budget);
+
+    // 128 host frames need 9.96 GiB, and they fit.
+    in.flag = .{ .count = 128 };
+    const fits = framesPreflight(in).ok.plan;
+    try std.testing.expectEqual(@as(u32, 128), fits.dev);
+    try std.testing.expectEqual(@as(u64, 10_695_475_200), fits.host_bytes);
+    try std.testing.expectEqual(@as(u64, 128) * row, fits.host_bytes);
 }

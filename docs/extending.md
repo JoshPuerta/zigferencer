@@ -184,12 +184,13 @@ frames from byte figures alone, with no device. The flag `--expert-frames` picks
 | Value | Result |
 | --- | --- |
 | none, or `all` | Every expert stays on the device. A model that does not fit refuses with one line. |
-| `auto` | The device frames take the VRAM that the rest of the plan leaves. The other experts get host frames. |
+| `auto` | The device frames take the VRAM that the rest of the plan leaves, less one frame row. The other experts get host frames. |
 | `N` | Each layer gets exactly `N` device frames. |
 
-The host frames must fit a host budget. On the `other` driver entry the budget is 7/8 of the free
-RAM less the RAM plan of the boot. On the `vulkan_on_d3d12` entry the budget is the lower of that
-figure and 7 GiB, because a failed allocation of host-visible memory removes the device there.
+The host frames must fit a host budget. On the `other` driver entry the budget is the lower of
+7/8 of the free RAM less the RAM plan of the boot, and 7/8 of the free bytes of the host frame heap.
+On the `vulkan_on_d3d12` entry the budget is the lower of those figures and 7 GiB, because a failed
+allocation of host-visible memory removes the device there.
 The runner gets the plan as its frames option, so it allocates the planned bytes and no more.
 
 ## The promise

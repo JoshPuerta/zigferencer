@@ -457,6 +457,8 @@ pub const Qwen4FusedRunner = struct {
         const t_upload = core_log.now();
         try self.uploadWeights(loaded);
         log.info("weights uploaded in {d:.0} ms", .{time.rawMsBetween(t_upload, core_log.now())});
+        // The heap lines compare the usage after the upload and the fill with the live budget.
+        gpu_weights.logHeaps(ctx, "after");
         try self.createSets();
         errdefer ctx.vkd.destroyDescriptorPool(ctx.device, self.desc_pool, null);
 

@@ -491,9 +491,10 @@ pub const frame_view_past_range: std.EnumArray(Driver, PastRange) = .init(.{
 /// the device. So the boot cannot probe there, and the cap keeps a margin under that reading.
 pub const host_frames_max_vulkan_on_d3d12: u64 = 7 << 30;
 
-/// The cap of each driver on the host-visible bytes of the expert frames. The boot takes the lower
-/// of this cap and the usable share of the free RAM. The `other` entry has no cap of its own,
-/// because a native allocation ends at the free RAM with an error and keeps the device.
+/// The cap of each driver on the host-visible bytes of the expert frames. The boot takes the lowest
+/// of this cap, the usable share of the free RAM, and the usable share of the host frame heap that
+/// the device states. The `other` entry has no cap of its own, so the free RAM and the heap bound
+/// it.
 pub const host_frames_max: std.EnumArray(Driver, u64) = .init(.{
     .vulkan_on_d3d12 = host_frames_max_vulkan_on_d3d12,
     .other = std.math.maxInt(u64),

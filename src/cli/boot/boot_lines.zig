@@ -744,16 +744,16 @@ test "framesPlanLine: the frames of each tier and their bytes" {
     const row: u64 = 83_558_400;
     const line = framesPlanLine(&buf, .{
         .plan = .{
-            .dev = 138,
-            .host = 118,
+            .dev = 137,
+            .host = 119,
             .unframed = 0,
-            .device_bytes = 49_938_432 + 138 * row,
-            .host_bytes = 118 * row,
+            .device_bytes = 49_938_432 + 137 * row,
+            .host_bytes = 119 * row,
         },
         .row_bytes = row,
     });
     try std.testing.expectEqualStrings(
-        "expert frames: device_frames=138 host_frames=118 device=10.74 GiB host=9.18 GiB",
+        "expert frames: device_frames=137 host_frames=119 device=10.66 GiB host=9.26 GiB",
         line,
     );
 }

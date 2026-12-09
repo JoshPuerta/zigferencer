@@ -78,6 +78,7 @@ pub const PendingDeviceResolve = struct {
                 .vram = vramFigure(ctxp),
                 .driver = ctxp.driver,
                 .buffer_limits = ctxp.buffer_limits,
+                .host_heap = ctxp.hostFrameHeapBytes(),
             },
         };
         const result = resolve_mod.resolve(self.kind, self.input, self.entry, self.card, resources);
