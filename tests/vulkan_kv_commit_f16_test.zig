@@ -36,10 +36,12 @@
 //! finite by construction. The test asserts the two permitted outcomes and prints the one the
 //! device chose. A gate pinned to one outcome makes a legal device read as a broken one.
 //!
-//! Skips. The tests return `error.SkipZigTest` when Vulkan cannot start.
+//! Skips. The tests return `error.SkipZigTest` when Vulkan cannot start. The software device
+//! serves them when `limits.software_device_env` is 1.
 
 const std = @import("std");
 const zigferencer = @import("zigferencer");
+const vulkan_device = @import("vulkan_device.zig");
 
 // -- fixtures ---------------------------------------------------------------
 
@@ -102,15 +104,7 @@ const overflow_cases = [_]Case{
 };
 
 fn initCtx() !zigferencer.vulkan_ctx.Context {
-    return zigferencer.vulkan_ctx.Context.init(std.testing.allocator, .{}) catch |e| switch (e) {
-        error.NoVulkanDevice,
-        error.NoComputeQueue,
-        error.InitializationFailed,
-        error.IncompatibleDriver,
-        error.FeatureNotPresent,
-        => return error.SkipZigTest,
-        else => return e,
-    };
+    return vulkan_device.openContext(std.testing.allocator);
 }
 
 /// Narrow `k_src` and `v_src` on the device and write the raw f16 bits into

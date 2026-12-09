@@ -41,3 +41,9 @@ pub fn openContext(gpa: std.mem.Allocator) !Context {
         else => return e,
     };
 }
+
+/// Skip a test whose pinned digests came from a hardware device. The software device gives other
+/// bits for the same kernels, so the digests do not hold there.
+pub fn skipDigestsOnSoftware(gpa: std.mem.Allocator) !void {
+    if ((try options(gpa)).software) return error.SkipZigTest;
+}

@@ -8,17 +8,19 @@
 //! workgroup. 1000 leaves 24 lanes that take the early-return path inside the shader and write
 //! nothing.
 //!
-//! Skips. The test returns `error.SkipZigTest` when no Vulkan device is reachable. That covers a
-//! host with no driver, and the llvmpipe software device that `pickPhysicalDevice` rejects unless
-//! `limits.software_device_env` names it.
+//! Skips. The test returns `error.SkipZigTest` when no Vulkan device is reachable. The software
+//! device serves the test when `limits.software_device_env` is 1, and no other device does.
 
 const std = @import("std");
 const zigferencer = @import("zigferencer");
+const vulkan_device = @import("vulkan_device.zig");
 
 // -- fixtures ---------------------------------------------------------------
 
 fn runVecAddCheck(allocator: std.mem.Allocator, n: usize) !void {
-    const runner = zigferencer.vulkan_runner.Runner.init(allocator) catch |e| switch (e) {
+    const options = try vulkan_device.options(allocator);
+    const Runner = zigferencer.vulkan_runner.Runner;
+    const runner = Runner.initWith(allocator, options) catch |e| switch (e) {
         error.NoVulkanDevice,
         error.InitializationFailed,
         error.IncompatibleDriver,

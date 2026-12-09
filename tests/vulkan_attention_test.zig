@@ -41,6 +41,7 @@
 
 const std = @import("std");
 const zigferencer = @import("zigferencer");
+const vulkan_device = @import("vulkan_device.zig");
 
 // -- fixtures ---------------------------------------------------------------
 
@@ -159,7 +160,8 @@ comptime {
 const needle_score: f32 = 9;
 
 fn openRunner(allocator: std.mem.Allocator) !*zigferencer.vulkan_runner.Runner {
-    return zigferencer.vulkan_runner.Runner.init(allocator) catch |e| switch (e) {
+    const options = try vulkan_device.options(allocator);
+    return zigferencer.vulkan_runner.Runner.initWith(allocator, options) catch |e| switch (e) {
         error.NoVulkanDevice,
         error.InitializationFailed,
         error.IncompatibleDriver,
@@ -502,6 +504,7 @@ fn runSplitDigests() !void {
     if (zigferencer.ops_vulkan.AttnKernels.order != .split_ascending) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
+    try vulkan_device.skipDigestsOnSoftware(allocator);
     const runner = try openRunner(allocator);
     defer runner.deinit();
 

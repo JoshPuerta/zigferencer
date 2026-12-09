@@ -20,15 +20,18 @@
 //! Edge tiles. One GEMM test needs no digest. It runs a cut edge tile and a full tile over the same
 //! leading data, and every output of the cut run must keep its bits in the full run.
 //!
-//! Skips. Each test returns `error.SkipZigTest` when no Vulkan device is reachable.
+//! Skips. Each test returns `error.SkipZigTest` when no Vulkan device is reachable. The software
+//! device serves the tests when `limits.software_device_env` is 1.
 
 const std = @import("std");
 const zigferencer = @import("zigferencer");
+const vulkan_device = @import("vulkan_device.zig");
 
 // -- fixtures ---------------------------------------------------------------
 
 fn openRunner(allocator: std.mem.Allocator) !*zigferencer.vulkan_runner.Runner {
-    return zigferencer.vulkan_runner.Runner.init(allocator) catch |e| switch (e) {
+    const options = try vulkan_device.options(allocator);
+    return zigferencer.vulkan_runner.Runner.initWith(allocator, options) catch |e| switch (e) {
         error.NoVulkanDevice,
         error.InitializationFailed,
         error.IncompatibleDriver,
@@ -251,6 +254,7 @@ fn runGdnCase(
 
 fn runGdnDigests() !void {
     const allocator = std.testing.allocator;
+    try vulkan_device.skipDigestsOnSoftware(allocator);
     const runner = try openRunner(allocator);
     defer runner.deinit();
 
@@ -340,6 +344,7 @@ fn runGemmCase(allocator: std.mem.Allocator, kernel: anytype, c: GemmCase) !u64 
 
 fn runGemmDigests() !void {
     const allocator = std.testing.allocator;
+    try vulkan_device.skipDigestsOnSoftware(allocator);
     const runner = try openRunner(allocator);
     defer runner.deinit();
 
