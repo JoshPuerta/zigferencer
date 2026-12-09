@@ -18,6 +18,8 @@
 //! llama3 regex with digit runs of 1-3, plus `ignore_merges`: a whole pre-token that is a token
 //! is emitted directly. `.smaug` (`smaug-bpe`) uses the llama3 regex with no `ignore_merges`.
 //! `.qwen` (`qwen35`, `qwen2`) uses the same regex with single-digit runs and no `ignore_merges`.
+//! `.qwen4` (`qwen4`) splits as `.qwen` and adds `ignore_merges`: its reference encoder emits a
+//! pre-token that the vocab holds as one token before it merges.
 //! `.smollm` uses the classic GPT-2 regex with a space-only leading char, lowercase contractions,
 //! single-digit runs, and simpler whitespace. `.inkling2` uses the GPT-4o regex, which splits a
 //! word at a case change, plus `ignore_merges` and no BOS. The build refuses any other name,
@@ -88,7 +90,7 @@ pub const Special = struct {
 };
 
 /// Pre-tokenization regime, from `tokenizer.ggml.pre`.
-pub const PreType = enum { default, llama3, smaug, qwen, smollm, inkling2 };
+pub const PreType = enum { default, llama3, smaug, qwen, smollm, inkling2, qwen4 };
 
 pub const Vocab = struct {
     /// id to token bytes: byte-level for normal tokens, raw UTF-8 for specials. Backed by the mmap.
@@ -114,7 +116,7 @@ pub const Vocab = struct {
     add_bos: bool,
     /// Pre-tokenization regime. Selects the encode path in `bpe`.
     pre: PreType,
-    /// llama3 and inkling2: emit a whole pre-token directly when it is a vocab token.
+    /// llama3, inkling2, and qwen4: emit a whole pre-token directly when it is a vocab token.
     ignore_merges: bool,
     /// Byte-level token string to id. Merge resolution and the `ignore_merges` lookup use it.
     token_to_id: std.StringHashMap(u32),
@@ -153,7 +155,7 @@ pub fn buildFromParsed(arena: Allocator, p: parser.Parsed) Error!Vocab {
     const pre = try preType(p);
     const add_bos = addBos(p, pre);
     // These tokenizers set `ignore_merges`, so a whole-token pre-token skips the merges.
-    const ignore_merges = (pre == .llama3 or pre == .inkling2);
+    const ignore_merges = (pre == .llama3 or pre == .inkling2 or pre == .qwen4);
 
     // Dev tools call this function directly, so it checks the file values the loader also checks.
     if (tokens.len == 0 or tokens.len != token_types.len) {
@@ -301,6 +303,7 @@ fn preType(p: parser.Parsed) Error!PreType {
         .{ .name = "qwen2", .t = .qwen },
         .{ .name = "smollm", .t = .smollm },
         .{ .name = "inkling2", .t = .inkling2 },
+        .{ .name = "qwen4", .t = .qwen4 },
     };
     for (table) |e| {
         if (std.mem.eql(u8, pre, e.name)) return e.t;
@@ -533,6 +536,7 @@ test "preType: every known name maps to its type, and an unknown name refuses th
         .{ .pre = "qwen35", .want = .qwen },
         .{ .pre = "smollm", .want = .smollm },
         .{ .pre = "inkling2", .want = .inkling2 },
+        .{ .pre = "qwen4", .want = .qwen4 },
         .{ .pre = "gpt-4o", .want = error.UnknownPreTokenizer },
         .{ .pre = "Qwen35", .want = error.UnknownPreTokenizer },
     };

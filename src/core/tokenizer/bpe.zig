@@ -16,13 +16,14 @@
 //! Decode. It concatenates the bytes of each token, walking codepoint by codepoint to undo the
 //! GPT-2 byte-level mapping.
 //!
-//! Pre-split path. A non-default tokenizer (llama3, smaug, qwen, smollm, inkling2) splits the text
-//! on a GPT-2-family regex before BPE, so merges never cross a pre-token boundary. For example,
-//! llama3 splits "2147" into "214" and "7" (digit runs of 1-3). The default path BPE-merges the
-//! whole inter-special span, and it stays byte-identical because `encodePromptAlloc` branches
-//! first. `preTokenLen` dispatches the per-family regex: `preSplitLlama` for llama3, smaug, and
-//! qwen, `preSplitGpt2` for smollm, `preSplitGpt4o` for inkling2. `ignore_merges` (llama3 and
-//! inkling2) emits a whole pre-token directly when it is a vocab token. A special token is
+//! Pre-split path. A non-default tokenizer (llama3, smaug, qwen, smollm, inkling2, qwen4) splits
+//! the text on a GPT-2-family regex before BPE, so merges never cross a pre-token boundary. For
+//! example, llama3 splits "2147" into "214" and "7" (digit runs of 1-3). The default path
+//! BPE-merges the whole inter-special span, and it stays byte-identical because
+//! `encodePromptAlloc` branches first. `preTokenLen` dispatches the per-family regex:
+//! `preSplitLlama` for llama3, smaug, qwen, and qwen4, `preSplitGpt2` for smollm,
+//! `preSplitGpt4o` for inkling2. `ignore_merges` (llama3, inkling2, and qwen4) emits a whole
+//! pre-token directly when it is a vocab token. A special token is
 //! extracted before the regex runs, and `capAtSpecial` keeps a pre-token from swallowing the start
 //! of a special.
 //!
@@ -397,7 +398,7 @@ fn lowerAscii(c: u8) u8 {
 fn preTokenLen(vocab: *const Vocab, text: []const u8, from: usize) usize {
     return switch (vocab.pre) {
         .llama3, .smaug => preSplitLlama(text, from, 3),
-        .qwen => preSplitLlama(text, from, 1),
+        .qwen, .qwen4 => preSplitLlama(text, from, 1),
         .smollm => preSplitGpt2(text, from),
         .inkling2 => preSplitGpt4o(text, from),
         .default => unreachable,
@@ -771,7 +772,15 @@ fn testVocab(arena: Allocator, pre: []const u8) !Vocab {
 }
 
 /// One `tokenizer.ggml.pre` name of each family, in the order of `PreType`.
-const test_pre_names = [_][]const u8{ "", "llama-bpe", "smaug-bpe", "qwen2", "smollm", "inkling2" };
+const test_pre_names = [_][]const u8{
+    "",
+    "llama-bpe",
+    "smaug-bpe",
+    "qwen2",
+    "smollm",
+    "inkling2",
+    "qwen4",
+};
 
 const TestVocabs = [test_pre_names.len]Vocab;
 
