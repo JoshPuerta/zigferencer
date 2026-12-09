@@ -13,7 +13,7 @@ on no backend.
 | `naive.zig` | The scalar reference and the whole op surface. |
 | `simd.zig` | The vector backend for AVX2 and FMA or NEON, without prefetch, the control for `simd_pf`. |
 | `simd_pf.zig` | The vector backend for AVX2 and FMA or NEON, with prefetch, the auto default. |
-| `linear_simd.zig` | The Q8_0, Q4_0, Q2_0, Q6_K, IQ2_XXS, and IQ4_NL linear kernels that both SIMD backends share. |
+| `linear_simd.zig` | The Q8_0, Q4_0, Q2_0, Q4_K, Q5_K, Q6_K, IQ2_XXS, and IQ4_NL linear kernels that both SIMD backends share. |
 | `attention_simd.zig` | The vector attention kernels that both SIMD backends share. The relative-bias attention of Inkling-2 has its vector form in `inkling.zig`. |
 | `elementwise_simd.zig` | The vector `residualAdd`, `rmsnorm`, `swiglu`, and `sigmoidGate` of both SIMD backends. |
 | `exp_simd.zig` | The vector `expNeg` and `sigmoid`. |
@@ -33,9 +33,10 @@ on no backend.
 `naive.zig` defines the op surface, and the two SIMD files repeat it. Each SIMD file re-exports
 what it does not override. So every backend offers the same names, and a missing override is a
 fallback, never a gap. The decodes of `quant_decode.zig` follow the same rule: `naive` re-exports
-its dequants and its scalar IQ2_XXS and IQ4_NL linears. The SIMD files take the vector IQ2_XXS,
-IQ4_NL, and Q6_K linears of `linear_simd.zig` and the naive Q4_K decode. `runtime/linear_dispatch` reads
-these names, so a backend without them refuses those weight types.
+its dequants and its scalar Q4_K, Q5_K, IQ2_XXS, and IQ4_NL linears. The SIMD files take the
+vector Q4_K, Q5_K, IQ2_XXS, IQ4_NL, and Q6_K linears of `linear_simd.zig` and the naive Q4_K
+decode. `runtime/linear_dispatch` reads these names, so a backend without them refuses those
+weight types.
 
 | Value | File | Holds | Made by | Read by |
 | --- | --- | --- | --- | --- |
@@ -79,7 +80,7 @@ sets them from `-Dops-backend`:
        otherwise       -->  ops/naive.zig
 ```
 
-The SIMD files share the Q8_0, Q4_0, Q2_0, Q6_K, IQ2_XXS, and IQ4_NL linears, the attention kernels,
+The SIMD files share the Q8_0, Q4_0, Q2_0, Q4_K, Q5_K, Q6_K, IQ2_XXS, and IQ4_NL linears, the attention kernels,
 the elementwise ops, and the GDN step:
 
 ```

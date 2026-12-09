@@ -1,18 +1,18 @@
-//! The backend that prefetches. It takes the Q8_0, Q4_0, Q2_0, IQ2_XXS, IQ4_NL, and Q6_K linears
-//! from `linear_simd.prefetched`, the f32 linears from `linear_simd`, the attention kernels from
-//! `attention_simd.prefetched`, the vector form of the relative-bias attention from `inkling.zig`,
-//! `residualAdd`, `rmsnorm`, `swiglu`, and `sigmoidGate` from `elementwise_simd`, the GDN key-head
-//! unit from `gdn_simd`, the Hadamard rotation from `hadamard_simd`, and every other op from
-//! `naive`. The f32 linears are the ones of `simd`, with
-//! no prefetch. This is the auto default on x86_64 with AVX2 and FMA and on aarch64 with NEON.
+//! The backend that prefetches. It takes the Q8_0, Q4_0, Q2_0, IQ2_XXS, IQ4_NL, Q4_K, Q5_K, and
+//! Q6_K linears from `linear_simd.prefetched`, the f32 linears from `linear_simd`, the attention
+//! kernels from `attention_simd.prefetched`, the vector form of the relative-bias attention from
+//! `inkling.zig`, `residualAdd`, `rmsnorm`, `swiglu`, and `sigmoidGate` from `elementwise_simd`,
+//! the GDN key-head unit from `gdn_simd`, the Hadamard rotation from `hadamard_simd`, and every
+//! other op from `naive`. The f32 linears are the ones of `simd`, with no prefetch. This is the
+//! auto default on x86_64 with AVX2 and FMA and on aarch64 with NEON.
 //!
 //! Requirements. Every AVX2 target also carries F16C. Without F16C the f16 widening stays
 //! correct and runs scalar, so `requires` does not list it.
 //!
 //! Q4_1. No vector kernel exists for this weight type, so it runs the scalar dequant-and-dot of
-//! naive. The runner still parallelizes it across outputs. Q4_0, Q2_0, IQ2_XXS, IQ4_NL, and Q6_K
-//! have a vector kernel in `linear_simd` under the bit rule of the Q8_0 kernel. A Q4_K embedding
-//! table takes the naive row decode.
+//! naive. The runner still parallelizes it across outputs. Q4_0, Q2_0, IQ2_XXS, IQ4_NL, Q4_K, Q5_K,
+//! and Q6_K have a vector kernel in `linear_simd` under the bit rule of the Q8_0 kernel. A Q4_K
+//! embedding table takes the naive row decode.
 
 const std = @import("std");
 const attention_simd = @import("attention_simd.zig");
@@ -66,6 +66,10 @@ pub const linearF32Q40 = linear_simd.prefetched.linearF32Q40;
 pub const linearF32Q40Batch = linear_simd.prefetched.linearF32Q40Batch;
 pub const linearF32Q41 = naive.linearF32Q41;
 pub const linearF32Q41Batch = naive.linearF32Q41Batch;
+pub const linearF32Q4K = linear_simd.prefetched.linearF32Q4K;
+pub const linearF32Q4KBatch = linear_simd.prefetched.linearF32Q4KBatch;
+pub const linearF32Q5K = linear_simd.prefetched.linearF32Q5K;
+pub const linearF32Q5KBatch = linear_simd.prefetched.linearF32Q5KBatch;
 pub const linearF32Q6K = linear_simd.prefetched.linearF32Q6K;
 pub const linearF32Q6KBatch = linear_simd.prefetched.linearF32Q6KBatch;
 pub const linearF32Q20 = linear_simd.prefetched.linearF32Q20;

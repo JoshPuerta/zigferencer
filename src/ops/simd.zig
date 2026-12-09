@@ -1,6 +1,6 @@
 //! The `@Vector(8, f32)` variant of `ops/naive.zig`. The public signatures match naive exactly,
 //! so the runner selects this backend by swapping one import. It takes the f32 linears from
-//! `linear_simd` and the Q8_0, Q4_0, Q2_0, IQ2_XXS, IQ4_NL, and Q6_K linears from
+//! `linear_simd` and the Q8_0, Q4_0, Q2_0, IQ2_XXS, IQ4_NL, Q4_K, Q5_K, and Q6_K linears from
 //! `linear_simd.plain`, the attention part kernel and the serial row from `attention_simd.zig`,
 //! the vector form of the relative-bias attention from `inkling.zig`, `residualAdd`, `rmsnorm`,
 //! `swiglu`, and `sigmoidGate` from `elementwise_simd.zig`, the GDN key-head unit from
@@ -21,9 +21,9 @@
 //! correct and runs scalar, so `requires` does not list it.
 //!
 //! Q4_1. No vector kernel exists for this weight type, so it runs the scalar dequant-and-dot of
-//! naive. The runner still parallelizes it across outputs. Q4_0, Q2_0, IQ2_XXS, IQ4_NL, and Q6_K
-//! have a vector kernel in `linear_simd` under the bit rule of the Q8_0 kernel. A Q4_K embedding
-//! table takes the naive row decode.
+//! naive. The runner still parallelizes it across outputs. Q4_0, Q2_0, IQ2_XXS, IQ4_NL, Q4_K, Q5_K,
+//! and Q6_K have a vector kernel in `linear_simd` under the bit rule of the Q8_0 kernel. A Q4_K
+//! embedding table takes the naive row decode.
 //!
 //! Batch. The batch forms of the quantized vector linears are the panel path of `linear_simd`,
 //! bit-identical to per-row calls. The f32 batch form runs one B = 1 call per row, so it matches
@@ -82,6 +82,10 @@ pub const linearF32Q40 = linear_simd.plain.linearF32Q40;
 pub const linearF32Q40Batch = linear_simd.plain.linearF32Q40Batch;
 pub const linearF32Q41 = naive.linearF32Q41;
 pub const linearF32Q41Batch = naive.linearF32Q41Batch;
+pub const linearF32Q4K = linear_simd.plain.linearF32Q4K;
+pub const linearF32Q4KBatch = linear_simd.plain.linearF32Q4KBatch;
+pub const linearF32Q5K = linear_simd.plain.linearF32Q5K;
+pub const linearF32Q5KBatch = linear_simd.plain.linearF32Q5KBatch;
 pub const linearF32Q6K = linear_simd.plain.linearF32Q6K;
 pub const linearF32Q6KBatch = linear_simd.plain.linearF32Q6KBatch;
 pub const linearF32Q20 = linear_simd.plain.linearF32Q20;

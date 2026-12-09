@@ -129,6 +129,8 @@ pub fn linearBatchDispatch(
         .q8_0 => parallel.linearBatch(pool, policy, ops.linearF32Q80Batch, inputs, w, outs, batch),
         .q4_0 => parallel.linearBatch(pool, policy, ops.linearF32Q40Batch, inputs, w, outs, batch),
         .q4_1 => parallel.linearBatch(pool, policy, ops.linearF32Q41Batch, inputs, w, outs, batch),
+        .q4_k => parallel.linearBatch(pool, policy, ops.linearF32Q4KBatch, inputs, w, outs, batch),
+        .q5_k => parallel.linearBatch(pool, policy, ops.linearF32Q5KBatch, inputs, w, outs, batch),
         .q6_k => parallel.linearBatch(pool, policy, ops.linearF32Q6KBatch, inputs, w, outs, batch),
         .q2_0 => parallel.linearBatch(pool, policy, ops.linearF32Q20Batch, inputs, w, outs, batch),
         .iq2_xxs => {
@@ -145,7 +147,7 @@ pub fn linearBatchDispatch(
 
 fn linearIn(d: dtype.GgmlType) bool {
     return switch (d) {
-        .f32, .q8_0, .q4_0, .q4_1, .q6_k, .q2_0, .iq2_xxs, .iq4_nl => true,
+        .f32, .q8_0, .q4_0, .q4_1, .q4_k, .q5_k, .q6_k, .q2_0, .iq2_xxs, .iq4_nl => true,
         else => false,
     };
 }
@@ -206,9 +208,12 @@ test "refusedWeight: the embedding, the lm_head, and a block weight in range" {
         .{ .refs = &.{ refFor(embed_name, .q8_0), refFor(head_name, .i8) }, .want = head_name },
         // q6_k has a matmul kernel and no embedding kernel.
         .{ .refs = &.{refFor(embed_name, .q6_k)}, .want = embed_name },
-        // A Q4_K table with no lm_head is also the head, and no backend has a Q4_K linear.
-        .{ .refs = &.{refFor(embed_name, .q4_k)}, .want = embed_name },
+        // A Q4_K table with no lm_head is also the head, and every backend has a Q4_K linear.
+        .{ .refs = &.{refFor(embed_name, .q4_k)}, .want = null },
         .{ .refs = &.{ refFor(embed_name, .q4_k), refFor(head_name, .q6_k) }, .want = null },
+        // A Q5_K table has a linear and no embedding kernel. A Q5_K block weight has a linear.
+        .{ .refs = &.{refFor(embed_name, .q5_k)}, .want = embed_name },
+        .{ .refs = &.{ refFor(embed_name, .q8_0), refFor(q0, .q5_k) }, .want = null },
         // Only layer 0 runs here.
         .{ .refs = &.{ refFor(q1, .q5_0), refFor(norm, .f32) }, .want = null },
         // A runner views a norm as f32 in place, so a quantized norm has no reader.

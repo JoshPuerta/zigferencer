@@ -1,9 +1,10 @@
 //! The linear kernels of both SIMD backends. The quantized kernels of Q8_0, Q4_0, Q2_0, IQ2_XXS,
-//! IQ4_NL, and Q6_K weights, `linearF32Q80`, `linearF32Q40`, `linearF32Q20`, `linearF32Iq2Xxs`,
-//! `linearF32Iq4Nl`, `linearF32Q6K`, and their batch forms, come in two sets, `plain` and
-//! `prefetched`. `simd` exports the first and `simd_pf` the second. The matmul of f32 inputs and
-//! quantized weights is memory-bound, so the layout of the loop decides the speed. The f32
-//! kernels, `linearF32` and `linearF32Batch`, are one set that both backends export.
+//! IQ4_NL, Q4_K, Q5_K, and Q6_K weights, `linearF32Q80`, `linearF32Q40`, `linearF32Q20`,
+//! `linearF32Iq2Xxs`, `linearF32Iq4Nl`, `linearF32Q4K`, `linearF32Q5K`, `linearF32Q6K`, and their
+//! batch forms, come in two sets, `plain` and `prefetched`. `simd` exports the first and `simd_pf`
+//! the second. The matmul of f32 inputs and quantized weights is memory-bound, so the layout of the
+//! loop decides the speed. The f32 kernels, `linearF32` and `linearF32Batch`, are one set that both
+//! backends export.
 //!
 //! Comptime. `Options` fixes the prefetch choice and the weight type, so the plain and the
 //! prefetching kernels of every type are builds of one source. `linearTilesForCpu` picks the tile
@@ -23,12 +24,16 @@
 //! `quant_decode`. A Q6_K weight is `w = (d * s) * (q - 32)`, with the f16 scale d, the i8
 //! sub-scale s, and the 6-bit code q. The sub-scale holds at most 7 bits, so `d * s` holds at most
 //! 18 bits. `q - 32` holds at most 5 bits, so `w` holds at most 23 bits and is the exact
-//! `d * s * (q - 32)` of `naive`.
-//! The weights of IQ2_XXS and IQ4_NL follow the index maps of `quant_decode`, and the weights of
-//! Q6_K the index map of `naive`. `lane_tree_simd` adds the 8 lanes into the output in the lane
-//! tree order. A lane gets the same bits in a sum of one accumulator or of up to 8. Every path
-//! below follows this rule. So each output value has the same bits at every batch size, with or
-//! without prefetch.
+//! `d * s * (q - 32)` of `naive`. A Q4_K or Q5_K weight is `w = @mulAdd(q, d * sc, -(dmin * m))`,
+//! with the f16 scales d and dmin, the 6-bit scale sc and min m of the sub-block, and the code q.
+//! `d * sc` holds at most 17 bits and `dmin * m` at most 17 bits, so both are exact. q holds at
+//! most 5 bits, so the product `q * d * sc` is exact, and the fused form rounds once. So `w` is the
+//! `d * sc * q - dmin * m` of `quant_decode`, which also rounds once after exact products.
+//! The weights of IQ2_XXS, IQ4_NL, Q4_K, and Q5_K follow the index maps of `quant_decode`, and the
+//! weights of Q6_K the index map of `naive`. `lane_tree_simd` adds the 8 lanes into the output in
+//! the lane tree order. A lane gets the same bits in a sum of one accumulator or of up to 8. Every
+//! path below follows this rule. So each output value has the same bits at every batch size, with
+//! or without prefetch.
 //!
 //! B = 1. `groupPass` takes groups of `mr = 4` outputs, one block at a time. The four
 //! accumulators sit in registers and each input vector loads once for the four outputs.
@@ -53,8 +58,9 @@
 //! past the last-level cache gain from it. Prefetch changes no bit. A Q4_0, Q2_0, or IQ4_NL block
 //! of 18 bytes is smaller than a cache line, so only the first block that starts in a line
 //! prefetches it. A block over one line prefetches the lines of its bytes 0, 64, and each further
-//! step of 64: an IQ2_XXS block of 66 bytes 2 lines, and a Q6_K block of 210 bytes 4 lines. The
-//! line of its last byte then holds the last step or the first byte of the next block.
+//! step of 64: an IQ2_XXS block of 66 bytes 2 lines, a Q4_K block of 144 bytes and a Q5_K block of
+//! 176 bytes 3 lines, and a Q6_K block of 210 bytes 4 lines. The line of its last byte then holds
+//! the last step or the first byte of the next block.
 //!
 //! Tail. The outputs after the last group of `mr` take `outputPass`: one output, no prefetch, the
 //! same vector walk, and the same lane tree.
@@ -63,8 +69,17 @@
 //! `linearTilesForCpu` holds one entry, measured on a core with 16 vector registers of 256 bits and
 //! a 32 KiB L1 data cache. Comptime asserts tie the tiles to those two figures and to
 //! `limits.cpu_prefill_chunk`. A class of CPU gets its own entry only with a measurement on it.
-//! A K tile holds the whole blocks that fit in `k_tile`, so an IQ2_XXS or Q6_K tile holds one
-//! block.
+//! A K tile holds the whole blocks that fit in `k_tile`, so a tile of IQ2_XXS, Q4_K, Q5_K, or Q6_K
+//! holds one block.
+//!
+//! K-quant decode. A Q4_K or Q5_K block holds 8 sub-blocks of 32 weights, 4 vectors each. A
+//! sub-block reads its 6-bit scale and min once with `q4kScaleMin`, a few scalar byte operations,
+//! and makes the two vectors `d * sc` and `-(dmin * m)` with 2 multiplies. A vector of 8 weights
+//! then loads 8 qs bytes and widens them to 8 lanes of i32 (`vpmovzxbd` on AVX2). One shift and
+//! one mask take the nibble. Q5_K also loads 8 qh bytes, widens them, and takes the fifth bit with
+//! one shift, one mask, and one shift by 4, then adds it with an or. One conversion to f32
+//! (`vcvtdq2ps`) and one fused multiply-add make `w`. So a vector of Q4_K takes 5 operations
+//! before the FMA of the product, and a vector of Q5_K 9.
 //!
 //! F32. `linearF32` takes the bit rule with `w` read from the weight. The last `in_features % 8`
 //! dims add with one vector whose other lanes are zero in `w` and in `x`. The f32 kernel takes
@@ -134,6 +149,24 @@ const q6k_qh = 128;
 const q6k_scales = 192;
 const q6k_d = 208;
 
+/// The places of the first weight of each sub-block of 32 weights of a Q4_K and a Q5_K block. By
+/// the index maps, weight `32 * s + i` sits `i` bytes after it in `qs` and in `qh`, with the same
+/// nibble, qh bit, scale, and min.
+const q4k_sub_places = blk: {
+    var table: [8]quant_decode.Q4KPlace = undefined;
+    for (&table, 0..) |*slot, s| {
+        slot.* = quant_decode.q4kPlace(32 * s);
+    }
+    break :blk table;
+};
+const q5k_sub_places = blk: {
+    var table: [8]quant_decode.Q5KPlace = undefined;
+    for (&table, 0..) |*slot, s| {
+        slot.* = quant_decode.q5kPlace(32 * s);
+    }
+    break :blk table;
+};
+
 /// The place of the first weight of each run of 16 weights of a Q6_K block. By the index map,
 /// weight `16 * run + i` sits `i` bytes after it in `ql` and in `qh`, with the same shift and
 /// sub-scale.
@@ -156,6 +189,10 @@ comptime {
     std.debug.assert(k_tile < 2 * dtype.blockSize(.iq2_xxs));
     std.debug.assert(dtype.blockSize(.q6_k) == dtype.blockSize(.iq2_xxs));
     std.debug.assert(dtype.bytesPerBlock(.q6_k) == q6k_d + 2);
+    std.debug.assert(dtype.blockSize(.q4_k) == dtype.blockSize(.iq2_xxs));
+    std.debug.assert(dtype.blockSize(.q5_k) == dtype.blockSize(.iq2_xxs));
+    std.debug.assert(dtype.bytesPerBlock(.q4_k) == quant_decode.q4k_qs_at + 128);
+    std.debug.assert(dtype.bytesPerBlock(.q5_k) == quant_decode.q5k_qs_at + 128);
     // The register and L1 asserts below check the wide group. This relation covers the group of
     // `mr` too.
     std.debug.assert(panel_outputs >= mr);
@@ -203,6 +240,14 @@ const Tiles = struct {
     accumulator_rows: usize,
 };
 
+/// The two vectors of one sub-block of a Q4_K or Q5_K block, exact by the bit rule.
+const KquantSub = struct {
+    /// `d * sc` in every lane.
+    scale_v: Vec,
+    /// `-(dmin * m)` in every lane.
+    neg_min_v: Vec,
+};
+
 /// One group of 32 weights of an IQ2_XXS block. By the index map of `quant_decode`, weight i of
 /// the block sits in group i / 32, at grid index byte (i % 32) / 8 and position i % 8. The 32
 /// weights share the u32 word of the group: its scale s and its 4 sign fields.
@@ -239,6 +284,8 @@ fn Kernels(comptime opts: Options) type {
     const iq2xxs: Options = .{ .prefetch = opts.prefetch, .dtype = .iq2_xxs };
     const iq4nl: Options = .{ .prefetch = opts.prefetch, .dtype = .iq4_nl };
     const q6k: Options = .{ .prefetch = opts.prefetch, .dtype = .q6_k };
+    const q4k: Options = .{ .prefetch = opts.prefetch, .dtype = .q4_k };
+    const q5k: Options = .{ .prefetch = opts.prefetch, .dtype = .q5_k };
     return struct {
         pub fn linearF32Q80(input: []const f32, weight: Tensor, out: []f32) void {
             linearF32Q80Batch(input, weight, out, 1, @intCast(weight.shape[1]));
@@ -314,6 +361,36 @@ fn Kernels(comptime opts: Options) type {
             out_stride: usize,
         ) void {
             linearBatch(iq4nl, inputs, weight, outs, batch, out_stride);
+        }
+
+        pub fn linearF32Q4K(input: []const f32, weight: Tensor, out: []f32) void {
+            linearF32Q4KBatch(input, weight, out, 1, @intCast(weight.shape[1]));
+        }
+
+        /// Batched linear with Q4_K weights, the row rule of `linearF32Q80Batch`.
+        pub fn linearF32Q4KBatch(
+            inputs: []const f32,
+            weight: Tensor,
+            outs: []f32,
+            batch: usize,
+            out_stride: usize,
+        ) void {
+            linearBatch(q4k, inputs, weight, outs, batch, out_stride);
+        }
+
+        pub fn linearF32Q5K(input: []const f32, weight: Tensor, out: []f32) void {
+            linearF32Q5KBatch(input, weight, out, 1, @intCast(weight.shape[1]));
+        }
+
+        /// Batched linear with Q5_K weights, the row rule of `linearF32Q80Batch`.
+        pub fn linearF32Q5KBatch(
+            inputs: []const f32,
+            weight: Tensor,
+            outs: []f32,
+            batch: usize,
+            out_stride: usize,
+        ) void {
+            linearBatch(q5k, inputs, weight, outs, batch, out_stride);
         }
 
         pub fn linearF32Q6K(input: []const f32, weight: Tensor, out: []f32) void {
@@ -403,7 +480,7 @@ fn tileWeights(comptime opts: Options) usize {
 /// The weight types with a kernel in this file.
 fn isVectorType(t: dtype.GgmlType) bool {
     return switch (t) {
-        .q8_0, .q4_0, .q2_0, .iq2_xxs, .iq4_nl, .q6_k => true,
+        .q8_0, .q4_0, .q2_0, .iq2_xxs, .iq4_nl, .q4_k, .q5_k, .q6_k => true,
         else => false,
     };
 }
@@ -728,6 +805,7 @@ inline fn dequantTile(
             switch (opts.dtype) {
                 .iq2_xxs => iq2xxsBlockWeights(data, at, scale_v, dst),
                 .q6_k => q6kBlockWeights(data, at, scale_v, dst),
+                .q4_k, .q5_k => kquantBlockWeights(opts, data, at, scale_v, dst),
                 else => inline for (0..bw / lanes) |v| {
                     dst[v * lanes ..][0..lanes].* = switch (opts.dtype) {
                         .q8_0, .q4_0, .iq4_nl => quarterWeights(opts, data, at, scale_v, v),
@@ -832,6 +910,12 @@ inline fn groupPass(
             continue;
         }
 
+        if (opts.dtype == .q4_k or opts.dtype == .q5_k) {
+            const x = input[blk * bw ..][0..bw];
+            acc = kquantBlockAdd(opts, mr, x, data, output_offs, blk_off_in_output, acc);
+            continue;
+        }
+
         var x: [bw / lanes]Vec = undefined;
         inline for (0..bw / lanes) |v| {
             x[v] = input[blk * bw + v * lanes ..][0..lanes].*;
@@ -919,6 +1003,10 @@ inline fn blockAdd(
             const xs: [256]f32 = @bitCast(x);
             return q6kBlockAdd(1, &xs, data, .{0}, blk_off, .{acc})[0];
         },
+        .q4_k, .q5_k => {
+            const xs: [256]f32 = @bitCast(x);
+            return kquantBlockAdd(opts, 1, &xs, data, .{0}, blk_off, .{acc})[0];
+        },
         else => comptime unreachable,
     };
 }
@@ -929,12 +1017,12 @@ inline fn blockAdd(
 inline fn prefetchBlock(comptime opts: Options, data: []const u8, at: usize) void {
     const addr = &data[at];
     const once_per_line = switch (opts.dtype) {
-        .q8_0, .iq2_xxs, .q6_k => false,
+        .q8_0, .iq2_xxs, .q4_k, .q5_k, .q6_k => false,
         .q4_0, .q2_0, .iq4_nl => true,
         else => comptime unreachable,
     };
     const steps = comptime (blockBytes(opts) - 1) / prefetch_line_bytes;
-    comptime std.debug.assert((steps > 0) == (opts.dtype == .iq2_xxs or opts.dtype == .q6_k));
+    comptime std.debug.assert((steps > 0) == (blockWeights(opts) == 256));
     inline for (1..steps + 1) |step| {
         const next = &data[at + step * prefetch_line_bytes];
         @prefetch(next, .{ .rw = .read, .locality = 0, .cache = .data });
@@ -1200,6 +1288,114 @@ inline fn q6kBlockAdd(
     return a;
 }
 
+/// The vectors of sub-block `s` of the Q4_K or Q5_K block at `blk_off`, with the scales `d_v` and
+/// `dmin_v`. The scale and the min come from `q4kScaleMin` once per sub-block.
+inline fn kquantSub(
+    data: []const u8,
+    blk_off: usize,
+    d_v: Vec,
+    dmin_v: Vec,
+    comptime s: usize,
+) KquantSub {
+    const scales = data[blk_off + quant_decode.kquant_scales_at ..][0..12];
+    const pair = quant_decode.q4kScaleMin(scales, q4k_sub_places[s].sub_block);
+    const scale: f32 = @floatFromInt(pair.scale);
+    const min: f32 = @floatFromInt(pair.min);
+    return .{
+        .scale_v = d_v * @as(Vec, @splat(scale)),
+        .neg_min_v = -(dmin_v * @as(Vec, @splat(min))),
+    };
+}
+
+/// The 8 weights `w` of vector `v` of the Q4_K or Q5_K block at `blk_off`, weights `8 * v` to
+/// `8 * v + 7`. `sub` is the `kquantSub` of sub-block `v / 4`. The panel and the B = 1 path take
+/// this one expression.
+inline fn kquantVector(
+    comptime opts: Options,
+    data: []const u8,
+    blk_off: usize,
+    sub: KquantSub,
+    comptime v: usize,
+) Vec {
+    const lane0 = (v % 4) * lanes;
+    const low_place = switch (opts.dtype) {
+        .q4_k => q4k_sub_places[v / 4],
+        .q5_k => q5k_sub_places[v / 4].low,
+        else => comptime unreachable,
+    };
+    const qs_at = if (opts.dtype == .q4_k) quant_decode.q4k_qs_at else quant_decode.q5k_qs_at;
+    const qs: @Vector(lanes, u8) = data[blk_off + qs_at + low_place.qs_byte + lane0 ..][0..lanes].*;
+    const nibble_shift: @Vector(lanes, u3) = @splat(4 * @as(u3, low_place.nibble));
+    var code = (qs >> nibble_shift) & @as(@Vector(lanes, u8), @splat(0x0f));
+    if (opts.dtype == .q5_k) {
+        const place = q5k_sub_places[v / 4];
+        const qh_at = blk_off + quant_decode.q5k_qh_at + place.qh_byte + lane0;
+        const qh: @Vector(lanes, u8) = data[qh_at..][0..lanes].*;
+        const bit_shift: @Vector(lanes, u3) = @splat(place.qh_bit);
+        const high = (qh >> bit_shift) & @as(@Vector(lanes, u8), @splat(1));
+        code |= high << @as(@Vector(lanes, u3), @splat(4));
+    }
+    // The signed conversion is one instruction on AVX2. The unsigned one is not.
+    const c: Vec = @floatFromInt(@as(@Vector(lanes, i32), code));
+    return @mulAdd(Vec, c, sub.scale_v, sub.neg_min_v);
+}
+
+/// Write the 256 weights `w` of the Q4_K or Q5_K block at `blk_off` into `dst`, with the scale
+/// `d_v`.
+inline fn kquantBlockWeights(
+    comptime opts: Options,
+    data: []const u8,
+    blk_off: usize,
+    d_v: Vec,
+    dst: *[256]f32,
+) void {
+    std.debug.assert(blk_off + blockBytes(opts) <= data.len);
+    const dmin_v = blockScale(data, blk_off + 2);
+    inline for (0..8) |s| {
+        const sub = kquantSub(data, blk_off, d_v, dmin_v, s);
+        inline for (4 * s..4 * s + 4) |v| {
+            dst[v * lanes ..][0..lanes].* = kquantVector(opts, data, blk_off, sub, v);
+        }
+    }
+}
+
+/// Add one Q4_K or Q5_K block of each of `m` outputs into its accumulator, vector by vector in
+/// ascending order. Each input vector loads once for the `m` outputs.
+inline fn kquantBlockAdd(
+    comptime opts: Options,
+    comptime m: usize,
+    x: *const [256]f32,
+    data: []const u8,
+    output_offs: [m]usize,
+    blk_off: usize,
+    acc: [m]Vec,
+) [m]Vec {
+    std.debug.assert(output_offs[m - 1] + blk_off + blockBytes(opts) <= data.len);
+    var d_v: [m]Vec = undefined;
+    var dmin_v: [m]Vec = undefined;
+    inline for (0..m) |r| {
+        d_v[r] = blockScale(data, output_offs[r] + blk_off);
+        dmin_v[r] = blockScale(data, output_offs[r] + blk_off + 2);
+    }
+
+    var a = acc;
+    inline for (0..8) |s| {
+        var sub: [m]KquantSub = undefined;
+        inline for (0..m) |r| {
+            sub[r] = kquantSub(data, output_offs[r] + blk_off, d_v[r], dmin_v[r], s);
+        }
+
+        inline for (4 * s..4 * s + 4) |v| {
+            const xv: Vec = x[v * lanes ..][0..lanes].*;
+            inline for (0..m) |r| {
+                const w = kquantVector(opts, data, output_offs[r] + blk_off, sub[r], v);
+                a[r] = @mulAdd(Vec, w, xv, a[r]);
+            }
+        }
+    }
+    return a;
+}
+
 // -- tests ------------------------------------------------------------------
 
 /// Fill `w_data` with scale 1.0 and a repeating i8 pattern. The `simd` and `simd_pf` tests share
@@ -1346,6 +1542,16 @@ fn fillVariedWeight(
             const scale_at = scaleOffset(.{ .dtype = t });
             fillRandomBlocks(r, w_data, n_blocks, dtype.bytesPerBlock(t), scale_at);
         },
+        .q4_k, .q5_k => {
+            const n_blocks = out_features * (in_features / dtype.blockSize(t));
+            const bb = dtype.bytesPerBlock(t);
+            fillRandomBlocks(r, w_data, n_blocks, bb, 0);
+            // The second f16 scale `dmin` takes random values of both signs, as `d` does.
+            for (0..n_blocks) |blk| {
+                const dmin: f16 = @floatCast((r.float(f32) * 2 - 1) * 0.02);
+                std.mem.writeInt(u16, w_data[blk * bb + 2 ..][0..2], @bitCast(dmin), .little);
+            }
+        },
         else => comptime unreachable,
     }
 }
@@ -1358,6 +1564,8 @@ fn linearOf(comptime K: type, comptime t: dtype.GgmlType) fn ([]const f32, Tenso
         .q2_0 => K.linearF32Q20,
         .iq2_xxs => K.linearF32Iq2Xxs,
         .iq4_nl => K.linearF32Iq4Nl,
+        .q4_k => K.linearF32Q4K,
+        .q5_k => K.linearF32Q5K,
         .q6_k => K.linearF32Q6K,
         else => comptime unreachable,
     };
@@ -1374,6 +1582,8 @@ fn linearBatchOf(
         .q2_0 => K.linearF32Q20Batch,
         .iq2_xxs => K.linearF32Iq2XxsBatch,
         .iq4_nl => K.linearF32Iq4NlBatch,
+        .q4_k => K.linearF32Q4KBatch,
+        .q5_k => K.linearF32Q5KBatch,
         .q6_k => K.linearF32Q6KBatch,
         else => comptime unreachable,
     };
@@ -1473,11 +1683,14 @@ test "linear_simd panel path on every small out size" {
     }
 }
 
-test "linear_simd panel path of the IQ and Q6_K types leaves the stride gap untouched" {
-    // The K of IQ2_XXS and Q6_K is a multiple of 256. The K of IQ4_NL ends in a tile of 32 weights.
+test "linear_simd panel path of the IQ and K-quant types leaves the stride gap untouched" {
+    // The K of IQ2_XXS and of the K-quants is a multiple of 256. The K of IQ4_NL ends in a tile of
+    // 32 weights.
     const cases = [_]struct { t: dtype.GgmlType, in_features: usize }{
         .{ .t = .iq2_xxs, .in_features = 2304 },
         .{ .t = .iq4_nl, .in_features = 1184 },
+        .{ .t = .q4_k, .in_features = 2048 },
+        .{ .t = .q5_k, .in_features = 512 },
         .{ .t = .q6_k, .in_features = 2304 },
     };
     inline for (cases) |c| {
@@ -1950,6 +2163,8 @@ fn indexMapWeights(
             v.* = switch (t) {
                 .iq2_xxs => quant_decode.iq2XxsValue(block, i),
                 .iq4_nl => quant_decode.iq4NlValue(block, i),
+                .q4_k => quant_decode.q4kValue(block, i),
+                .q5_k => quant_decode.q5kValue(block, i),
                 .q6_k => q6kValue(block, i, 0),
                 else => comptime unreachable,
             };
@@ -2190,6 +2405,156 @@ test "linear_simd Q6_K kernel gives the bits of the scalar order of the bit rule
     // The random bytes reach every 6-bit code and both signs of the sub-scale.
     for (codes_seen ++ signs_seen) |seen| {
         try std.testing.expect(seen);
+    }
+}
+
+/// The real value of Q4_K or Q5_K weight `i` of a block, rounded once to f32. The products are
+/// exact in f64, and their difference is exact in f64 for the scales of the tests. A nonzero
+/// `sub_flip` reads the scale pair of another sub-block, the mutant of a test.
+fn kquantRealValue(comptime t: dtype.GgmlType, block: []const u8, i: usize, sub_flip: u3) f32 {
+    const place = quant_decode.q5kPlace(i);
+    const qs_at = if (t == .q4_k) quant_decode.q4k_qs_at else quant_decode.q5k_qs_at;
+    const low = block[qs_at + @as(usize, place.low.qs_byte)] >> (4 * @as(u3, place.low.nibble));
+    var q: u32 = low & 0x0f;
+    if (t == .q5_k) {
+        const qh = block[quant_decode.q5k_qh_at + @as(usize, place.qh_byte)];
+        q |= @as(u32, qh >> place.qh_bit & 1) << 4;
+    }
+    const scales = block[quant_decode.kquant_scales_at..][0..12];
+    const pair = quant_decode.q4kScaleMin(scales, place.low.sub_block ^ sub_flip);
+    const d: f64 = scalarScale(block, 0);
+    const dmin: f64 = scalarScale(block, 2);
+    const a = d * @as(f64, @floatFromInt(pair.scale)) * @as(f64, @floatFromInt(q));
+    const b = dmin * @as(f64, @floatFromInt(pair.min));
+    const diff = a - b;
+    std.debug.assert(diff + b == a);
+    std.debug.assert(a - diff == b);
+    return @floatCast(diff);
+}
+
+/// The Q4_K and Q5_K shapes of the Qwen4-35B-A3B file as (t, in_features, out_features): the
+/// expert gate and up (2048 to 512), the expert down (512 to 2048), and the `hc_attn_up` input of
+/// 256. A big out size of 39 stands for the 8192 outputs of `attn_q`.
+const KquantShape = struct { t: dtype.GgmlType, in: usize, out: usize };
+const kquant_shapes = [_]KquantShape{
+    .{ .t = .q4_k, .in = 2048, .out = 512 },
+    .{ .t = .q5_k, .in = 2048, .out = 512 },
+    .{ .t = .q5_k, .in = 512, .out = 2048 },
+    .{ .t = .q4_k, .in = 512, .out = 39 },
+    .{ .t = .q5_k, .in = 256, .out = 39 },
+    .{ .t = .q4_k, .in = 2048, .out = 39 },
+};
+
+test "linear_simd Q4_K and Q5_K kernels give the bits of the scalar order of the bit rule" {
+    const gpa = std.testing.allocator;
+    // Batches 3 and 65 leave batch rows under one register tile, and 65 runs three passes.
+    const full_batches = [_]usize{ 1, 3 };
+    const big_batches = [_]usize{ 1, 2, 3, 8, 64, 65 };
+    const small_batches = [_]usize{ 1, 2, 3 };
+    const max_weights = 2048 * 512;
+    const max_in = 2048;
+    const max_batch = big_batches[big_batches.len - 1];
+
+    const w_data = try gpa.alignedAlloc(u8, .@"32", max_weights / 256 * 176);
+    defer gpa.free(w_data);
+
+    const weights = try gpa.alloc(f32, max_weights);
+    defer gpa.free(weights);
+
+    const inputs = try gpa.alloc(f32, max_batch * max_in);
+    defer gpa.free(inputs);
+
+    const outs = try gpa.alloc(f32, max_batch * 2048);
+    defer gpa.free(outs);
+
+    var prng = std.Random.DefaultPrng.init(0x4b17);
+    const r = prng.random();
+    // Magnitudes from 2^-6 to 2^6 make a regrouped sum round differently.
+    fillSpread(r, inputs);
+
+    var codes_seen = [_]bool{false} ** 32;
+    inline for (kquant_shapes) |shape| {
+        const t = shape.t;
+        const bb = comptime dtype.bytesPerBlock(t);
+        const n_blocks = shape.out * (shape.in / 256);
+        // The slice ends at the last block, so a Debug build traps a read past it.
+        const data = w_data[0 .. n_blocks * bb];
+        fillVariedWeight(t, r, data, shape.in, shape.out);
+        indexMapWeights(t, data, shape.in, shape.out, weights);
+
+        // Each oracle weight has the bits of the dequant of `quant_decode` and is the real value
+        // rounded once.
+        for (0..n_blocks) |blk| {
+            const block = data[blk * bb ..][0..bb];
+            var decoded: [256]f32 = undefined;
+            const dequant = if (t == .q4_k) quant_decode.dequantQ4K else quant_decode.dequantQ5K;
+            dequant(block, &decoded);
+            for (weights[blk * 256 ..][0..256], decoded, 0..) |w, want, i| {
+                try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(w)));
+                const real = kquantRealValue(t, block, i, 0);
+                try std.testing.expectEqual(@as(u32, @bitCast(real)), @as(u32, @bitCast(w)));
+                if (t == .q5_k) {
+                    const place = quant_decode.q5kPlace(i);
+                    const qs = block[quant_decode.q5k_qs_at + @as(usize, place.low.qs_byte)];
+                    const qh = block[quant_decode.q5k_qh_at + @as(usize, place.qh_byte)];
+                    const low = qs >> (4 * @as(u3, place.low.nibble)) & 0x0f;
+                    codes_seen[low | (qh >> place.qh_bit & 1) << 4] = true;
+                }
+            }
+        }
+
+        const check = IqOracleCheck{ .data = data, .weights = weights, .inputs = inputs };
+        inline for (.{ plain, prefetched }) |K| {
+            if (shape.out == 39) {
+                try check.run(K, t, shape.in, shape.out, outs, &big_batches);
+                for (1..26) |out_features| {
+                    try check.run(K, t, shape.in, out_features, outs, &small_batches);
+                }
+            } else {
+                try check.run(K, t, shape.in, shape.out, outs, &full_batches);
+            }
+        }
+
+        // The oracle with the scale pair of another sub-block differs from the kernel, so the test
+        // catches a wrong sub-block index.
+        for (0..n_blocks) |blk| {
+            for (weights[blk * 256 ..][0..256], 0..) |*w, i| {
+                w.* = kquantRealValue(t, data[blk * bb ..][0..bb], i, 1);
+            }
+        }
+        const x = inputs[0..shape.in];
+        linearOf(plain, t)(x, quantTensor(t, data, shape.in, shape.out), outs);
+        var mutant_hits: usize = 0;
+        for (0..shape.out) |j| {
+            const mutant = bitRuleScalarOf(weights[j * shape.in ..][0..shape.in], x);
+            mutant_hits += @intFromBool(@as(u32, @bitCast(mutant)) != @as(u32, @bitCast(outs[j])));
+        }
+        try std.testing.expect(mutant_hits > 0);
+    }
+
+    // The random bytes reach every 5-bit code of Q5_K.
+    for (codes_seen) |seen| {
+        try std.testing.expect(seen);
+    }
+}
+
+test "linear_simd Q4_K and Q5_K kernels give the bit rule on the real blocks" {
+    // The two real blocks of each type make one output of 512 inputs and two outputs of 256.
+    var inputs: [3 * 512]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x4ea1);
+    fillSpread(prng.random(), &inputs);
+    var data_q4k: [288]u8 align(32) = quant_decode.q4k_fixture;
+    var data_q5k: [352]u8 align(32) = quant_decode.q5k_fixture;
+    var weights: [512]f32 = undefined;
+    var outs: [3 * 2]f32 = undefined;
+    inline for (.{ .q4_k, .q5_k }) |t| {
+        const data: []u8 = if (t == .q4_k) &data_q4k else &data_q5k;
+        indexMapWeights(t, data, 512, 1, &weights);
+        const check = IqOracleCheck{ .data = data, .weights = &weights, .inputs = &inputs };
+        inline for (.{ plain, prefetched }) |K| {
+            try check.run(K, t, 512, 1, &outs, &.{ 1, 3 });
+            try check.run(K, t, 256, 2, &outs, &.{ 1, 3 });
+        }
     }
 }
 

@@ -1,13 +1,13 @@
 //! GGUF `ggml_type` enum plus per-type block geometry: how many bytes a tensor of N elements
 //! occupies on disk and in memory.
 //!
-//! Kernel coverage. The CPU kernels read F32, Q8_0, Q4_0, Q4_1, Q6_K, Q2_0, IQ2_XXS, and IQ4_NL
-//! directly, and a Q4_K embedding table. The GPU kernels read F32, Q8_0, Q4_0, and Q2_0. The enum
-//! lists the other types so the parser can recognize a mixed GGUF.
+//! Kernel coverage. The CPU kernels read F32, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, Q2_0, IQ2_XXS,
+//! and IQ4_NL directly, and a Q4_K embedding table. The GPU kernels read F32, Q8_0, Q4_0, and
+//! Q2_0. The enum lists the other types so the parser can recognize a mixed GGUF.
 //! `blockSize` and `bytesPerBlock` panic on a type no kernel handles, because a loud failure beats
 //! a silently wrong one. The k-quant sizes exist so the loader can map a mixed GGUF. Of the
-//! k-quants, q6_k has a CPU linear for the Q6_K logit head of a Q4_0 file, and a load-time
-//! requantize to q4_0 for the GPU path. q4_k has a CPU dequant for an embedding table.
+//! k-quants, q4_k, q5_k, and q6_k have a CPU linear, and q6_k has a load-time requantize to q4_0
+//! for the GPU path. q4_k also has a CPU dequant for an embedding table.
 //!
 //! Block geometry. It is the unit every kernel iterates over. The N elements of one run of the
 //! first axis are N/32 contiguous blocks, or N/64 for Q2_0. An f16 scale `d` leads each block:

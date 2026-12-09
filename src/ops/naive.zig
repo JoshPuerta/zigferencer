@@ -29,8 +29,8 @@
 //! - Q2_0: a block of 64 values in 18 bytes, an f16 scale `d` and `qs[16]`. Weight `j` is the
 //!   2-bit code `(qs[j / 4] >> 2 * (j % 4)) & 3`, and it dequantizes as `(code - 1) * d`. Code 3
 //!   gives +2. The format allows it, so a kernel must decode it.
-//! - Q4_K, IQ2_XXS, and IQ4_NL: `quant_decode.zig` holds their index maps, their dequants, and
-//!   the IQ2_XXS and IQ4_NL linears. This file re-exports them, and a Q4_K table can embed.
+//! - Q4_K, Q5_K, IQ2_XXS, and IQ4_NL: `quant_decode.zig` holds their index maps, their dequants,
+//!   and their linears. This file re-exports them, and a Q4_K table can embed.
 //!
 //! Batch. A batched linear runs `batch` input rows against one weight. Row b reads
 //! `inputs[b * in ..][0..in]` and writes `outs[b * out_stride ..][0..out]`. `out_stride` lets a
@@ -554,8 +554,12 @@ pub fn linearF32Q20Batch(
     }
 }
 
-/// The scalar IQ2_XXS and IQ4_NL linears of `quant_decode`. The SIMD backends take the vector
-/// kernels of `linear_simd`.
+/// The scalar Q4_K, Q5_K, IQ2_XXS, and IQ4_NL linears of `quant_decode`. The SIMD backends take
+/// the vector kernels of `linear_simd`.
+pub const linearF32Q4K = quant_decode.linearF32Q4K;
+pub const linearF32Q4KBatch = quant_decode.linearF32Q4KBatch;
+pub const linearF32Q5K = quant_decode.linearF32Q5K;
+pub const linearF32Q5KBatch = quant_decode.linearF32Q5KBatch;
 pub const linearF32Iq2Xxs = quant_decode.linearF32Iq2Xxs;
 pub const linearF32Iq2XxsBatch = quant_decode.linearF32Iq2XxsBatch;
 pub const linearF32Iq4Nl = quant_decode.linearF32Iq4Nl;
@@ -564,6 +568,7 @@ pub const linearF32Iq4NlBatch = quant_decode.linearF32Iq4NlBatch;
 // -- api: dequant and quant ---------------------------------------------------
 
 pub const dequantQ4K = quant_decode.dequantQ4K;
+pub const dequantQ5K = quant_decode.dequantQ5K;
 pub const dequantIq2Xxs = quant_decode.dequantIq2Xxs;
 pub const dequantIq4Nl = quant_decode.dequantIq4Nl;
 

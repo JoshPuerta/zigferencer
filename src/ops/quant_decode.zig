@@ -1,14 +1,18 @@
-//! The decodes of the Q4_K, IQ2_XXS, and IQ4_NL blocks, and the scalar linears of IQ2_XXS and
-//! IQ4_NL. The functions are pure: they keep no state and allocate nothing.
+//! The decodes of the Q4_K, Q5_K, IQ2_XXS, and IQ4_NL blocks, and their scalar linears. The
+//! functions are pure: they keep no state and allocate nothing.
 //!
 //! Index maps. Each format maps an element index `i` to the bits that the element reads.
-//! `q4kValue`, `iq2XxsLevel`, and `iq4NlValue` decode one element through that map. A dequant
-//! walks the same map in runs: the elements of a run read consecutive bytes at one shift, with one
-//! scale. The tests prove that a run gives the bits of the per-element form.
+//! `q4kValue`, `q5kValue`, `iq2XxsLevel`, and `iq4NlValue` decode one element through that map. A
+//! dequant walks the same map in runs: the elements of a run read consecutive bytes at one shift,
+//! with one scale. The tests prove that a run gives the bits of the per-element form.
 //!
 //!   Q4_K     256 values in 144 bytes: f16 d | f16 dmin | scales[12] | qs[128]
 //!            sub-block s = i / 32, its 6-bit scale sc and min m from `q4kScaleMin`
 //!            q = nibble (i / 32) % 2 of qs[32 * (i / 64) + i % 32]
+//!            value = d * sc * q - dmin * m
+//!   Q5_K     256 values in 176 bytes: f16 d | f16 dmin | scales[12] | qh[32] | qs[128]
+//!            sub-block, scale, min, and the low 4 bits of q at the places of Q4_K
+//!            bit 4 of q = bit i / 32 of qh[i % 32], so q is in 0..31
 //!            value = d * sc * q - dmin * m
 //!   IQ2_XXS  256 values in 66 bytes: f16 d | 8 groups of 8 bytes
 //!            group i / 32: 4 grid indices, then the u32 word w (4 sign fields of 7 bits, scale s)
@@ -22,7 +26,8 @@
 //! 31 * 43 = 1333 < 2^11 in magnitude, so `d * level` is exact in f32, and the division by 8 is
 //! exact. An IQ4_NL level is at most 127 in magnitude, so `d * level` is exact. In Q4_K the
 //! products `d * sc * q` (21 bits) and `dmin * m` (17 bits) are exact, and the subtraction rounds
-//! once. So each value has one result in f32, whatever the order of the products.
+//! once. Q5_K adds one bit to q, so `d * sc * q` holds 22 bits and stays exact. So each value has
+//! one result in f32, whatever the order of the products.
 //!
 //! Linear. `out = input @ W.T`, as every linear of `naive.zig`. A linear decodes one block of one
 //! output with the dequant, then adds `input[k] * value[k]` for k ascending into one sum per row.
@@ -31,6 +36,7 @@
 //! one-row call.
 
 const std = @import("std");
+const dtype = @import("../core/dtype.zig");
 const Tensor = @import("../core/tensor.zig").Tensor;
 
 const assert = std.debug.assert;
@@ -118,6 +124,18 @@ comptime {
 /// A tile of batch rows shares one decode of each block. The tile bounds the sums on the stack.
 const batch_tile: usize = 8;
 
+/// The byte offsets of the fields of a Q4_K and a Q5_K superblock after the f16 pair `d`, `dmin`.
+pub const kquant_scales_at = 4;
+pub const q4k_qs_at = 16;
+pub const q5k_qh_at = 16;
+pub const q5k_qs_at = 48;
+
+comptime {
+    assert(q4k_qs_at + 128 == 144);
+    assert(q5k_qh_at + 32 == q5k_qs_at);
+    assert(q5k_qs_at + 128 == 176);
+}
+
 // -- types ------------------------------------------------------------------
 
 /// The bytes of one block and the dequant of a run of blocks. The linears take it at comptime.
@@ -127,14 +145,24 @@ const BlockFormat = struct {
     dequant: fn ([]const u8, []f32) void,
 };
 
+const q4k_format: BlockFormat = .{ .values = 256, .bytes = 144, .dequant = dequantQ4K };
+const q5k_format: BlockFormat = .{ .values = 256, .bytes = 176, .dequant = dequantQ5K };
 const iq2xxs_format: BlockFormat = .{ .values = 256, .bytes = 66, .dequant = dequantIq2Xxs };
 const iq4nl_format: BlockFormat = .{ .values = 32, .bytes = 18, .dequant = dequantIq4Nl };
 
 /// The place of Q4_K element `i`: the qs byte, its nibble, and the sub-block of its scale pair.
-const Q4KPlace = struct {
+pub const Q4KPlace = struct {
     qs_byte: u7,
     nibble: u1,
     sub_block: u3,
+};
+
+/// The place of Q5_K element `i`: the place of its low 4 bits and its scale pair, as in Q4_K,
+/// and the qh byte and bit of its fifth bit.
+pub const Q5KPlace = struct {
+    low: Q4KPlace,
+    qh_byte: u5,
+    qh_bit: u3,
 };
 
 /// The 6-bit scale and min of one Q4_K sub-block.
@@ -175,14 +203,54 @@ pub fn q4kScaleMin(scales: *const [12]u8, s: u3) Q4KScaleMin {
     return .{ .scale = low_scale | (high_scale << 4), .min = low_min | (high_min << 4) };
 }
 
+/// The place of Q4_K element `i`: nibble `(i / 32) % 2` of `qs[32 * (i / 64) + i % 32]`, and the
+/// scale pair of sub-block `i / 32`.
+pub fn q4kPlace(i: usize) Q4KPlace {
+    assert(i < 256);
+
+    return .{
+        .qs_byte = @intCast(32 * (i / 64) + i % 32),
+        .nibble = @intCast(i / 32 % 2),
+        .sub_block = @intCast(i / 32),
+    };
+}
+
+/// The place of Q5_K element `i`. The low 4 bits and the scale pair sit at the Q4_K place. The
+/// fifth bit is bit `i / 32` of `qh[i % 32]`, so the 32 elements of a sub-block read one bit
+/// position of all 32 qh bytes.
+pub fn q5kPlace(i: usize) Q5KPlace {
+    assert(i < 256);
+
+    const place: Q5KPlace = .{
+        .low = q4kPlace(i),
+        .qh_byte = @intCast(i % 32),
+        .qh_bit = @intCast(i / 32),
+    };
+    assert(place.qh_bit == place.low.sub_block);
+    return place;
+}
+
 /// The value of Q4_K element `i` of one superblock.
 pub fn q4kValue(block: *const [144]u8, i: usize) f32 {
     assert(i < 256);
 
     const place = q4kPlace(i);
-    const pair = q4kScaleMin(block[4..16], place.sub_block);
-    const q: u4 = @truncate(block[16 + @as(usize, place.qs_byte)] >> (@as(u3, place.nibble) * 4));
-    return q4kCombine(block, pair, q);
+    const pair = q4kScaleMin(block[kquant_scales_at..][0..12], place.sub_block);
+    const qs = block[q4k_qs_at + @as(usize, place.qs_byte)];
+    const q: u4 = @truncate(qs >> (@as(u3, place.nibble) * 4));
+    return kquantCombine(block[0..4], pair, q);
+}
+
+/// The value of Q5_K element `i` of one superblock.
+pub fn q5kValue(block: *const [176]u8, i: usize) f32 {
+    assert(i < 256);
+
+    const place = q5kPlace(i);
+    const pair = q4kScaleMin(block[kquant_scales_at..][0..12], place.low.sub_block);
+    const qs = block[q5k_qs_at + @as(usize, place.low.qs_byte)];
+    const low: u4 = @truncate(qs >> (@as(u3, place.low.nibble) * 4));
+    const high: u1 = @truncate(block[q5k_qh_at + @as(usize, place.qh_byte)] >> place.qh_bit);
+    return kquantCombine(block[0..4], pair, @as(u5, low) | (@as(u5, high) << 4));
 }
 
 /// The integer level of IQ2_XXS element `i` of one block, `(2 * s + 1) * magnitude * sign`.
@@ -233,11 +301,38 @@ pub fn dequantQ4K(src: []const u8, dst: []f32) void {
         const block = src[sb * 144 ..][0..144];
         for (0..8) |s| {
             const first = q4kPlace(32 * s);
-            const pair = q4kScaleMin(block[4..16], first.sub_block);
+            const pair = q4kScaleMin(block[kquant_scales_at..][0..12], first.sub_block);
             const shift = @as(u3, first.nibble) * 4;
-            const qs = block[16 + @as(usize, first.qs_byte) ..][0..32];
+            const qs = block[q4k_qs_at + @as(usize, first.qs_byte) ..][0..32];
             for (dst[sb * 256 + 32 * s ..][0..32], qs) |*y, byte| {
-                y.* = q4kCombine(block, pair, @truncate(byte >> shift));
+                const q: u4 = @truncate(byte >> shift);
+                y.* = kquantCombine(block[0..4], pair, q);
+            }
+        }
+    }
+
+    assertFinite(dst);
+}
+
+/// Dequantize Q5_K superblocks (`src.len % 176 == 0`, `dst.len == (src.len / 176) * 256`). A run
+/// is one sub-block: 32 consecutive qs bytes at one nibble, and the 32 qh bytes at one bit.
+pub fn dequantQ5K(src: []const u8, dst: []f32) void {
+    assert(src.len % 176 == 0);
+    assert(dst.len == src.len / 176 * 256);
+
+    for (0..src.len / 176) |sb| {
+        const block = src[sb * 176 ..][0..176];
+        for (0..8) |s| {
+            const first = q5kPlace(32 * s);
+            assert(first.qh_byte == 0);
+            const pair = q4kScaleMin(block[kquant_scales_at..][0..12], first.low.sub_block);
+            const shift = @as(u3, first.low.nibble) * 4;
+            const qs = block[q5k_qs_at + @as(usize, first.low.qs_byte) ..][0..32];
+            const qh = block[q5k_qh_at..][0..32];
+            for (dst[sb * 256 + 32 * s ..][0..32], qs, qh) |*y, low_byte, high_byte| {
+                const low: u4 = @truncate(low_byte >> shift);
+                const high: u1 = @truncate(high_byte >> first.qh_bit);
+                y.* = kquantCombine(block[0..4], pair, @as(u5, low) | (@as(u5, high) << 4));
             }
         }
     }
@@ -295,6 +390,48 @@ pub fn dequantIq4Nl(src: []const u8, dst: []f32) void {
 
 // -- api: linear ----------------------------------------------------------------
 
+/// Linear layer with Q4_K weights, with `in / 256` superblocks per output.
+pub fn linearF32Q4K(input: []const f32, weight: Tensor, out: []f32) void {
+    assert(weight.dtype == .q4_k);
+    assert(out.len >= weight.shape[1]);
+
+    linearRows(q4k_format, input, weight, out, 1, out.len);
+}
+
+/// Batched linear with Q4_K weights. Each row has the bits of a `linearF32Q4K` call.
+pub fn linearF32Q4KBatch(
+    inputs: []const f32,
+    weight: Tensor,
+    outs: []f32,
+    batch: usize,
+    out_stride: usize,
+) void {
+    assert(weight.dtype == .q4_k);
+
+    linearRows(q4k_format, inputs, weight, outs, batch, out_stride);
+}
+
+/// Linear layer with Q5_K weights, with `in / 256` superblocks per output.
+pub fn linearF32Q5K(input: []const f32, weight: Tensor, out: []f32) void {
+    assert(weight.dtype == .q5_k);
+    assert(out.len >= weight.shape[1]);
+
+    linearRows(q5k_format, input, weight, out, 1, out.len);
+}
+
+/// Batched linear with Q5_K weights. Each row has the bits of a `linearF32Q5K` call.
+pub fn linearF32Q5KBatch(
+    inputs: []const f32,
+    weight: Tensor,
+    outs: []f32,
+    batch: usize,
+    out_stride: usize,
+) void {
+    assert(weight.dtype == .q5_k);
+
+    linearRows(q5k_format, inputs, weight, outs, batch, out_stride);
+}
+
 /// Linear layer with IQ2_XXS weights, with `in / 256` blocks per output.
 pub fn linearF32Iq2Xxs(input: []const f32, weight: Tensor, out: []f32) void {
     assert(weight.dtype == .iq2_xxs);
@@ -339,16 +476,6 @@ pub fn linearF32Iq4NlBatch(
 
 // -- helpers --------------------------------------------------------------------
 
-fn q4kPlace(i: usize) Q4KPlace {
-    assert(i < 256);
-
-    return .{
-        .qs_byte = @intCast(32 * (i / 64) + i % 32),
-        .nibble = @intCast(i / 32 % 2),
-        .sub_block = @intCast(i / 32),
-    };
-}
-
 fn iq2XxsPlace(i: usize) Iq2XxsPlace {
     assert(i < 256);
 
@@ -365,10 +492,11 @@ fn iq4NlPlace(i: usize) Iq4NlPlace {
     return .{ .byte = @intCast(i % 16), .nibble = @intCast(i / 16) };
 }
 
-/// The one expression of a Q4_K value, so the per-element form and the runs give the same bits.
-fn q4kCombine(block: *const [144]u8, pair: Q4KScaleMin, q: u4) f32 {
-    const d = f16Scale(block[0..2]);
-    const dmin = f16Scale(block[2..4]);
+/// The one expression of a Q4_K or Q5_K value from the f16 pair `d`, `dmin` at the head of the
+/// block, so the per-element form and the runs give the same bits.
+fn kquantCombine(head: *const [4]u8, pair: Q4KScaleMin, q: u5) f32 {
+    const d = f16Scale(head[0..2]);
+    const dmin = f16Scale(head[2..4]);
     const scale: f32 = @floatFromInt(pair.scale);
     const min: f32 = @floatFromInt(pair.min);
     return d * scale * @as(f32, @floatFromInt(q)) - dmin * min;
@@ -535,7 +663,8 @@ const iq4nl_fixture_levels = [64]i8{
 
 /// Superblocks 0 and 5 of token 1000 of `token_embd.weight` (Q4_K) of the same file. The high
 /// bits of the scales of sub-blocks 4 to 7 are not zero in both blocks.
-const q4k_fixture = [288]u8{
+/// The tests of `linear_simd` read these bytes too.
+pub const q4k_fixture = [288]u8{
     0x8c, 0x1d, 0x92, 0x2a, 0xeb, 0xff, 0xba, 0xe6, 0x9f, 0xff, 0xb5, 0x5e,
     0xcb, 0x0a, 0xaf, 0xaa, 0x86, 0x57, 0xb8, 0x7d, 0xc3, 0x77, 0xaa, 0x8c,
     0x63, 0xb7, 0x3c, 0x5b, 0x64, 0xdc, 0xaa, 0xbe, 0xb2, 0xda, 0x6b, 0xcc,
@@ -705,6 +834,193 @@ test "real blocks decode to the values of the gguf-py decode, bit for bit" {
     }
 }
 
+/// Superblocks 0 and 4095 of expert 0 of `blk.24.ffn_gate_exps.weight` (Q5_K) of the
+/// Qwen4-35B-A3B UD-Q4_K_XL file. The high bits of the scales of sub-blocks 4 to 7 are not zero in
+/// both blocks. The tests of `linear_simd` read these bytes too.
+pub const q5k_fixture = [352]u8{
+    0x21, 0x05, 0x9a, 0x14, 0xf1, 0xe7, 0xa7, 0xee, 0xf2, 0xe7, 0xec, 0xea,
+    0x6f, 0xfc, 0x1f, 0x53, 0x29, 0x53, 0x7f, 0x42, 0x96, 0x89, 0x90, 0x29,
+    0x2a, 0x3d, 0x2e, 0x2e, 0x02, 0xbe, 0x8f, 0x62, 0x02, 0x11, 0xca, 0x87,
+    0x3e, 0x51, 0x60, 0xf4, 0xd0, 0x46, 0xe7, 0x48, 0x40, 0x85, 0xe3, 0xe1,
+    0xda, 0x00, 0x37, 0x08, 0x0e, 0xb9, 0xee, 0x0e, 0x7a, 0xc5, 0x9d, 0x19,
+    0x2b, 0x16, 0x8f, 0x0a, 0x1f, 0x84, 0x15, 0xe7, 0xad, 0xfa, 0xbc, 0xbd,
+    0xdb, 0x10, 0xa0, 0x53, 0xfe, 0xda, 0x90, 0xd7, 0xb8, 0x7c, 0x06, 0xe7,
+    0xe2, 0x41, 0xfe, 0x1a, 0x10, 0x4c, 0x40, 0xfc, 0x0b, 0x23, 0x00, 0x6a,
+    0xfa, 0x0b, 0x5e, 0x72, 0x0f, 0xcb, 0xeb, 0x68, 0x66, 0x93, 0x0d, 0xbe,
+    0xca, 0xec, 0x4e, 0x99, 0x7c, 0x4b, 0x62, 0x9d, 0xe4, 0x0e, 0x91, 0x06,
+    0x60, 0x04, 0xce, 0x3b, 0xa9, 0x52, 0x7a, 0xee, 0xeb, 0x31, 0x6d, 0xdd,
+    0x00, 0xd0, 0x3b, 0x3f, 0x82, 0x26, 0x3d, 0xa7, 0xe5, 0x59, 0x72, 0x68,
+    0x9a, 0x62, 0xe0, 0xd6, 0x7a, 0x3d, 0x70, 0xec, 0x27, 0xf5, 0x7d, 0xb5,
+    0x6e, 0x8a, 0x39, 0x04, 0xe8, 0xae, 0x3a, 0x2b, 0x98, 0x09, 0xe3, 0x02,
+    0xc3, 0xdf, 0x02, 0xf3, 0xda, 0x34, 0xfb, 0x1e, 0xa6, 0x04, 0xd1, 0x15,
+    0xff, 0xf9, 0xfe, 0xec, 0xff, 0x99, 0xb3, 0xa2, 0x6b, 0xa3, 0xb7, 0x47,
+    0x10, 0x60, 0x6c, 0x11, 0xbe, 0xb5, 0xd5, 0x09, 0x7e, 0x43, 0x1f, 0x6d,
+    0x29, 0x95, 0xc1, 0x01, 0x35, 0xad, 0x06, 0xf1, 0x57, 0xd8, 0x15, 0x91,
+    0xe9, 0x38, 0x75, 0xd5, 0xb9, 0x3d, 0x75, 0x5d, 0x89, 0xb9, 0xae, 0xf2,
+    0xf0, 0x4a, 0x9a, 0x81, 0x37, 0x33, 0x64, 0x08, 0x80, 0xd5, 0xa6, 0x04,
+    0x15, 0x4b, 0x3e, 0xb4, 0x1e, 0xee, 0xa8, 0x59, 0x93, 0x5e, 0xb8, 0xb0,
+    0xbe, 0x48, 0xe6, 0x88, 0xa0, 0x6b, 0x10, 0x7c, 0x41, 0x02, 0xf3, 0xfa,
+    0x35, 0x5d, 0x1f, 0x80, 0x6a, 0xa6, 0x75, 0xd6, 0xaa, 0x44, 0x51, 0xe9,
+    0xb0, 0x0d, 0x88, 0xaf, 0x2e, 0x7f, 0xb6, 0x63, 0xb7, 0x86, 0x92, 0x72,
+    0xbe, 0x40, 0xe6, 0xb4, 0x43, 0x65, 0x74, 0x3e, 0x47, 0x5f, 0xc7, 0x2f,
+    0x1e, 0xb8, 0xbe, 0x9e, 0x69, 0x2e, 0xee, 0x9b, 0x00, 0xd4, 0xb4, 0xc8,
+    0x4f, 0xb4, 0x07, 0x82, 0x9c, 0x71, 0x2a, 0xe0, 0xf6, 0xce, 0x81, 0xeb,
+    0x71, 0x75, 0xbb, 0xf3, 0x80, 0xbd, 0xf7, 0xd0, 0xf0, 0x9f, 0x96, 0x02,
+    0x2c, 0x37, 0xaf, 0x65, 0x5c, 0x42, 0xc6, 0xf9, 0x84, 0xba, 0x92, 0x64,
+    0x0e, 0xa1, 0xf4, 0x78,
+};
+
+/// The f32 bits of `q5k_fixture`. A second decode, written apart from this file from the layout
+/// of the format, gave them once, outside this test. Each value rounds once, so the bits are the
+/// one f32 result of `d * sc * q - dmin * m`.
+const q5k_fixture_bits = [512]u32{
+    0x3d324fa0, 0x3ba9e800, 0x3d033070, 0xbcd0d700, 0xbb22d200, 0x3d229a90, 0xbb22d200,
+    0x3d7123e0, 0xbc9202c0, 0x3cc78ca0, 0xbbcf1180, 0xbcb16ce0, 0xbc653140, 0xbd07d5a0,
+    0x3d806c78, 0xbc9202c0, 0x3ab0fe00, 0x3ca82280, 0xbd178ab0, 0x3d033070, 0xbbcf1180,
+    0x3d324fa0, 0xbc265d00, 0xbbcf1180, 0xbc653140, 0xbd661400, 0x3ba9e800, 0xbd36f4d0,
+    0xbb22d200, 0x3d324fa0, 0x3ba9e800, 0x3d033070, 0xbb878280, 0x3ba48800, 0x3c684940,
+    0x3ba48800, 0x3ba48800, 0xbc27c4c0, 0xba8dfc00, 0xbd337600, 0x3cd82820, 0xbbeb8600,
+    0x3d0514f0, 0x3c0445c0, 0x3c364780, 0x3c0445c0, 0x3cf12900, 0x3ba48800, 0x3c0445c0,
+    0xbc9ee500, 0x3c0445c0, 0x3d439720, 0x3d119560, 0x3b010900, 0xbc27c4c0, 0xbc27c4c0,
+    0xbb878280, 0x3c0445c0, 0x3d119560, 0xbce9e7a0, 0x3b010900, 0xbb878280, 0x3d0514f0,
+    0xbb878280, 0xbccce900, 0xbc51cb00, 0x3c912340, 0xbce5e9e0, 0x3bb47f00, 0xbd3df790,
+    0xbbdb8f00, 0xbc9ae740, 0xbd4a7800, 0x3d139440, 0xba1c4000, 0x3d139440, 0xbc81e660,
+    0x3c0c4140, 0xba1c4000, 0xbc9ae740, 0xbc9ae740, 0xbc81e660, 0xbbdb8f00, 0x3bb47f00,
+    0x3d391590, 0xbc81e660, 0xbc81e660, 0x3cc32500, 0xbcfeeac0, 0x3c0c4140, 0x3d2014b0,
+    0xbbdb8f00, 0xbc9ae740, 0x3d139440, 0xbbdb8f00, 0xbcb3e820, 0x3d4cdda0, 0xbcb417c0,
+    0x3c2aa800, 0x3b52c400, 0x3b52c400, 0x3ccb4b00, 0x3bdf5900, 0x3c65a380, 0x3c65a380,
+    0x3ccb4b00, 0x3ccb4b00, 0x3d83ec90, 0xbd414400, 0x3c904f80, 0x3c2aa800, 0xbcd19580,
+    0x3bdf5900, 0xbd414400, 0x3ce8c8c0, 0xbcb417c0, 0x3c2aa800, 0xbb828c00, 0x3b52c400,
+    0xbcd19580, 0xbcd19580, 0xbc723880, 0xbd414400, 0x3d4cdda0, 0xbb828c00, 0x3b52c400,
+    0xbd064880, 0xbc723880, 0xbac49800, 0x3d946428, 0x3ce60dc0, 0x3b60d300, 0x3d1b6ac0,
+    0x3c08fc80, 0x3cbda9e0, 0xbcfea0c0, 0xbd787c00, 0x3d1b6ac0, 0x3c08fc80, 0xbbd2b580,
+    0xbc857520, 0x3ce60dc0, 0xbc3a2280, 0x3c08fc80, 0xbbd2b580, 0x3cbda9e0, 0x3b60d300,
+    0x3b60d300, 0x3c954600, 0x3c954600, 0xbbd2b580, 0x3dbcc808, 0x3ce60dc0, 0xbcfea0c0,
+    0x3b60d300, 0xbcd63ce0, 0xbd138250, 0xbc857520, 0xbd501820, 0xbcadd900, 0x3d187840,
+    0xbd54f700, 0x3d053c80, 0xbce99880, 0xbba50c00, 0xbd90f300, 0xbce99880, 0x3b8eb000,
+    0x3d053c80, 0x3b8eb000, 0x3d78a300, 0x3c971280, 0xbcc32100, 0x3ce40180, 0xbd1b43c0,
+    0x3d8f8d40, 0xbba50c00, 0xbd6832c0, 0xbd2e7f80, 0xbc1f7500, 0x3b8eb000, 0xbc1f7500,
+    0x3c971280, 0x3c971280, 0xbd080800, 0xbd7b6e80, 0x3c971280, 0xbcc32100, 0xbba50c00,
+    0xbd41bb40, 0x3d187840, 0x3d053c80, 0xbc95a140, 0x3c36db80, 0x3b795000, 0x3cd3f540,
+    0xbc95a140, 0xbbecee80, 0xbd617a00, 0xbc32bb00, 0xbcf006e0, 0xbd162550, 0xbbecee80,
+    0xbd162550, 0xbb68ce00, 0xbc95a140, 0xbcb3c320, 0x3c97b180, 0xbcd1e500, 0xbb68ce00,
+    0x3d263e60, 0xbc6efec0, 0xbcd1e500, 0x3d172d70, 0x3c731f40, 0x3c36db80, 0x3c731f40,
+    0x3d719310, 0x3c36db80, 0x3c731f40, 0x3d263e60, 0xbd253640, 0x3d354f50, 0x3d628220,
+    0xbcc17ea0, 0xbd11cae0, 0xbb701600, 0xbbfad480, 0x3d042150, 0x3c857920, 0x3d042150,
+    0xbb701600, 0xbd532fa0, 0x39abe800, 0xbd0171b0, 0xbc8019e0, 0xbd11cae0, 0x3d147a80,
+    0x3c857920, 0xbd73e200, 0xbb701600, 0xbca0cc40, 0x3c857920, 0x3c498d80, 0xbcc17ea0,
+    0xbd73e200, 0xbb701600, 0x3b8d8800, 0x3d55df40, 0xbbfad480, 0x3b8d8800, 0x39abe800,
+    0xbbfad480, 0x3c857920, 0x3d837568, 0x3c0828c0, 0xbd49b460, 0xbd49b460, 0xbcdc6080,
+    0xbc13e700, 0xbdb73780, 0x3cdae680, 0x3cdae680, 0xbc5d1d80, 0xbd6e4fa0, 0xbb956100,
+    0xb8bd0000, 0x3c91b000, 0xbc932a00, 0x3b8f7900, 0x3c10f300, 0xb8bd0000, 0x3b8f7900,
+    0x3cff81c0, 0xbcdc6080, 0xb8bd0000, 0x3d36a9c0, 0xbcdc6080, 0x3c91b000, 0x3cb64b40,
+    0xbb956100, 0xbcdc6080, 0x3c91b000, 0xbc932a00, 0x3d36a9c0, 0x3c91b000, 0x3c10f300,
+    0x3c91b000, 0xbb4ee000, 0x3c130080, 0x3ba18600, 0x3ccdfb40, 0x3db7f9d0, 0xbc9e5700,
+    0x3a685800, 0xbb4ee000, 0x3d293b20, 0x3d293b20, 0x3d5ae940, 0xbd116900, 0xbb4ee000,
+    0x3c8bbdc0, 0x3ba18600, 0xbd116900, 0xbd00d9a0, 0xbc9e5700, 0x3d293b20, 0x3c130080,
+    0x3d081c60, 0x3cacdc80, 0x3ba18600, 0xbc7a7080, 0x3a685800, 0xbc7a7080, 0x3c130080,
+    0x3c130080, 0x3c130080, 0xbc9e5700, 0x3cacdc80, 0xbb4ee000, 0xbd945180, 0xbcc4fe80,
+    0xbb06f000, 0xbca0f800, 0x3b194400, 0x3bdcbc00, 0x3c366b00, 0xbce90500, 0x3ca34280,
+    0xbc79e300, 0x3d82e0e0, 0xbb06f000, 0xbce90500, 0x3cc74900, 0xbd4e92c0, 0xbd3c8f80,
+    0x3d2bb180, 0x3c7e7800, 0x3b194400, 0xbd0685c0, 0xbb06f000, 0xbc79e300, 0x3d07ab00,
+    0xbbd39200, 0xbc31d600, 0xbbd39200, 0x3cc74900, 0x3c366b00, 0xbd2a8c40, 0x3cc74900,
+    0x3bdcbc00, 0x3bdcbc00, 0xbc8bda00, 0xbcf21e00, 0x3b9c7400, 0xbcd88d00, 0x3c67a000,
+    0xbd45c200, 0xbac05000, 0x3d468580, 0x3c347e00, 0xbd05d780, 0x3b9c7400, 0x3cda1400,
+    0x3ca6f200, 0xbc8bda00, 0xbcd88d00, 0xbbfc9c00, 0xbc8bda00, 0x3c67a000, 0xbd05d780,
+    0xbb965800, 0xbc649200, 0x3ad8c000, 0xbcbefc00, 0xbc8bda00, 0x3c015c00, 0x3cc08300,
+    0xbc649200, 0xbcf21e00, 0x3d136380, 0x3cda1400, 0xbca56b00, 0x3cc08300, 0x3d4825c0,
+    0xbd9d0b00, 0xbd533d40, 0x3be5e400, 0x3b398600, 0x3c378280, 0x3be5e400, 0xbc943880,
+    0x3ca051c0, 0xbc63e080, 0x3ca051c0, 0xbc63e080, 0xbc943880, 0x3cc29a00, 0xbc943880,
+    0xbc943880, 0x3ce4e240, 0xbc943880, 0xbc943880, 0x3d14b960, 0xbc1f5000, 0x3be5e400,
+    0x3be5e400, 0x3cc29a00, 0xbc63e080, 0x3be5e400, 0x3ca051c0, 0xbab17800, 0x3d25dd80,
+    0xbbb57f00, 0x3d039540, 0xbc1f5000, 0xbca29b40, 0x3c503200, 0x3d4837c0, 0xbca29b40,
+    0x3c503200, 0x3ca35d80, 0xbd0c9220, 0xbd47d6a0, 0x3c503200, 0xbd2a3460, 0xbc84f900,
+    0x3bb35200, 0x3af32400, 0xbca29b40, 0xbca29b40, 0xbcdddfc0, 0x3ca35d80, 0x3bb35200,
+    0xbc136900, 0x3cfc4440, 0xbd744a00, 0xbc4ead80, 0xbca29b40, 0xbc84f900, 0x3c503200,
+    0x3d1bc460, 0xbae70000, 0xbcfb8200, 0x3cfc4440, 0x3cc0ffc0, 0x3bb35200, 0xbc136900,
+    0xbd1a3b40, 0x3d6543c0, 0x3bac4d00, 0xbc94ac40, 0xbd6a2060, 0xbd2a35e0, 0x3d3553e0,
+    0xbd4a2b20, 0x3ab1e000, 0x3d554920, 0xbd0a40a0, 0x3ab1e000, 0xbd7a1b00, 0xbb26ba00,
+    0x3ccadd80, 0xbd5a25c0, 0xbc696e00, 0xbd0a40a0, 0xbb26ba00, 0x3caae840, 0x3d454e80,
+    0x3c161100, 0xbd1a3b40, 0xbcd496c0, 0x3c8af300, 0xbcb4a180, 0x3c161100, 0x3c8af300,
+    0xbbd33200, 0xbd6a2060, 0x3c8af300, 0x3d056400, 0x3bf25b00, 0xbb8d2400, 0xbca31e00,
+    0x3b650c00, 0x3d1e2060, 0x3d1e2060, 0x3d5e0ae0, 0x3bf25b00, 0xbca31e00, 0xbc067c80,
+    0x3bf25b00, 0xb9d4f000, 0x3bf25b00, 0x3d3e15a0, 0x3d3e15a0, 0xbd516400, 0xbd316ec0,
+    0x3cbc6bc0, 0xbc466700, 0x3d0e25c0, 0xbd017ee0, 0x3cdc6100, 0xbb8d2400, 0x3d8efab0,
+    0x3d2e1b00, 0xbc067c80, 0xbc8328c0, 0x3d0e25c0, 0x3c391800, 0xbc466700, 0x3bf25b00,
+    0xbcc31340,
+};
+
+test "Q5_K real blocks decode to the stored bits, by the runs and by each element" {
+    var got: [512]f32 = undefined;
+    dequantQ5K(&q5k_fixture, &got);
+    for (q5k_fixture_bits, got, 0..) |want, g, k| {
+        try std.testing.expectEqual(want, @as(u32, @bitCast(g)));
+        const block = q5k_fixture[k / 256 * 176 ..][0..176];
+        try std.testing.expectEqual(want, @as(u32, @bitCast(q5kValue(block, k % 256))));
+    }
+
+    // Both blocks use all 32 codes, so every fifth bit and every low nibble reach the check.
+    var codes_seen = [_]bool{false} ** 32;
+    for (0..512) |k| {
+        const block = q5k_fixture[k / 256 * 176 ..][0..176];
+        const place = q5kPlace(k % 256);
+        const qs = block[q5k_qs_at + @as(usize, place.low.qs_byte)];
+        const low = qs >> (@as(u3, place.low.nibble) * 4) & 0x0f;
+        const high = block[q5k_qh_at + @as(usize, place.qh_byte)] >> place.qh_bit & 1;
+        codes_seen[low | high << 4] = true;
+    }
+    for (codes_seen) |seen| {
+        try std.testing.expect(seen);
+    }
+
+    // A negative scale: the sign bits of d and dmin of block 0 flip. Each product is exact, so
+    // the values are the negated stored values.
+    var negative = q5k_fixture[0..176].*;
+    negative[1] ^= 0x80;
+    negative[3] ^= 0x80;
+    var negated: [256]f32 = undefined;
+    dequantQ5K(&negative, &negated);
+    for (negated, q5k_fixture_bits[0..256]) |g, want| {
+        try expectBits(-@as(f32, @bitCast(want)), g);
+    }
+}
+
+test "Q5_K hand block: each element reads its nibble, its fifth bit, and its sub-block pair" {
+    // The block is written byte by byte, the inverse of the index map. qs byte b holds element
+    // 64 * (b / 32) + b % 32 in its low nibble and that element + 32 in its high nibble. Bit t of
+    // qh byte l holds the fifth bit of element 32 * t + l.
+    var block = [_]u8{0} ** 176;
+    std.mem.writeInt(u16, block[0..2], 0x3c00, .little);
+    std.mem.writeInt(u16, block[2..4], 0x3800, .little);
+    block[4..16].* = .{ 0x05, 0x4a, 0x8f, 0xd4, 0xd9, 0x9e, 0x63, 0x28, 0x21, 0x43, 0x65, 0x87 };
+    const pairs = [8][2]f32{
+        .{ 5, 25 }, .{ 10, 30 }, .{ 15, 35 }, .{ 20, 40 },
+        .{ 1, 50 }, .{ 19, 36 }, .{ 37, 22 }, .{ 55, 8 },
+    };
+    var codes: [256]u8 = undefined;
+    for (&codes, 0..) |*q, i| {
+        q.* = @intCast((7 * i + 3) % 32);
+    }
+    for (0..128) |b| {
+        const element = 64 * (b / 32) + b % 32;
+        block[q5k_qs_at + b] = (codes[element] & 0x0f) | (codes[element + 32] & 0x0f) << 4;
+    }
+    for (0..32) |l| {
+        for (0..8) |t| {
+            block[q5k_qh_at + l] |= (codes[32 * t + l] >> 4) << @intCast(t);
+        }
+    }
+
+    var got: [256]f32 = undefined;
+    dequantQ5K(&block, &got);
+    for (0..256) |i| {
+        const pair = pairs[i / 32];
+        const want = pair[0] * @as(f32, @floatFromInt(codes[i])) - 0.5 * pair[1];
+        try expectBits(want, got[i]);
+        try expectBits(want, q5kValue(&block, i));
+    }
+}
+
 test "the tables and the scale fields equal the format definition" {
     // Eight grid entries spread over the table, copied as u64 from `iq2xxs_grid` of
     // `ggml/src/ggml-common.h` of llama.cpp v1.1.0. Byte j is the magnitude of element j.
@@ -763,13 +1079,18 @@ test "the dequant runs give the bits of the per-element decode" {
     const rng = prng.random();
     for (0..64) |_| {
         var q4k: [144]u8 = undefined;
+        var q5k: [176]u8 = undefined;
         var iq2: [66]u8 = undefined;
         var iq4: [18]u8 = undefined;
         rng.bytes(&q4k);
+        rng.bytes(&q5k);
         rng.bytes(&iq2);
         rng.bytes(&iq4);
         // Finite scales keep the finiteness asserts of the dequants true.
-        for ([_]*[2]u8{ q4k[0..2], q4k[2..4], iq2[0..2], iq4[0..2] }) |scale| {
+        const scales = [_]*[2]u8{
+            q4k[0..2], q4k[2..4], q5k[0..2], q5k[2..4], iq2[0..2], iq4[0..2],
+        };
+        for (scales) |scale| {
             const d: f16 = @floatCast((rng.float(f32) * 2 - 1) * 2);
             std.mem.writeInt(u16, scale, @bitCast(d), .little);
         }
@@ -778,6 +1099,11 @@ test "the dequant runs give the bits of the per-element decode" {
         dequantQ4K(&q4k, &values);
         for (values, 0..) |v, i| {
             try expectBits(q4kValue(&q4k, i), v);
+        }
+
+        dequantQ5K(&q5k, &values);
+        for (values, 0..) |v, i| {
+            try expectBits(q5kValue(&q5k, i), v);
         }
 
         dequantIq2Xxs(&iq2, &values);
@@ -796,12 +1122,17 @@ test "index maps: each place has one element, and each source bit reaches only i
     // The place maps are bijections onto the qs nibbles, the (group, grid byte, position) triples,
     // and the IQ4_NL nibbles.
     var q4k_seen = [_]u8{0} ** 256;
+    var q5k_high_seen = [_]u8{0} ** 256;
     var iq2_seen = [_]u8{0} ** 256;
     var iq4_seen = [_]u8{0} ** 32;
     for (0..256) |i| {
         const q4 = q4kPlace(i);
         q4k_seen[2 * @as(usize, q4.qs_byte) + q4.nibble] += 1;
         try std.testing.expectEqual(i / 64, q4.qs_byte / 32);
+        // The Q5_K place keeps the Q4_K place, and its fifth bits fill the 256 bits of qh.
+        const q5 = q5kPlace(i);
+        try std.testing.expectEqual(q4, q5.low);
+        q5k_high_seen[8 * @as(usize, q5.qh_byte) + q5.qh_bit] += 1;
         const iq2 = iq2XxsPlace(i);
         iq2_seen[32 * @as(usize, iq2.group) + 8 * @as(usize, iq2.grid_byte) + iq2.position] += 1;
     }
@@ -809,7 +1140,7 @@ test "index maps: each place has one element, and each source bit reaches only i
         const iq4 = iq4NlPlace(i);
         iq4_seen[2 * @as(usize, iq4.byte) + iq4.nibble] += 1;
     }
-    for ([_][]const u8{ &q4k_seen, &iq2_seen, &iq4_seen }) |seen| {
+    for ([_][]const u8{ &q4k_seen, &q5k_high_seen, &iq2_seen, &iq4_seen }) |seen| {
         for (seen) |n| {
             try std.testing.expectEqual(1, n);
         }
@@ -848,6 +1179,24 @@ test "index maps: each place has one element, and each source bit reaches only i
         const owner = 32 * (bit / 8 / 32 * 2 + bit % 8 / 4) + bit / 8 % 32;
         for (0..256) |i| {
             const moved = q4kValue(&q4k, i) != q4kValue(&flipped, i);
+            try std.testing.expectEqual(i == owner, moved);
+        }
+    }
+
+    // In Q5_K a flipped qs or qh bit moves exactly the one element that reads it.
+    var q5k = [_]u8{0} ** 176;
+    std.mem.writeInt(u16, q5k[0..2], 0x3c00, .little);
+    @memset(q5k[kquant_scales_at..][0..12], 0x41);
+    for (0..160 * 8) |bit| {
+        var flipped = q5k;
+        flipped[q5k_qh_at + bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
+        const qs_bit = bit -| 32 * 8;
+        const owner = if (bit < 32 * 8)
+            32 * (bit % 8) + bit / 8
+        else
+            32 * (qs_bit / 8 / 32 * 2 + qs_bit % 8 / 4) + qs_bit / 8 % 32;
+        for (0..256) |i| {
+            const moved = q5kValue(&q5k, i) != q5kValue(&flipped, i);
             try std.testing.expectEqual(i == owner, moved);
         }
     }
@@ -906,9 +1255,40 @@ test "the linears equal the dequant then the dot, and a batch equals per-row cal
     const gpa = std.testing.allocator;
     var prng: std.Random.DefaultPrng = .init(0x5eed_1b2c);
     const rng = prng.random();
-    inline for ([_]bool{ true, false }) |iq2| {
+    const Linear = fn ([]const f32, Tensor, []f32) void;
+    const Batch = fn ([]const f32, Tensor, []f32, usize, usize) void;
+    const Case = struct { format: BlockFormat, t: dtype.GgmlType, one: Linear, batch: Batch };
+    const cases = [_]Case{
+        .{
+            .format = iq2xxs_format,
+            .t = .iq2_xxs,
+            .one = linearF32Iq2Xxs,
+            .batch = linearF32Iq2XxsBatch,
+        },
+        .{
+            .format = iq4nl_format,
+            .t = .iq4_nl,
+            .one = linearF32Iq4Nl,
+            .batch = linearF32Iq4NlBatch,
+        },
+        .{
+            .format = q4k_format,
+            .t = .q4_k,
+            .one = linearF32Q4K,
+            .batch = linearF32Q4KBatch,
+        },
+        .{
+            .format = q5k_format,
+            .t = .q5_k,
+            .one = linearF32Q5K,
+            .batch = linearF32Q5KBatch,
+        },
+    };
+    inline for (cases) |case| {
+        const format = case.format;
+        // The K-quant blocks hold a second f16 scale, `dmin`, after `d`.
+        const scale_count = if (case.t == .q4_k or case.t == .q5_k) 2 else 1;
         for (0..12) |_| {
-            const format = if (iq2) iq2xxs_format else iq4nl_format;
             const in_features = format.values * rng.intRangeAtMost(usize, 1, 4);
             const out_features = rng.intRangeAtMost(usize, 1, 7);
             // Batches past the tile of 8 rows cross a tile edge.
@@ -933,8 +1313,11 @@ test "the linears equal the dequant then the dot, and a batch equals per-row cal
 
             rng.bytes(w_data);
             for (0..out_features * in_features / format.values) |blk| {
-                const d: f16 = @floatCast((rng.float(f32) * 2 - 1) * 4);
-                std.mem.writeInt(u16, w_data[blk * format.bytes ..][0..2], @bitCast(d), .little);
+                for (0..scale_count) |k| {
+                    const d: f16 = @floatCast((rng.float(f32) * 2 - 1) * 4);
+                    const at = blk * format.bytes + 2 * k;
+                    std.mem.writeInt(u16, w_data[at..][0..2], @bitCast(d), .little);
+                }
             }
 
             for (inputs) |*x| {
@@ -942,27 +1325,17 @@ test "the linears equal the dequant then the dot, and a batch equals per-row cal
             }
 
             const w: Tensor = .{
-                .dtype = if (iq2) .iq2_xxs else .iq4_nl,
+                .dtype = case.t,
                 .n_dims = 2,
                 .shape = .{ @intCast(in_features), @intCast(out_features), 0, 0 },
                 .byte_stride = .{ @intCast(output_bytes), 0, 0, 0 },
                 .data = w_data,
             };
 
-            if (iq2) {
-                linearF32Iq2XxsBatch(inputs, w, outs, batch, out_stride);
-            } else {
-                linearF32Iq4NlBatch(inputs, w, outs, batch, out_stride);
-            }
-
+            case.batch(inputs, w, outs, batch, out_stride);
             for (0..batch) |b| {
                 const input = inputs[b * in_features ..][0..in_features];
-                if (iq2) {
-                    linearF32Iq2Xxs(input, w, single);
-                } else {
-                    linearF32Iq4Nl(input, w, single);
-                }
-
+                case.one(input, w, single);
                 for (0..out_features) |j| {
                     format.dequant(w_data[j * output_bytes ..][0..output_bytes], values);
                     var sum: f32 = 0;

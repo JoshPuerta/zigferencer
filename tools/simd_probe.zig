@@ -55,6 +55,14 @@ const probed_ops = .{
     &linearF32Q20SimdPf, // simd_pf: register-blocked + prefetch per line
     &linearF32Q20BatchSimd, // simd: batch panel path
     &linearF32Q20BatchSimdPf, // simd_pf: batch panel path
+    // The K-quant batch entries are plain functions of `linear_simd.Kernels`, so each backend has
+    // its own symbol, and the panel entries of each type follow under their generic names.
+    &zigferencer.ops.linearF32Q4K, // naive: scalar reference
+    &zigferencer.ops_simd.linearF32Q4KBatch, // simd: batch panel path
+    &zigferencer.ops_simd_pf.linearF32Q4KBatch, // simd_pf: batch panel path
+    &zigferencer.ops.linearF32Q5K, // naive: scalar reference
+    &zigferencer.ops_simd.linearF32Q5KBatch, // simd: batch panel path
+    &zigferencer.ops_simd_pf.linearF32Q5KBatch, // simd_pf: batch panel path
     &zigferencer.ops.linearF32, // naive: scalar reference
     &zigferencer.ops_simd.linearF32, // simd and simd_pf: @Vector(8), 4 FMA chains + lane tree
     // The part kernel is generic over the KV element type. A wrapper per type
