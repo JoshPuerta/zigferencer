@@ -46,9 +46,10 @@
 //
 // Numerics
 //   Tolerance: `LinearReduce.Quant.q4_0` declares `.relative = 2e-4`. The lane partials accumulate
-//   in lane order and lane 0 then sums them, so the result is not bit-exact. No `precise` marks the
-//   inner chain, so the device compiler can fuse a multiply and an add into an FMA. A lane adds blk
-//   and i ascending, with element i before element i + 16, and lane 0 adds L ascending.
+//   in lane order and lane 0 then sums them, so the result is not bit-exact. The `precise` on `sum`
+//   makes the compiler mark every add and multiply of the lane chain `NoContraction`, so no FMA
+//   forms. A lane adds blk and i ascending, with element i before element i + 16, and lane 0 adds L
+//   ascending.
 //
 // Bindings
 //   0     readonly   f32   input[in_off + k]

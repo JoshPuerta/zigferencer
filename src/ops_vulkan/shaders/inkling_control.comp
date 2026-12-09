@@ -39,13 +39,13 @@
 //   Tails: a lane with l >= d sums nothing, and it still reaches every barrier.
 //
 // Numerics
-//   Tolerance: `InklingControl` declares `.relative = 1e-4`. Every add and multiply is `precise`.
-//   With u = 2^-24, m = ceil(d / 256), and the Vulkan limits (exp 3 + 2|v| ulp, division 2.5 ulp,
-//   sqrt 4.5 ulp), the tanh form errs by at most 19 u absolute. Its relative error is larger near
-//   zero: about 3e-5 at |v| = 1e-3, because `1 - e` cancels. So z_j errs by
-//   E_j = 19 u (|x_j| + |g_j|) + 4 u s_j with s_j = |x_j| + |tanh(f_j) x_j| + |tanh(a_j) g_j|.
-//   r errs by rho = (m / 2 + 22) u. The rows share no count, so a row keeps the bits of the row
-//   alone.
+//   Tolerance: `InklingControl` declares `.relative = 1e-4`. Every add and every multiply that
+//   feeds an add is `precise`. The last multiply feeds a store only and needs no mark. With u =
+//   2^-24, m = ceil(d / 256), and the Vulkan limits (exp 3 + 2|v| ulp, division 2.5 ulp, sqrt 4.5
+//   ulp), the tanh form errs by at most 19 u absolute. Its relative error is larger near zero:
+//   about 3e-5 at |v| = 1e-3, because `1 - e` cancels. So z_j errs by E_j = 19 u (|x_j| + |g_j|) +
+//   4 u s_j with s_j = |x_j| + |tanh(f_j) x_j| + |tanh(a_j) g_j|. r errs by rho = (m / 2 + 22) u.
+//   The rows share no count, so a row keeps the bits of the row alone.
 //
 // Bindings
 //   0     readonly   f32  x[]       at x_off + c * x_cstride + i * x_rstride

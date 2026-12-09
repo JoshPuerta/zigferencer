@@ -66,12 +66,12 @@
 //
 // Numerics
 //   Tolerance: `AttentionSplit` declares `.relative = 1e-3` for both passes. The merge sums the
-//   splits in another order than the CPU reference.
-//   Every sum over the splits runs in ascending j, in one lane, with a `precise` accumulator.
-//   Every workgroup of a head runs the same L chain on the same inputs in lane 0. No atomic and no
-//   tree run over j. So one t_len gives one result bit for bit at any window, batch composition,
-//   and slot, and a repeated run gives the same bytes. Max is exact and needs no order. Each w_j
-//   is the `precise` exp of the difference that an inline exp takes, so the tile changes no bit.
+//   splits in another order than the CPU reference. Every sum over the splits runs in ascending j,
+//   in one lane, with a `precise` accumulator. Every workgroup of a head runs the same L chain on
+//   the same inputs in lane 0. No atomic and no tree run over j. So one t_len gives one result bit
+//   for bit at any window, batch composition, and slot, and a repeated run gives the same bytes.
+//   Max is exact and needs no order. Each w_j is the `precise` exp of the difference that an inline
+//   exp takes, so the tile changes no bit. The final scale and gate feed no add and need no mark.
 //
 // Bindings
 //   0     readonly   f32    partials[rows * n_heads * max_splits * (head_dim + 2)]

@@ -34,7 +34,9 @@
 //   Tails: a lane with l >= d sums nothing, and it still reaches every barrier.
 //
 // Numerics
-//   Tolerance: `InklingGate` declares `.relative = 1e-5`. Every add and multiply is `precise`.
+//   Tolerance: `InklingGate` declares `.relative = 1e-5`. Every add and every multiply
+//   that feeds an add is `precise`. The two final multiplies feed a store only,
+//   so nothing can fuse with them.
 //   With u = 2^-24, m = ceil(d / 256), and the Vulkan limits (division 2.5 ulp, sqrt 4.5 ulp),
 //   r errs by rho = (m / 2 + 22) u, so each gate value errs by (rho / u + 1) u of its magnitude.
 //   The naive op adds (d / 2 + 4) u of its own. No count depends on the rows, so row i gets the

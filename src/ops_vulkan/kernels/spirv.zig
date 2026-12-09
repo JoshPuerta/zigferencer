@@ -18,8 +18,28 @@ const assert = std.debug.assert;
 /// when its header states such a bit rule.
 const ordered_blobs = [_][]const u8{
     "inkling_mix",
+    "inkling_prep",
+    "inkling_prep_f16",
+    "inkling_conv_res",
+    "moe_sum_conv",
     "linear_q8_0_reduce",
+    "linear_q4_0_reduce",
     "linear_f32_reduce",
+};
+
+/// The families of one blob per row count. A blob joins the rule when its name starts with a
+/// prefix here, so a new row count needs no new line. Each prefix must match at least one blob.
+const ordered_prefixes = [_][]const u8{
+    "linear_q2_0_span_rows",
+    "linear_q2_0_group_rows",
+    "linear_q2_0_frames_rows",
+    "linear_q6_k_span_rows",
+    "linear_q6_k_softcap_rows",
+    "linear_iq4_nl_group_rows",
+    "linear_iq4_nl_frames_rows",
+    "linear_iq2_xxs_group_rows",
+    "linear_iq2_xxs_situ_rows",
+    "linear_iq2_xxs_situ_frames_rows",
 };
 
 const spirv_magic: u32 = 0x07230203;
@@ -1033,36 +1053,63 @@ test "spv_names holds an entry for every SPIR-V blob of this file" {
     }
 }
 
+const OrderedHits = struct { names: usize, prefixes: usize, prefix_at: ?usize };
+
+fn orderedHits(comptime name: []const u8) OrderedHits {
+    var hits = OrderedHits{ .names = 0, .prefixes = 0, .prefix_at = null };
+    for (ordered_blobs) |blob| {
+        if (std.mem.eql(u8, blob, name)) {
+            hits.names += 1;
+        }
+    }
+
+    for (ordered_prefixes, 0..) |prefix, at| {
+        if (std.mem.startsWith(u8, name, prefix)) {
+            hits.prefixes += 1;
+            hits.prefix_at = at;
+        }
+    }
+
+    return hits;
+}
+
 test "every blob of ordered_blobs marks each float add and multiply NoContraction" {
     // The loop walks every declaration of this file at compile time.
-    @setEvalBranchQuota(10_000);
+    @setEvalBranchQuota(200_000);
     const gpa = std.testing.allocator;
     var parsed: usize = 0;
     var ordered: usize = 0;
+    var prefix_hits = [_]usize{0} ** ordered_prefixes.len;
     inline for (@typeInfo(@This()).@"struct".decls) |decl| {
         if (comptime !std.mem.endsWith(u8, decl.name, "_spv")) continue;
 
         const name = decl.name[0 .. decl.name.len - "_spv".len];
         const counts = try floatOps(gpa, std.mem.bytesAsSlice(u32, &@field(@This(), decl.name)));
         parsed += 1;
-        for (ordered_blobs) |blob| {
-            if (!std.mem.eql(u8, blob, name)) continue;
+        const hits = comptime orderedHits(name);
+        if (comptime hits.names + hits.prefixes == 0) continue;
 
-            ordered += 1;
-            try std.testing.expect(counts.ops > 0);
-            std.testing.expectEqual(@as(u32, 0), counts.open) catch |err| {
-                std.debug.print("{s}: {d} of {d} float ops lack NoContraction\n", .{
-                    name,
-                    counts.open,
-                    counts.ops,
-                });
-                return err;
-            };
+        ordered += hits.names;
+        if (hits.prefix_at) |at| {
+            prefix_hits[at] += 1;
         }
+
+        try std.testing.expect(counts.ops > 0);
+        std.testing.expectEqual(@as(u32, 0), counts.open) catch |err| {
+            std.debug.print("{s}: {d} of {d} float ops lack NoContraction\n", .{
+                name,
+                counts.open,
+                counts.ops,
+            });
+            return err;
+        };
     }
 
     try std.testing.expect(parsed > ordered_blobs.len);
     try std.testing.expectEqual(ordered_blobs.len, ordered);
+    for (prefix_hits) |hits| {
+        try std.testing.expect(hits > 0);
+    }
 }
 
 test "floatOps counts the float operations that lack the mark, and refuses a cut module" {
