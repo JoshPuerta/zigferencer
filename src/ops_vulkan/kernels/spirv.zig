@@ -55,6 +55,11 @@ const op_fadd: u32 = 129;
 const op_fsub: u32 = 131;
 const op_fmul: u32 = 133;
 const decoration_no_contraction: u32 = 42;
+const op_constant: u32 = 43;
+const op_variable: u32 = 59;
+const op_access_chain: u32 = 65;
+const op_in_bounds_access_chain: u32 = 66;
+const storage_class_function: u32 = 7;
 
 // One blob per shader, in the form that "SPIR-V embeds" in the header states.
 pub const vec_add_spv: [
@@ -1194,6 +1199,63 @@ pub fn floatOps(gpa: Allocator, words: []const u32) (Allocator.Error || error{In
     return counts;
 }
 
+/// Count the access chains of a SPIR-V module into a function-local variable with an index that
+/// is not a constant. A native compiler can place such a variable in scratch memory.
+pub fn localDynamicChains(
+    gpa: Allocator,
+    words: []const u32,
+) (Allocator.Error || error{Invalid})!u32 {
+    if (words.len < header_words) return error.Invalid;
+    if (words[0] != spirv_magic) return error.Invalid;
+
+    const bound = words[3];
+    var constants: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, bound);
+    defer constants.deinit(gpa);
+    var locals: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, bound);
+    defer locals.deinit(gpa);
+
+    // The first pass reads the constants and the variables and the second reads the chains, so
+    // the order of the module sections does not matter.
+    var chains: u32 = 0;
+    for (0..2) |pass| {
+        var at: usize = header_words;
+        // Each step moves past one instruction of at least one word.
+        while (at < words.len) {
+            const count = words[at] >> 16;
+            const opcode = words[at] & 0xffff;
+            if (count == 0 or at + count > words.len) return error.Invalid;
+
+            const chain = opcode == op_access_chain or opcode == op_in_bounds_access_chain;
+            if (pass == 0 and opcode == op_constant and count >= 3) {
+                if (words[at + 2] >= bound) return error.Invalid;
+                constants.set(words[at + 2]);
+            } else if (pass == 0 and opcode == op_variable and count >= 4) {
+                if (words[at + 2] >= bound) return error.Invalid;
+                if (words[at + 3] == storage_class_function) {
+                    locals.set(words[at + 2]);
+                }
+            } else if (pass == 1 and chain) {
+                if (count < 4 or words[at + 3] >= bound) return error.Invalid;
+                if (!locals.isSet(words[at + 3])) {
+                    at += count;
+                    continue;
+                }
+                for (words[at + 4 .. at + count]) |index| {
+                    if (index >= bound) return error.Invalid;
+                    if (constants.isSet(index)) continue;
+
+                    chains += 1;
+                    break;
+                }
+            }
+
+            at += count;
+        }
+    }
+
+    return chains;
+}
+
 // -- tests ------------------------------------------------------------------
 
 test "spv_names holds an entry for every SPIR-V blob of this file" {
@@ -1328,6 +1390,23 @@ pub fn checkNames(comptime namespace: type, list: []const SpvName) !void {
     }
 
     try std.testing.expectEqual(declared, list.len);
+}
+
+test "localDynamicChains counts the chains into a local with a run-time index alone" {
+    const gpa = std.testing.allocator;
+    // Ids: 1 a type, 2 a constant, 3 a run-time value, 4 a local, 5 a buffer, 6 to 9 results.
+    const words = [_]u32{ spirv_magic, 0x00010500, 0, 10, 0 } ++
+        [_]u32{ 4 << 16 | op_constant, 1, 2, 0 } ++
+        [_]u32{ 4 << 16 | op_variable, 1, 4, storage_class_function } ++
+        [_]u32{ 4 << 16 | op_variable, 1, 5, 12 } ++
+        [_]u32{ 5 << 16 | op_access_chain, 1, 6, 4, 2 } ++
+        [_]u32{ 6 << 16 | op_access_chain, 1, 7, 4, 2, 3 } ++
+        [_]u32{ 5 << 16 | op_in_bounds_access_chain, 1, 8, 4, 3 } ++
+        // A run-time index into a buffer is not a local read.
+        [_]u32{ 5 << 16 | op_access_chain, 1, 9, 5, 3 };
+    try std.testing.expectEqual(2, try localDynamicChains(gpa, &words));
+    try std.testing.expectError(error.Invalid, localDynamicChains(gpa, words[0 .. words.len - 1]));
+    try std.testing.expectError(error.Invalid, localDynamicChains(gpa, words[1..]));
 }
 
 test "floatOps counts the float operations that lack the mark, and refuses a cut module" {

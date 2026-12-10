@@ -9,6 +9,15 @@
 //! `|silu'| < 1.1`, so that product scales the error of the sums whatever the outputs of a pair.
 //! The largest act does not: a pair of few acts can hold a large gate times an up near zero.
 //!
+//! Block units. The one-row blob of a Q4_K or Q5_K kernel steps the vec4s L and L + 32 of a block
+//! together, and its chunk blobs step one vec4 a lane in the order of the kernel before the block
+//! unit. A row of a step of 2 to 9 rows runs a chunk blob, and that row alone runs the one-row
+//! blob, so the bits of a row alone prove the one-row blob equal to the vec4 order. A one-row step
+//! whose k segments split a block runs the blob of 2 rows (`blobRowsOf`), and the same test holds
+//! it to the bits of the chunk blobs. The pattern
+//! fill gives each sub-block of a block its own scale and a min above 15, and the qh bytes of 8
+//! adjacent blocks take each of the 256 values, so each field of the decode moves an output.
+//!
 //! Frames. The kernels read every expert through a frame table. A bed puts the experts in a
 //! shuffled frame order, the first D frames in a device weight and the others in host buffers.
 //! The outputs must be bit-equal for D = E, E / 2, and 0, because a table changes where a kernel
@@ -63,6 +72,16 @@ const Case = struct {
     used: u32,
     /// The case must leave a tail of output groups in the last workgroup.
     tail: bool = false,
+    /// The output sets of one workgroup. Null takes the rule of `limits.groupSets`.
+    sets: ?u32 = null,
+    fill: Fill = .random,
+
+    /// The case with another quant.
+    fn with(case: Case, quant: Quant) Case {
+        var other = case;
+        other.quant = quant;
+        return other;
+    }
 
     fn form(case: Case) PlaneForm {
         return case.quant.planeForm().?;
@@ -93,13 +112,22 @@ const Case = struct {
             .rows = rows,
             .used = case.used,
             .pair_div = if (case.gateUp()) case.used else 1,
+            .group_sets = case.sets,
         };
+    }
+
+    fn segments(case: Case) u32 {
+        return case.shape(case.rows).segments();
     }
 };
 
+/// The weight bytes of a case. `patterns` writes the scale bytes and the qh bytes of each Q4_K
+/// and Q5_K block over the random bytes.
+const Fill = enum { random, patterns };
+
 /// Fill a random weight: random bytes, and in each block an f16 d in [0.005, 0.025) and, for
 /// Q4_K and Q5_K, an f16 dmin in [0.001, 0.011).
-fn fillWeight(r: std.Random, form: PlaneForm, bytes: []u8) void {
+fn fillWeight(r: std.Random, form: PlaneForm, fill: Fill, bytes: []u8) void {
     const block_bytes = form.blockBytes();
     std.debug.assert(bytes.len % block_bytes == 0);
     r.bytes(bytes);
@@ -114,6 +142,36 @@ fn fillWeight(r: std.Random, form: PlaneForm, bytes: []u8) void {
             },
             .q6_k => std.mem.writeInt(u16, block[208..210], @bitCast(d), .little),
             .iq2_xxs, .iq4_nl => unreachable,
+        }
+        if (fill == .patterns) {
+            fillPatterns(form, block, b);
+        }
+    }
+}
+
+/// Write the scales, the mins, and the qh bytes of block `b` of a Q4_K or Q5_K weight. Sub-block s
+/// takes the scale 1 + (5 b + 7 s) % 63 and the min 16 + (3 b + 11 s) % 48: 8 different scales
+/// and 8 different mins, each min above 15. Byte t of qh takes (32 b + t) % 256.
+fn fillPatterns(form: PlaneForm, block: []u8, b: usize) void {
+    std.debug.assert(form == .q4_k or form == .q5_k);
+    std.debug.assert(block.len == form.blockBytes());
+    var sc: [8]u8 = undefined; // each entry written by the loop below
+    var m: [8]u8 = undefined; // each entry written by the loop below
+    for (&sc, &m, 0..) |*scale, *min, sub| {
+        scale.* = @intCast(1 + (5 * b + 7 * sub) % 63);
+        min.* = @intCast(16 + (3 * b + 11 * sub) % 48);
+    }
+    // The packing of `q4kScaleMin`: bytes 0..3 hold sc(j) and the high bits of sc(j + 4), bytes
+    // 4..7 hold m(j) and the high bits of m(j + 4), bytes 8..11 hold the low nibbles.
+    const scales = block[4..16];
+    for (0..4) |j| {
+        scales[j] = sc[j] | (sc[j + 4] >> 4) << 6;
+        scales[j + 4] = m[j] | (m[j + 4] >> 4) << 6;
+        scales[j + 8] = (sc[j + 4] & 15) | (m[j + 4] & 15) << 4;
+    }
+    if (form == .q5_k) {
+        for (block[16..48], 0..) |*qh, t| {
+            qh.* = @truncate(32 * b + t);
         }
     }
 }
@@ -367,19 +425,20 @@ fn exactError(
 
 /// Run one case: the outputs at D = E, E / 2, and 0 bit-equal, each row alone with the bits of
 /// the step, and every pair within the tolerance of the f64 sum. Returns the largest relative
-/// error.
-fn checkCase(ctx: *const Context, gpa: Allocator, case: Case, seed: u64) !f64 {
+/// error, and copies the outputs of the step to `keep` when it is not null.
+fn checkCase(ctx: *const Context, gpa: Allocator, case: Case, seed: u64, keep: ?[]f32) !f64 {
     std.debug.assert(case.experts % 2 == 0);
     var prng: std.Random.DefaultPrng = .init(seed);
     const r = prng.random();
     if (case.tail) {
-        const segments = limits.spanSegments(case.k, case.n * case.used);
-        try testing.expect(case.n / 4 % (limits.span_waves / segments) != 0);
+        const segments = case.segments();
+        const set_groups = limits.span_waves / segments * case.shape(case.rows).setsAt(segments);
+        try testing.expect(case.n / 4 % set_groups != 0);
     }
 
     const weight_bytes = try gpa.alloc(u8, case.experts * case.expertBytes());
     defer gpa.free(weight_bytes);
-    fillWeight(r, case.form(), weight_bytes);
+    fillWeight(r, case.form(), case.fill, weight_bytes);
 
     const pairs = case.pairs();
     const input_rows = if (case.gateUp()) case.rows else pairs;
@@ -439,6 +498,9 @@ fn checkCase(ctx: *const Context, gpa: Allocator, case: Case, seed: u64) !f64 {
         }
     }
 
+    if (keep) |out| {
+        @memcpy(out, first);
+    }
     const err = try exactError(gpa, case, weight_bytes, ids, input, first);
     const tolerance = case.quant.tolerance.relative;
     if (err > tolerance) {
@@ -451,6 +513,20 @@ fn checkCase(ctx: *const Context, gpa: Allocator, case: Case, seed: u64) !f64 {
 /// A case at the Qwen4 widths: 8 picks over 12 experts and 9 rows.
 fn qwen4Case(quant: Quant, k: u32, n: u32) Case {
     return .{ .quant = quant, .k = k, .n = n, .experts = 12, .rows = 9, .used = 8 };
+}
+
+/// A step of one row at the Qwen4 widths: the decode step, with the pattern fill for a block unit
+/// quant.
+fn decodeCase(quant: Quant, k: u32, n: u32, used: u32) Case {
+    return .{
+        .quant = quant,
+        .k = k,
+        .n = n,
+        .experts = 12,
+        .rows = 1,
+        .used = used,
+        .fill = if (quant.stepsBlockUnits()) .patterns else .random,
+    };
 }
 
 /// A short case with a tail of output groups in the last workgroup.
@@ -570,27 +646,50 @@ test "K-quant frames: the f64 bound, equal bits at D = E, E / 2, 0, and the bits
     const gpa = testing.allocator;
     const Q = Quant;
     // The Qwen4 widths: gate-up 2048 to 2 x 512, down 512 to 2048, 8 picks over 12 experts, and
-    // 9 rows, so the expert of each row runs a chunk of 8 rows and a chunk of 1. Then the short
-    // shapes at k = 256: n = 4100 at 8 picks gives 1 segment and leaves an output tail.
+    // 9 rows, so the expert of each row runs a chunk of 8 rows and a chunk of 1. Then the decode
+    // step at 8 and 3 picks: at 3 picks the rule gives the down 4 segments over 2 blocks, so the
+    // step runs the blob of 2 rows. Then the short shapes at k = 256: n = 4100 at 8 picks gives 1
+    // segment and leaves an output tail, and 3 picks give 4 segments over 1 block. The down at
+    // n = 2052 leaves an output tail at 2 segments in the one-row blob.
+    const short: Case = .{
+        .quant = Q.q4_k_swiglu_frames,
+        .k = 256,
+        .n = 64,
+        .experts = 4,
+        .rows = 2,
+        .used = 3,
+    };
+    var down_tail = decodeCase(Q.q5_k_frames, 512, 2052, 8);
+    down_tail.tail = true;
     const cases = [_]Case{
         qwen4Case(Q.q4_k_swiglu_frames, 2048, 1024),
         qwen4Case(Q.q5_k_swiglu_frames, 2048, 1024),
         qwen4Case(Q.q5_k_frames, 512, 2048),
         qwen4Case(Q.q6_k_frames, 512, 2048),
+        decodeCase(Q.q4_k_swiglu_frames, 2048, 1024, 8),
+        decodeCase(Q.q5_k_swiglu_frames, 2048, 1024, 8),
+        decodeCase(Q.q5_k_frames, 512, 2048, 8),
+        decodeCase(Q.q4_k_swiglu_frames, 2048, 1024, 3),
+        decodeCase(Q.q5_k_swiglu_frames, 2048, 1024, 3),
+        decodeCase(Q.q5_k_frames, 512, 2048, 3),
         tailCase(Q.q4_k_swiglu_frames),
         tailCase(Q.q5_k_swiglu_frames),
         tailCase(Q.q5_k_frames),
         tailCase(Q.q6_k_frames),
+        short,
+        short.with(Q.q5_k_swiglu_frames),
+        short.with(Q.q5_k_frames),
+        down_tail,
     };
     for (cases, 0..) |case, i| {
-        const err = try checkCase(ctx, gpa, case, 0x4b00 + i);
+        const err = try checkCase(ctx, gpa, case, 0x4b00 + i, null);
         std.debug.print("kquant case {d} {t}: k={d} n={d} rows={d} segments={d} rel_max={e}\n", .{
             i,
             case.quant.kind,
             case.k,
             case.n,
             case.rows,
-            limits.spanSegments(case.k, case.n * case.used),
+            case.segments(),
             err,
         });
     }
@@ -622,11 +721,55 @@ test "K-quant frames: each row count from 1 to rows_max + 1 keeps the bound and 
                 .rows = rows,
                 .used = 3,
             };
-            worst = @max(worst, try checkCase(ctx, gpa, case, 0x4c00 + 16 * q + rows));
+            worst = @max(worst, try checkCase(ctx, gpa, case, 0x4c00 + 16 * q + rows, null));
         }
         std.debug.print("kquant rows 1..{d} {t}: rel_max={e}\n", .{
             LinearGroup.rows_max + 1,
             quant.kind,
+            worst,
+        });
+    }
+}
+
+test "K-quant frames: 1, 2, 4, and 8 output sets give equal bits" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const ctx = try openContext(arena_state.allocator());
+    defer ctx.deinit();
+
+    const gpa = testing.allocator;
+    const Q = Quant;
+    // The decode step at n = 1028 and 2052: 257 and 513 output groups, so each set count past 1
+    // leaves a tail of sets in the last workgroup.
+    const cases = [_]Case{
+        decodeCase(Q.q4_k_swiglu_frames, 2048, 1028, 8),
+        decodeCase(Q.q5_k_swiglu_frames, 2048, 1028, 8),
+        decodeCase(Q.q5_k_frames, 512, 2052, 8),
+        decodeCase(Q.q6_k_frames, 512, 2052, 8),
+    };
+    for (cases, 0..) |base, i| {
+        const outputs = base.pairs() * base.width();
+        const first = try gpa.alloc(f32, outputs);
+        defer gpa.free(first);
+        const other = try gpa.alloc(f32, outputs);
+        defer gpa.free(other);
+        var worst: f64 = 0;
+        for ([_]u32{ 1, 2, 4, 8 }) |sets| {
+            var case = base;
+            case.sets = sets;
+            const out = if (sets == 1) first else other;
+            worst = @max(worst, try checkCase(ctx, gpa, case, 0x4d00 + i, out));
+            if (sets == 1) continue;
+
+            expectSameBits(first, other) catch |err| {
+                std.debug.print("{t}: {d} sets against 1\n", .{ case.quant.kind, sets });
+                return err;
+            };
+        }
+        std.debug.print("kquant sets case {d} {t}: segments={d} rel_max={e}\n", .{
+            i,
+            base.quant.kind,
+            base.segments(),
             worst,
         });
     }

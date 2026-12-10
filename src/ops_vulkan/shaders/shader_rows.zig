@@ -20,6 +20,10 @@ pub const frames_define = "FRAMES";
 /// The shared main of the span kernels. Each span kernel includes it.
 pub const span_includes = [_][]const u8{"span_body.glsl"};
 
+/// The mains of a block unit kernel: its one-row blob includes the block unit body, and its chunk
+/// blobs include the span body.
+pub const block_unit_includes = [_][]const u8{ "span_body.glsl", "block_unit_body.glsl" };
+
 /// The router bounds of the MoE kernels. They size the LDS arrays, and the wrappers refuse a
 /// larger router or step.
 pub const moe_topk_defines = [_][]const u8{
@@ -78,6 +82,19 @@ pub fn spanFamily(
     comptime extra: []const []const u8,
 ) [limits.span_rows_max]ShaderRow {
     return spanFamilyOf(stem, source, extra, "INPUT_F32");
+}
+
+/// `spanFamily` of a Q4_K or Q5_K kernel, whose one-row blob steps one block unit a lane.
+pub fn blockUnitFamily(
+    comptime stem: []const u8,
+    comptime source: []const u8,
+    comptime extra: []const []const u8,
+) [limits.span_rows_max]ShaderRow {
+    var family = spanFamily(stem, source, extra);
+    for (&family) |*shader| {
+        shader.includes = &block_unit_includes;
+    }
+    return family;
 }
 
 /// `spanFamily` with the input form `input`.

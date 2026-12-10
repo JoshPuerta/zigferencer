@@ -284,7 +284,15 @@ How the kernels use this:
 - The expert linears of Qwen4 are grouped K-quant kernels on the same body, in the frame form
   alone. A Q4_K block (144 bytes) and a Q5_K block (176 bytes) are whole 32-bit words, so the
   block stays whole on the device, and a lane decodes a vec4 from one code word of its output.
-  A Q6_K block splits into its planes, as for the head. `linear_q4_k_group` and
+  The one-row blob of a Q4_K or Q5_K kernel steps a block unit instead: the vec4s `L` and
+  `L + 32` of one block, which share the head word, the 3 scale words, and the Q5_K qh word.
+  Their scales and mins come from byte `L / 8` of each scale word, with no branch and no local
+  vector at a run-time index. `block_unit_body.glsl` writes out each output and the one row
+  with macros, so the blob holds no local array. On the native driver, the chain line of
+  `gpu-selftest moe --study kq` measured this form of the Q4_K gate-up at 30.1 us against
+  185.3 us for the vec4 form, with 112 VGPRs against 232 and no scratch memory against 976
+  bytes. The chunk blobs of 2 to 8 rows keep the vec4 step, and a row has the same bits in
+  each blob. A one-row step whose k segments split a block runs the blob of 2 rows. A Q6_K block splits into its planes, as for the head. `linear_q4_k_group` and
   `linear_q5_k_group` read the gate rows and then the up rows of an expert as one matrix and
   store `silu(gate) * up`, so the routed experts need no SwiGLU dispatch.
 - `linear_iq2_xxs_q8`, the gate-up of `-Dmatmul-input=q8`, gives lane `L` the grid entries `L`,

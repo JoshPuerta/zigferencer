@@ -32,6 +32,11 @@
 //   workgroup  128 lanes as 4 waves of 32, with the map of `span_body.glsl`.
 //   lane       Lane L of a wave owns the vec4s L, L + 32, ... of its k segment.
 //
+//   The one-row blob steps block units with the main of `block_unit_body.glsl`: lane L owns the
+//   units L, L + 32, ... of its segment, and unit u holds vec4 64 (u / 32) + u % 32 and the vec4
+//   32 after it. The host runs this blob only when each segment holds whole blocks
+//   (`blobRowsOf`), so the lane adds the same vec4s in the same order as the chunk blobs.
+//
 // Memory
 //   LDS: the lines of `span_body.glsl` and the pairs of a chunk.
 //
@@ -43,6 +48,10 @@
 //   reads 16 adjacent qs words (each for 2 lanes), 8 qh words (each for 4 lanes), the head word,
 //   and the scale words of 4 sub-blocks. Eight adjacent lanes share one scale and one min.
 //   Tails: an output past n reads the codes of output n - 1 and writes nothing.
+//   The one-row blob loads the head word, the 3 scale words, and the qh word once for the two
+//   vec4s of a block unit. They read bits j and j + 4 of the qh bytes, with j = L / 8. Byte j of
+//   each scale word gives the scales and the mins of both sub-blocks, so the decode has no branch
+//   and no local vector at a run-time index.
 //
 // Numerics
 //   Tolerance: `LinearGroup.Quant.q5_k_swiglu_frames` declares `.relative = 1e-6` against SwiGLU
@@ -64,7 +73,8 @@
 //   push  uint k, uint n, uint segments, uint pair_div, uint sets
 //
 // Defines
-//   GRID_X, OUTPUTS, ROWS, INPUT_F32  as `linear_q2_0_span.comp`, OUTPUTS must be 4
+//   GRID_X, OUTPUTS, ROWS, INPUT_F32  as `linear_q2_0_span.comp`, OUTPUTS must be 4. ROWS = 1
+//              includes `block_unit_body.glsl`, and ROWS > 1 includes `span_body.glsl`.
 //   SWIGLU     the gate-up form: the store applies SwiGLU to the gate and up pair of each output
 //   FRAMES     the frame form of `span_body.glsl`, the only form of the build
 
@@ -140,6 +150,20 @@ uint paired_row(uint j) {
 #endif
 }
 
+#if ROWS == 1
+// The scale and the min of sub-blocks j and j + 4 from byte j of the scale words s1, s2, s3, at
+// shift = 8 j: (sc(j), m(j), sc(j + 4), m(j + 4)).
+uvec4 column_fields(uint s1, uint s2, uint s3, int shift) {
+    uint b0 = bitfieldExtract(s1, shift, 8);
+    uint b1 = bitfieldExtract(s2, shift, 8);
+    uint b2 = bitfieldExtract(s3, shift, 8);
+    return uvec4(
+        b0 & 63u,
+        b1 & 63u,
+        (b2 & 15u) | ((b0 >> 6u) << 4u),
+        (b2 >> 4u) | ((b1 >> 6u) << 4u));
+}
+#else
 // Byte `at` of the 12 scale bytes in the words s0, s1, s2.
 uint scale_byte(uvec3 s, uint at) {
     return bitfieldExtract(s[at / 4u], int(8u * (at % 4u)), 8);
@@ -155,6 +179,7 @@ uvec2 scale_min(uvec3 s, uint sub) {
     uint m = (low >> 4u) | ((scale_byte(s, sub) >> 6u) << 4u);
     return uvec2(sc, m);
 }
+#endif
 
 // The 4 codes of a qs word at nibble `nib` and a qh word at bit `sub`, one code from each byte,
 // as floats.
@@ -215,6 +240,54 @@ float swiglu(float gate, float up) {
     uint vecs = params.k / 4u; \
     uint blocks = params.k / 256u;
 
+#if ROWS == 1
+// A block unit is the pair of vec4 L and vec4 L + 32 of one block. Both read one qh word, at
+// bit j and bit j + 4.
+#define SPAN_UNITS (vecs / 2u)
+
+// The decode of block unit u for output o, then its two terms for row 0: vec4 L, then L + 32.
+#define UNIT_OUTPUT(o, TIER) \
+    { \
+        uint row = SPAN_FRAME * params.n + paired_row(min(j0 + uint(o), params.n - 1u)); \
+        uint base = (row * blocks + unit_block) * BLOCK_WORDS; \
+        vec2 head = unpackHalf2x16(weight_##TIER.data[base]); \
+        uvec4 fields = column_fields( \
+            weight_##TIER.data[base + 1u], \
+            weight_##TIER.data[base + 2u], \
+            weight_##TIER.data[base + 3u], \
+            8 * unit_sub); \
+        float scale_lo = exact_product(head.x, fields.x); \
+        float offset_lo = exact_product(head.y, fields.y); \
+        float scale_hi = exact_product(head.x, fields.z); \
+        float offset_hi = exact_product(head.y, fields.w); \
+        uint qh = weight_##TIER.data[base + unit_qh]; \
+        uint qs_lo = weight_##TIER.data[base + unit_qs]; \
+        uint qs_hi = weight_##TIER.data[base + unit_qs + 16u]; \
+        vec4 codes_lo = codes_at(qs_lo, qh, unit_nib, unit_sub); \
+        vec4 codes_hi = codes_at(qs_hi, qh, unit_nib, unit_sub + 4); \
+        float dot_lo = code_dot4(codes_lo, a_lo); \
+        float dot_hi = code_dot4(codes_hi, a_hi); \
+        float sum_lo = add_term(partial[0][o], scale_lo, dot_lo, offset_lo, a_lo_sum); \
+        partial[0][o] = add_term(sum_lo, scale_hi, dot_hi, offset_hi, a_hi_sum); \
+    }
+
+#define SPAN_UNIT(u, TIER) \
+    uint unit_block = u / 32u; \
+    uint unit_lane = u % 32u; \
+    uint unit_vec = 64u * unit_block + unit_lane; \
+    uint unit_qs = 12u + 8u * (unit_lane / 16u) + unit_lane % 8u; \
+    uint unit_qh = 4u + unit_lane % 8u; \
+    int unit_sub = int(unit_lane / 8u); \
+    int unit_nib = unit_sub % 2; \
+    vec4 a_lo = input_buf.data[SPAN_ROW(0) + unit_vec]; \
+    vec4 a_hi = input_buf.data[SPAN_ROW(0) + unit_vec + 32u]; \
+    float a_lo_sum = input_sum4(a_lo); \
+    float a_hi_sum = input_sum4(a_hi); \
+    UNIT_OUTPUT(0, TIER) \
+    UNIT_OUTPUT(1, TIER) \
+    UNIT_OUTPUT(2, TIER) \
+    UNIT_OUTPUT(3, TIER)
+#else
 #define SPAN_UNITS vecs
 
 // The decode of input vec4 v for each output, then the terms of each chunk row.
@@ -251,6 +324,7 @@ float swiglu(float gate, float up) {
             partial[r][o] = add_term(partial[r][o], scale[o], dot, offset[o], a_sum); \
         } \
     }
+#endif
 
 #ifdef SWIGLU
 // Line `local` of output o < 2 holds a gate, and line `local + 2` holds its up.
@@ -269,4 +343,8 @@ float swiglu(float gate, float up) {
     }
 #endif
 
+#if ROWS == 1
+#include "block_unit_body.glsl"
+#else
 #include "span_body.glsl"
+#endif
