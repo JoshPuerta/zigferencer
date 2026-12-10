@@ -10,14 +10,14 @@
 //! `bits_vs_prod` counts the words of both that differ from the production blob of the same
 //! family, and the CPU epilogue bounds the error.
 //!
-//! Route lines. `prod` records the top k and the groups dispatch with a barrier after each, as
-//! the runner does. `word` at 1 row is one dispatch that also writes the group arrays. At 128 rows
-//! it runs the groups dispatch after it. The fields count the words of the ids, the weights, and
-//! the group arrays that differ from `prod`, and the ids and the group arrays against the rank
-//! rule of the production kernel on the host. The case lines run rows of ties, signed zeros,
-//! subnormal values, the largest finite values, infinities, and NaN keys, one row a dispatch.
-//! A case with a subnormal key checks the word form against the host rule alone, and it prints
-//! the words that differ from `prod` as `subnormal_vs_prod`.
+//! Route lines. `prod` records the production top k as the runner does: at 1 row one dispatch
+//! that also writes the group arrays, and at 128 rows the top k and the groups dispatch with a
+//! barrier after each. `word` records the study blob in the same way. The fields count the words
+//! of the ids, the weights, and the group arrays that differ from `prod`, and the ids and the
+//! group arrays against the rank rule of the production kernel on the host. The case lines run
+//! rows of ties, signed zeros, subnormal values, the largest finite values, infinities, and NaN
+//! keys, one row a dispatch. A case with a subnormal key checks the word form against the host
+//! rule alone, and it prints the words that differ from `prod` as `subnormal_vs_prod`.
 //!
 //! Comptime. The `use_vulkan` build option turns the Vulkan imports into `void` on a CPU build, so
 //! the file still compiles there.
@@ -74,7 +74,7 @@ const arrays = 9;
 
 /// The bindings and the push bytes of the word form: the softmax top k push and `write_groups`.
 const word_bindings = 7;
-/// The push bytes of the production top k: 7 words.
+/// The push bytes of the production top k before `write_groups`: 7 words.
 const topk_push_bytes = 28;
 
 /// The fill of the route outputs before a compared run.
@@ -347,6 +347,7 @@ const RouteChain = struct {
         const groups: kernels.MoeGroups.Shape = .{ .pairs = self.rows * used, .experts = experts };
         switch (self.form) {
             .prod => {
+                const one = self.rows == 1;
                 const shape: kernels.MoeTopK.Shape = .{
                     .rows = self.rows,
                     .experts = experts,
@@ -354,11 +355,14 @@ const RouteChain = struct {
                     .scale = 1,
                     .logits_off = self.first * router_width,
                     .logits_stride = router_width,
+                    .write_groups = one,
                 };
                 r.topk.recordInto(cb, sets[0], shape);
                 rate_mod.barrierShader(r.ctx, cb);
-                r.groups.recordInto(cb, sets[1], groups);
-                rate_mod.barrierShader(r.ctx, cb);
+                if (!one) {
+                    r.groups.recordInto(cb, sets[1], groups);
+                    rate_mod.barrierShader(r.ctx, cb);
+                }
             },
             .word => {
                 const one = self.rows == 1;
@@ -795,7 +799,7 @@ fn initRoute(
         route.groups.pipeline.set_layout,
     };
     const counts = [4]u32{
-        kernels.MoeTopK.bindings,
+        kernels.MoeTopK.bindings_softmax,
         kernels.MoeGroups.bindings,
         word_bindings,
         kernels.MoeGroups.bindings,
@@ -813,15 +817,10 @@ fn initRoute(
         const order = whole(&o.bufs[RouteOut.order_at]);
         const used_list = whole(&o.bufs[RouteOut.used_at]);
         const groups_infos = [_]vk.DescriptorBufferInfo{ ids, offsets, order, used_list };
-        if (f == @intFromEnum(RouteForm.prod)) {
-            const topk_infos = [_]vk.DescriptorBufferInfo{ lv, lv, ids, weights };
-            kernels.updateStorageBindings(ctxp, route.sets[f][0], &topk_infos);
-        } else {
-            const word_infos = [_]vk.DescriptorBufferInfo{
-                lv, lv, ids, weights, offsets, order, used_list,
-            };
-            kernels.updateStorageBindings(ctxp, route.sets[f][0], &word_infos);
-        }
+        const topk_infos = [_]vk.DescriptorBufferInfo{
+            lv, lv, ids, weights, offsets, order, used_list,
+        };
+        kernels.updateStorageBindings(ctxp, route.sets[f][0], &topk_infos);
         kernels.updateStorageBindings(ctxp, route.sets[f][1], &groups_infos);
     }
 }
@@ -1254,8 +1253,8 @@ fn dumpForms(ctx: context.Context, ctxp: *const vulkan_ctx.Context, dir_path: []
     blobs[epi_forms.len] = .{
         .label = "moe_topk_softmax",
         .spv = &kernels.spirv_experts.moe_topk_softmax_spv,
-        .bindings = kernels.MoeTopK.bindings,
-        .push_bytes = topk_push_bytes,
+        .bindings = kernels.MoeTopK.bindings_softmax,
+        .push_bytes = @sizeOf(WordPush),
     };
     blobs[epi_forms.len + 1] = .{
         .label = "topk_word",

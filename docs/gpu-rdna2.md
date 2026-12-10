@@ -318,8 +318,11 @@ How the kernels use this:
   The quantize runs in the epilogue of the kernel that writes the input row, so it adds no
   dispatch.
 - `moe_topk` gives one workgroup of 128 lanes to a row, with 2 experts to a lane, and ranks
-  each key by counting the keys above it. `moe_groups` gives one workgroup to the step, and a
-  scan of the lane totals places each pair next to the pairs of its expert.
+  each key by counting the keys before it. Each key becomes one 32-bit word whose integer order
+  is the rank order, so a lane reads 4 words in one LDS read and walks them once for both of its
+  experts. `moe_groups` gives one workgroup to the step, and a scan of the lane totals places
+  each pair next to the pairs of its expert. At one row the softmax form of `moe_topk` writes
+  the same arrays itself, so that step records no `moe_groups` dispatch.
   `linear_f32_reduce` gives lane `L` the elements `L`, `L + 32`, and so on, so a wave
   reads 128 adjacent bytes of the weight and of the input at each step.
 - The Hadamard rotation gives lane `t` the values `4t` to `4t + 3` of a block and their

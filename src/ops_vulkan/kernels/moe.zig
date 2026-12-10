@@ -4,7 +4,9 @@
 //! Route data. `MoeTopK` writes the picks of each row (`ids`, rank order) and their weights.
 //! `MoeGroups` sorts the pairs `p = row * used + rank` by expert and writes the used list:
 //! entry 0 holds the count, and entry 1 + s holds the expert of group slot s. The grouped span
-//! linears of `linear_group.zig` read the offsets, the order, and the used list.
+//! linears of `linear_group.zig` read the offsets, the order, and the used list. A step of one
+//! row takes the group arrays from the softmax form of `MoeTopK` with `write_groups`, and a
+//! wider step takes them from `MoeGroups`. Both write the same words.
 
 const std = @import("std");
 const vk = @import("vulkan");
@@ -70,8 +72,17 @@ pub const MoeTopK = struct {
         .tolerance = .{ .relative = 1e-6 },
     };
 
-    /// The bindings: logits, bias, ids, weights.
+    /// The bindings of the sigmoid form: logits, bias, ids, weights.
     pub const bindings = 4;
+    /// The bindings of the softmax form: also the offsets, the order, and the used list.
+    pub const bindings_softmax = 7;
+
+    pub fn bindingsOf(form: Form) u32 {
+        return switch (form) {
+            .sigmoid => bindings,
+            .softmax => bindings_softmax,
+        };
+    }
 
     /// The shape of one dispatch. The offsets count elements of the bound buffers.
     pub const Shape = struct {
@@ -85,6 +96,8 @@ pub const MoeTopK = struct {
         /// The logits of one row and the outputs after them. Null takes `experts`. The softmax
         /// form reads it: a router row can hold more outputs than the experts.
         logits_stride: ?u32 = null,
+        /// The softmax form of one row also writes the group arrays of `MoeGroups`.
+        write_groups: bool = false,
 
         fn stride(shape: Shape) u32 {
             return shape.logits_stride orelse shape.experts;
@@ -100,6 +113,7 @@ pub const MoeTopK = struct {
         ids_off: u32,
         weights_off: u32,
         logits_stride: u32,
+        write_groups: u32,
     };
 
     pub const InitError = Pipeline.InitError;
@@ -110,7 +124,7 @@ pub const MoeTopK = struct {
     }
 
     pub fn initForm(ctx: *const vulkan_ctx.Context, form: Form) InitError!MoeTopK {
-        const p = try Pipeline.init(ctx, form.spv(), bindings, @sizeOf(PushConsts));
+        const p = try Pipeline.init(ctx, form.spv(), bindingsOf(form), @sizeOf(PushConsts));
         return .{ .ctx = ctx, .form = form, .pipeline = p };
     }
 
@@ -135,6 +149,9 @@ pub const MoeTopK = struct {
         std.debug.assert(shape.stride() >= shape.experts);
         // The sigmoid form reads rows of `experts` logits.
         if (self.form == .sigmoid) std.debug.assert(shape.stride() == shape.experts);
+        // The kernel writes the group arrays of one row of distinct picks, with no scan.
+        if (shape.write_groups) std.debug.assert(self.form == .softmax);
+        if (shape.write_groups) std.debug.assert(shape.rows == 1);
         const logits_end = @as(u64, shape.logits_off) + @as(u64, shape.rows) * shape.stride();
         std.debug.assert(logits_end <= limits.max_kv_index_elems);
 
@@ -146,6 +163,7 @@ pub const MoeTopK = struct {
             .ids_off = shape.ids_off,
             .weights_off = shape.weights_off,
             .logits_stride = shape.stride(),
+            .write_groups = @intFromBool(shape.write_groups),
         };
         recordPipeline(self.ctx, cb, &self.pipeline, set, std.mem.asBytes(&pc));
         self.ctx.vkd.cmdDispatch(cb, shape.rows, 1, 1);
@@ -165,13 +183,15 @@ pub const MoeTopK = struct {
         std.debug.assert(shape.logits_off == 0);
         std.debug.assert(shape.ids_off == 0);
         std.debug.assert(shape.weights_off == 0);
+        std.debug.assert(!shape.write_groups);
         if (logits.len != shape.rows * shape.stride()) return error.InputShapeMismatch;
         const bias_len: usize = if (self.form == .sigmoid) shape.experts else 0;
         if (bias.len != bias_len) return error.InputShapeMismatch;
         if (ids.len != shape.rows * shape.used) return error.OutputShapeMismatch;
         if (weights.len != ids.len) return error.OutputShapeMismatch;
 
-        const staged = [bindings]Staged{
+        // The softmax form binds one-word buffers for the group arrays that it does not write.
+        const staged = [bindings_softmax]Staged{
             .{ .host = .{ .in = std.mem.sliceAsBytes(logits) } },
             .{ .host = .{ .in = std.mem.sliceAsBytes(bias) } },
             .{ .host = .{ .in = std.mem.sliceAsBytes(ids), .out = std.mem.sliceAsBytes(ids) } },
@@ -179,6 +199,54 @@ pub const MoeTopK = struct {
                 .in = std.mem.sliceAsBytes(weights),
                 .out = std.mem.sliceAsBytes(weights),
             } },
+            .{ .host = .{ .in = &.{} } },
+            .{ .host = .{ .in = &.{} } },
+            .{ .host = .{ .in = &.{} } },
+        };
+        const n = bindingsOf(self.form);
+        try dispatchStaged(self.ctx, &self.pipeline, staged[0..n], self, shape);
+    }
+
+    /// Run the softmax form on one row with `write_groups`, and wait. The group arrays take the
+    /// form of `MoeGroups.runOneShot`, and `order` can hold more words. Each array goes in with
+    /// its words, so a test can stage an earlier step. For the per-op tests.
+    pub fn runOneShotGroups(
+        self: *const MoeTopK,
+        logits: []const f32,
+        shape: Shape,
+        ids: []u32,
+        weights: []f32,
+        offsets: []u32,
+        order: []u32,
+        used: []u32,
+    ) !void {
+        std.debug.assert(self.form == .softmax);
+        std.debug.assert(shape.rows == 1);
+        std.debug.assert(shape.write_groups);
+        std.debug.assert(shape.logits_off == 0);
+        std.debug.assert(shape.ids_off == 0);
+        std.debug.assert(shape.weights_off == 0);
+        if (logits.len != shape.stride()) return error.InputShapeMismatch;
+        if (ids.len != shape.used) return error.OutputShapeMismatch;
+        if (weights.len != ids.len) return error.OutputShapeMismatch;
+        if (offsets.len != shape.experts + 1) return error.OutputShapeMismatch;
+        if (order.len < ids.len) return error.OutputShapeMismatch;
+        if (used.len != shape.experts + 1) return error.OutputShapeMismatch;
+
+        const staged = [bindings_softmax]Staged{
+            .{ .host = .{ .in = std.mem.sliceAsBytes(logits) } },
+            .{ .host = .{ .in = std.mem.sliceAsBytes(logits) } },
+            .{ .host = .{ .in = std.mem.sliceAsBytes(ids), .out = std.mem.sliceAsBytes(ids) } },
+            .{ .host = .{
+                .in = std.mem.sliceAsBytes(weights),
+                .out = std.mem.sliceAsBytes(weights),
+            } },
+            .{ .host = .{
+                .in = std.mem.sliceAsBytes(offsets),
+                .out = std.mem.sliceAsBytes(offsets),
+            } },
+            .{ .host = .{ .in = std.mem.sliceAsBytes(order), .out = std.mem.sliceAsBytes(order) } },
+            .{ .host = .{ .in = std.mem.sliceAsBytes(used), .out = std.mem.sliceAsBytes(used) } },
         };
         try dispatchStaged(self.ctx, &self.pipeline, &staged, self, shape);
     }

@@ -42,7 +42,7 @@ that kernels include.
 | `study_gdn_hold.comp` | The GDN step of Qwen4 with the state of a value head in registers: the hold form, and with `HEAD_LANES` the lanes form. Under `PRECISE` each form gives the bits of `study_gdn_memory.comp`. Only `gpu-selftest gdn --study g1` runs them. |
 | `study_topk_word.comp` | The word form of the softmax top k, with the ids, the weights, and the one-row group arrays of the production blobs. Only `gpu-selftest gated --study e0` runs it. |
 | `linear_q6_k_span.comp` | The Q6_K head of 1 to 8 rows over the span map. With `SOFTCAP`, the softcap of the file in the store. |
-| `moe_topk.comp` | The router top k of each row and the route weights of its picks. |
+| `moe_topk.comp` | The router top k of each row and the route weights of its picks. At one row the softmax form also writes the arrays of `moe_groups.comp`. |
 | `moe_groups.comp` | The pairs of a step sorted by expert, and the list of the used experts. |
 | `moe_sum_conv.comp` | The expert sum in rank order, the post conv, the residual into the stream, and the keep rule of one visit. |
 | `inkling_mix.comp` | The depth mix of an Inkling-2 visit (0 to 4 queries over up to 16 states), with an optional RMS norm of each output. A lane loads its elements of each state once into registers, and every pass reads them there. |

@@ -5,6 +5,17 @@
 //! on both sides, and the tie rule (a lower id first) decides most picks. The weights stay within
 //! the declared tolerance of `moe.routeWeights`.
 //!
+//! Word walk. Both forms rank one 32-bit word a key. The key rows of `KeyCase` hold ties, signed
+//! zeros, subnormal values, the extremes, and NaN keys. The ids must equal the `nanLast` order of
+//! the keys on the host, at 128 and 256 experts and at 1, 2, 9, and 128 rows. A subnormal key
+//! keeps its IEEE order, as on the CPU. Each weight must be NaN where the host weight is NaN,
+//! and within the tolerance of the host weight otherwise.
+//!
+//! One-row groups. At one row the softmax form writes the arrays of `MoeGroups` itself. Every word
+//! of the three arrays must equal the words of `MoeGroups` on the same ids, over two steps of
+//! other routes on the same buffers. A row run alone gives the ids and the weight bits of that
+//! row inside a step.
+//!
 //! Groups. `MoeGroups` must give the offsets and the order of `moe.ExpertGroups.init` bit for
 //! bit, and the used list must hold the experts with a pair in ascending order.
 //!
@@ -239,6 +250,392 @@ fn checkTopKNan(
         for (want_weights[0..shape.used], got_weights) |w, g| {
             try std.testing.expect(@abs(g - w) <= tolerance * scale_max);
         }
+    }
+}
+
+/// The key rows of the word walk. A row is one case at 128 or 256 experts.
+const KeyCase = enum {
+    ties_all,
+    ties_boundary,
+    signed_zeros,
+    subnormal,
+    extremes,
+    negative,
+    few_values,
+    tie_last_pick,
+    nan_some,
+    nan_most,
+    infinities,
+    neg_inf_and_nan,
+    random,
+};
+
+/// The expert of position `x` of a case: the positions from 64 go to the second expert of a lane
+/// at 256 experts, so both experts of a lane hold case keys.
+fn place(experts: u32, x: u32) u32 {
+    std.debug.assert(x < 128);
+    std.debug.assert(experts >= 128);
+    return if (x < 64) x else x + experts - 128;
+}
+
+/// Write `v` into the key of each position of `xs`.
+fn setAt(keys: []f32, xs: []const u32, v: f32) void {
+    for (xs) |x| {
+        keys[place(@intCast(keys.len), x)] = v;
+    }
+}
+
+/// Write the keys of `case` into `keys`.
+fn fillKeyCase(r: std.Random, case: KeyCase, keys: []f32) void {
+    const n: u32 = @intCast(keys.len);
+    const qnan: f32 = @bitCast(@as(u32, 0x7FC0_0000));
+    const neg_nan: f32 = @bitCast(@as(u32, 0xFFC0_0000));
+    const low_nan: f32 = @bitCast(@as(u32, 0x7F80_0001));
+    const sub_min: f32 = @bitCast(@as(u32, 1));
+    const sub_max: f32 = @bitCast(@as(u32, 0x007F_FFFF));
+    const inf = std.math.inf(f32);
+    const max = std.math.floatMax(f32);
+    const min_normal = std.math.floatMin(f32);
+    for (keys) |*k| {
+        k.* = -6 + r.float(f32) * 6;
+    }
+    switch (case) {
+        // Every key equal: the picks are the lowest ids.
+        .ties_all => @memset(keys, 0.25),
+        // 6 keys above the rest, then a tie of 10 keys for the last 2 of 8 picks.
+        .ties_boundary => {
+            setAt(keys, &.{ 100, 101, 102, 103, 104, 105 }, 2);
+            setAt(keys, &.{ 127, 126, 66, 65, 64, 60, 51, 50, 7, 3 }, 1);
+        },
+        // Ten zeros of both signs above negative keys: the lower ids win, whatever the sign.
+        .signed_zeros => {
+            setAt(keys, &.{ 1, 9, 70, 71, 126 }, -0.0);
+            setAt(keys, &.{ 2, 8, 69, 100, 127 }, 0.0);
+        },
+        // Subnormal keys of both signs, zeros, and the smallest normal keys over a low floor.
+        .subnormal => {
+            @memset(keys, -1e30);
+            const values = [_]f32{
+                sub_min,      -sub_min, sub_max, -sub_max, 0.0, -0.0,    2 * sub_min,
+                -2 * sub_min, sub_max,  sub_min, -0.0,     0.0, sub_min, min_normal,
+                -min_normal,
+            };
+            for (values, 0..) |v, i| {
+                keys[place(n, @intCast((i * 17 + 5) % 128))] = v;
+            }
+        },
+        // The largest and the smallest finite keys, with ties at the top.
+        .extremes => {
+            for (keys, 0..) |*k, e| {
+                k.* = if (e % 2 == 0) -max else min_normal;
+            }
+            setAt(keys, &.{ 120, 17, 3 }, max);
+            setAt(keys, &.{ 100, 101 }, -min_normal);
+        },
+        // Every key negative, so the order of the negative words decides every pick.
+        .negative => for (keys) |*k| {
+            k.* = -0.001 - r.float(f32) * 6;
+        },
+        // Keys from 4 values: many equal keys at other ids.
+        .few_values => for (keys) |*k| {
+            const values = [_]f32{ -1, 0.5, 1.5, 2 };
+            k.* = values[r.uintLessThan(usize, values.len)];
+        },
+        // 7 keys on top, then a tie of two keys for the last of 8 picks: the lower id wins.
+        .tie_last_pick => {
+            setAt(keys, &.{ 120, 110, 100, 90, 80, 70, 65 }, 1);
+            keys[place(n, 60)] = 0.5;
+            keys[place(n, 30)] = 0.5;
+        },
+        // Three NaN keys of other bit patterns among finite keys.
+        .nan_some => {
+            keys[place(n, 0)] = qnan;
+            keys[place(n, 77)] = neg_nan;
+            keys[place(n, 127)] = low_nan;
+        },
+        // 4 finite keys, so NaN keys take the last picks by the lower id.
+        .nan_most => {
+            for (keys, 0..) |*k, e| {
+                k.* = switch (e % 3) {
+                    0 => qnan,
+                    1 => neg_nan,
+                    else => low_nan,
+                };
+            }
+            for ([_]u32{ 40, 30, 20, 10 }, 0..) |x, i| {
+                keys[place(n, x)] = @floatFromInt(i);
+            }
+        },
+        // Infinite keys with ties, and finite keys between them.
+        .infinities => {
+            for (keys, 0..) |*k, e| {
+                if (e % 4 == 0) {
+                    k.* = -inf;
+                }
+            }
+            setAt(keys, &.{ 9, 4 }, inf);
+        },
+        // -inf everywhere, with NaN keys and 3 finite keys: -inf ranks above NaN.
+        .neg_inf_and_nan => {
+            @memset(keys, -inf);
+            setAt(keys, &.{ 0, 1, 2, 3, 100, 120 }, qnan);
+            setAt(keys, &.{ 125, 90, 50 }, -1);
+        },
+        .random => {},
+    }
+}
+
+/// The first `ids.len` experts of the `nanLast` order of `keys`. `order` is scratch.
+fn hostIds(keys: []const f32, order: []u32, ids: []u32) void {
+    std.debug.assert(order.len == keys.len);
+    std.debug.assert(ids.len <= keys.len);
+    for (order, 0..) |*o, e| {
+        o.* = @intCast(e);
+    }
+    std.mem.sort(u32, order, keys, nanLast);
+    @memcpy(ids, order[0..ids.len]);
+}
+
+/// The weights of the kernel on the host: the same operations in the same order, with `@exp`.
+/// `values` holds the logits under the softmax form and the probabilities under the sigmoid form.
+fn hostWeights(
+    form: kernels.MoeTopK.Form,
+    values: []const f32,
+    ids: []const u32,
+    scale: f32,
+    weights: []f32,
+) void {
+    std.debug.assert(weights.len == ids.len);
+    var sum: f32 = 0;
+    switch (form) {
+        .softmax => {
+            const top = values[ids[0]];
+            for (ids) |e| {
+                sum += @exp(values[e] - top);
+            }
+            for (ids, weights) |e, *w| {
+                w.* = @exp(values[e] - top) / sum * scale;
+            }
+        },
+        .sigmoid => {
+            for (ids) |e| {
+                sum += values[e];
+            }
+            const denom = sum + 1e-20;
+            for (ids, weights) |e, *w| {
+                w.* = values[e] / denom * scale;
+            }
+        },
+    }
+}
+
+/// A weight against its host weight: both NaN, or within `tolerance` of the largest host weight
+/// of the row that is not NaN.
+fn expectWeights(want: []const f32, got: []const f32, tolerance: f64) !void {
+    var scale_max: f64 = 0;
+    for (want) |w| {
+        if (!std.math.isNan(w)) {
+            scale_max = @max(scale_max, @abs(w));
+        }
+    }
+    for (want, got) |w, g| {
+        if (std.math.isNan(w) or std.math.isNan(g)) {
+            try std.testing.expect(std.math.isNan(w) and std.math.isNan(g));
+            continue;
+        }
+        try std.testing.expect(@abs(@as(f64, g) - w) <= tolerance * scale_max);
+    }
+}
+
+/// The logit of the sigmoid form that gives a probability of exactly 0 on both sides, so the key
+/// is the bias alone: `exp(200)` overflows to inf.
+const zero_prob_logit: f32 = -200;
+
+/// Run one step of the word walk: row i holds case `(first + i) % cases`. The softmax form takes
+/// the case keys as its logits. The sigmoid form takes the keys of the case `first` as its bias
+/// over logits of `zero_prob_logit`, with a NaN logit in each odd row.
+fn checkWalk(
+    gpa: std.mem.Allocator,
+    kernel: *const kernels.MoeTopK,
+    shape: kernels.MoeTopK.Shape,
+    first: u32,
+    seed: u64,
+) !void {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const r = prng.random();
+    const cases = std.enums.values(KeyCase);
+    const experts = shape.experts;
+    const stride = shape.logits_stride orelse experts;
+    const softmax = kernel.form == .softmax;
+
+    const logits = try gpa.alloc(f32, shape.rows * stride);
+    defer gpa.free(logits);
+    const bias = try gpa.alloc(f32, if (softmax) 0 else experts);
+    defer gpa.free(bias);
+    @memset(logits, 100);
+    if (!softmax) {
+        fillKeyCase(r, cases[first % cases.len], bias);
+    }
+    for (0..shape.rows) |row| {
+        const line = logits[row * stride ..][0..experts];
+        if (softmax) {
+            fillKeyCase(r, cases[(first + row) % cases.len], line);
+        } else {
+            @memset(line, zero_prob_logit);
+            if (row % 2 == 1) {
+                line[row % experts] = std.math.nan(f32);
+            }
+        }
+    }
+
+    const ids = try gpa.alloc(u32, shape.rows * shape.used);
+    defer gpa.free(ids);
+    const weights = try gpa.alloc(f32, ids.len);
+    defer gpa.free(weights);
+    @memset(ids, std.math.maxInt(u32));
+    @memset(weights, 0);
+    try kernel.runOneShot(logits, bias, shape, ids, weights);
+
+    const keys = try gpa.alloc(f32, experts);
+    defer gpa.free(keys);
+    const values = try gpa.alloc(f32, experts);
+    defer gpa.free(values);
+    const order = try gpa.alloc(u32, experts);
+    defer gpa.free(order);
+    var want_ids: [limits.moe_used_max]u32 = undefined;
+    var want_weights: [limits.moe_used_max]f32 = undefined;
+    const want = want_ids[0..shape.used];
+    for (0..shape.rows) |row| {
+        const z = logits[row * stride ..][0..experts];
+        for (keys, values, z, 0..) |*k, *v, logit, e| {
+            if (softmax) {
+                k.* = logit;
+                v.* = logit;
+            } else {
+                v.* = 1.0 / (1.0 + @exp(-logit));
+                k.* = v.* + bias[e];
+            }
+        }
+        hostIds(keys, order, want);
+        const got = ids[row * shape.used ..][0..shape.used];
+        std.testing.expectEqualSlices(u32, want, got) catch |err| {
+            std.debug.print("walk row {d}: form={t} case={t} experts={d} used={d} rows={d}\n", .{
+                row,                              kernel.form,
+                cases[(first + row) % cases.len], experts,
+                shape.used,                       shape.rows,
+            });
+            return err;
+        };
+
+        hostWeights(kernel.form, values, want, shape.scale, want_weights[0..shape.used]);
+        const tolerance = kernel.form.tolerance().relative;
+        const got_weights = weights[row * shape.used ..][0..shape.used];
+        expectWeights(want_weights[0..shape.used], got_weights, tolerance) catch |err| {
+            std.debug.print("walk weights row {d}: form={t} experts={d} rows={d}\n", .{
+                row, kernel.form, experts, shape.rows,
+            });
+            return err;
+        };
+    }
+}
+
+/// The logits of one router row whose first `ids.len` picks are `ids` in rank order. The picks
+/// take logits above every other logit of the row, which stay below 0.
+fn routeLogits(r: std.Random, ids: []const u32, logits: []f32) void {
+    for (logits) |*z| {
+        z.* = -6 + r.float(f32) * 6;
+    }
+    for (ids, 0..) |e, rank| {
+        logits[e] = 20 - @as(f32, @floatFromInt(rank));
+    }
+}
+
+/// One step of a one-row route: the picks in rank order.
+const OneRoute = struct { used: u32, ids: []const u32 };
+
+/// The group arrays of one buffer set, in the form of `MoeGroups.runOneShot`.
+const GroupWords = struct {
+    offsets: []u32,
+    order: []u32,
+    used: []u32,
+
+    fn init(gpa: std.mem.Allocator, experts: u32, pairs_max: u32) !GroupWords {
+        const words: GroupWords = .{
+            .offsets = try gpa.alloc(u32, experts + 1),
+            .order = try gpa.alloc(u32, pairs_max),
+            .used = try gpa.alloc(u32, experts + 1),
+        };
+        @memset(words.offsets, std.math.maxInt(u32));
+        @memset(words.order, std.math.maxInt(u32));
+        @memset(words.used, std.math.maxInt(u32));
+        return words;
+    }
+
+    fn deinit(self: GroupWords, gpa: std.mem.Allocator) void {
+        gpa.free(self.offsets);
+        gpa.free(self.order);
+        gpa.free(self.used);
+    }
+
+    fn expectEqual(want: GroupWords, got: GroupWords) !void {
+        try std.testing.expectEqualSlices(u32, want.offsets, got.offsets);
+        try std.testing.expectEqualSlices(u32, want.order, got.order);
+        try std.testing.expectEqualSlices(u32, want.used, got.used);
+    }
+};
+
+/// Run the steps of `routes` in order on one buffer set of each producer: the softmax top k with
+/// `write_groups`, and `MoeGroups` on the ids that the top k wrote. After each step every word of
+/// the three arrays must be equal, the words that a step leaves too. The ids must be the route.
+fn checkOneRowGroups(
+    gpa: std.mem.Allocator,
+    topk: *const kernels.MoeTopK,
+    groups: *const kernels.MoeGroups,
+    experts: u32,
+    routes: []const OneRoute,
+    seed: u64,
+) !void {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const r = prng.random();
+    var pairs_max: u32 = 0;
+    for (routes) |route| {
+        pairs_max = @max(pairs_max, route.used);
+    }
+    const word = try GroupWords.init(gpa, experts, pairs_max);
+    defer word.deinit(gpa);
+    const scan = try GroupWords.init(gpa, experts, pairs_max);
+    defer scan.deinit(gpa);
+    // The router of the runner holds one output past the experts.
+    const logits = try gpa.alloc(f32, experts + 1);
+    defer gpa.free(logits);
+
+    for (routes, 0..) |route, step| {
+        std.debug.assert(route.ids.len == route.used);
+        routeLogits(r, route.ids, logits[0..experts]);
+        logits[experts] = 100;
+        var ids_buf: [limits.moe_used_max]u32 = undefined;
+        var weights_buf: [limits.moe_used_max]f32 = undefined;
+        const ids = ids_buf[0..route.used];
+        const weights = weights_buf[0..route.used];
+        const shape: kernels.MoeTopK.Shape = .{
+            .rows = 1,
+            .experts = experts,
+            .used = route.used,
+            .scale = 1,
+            .logits_stride = experts + 1,
+            .write_groups = true,
+        };
+        try topk.runOneShotGroups(logits, shape, ids, weights, word.offsets, word.order, word.used);
+        try std.testing.expectEqualSlices(u32, route.ids, ids);
+
+        const scan_order = scan.order[0..route.used];
+        try groups.runOneShot(ids, experts, scan.offsets, scan_order, scan.used);
+        GroupWords.expectEqual(scan, word) catch |err| {
+            std.debug.print("one-row groups step {d}: experts={d} used={d} ids={any}\n", .{
+                step, experts, route.used, ids,
+            });
+            return err;
+        };
     }
 }
 
@@ -662,6 +1059,9 @@ test "MoeTopK: the ids of routeTopK on tied and random keys, and the route weigh
     // The Inkling-2 router, the widest router of two experts per lane, and a small one.
     const shapes = [_]kernels.MoeTopK.Shape{
         .{ .rows = 9, .experts = 128, .used = 8, .scale = 2.5 },
+        .{ .rows = 1, .experts = 128, .used = 8, .scale = 2.5 },
+        .{ .rows = 2, .experts = limits.moe_experts_max, .used = 8, .scale = 1 },
+        .{ .rows = 128, .experts = limits.moe_experts_max, .used = 8, .scale = 1 },
         .{ .rows = 4, .experts = limits.moe_experts_max, .used = limits.moe_used_max, .scale = 1 },
         .{ .rows = 3, .experts = 7, .used = 3, .scale = 1 },
     };
@@ -686,6 +1086,156 @@ test "MoeTopK: a NaN key ranks last and every pick is written" {
     for (shapes, 0..) |shape, i| {
         try checkTopKNan(ctx, gpa, 0x7061 + i, shape, false);
         try checkTopKNan(ctx, gpa, 0x7071 + i, shape, true);
+    }
+}
+
+test "MoeTopK word walk: the key rows of both forms at 128 and 256 experts and 1 to 128 rows" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ctx = try openContext(arena_state.allocator());
+    defer ctx.deinit();
+
+    const gpa = std.testing.allocator;
+    const case_count: u32 = std.enums.values(KeyCase).len;
+    for ([_]kernels.MoeTopK.Form{ .softmax, .sigmoid }) |form| {
+        var kernel: kernels.MoeTopK = try .initForm(ctx, form);
+        defer kernel.deinit();
+        // The Inkling-2 router, the Qwen4 router, and the most picks of a row.
+        const routers = [_][2]u32{ .{ 128, 8 }, .{ 256, 8 }, .{ 256, limits.moe_used_max } };
+        for (routers) |router| {
+            for ([_]u32{ 1, 2, 9, 128 }) |rows| {
+                const shape: kernels.MoeTopK.Shape = .{
+                    .rows = rows,
+                    .experts = router[0],
+                    .used = router[1],
+                    .scale = if (form == .softmax) 1 else 2.5,
+                    .logits_stride = if (form == .softmax) router[0] + 1 else null,
+                };
+                // Each case leads one step, so a step of one row runs each case alone. A softmax
+                // step of every case needs one step.
+                const one_step = form == .softmax and rows >= case_count;
+                const steps: u32 = if (one_step) 1 else case_count;
+                for (0..steps) |first| {
+                    // The device add of a subnormal bias to a probability of 0 can flush the
+                    // sum to 0, so the sigmoid form takes no subnormal bias.
+                    if (form == .sigmoid and first == @intFromEnum(KeyCase.subnormal)) continue;
+
+                    const seed = 0x7101 + first + 0x100 * rows + 0x10000 * router[0];
+                    try checkWalk(gpa, &kernel, shape, @intCast(first), seed);
+                }
+            }
+        }
+    }
+}
+
+test "MoeTopK one-row groups: every word of the arrays of MoeGroups, over two steps" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ctx = try openContext(arena_state.allocator());
+    defer ctx.deinit();
+
+    const gpa = std.testing.allocator;
+    var topk: kernels.MoeTopK = try .initForm(ctx, .softmax);
+    defer topk.deinit();
+    var groups: kernels.MoeGroups = try .init(ctx);
+    defer groups.deinit();
+
+    // Picks in a cluster at the low ids and at the high ids leave the other groups empty. The
+    // second step of each pair changes the picks and the pick count, so a word that a step
+    // leaves keeps the count of the step before.
+    const low = [_]u32{ 7, 6, 5, 4, 3, 2, 1, 0 };
+    const high = [_]u32{ 248, 255, 249, 254, 250, 253, 251, 252 };
+    const ends = [_]u32{ 255, 0, 128, 127 };
+    const spread = [_]u32{ 200, 3, 77, 129, 64, 31, 180, 250, 11, 99, 140, 160, 1, 254, 42, 63 };
+    const wide = [_]OneRoute{
+        .{ .used = 8, .ids = spread[0..8] },
+        .{ .used = 4, .ids = &ends },
+        .{ .used = 8, .ids = &high },
+        .{ .used = 8, .ids = &low },
+        .{ .used = limits.moe_used_max, .ids = &spread },
+        .{ .used = 8, .ids = spread[8..] },
+    };
+    try checkOneRowGroups(gpa, &topk, &groups, 256, &wide, 0x7201);
+
+    const ends_128 = [_]u32{ 127, 0, 64, 63 };
+    const spread_128 = [_]u32{ 100, 3, 77, 120, 64, 31, 90, 126, 11, 99, 60, 70, 1, 125, 42, 63 };
+    const inkling = [_]OneRoute{
+        .{ .used = 8, .ids = spread_128[0..8] },
+        .{ .used = 4, .ids = &ends_128 },
+        .{ .used = 8, .ids = &low },
+        .{ .used = limits.moe_used_max, .ids = &spread_128 },
+    };
+    try checkOneRowGroups(gpa, &topk, &groups, 128, &inkling, 0x7202);
+
+    const small = [_]OneRoute{
+        .{ .used = 3, .ids = &.{ 6, 0, 3 } },
+        .{ .used = 5, .ids = &.{ 1, 2, 4, 5, 6 } },
+        .{ .used = 3, .ids = &.{ 2, 1, 0 } },
+    };
+    try checkOneRowGroups(gpa, &topk, &groups, 7, &small, 0x7203);
+
+    // Random routes, one step after another.
+    var prng: std.Random.DefaultPrng = .init(0x7204);
+    var picks: [8][8]u32 = undefined;
+    var randoms: [8]OneRoute = undefined;
+    for (&picks, &randoms) |*p, *route| {
+        fillIds(prng.random(), p, 256, 8);
+        route.* = .{ .used = 8, .ids = p };
+    }
+    try checkOneRowGroups(gpa, &topk, &groups, 256, &randoms, 0x7205);
+}
+
+test "MoeTopK one-row groups: a row alone gives the ids and the weight bits of its step" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ctx = try openContext(arena_state.allocator());
+    defer ctx.deinit();
+
+    const gpa = std.testing.allocator;
+    var topk: kernels.MoeTopK = try .initForm(ctx, .softmax);
+    defer topk.deinit();
+    const cases = std.enums.values(KeyCase);
+    const experts: u32 = 256;
+    const used: u32 = 8;
+    const rows: u32 = 2 * cases.len;
+    const stride = experts + 1;
+    var prng: std.Random.DefaultPrng = .init(0x7301);
+    const logits = try gpa.alloc(f32, rows * stride);
+    defer gpa.free(logits);
+    @memset(logits, 100);
+    for (0..rows) |row| {
+        fillKeyCase(prng.random(), cases[row % cases.len], logits[row * stride ..][0..experts]);
+    }
+
+    const ids = try gpa.alloc(u32, rows * used);
+    defer gpa.free(ids);
+    const weights = try gpa.alloc(f32, ids.len);
+    defer gpa.free(weights);
+    const shape: kernels.MoeTopK.Shape = .{
+        .rows = rows,
+        .experts = experts,
+        .used = used,
+        .scale = 1,
+        .logits_stride = stride,
+    };
+    try topk.runOneShot(logits, &.{}, shape, ids, weights);
+
+    const words = try GroupWords.init(gpa, experts, used);
+    defer words.deinit(gpa);
+    for (0..rows) |row| {
+        var one_ids: [8]u32 = undefined;
+        var one_weights: [8]f32 = undefined;
+        var one = shape;
+        one.rows = 1;
+        one.write_groups = true;
+        const line = logits[row * stride ..][0..stride];
+        const g = words;
+        try topk.runOneShotGroups(line, one, &one_ids, &one_weights, g.offsets, g.order, g.used);
+        try std.testing.expectEqualSlices(u32, ids[row * used ..][0..used], &one_ids);
+        for (weights[row * used ..][0..used], one_weights) |want, got| {
+            const same = @as(u32, @bitCast(want)) == @as(u32, @bitCast(got));
+            try std.testing.expect(same or (std.math.isNan(want) and std.math.isNan(got)));
+        }
     }
 }
 

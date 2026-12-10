@@ -711,7 +711,8 @@ pub const Program = struct {
         // The softmax form reads no bias, so the bias binding takes the logits again.
         sh.topk = try b.make(k.topk.pipeline.set_layout, &.{
             s.whole(.route_logits),  s.whole(.route_logits), s.whole(.route_ids),
-            s.whole(.route_weights),
+            s.whole(.route_weights), s.whole(.offsets),      s.whole(.order),
+            s.whole(.used),
         });
         sh.groups = try b.make(k.groups.pipeline.set_layout, &.{
             s.whole(.route_ids), s.whole(.offsets), s.whole(.order), s.whole(.used),
@@ -1352,6 +1353,8 @@ pub const Program = struct {
 
         k.reduce_f32.recordRows(cb, sets.router, l.d, l.router, n);
         barrierShader(vkd, cb);
+        // The picks of one row are distinct, so the top k writes their group arrays itself.
+        const one = n == 1;
         k.topk.recordInto(cb, self.shared.topk, .{
             .rows = n,
             .experts = l.experts,
@@ -1359,14 +1362,17 @@ pub const Program = struct {
             .scale = m.weights_scale,
             .ids_off = ids_off,
             .logits_stride = l.router,
+            .write_groups = one,
         });
         barrierShader(vkd, cb);
-        k.groups.recordInto(cb, self.shared.groups, .{
-            .pairs = n * l.used,
-            .experts = l.experts,
-            .ids_off = ids_off,
-        });
-        barrierShader(vkd, cb);
+        if (!one) {
+            k.groups.recordInto(cb, self.shared.groups, .{
+                .pairs = n * l.used,
+                .experts = l.experts,
+                .ids_off = ids_off,
+            });
+            barrierShader(vkd, cb);
+        }
         // The router, the picks, and the groups close on `ffn_norm`, so the `gate_up_proj` line
         // times the expert linears alone.
         prof.mark(cb, .initOne(.ffn_norm), null);

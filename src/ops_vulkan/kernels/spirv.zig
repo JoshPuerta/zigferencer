@@ -23,6 +23,7 @@ const ordered_blobs = [_][]const u8{
     "inkling_prep_f16",
     "inkling_conv_res",
     "moe_sum_conv",
+    "moe_topk",
     "linear_q8_0_reduce",
     "linear_q4_0_reduce",
     "linear_f32_reduce",
