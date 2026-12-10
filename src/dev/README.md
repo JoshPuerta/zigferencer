@@ -32,11 +32,12 @@ module holds no path back, so the release binary cannot hold a file of this dire
 | `gpu_selftest/gpu_selftest_cmd.zig` | `gpu-selftest`: the choice of kernel family. |
 | `gpu_selftest/gpu_selftest_attn.zig` | The attention checks. |
 | `gpu_selftest/gpu_selftest_matmul.zig` | The matmul check. |
-| `gpu_selftest/gpu_selftest_gdn.zig` | The Gated DeltaNet checks. |
+| `gpu_selftest/gpu_selftest_gdn.zig` | The Gated DeltaNet checks. `--chain N` adds the chain line and the run line of the fused sigmoid blob of Qwen4. |
 | `gpu_selftest/gpu_selftest_roof.zig` | The memory roof: the copy, read, and Q8_0 matvec rates of device memory, and its memory types. `--dump-isa DIR` writes the driver ISA of its kernels. The moe study reads its `dumpKernel`. |
 | `gpu_selftest/gpu_selftest_span.zig` | The span check: the Q2_0 span matvec of 1 to 8 rows against the f64 sum and a one-row dispatch, and its rates. |
-| `gpu_selftest/gpu_selftest_moe.zig` | The MoE check: the grouped expert linears at a decode step and a prefill chunk, the router forms, the router picks, and their rates. `--study q2down` runs the study forms of the grouped Q2_0 down in place of the check, and `--dump-isa DIR` writes their driver ISA. |
-| `gpu_selftest/gpu_selftest_rate.zig` | The rate harness: the median, best, and hot rates of one kernel over rotated weight copies, and the bit compare of its output. |
+| `gpu_selftest/gpu_selftest_moe.zig` | The MoE check: the grouped expert linears at a decode step and a prefill chunk, the router forms, the router picks, and their rates. `--study q2down` runs the study forms of the grouped Q2_0 down in place of the check, and `--dump-isa DIR` writes their driver ISA. With no study, `--dump-isa DIR` writes the driver ISA of the production blobs of the K-quant linears, the GDN step, and the epilogues. `--chain N` adds the chain fields to each line of 1 row. |
+| `gpu_selftest/gpu_selftest_gated.zig` | The gated residual epilogues: chain lines of the plain blob and the FFN blob at 1 row and at 128 rows, against the CPU epilogue. |
+| `gpu_selftest/gpu_selftest_rate.zig` | The rate harness: the median, best, and hot rates of one kernel over rotated weight copies, the time of one dispatch in a chain, and the bit compare of its output. |
 | `gpu_selftest/gpu_selftest_common.zig` | The fill and compare helpers of the checks. |
 
 ## How the pieces fit

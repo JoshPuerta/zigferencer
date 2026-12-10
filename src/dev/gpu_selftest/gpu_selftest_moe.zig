@@ -19,6 +19,14 @@
 //! model step decides more than these lines, because a lone dispatch does not run at the clock of
 //! a full step.
 //!
+//! Chain. `--chain N` adds the chain fields to each line of 1 row. `Rate.timeChain` stamps N
+//! dispatches in one submit with a barrier after each, as a step records them. Dispatch i takes
+//! pick group i % G of copy (i / G) % copies, and the G groups hold disjoint experts. So dispatch
+//! i reads no expert matrix that dispatch i - 1 read. `chain_reuse` counts the dispatches that do,
+//! and it must be 0. `chain_MiB` counts the distinct expert matrices of the chain. The output of
+//! the chain must give the bits of a lone dispatch of its last group (`chain_bits_vs_lone`), and
+//! its error against the f64 sum must stay within the tolerance.
+//!
 //! F32 reduce lines. The plain form and the form with loads ahead must give the bits of
 //! `laneOrderOutputF32`, at the Inkling-2 router shape and at the GDN gate shape of Bonsai-27B.
 //! Their weights stay in the cache, so only the ratio of the two lines of a shape counts.
@@ -35,6 +43,11 @@
 //! and `bits_vs_one_row` those of the first rows that differ from a step of that row alone. Both
 //! must be 0. `--dump-isa DIR` writes the statistics and the ISA of each blob as
 //! `q2down-<form>.txt`, and it runs no dispatch.
+//!
+//! Production dump. `--dump-isa DIR` with no study writes the statistics and the ISA of the
+//! production blobs that the K-quant design reads, as `prod-<blob>.txt`. Each blob takes the
+//! bindings and the push range of its kernel, and no specialization, as its kernel creates it.
+//! The capture flags are the one difference. It runs no dispatch.
 //!
 //! Comptime. The `use_vulkan` build option turns the Vulkan imports into `void` on a CPU build, so
 //! the pure host logic and its tests compile there.
@@ -138,6 +151,14 @@ const study_forms = [_][]const u8{ "rows_named", "all_named", "late_levels", "ou
 /// The push range of `LinearGroup`: the seven words of its push constants.
 const group_push_bytes: u32 = 7 * @sizeOf(u32);
 
+/// The bindings and the push range of the fused sigmoid GDN blob: the 9 buffers and the 9 words
+/// of `GdnDecode`, which keeps them private.
+const gdn_fused_bindings: u32 = 9;
+const gdn_push_bytes: u32 = 9 * @sizeOf(u32);
+
+/// The pick groups of a chain: disjoint sets of `used` experts.
+const chain_groups_max: u32 = experts_max / used;
+
 /// The grouped expert linears of Inkling-2-Mini, then the K-quant expert linears of Qwen4.
 const linears = [_]Linear{
     .{ .name = "gate_up", .kind = .iq2_xxs_situ, .k = width, .n = 2 * expert_width },
@@ -164,8 +185,11 @@ pub const Options = struct {
     seed: u64,
     /// The study that runs in place of the check: `q2down` alone.
     study: ?[]const u8 = null,
-    /// Write the ISA of the study blobs to this directory, and run no dispatch.
+    /// Write the ISA of the study blobs to this directory, and run no dispatch. With no study,
+    /// write the ISA of the production blobs.
     dump_isa: ?[]const u8 = null,
+    /// The dispatches of a chain line, 1 to `rate_mod.chain_max`. 0 prints no chain fields.
+    chain: u32 = 0,
 };
 
 const Kind = enum { q2_0, iq4_nl, iq2_xxs_situ, q4_k_swiglu, q5_k_swiglu, q5_k, q6_k };
@@ -375,7 +399,7 @@ const Setup = struct {
         out: *[copies_max][]const vk.DescriptorBufferInfo,
     ) []const []const vk.DescriptorBufferInfo {
         for (self.weights[0..self.copies], 0..) |*wt, i| {
-            out[i] = bindingsOf(kernel, wt, &self.b, &store[i]);
+            out[i] = bindingsOf(kernel, wt, self.b.views(), &store[i]);
         }
         return out[0..self.copies];
     }
@@ -489,6 +513,226 @@ const Buffers = struct {
         try rate.upload(&self.order, g.order[0..g.pairs]);
         try rate.upload(&self.used_list, g.usedList());
     }
+
+    fn views(self: *const Buffers) GroupViews {
+        return .{
+            .input = whole(&self.input),
+            .output = whole(&self.output),
+            .offsets = whole(&self.offsets),
+            .order = whole(&self.order),
+            .used_list = whole(&self.used_list),
+        };
+    }
+};
+
+/// The buffer views of one dispatch beside its weight: the input, the output, and the group
+/// arrays.
+const GroupViews = struct {
+    input: vk.DescriptorBufferInfo,
+    output: vk.DescriptorBufferInfo,
+    offsets: vk.DescriptorBufferInfo,
+    order: vk.DescriptorBufferInfo,
+    used_list: vk.DescriptorBufferInfo,
+};
+
+/// The weight copy and the pick group of each dispatch of a chain. Dispatch i takes group
+/// i % groups of copy (i / groups) % copies.
+const ChainPlan = struct {
+    copy: [rate_mod.chain_max]u32,
+    group: [rate_mod.chain_max]u32,
+    len: u32,
+
+    fn init(len: u32, groups: u32, copies: u32) ChainPlan {
+        std.debug.assert(len >= 1 and len <= rate_mod.chain_max);
+        std.debug.assert(groups >= 1 and groups <= chain_groups_max);
+        std.debug.assert(copies >= 1 and copies <= copies_max);
+        if (len >= 2) std.debug.assert(groups >= 2);
+        var plan: ChainPlan = .{ .copy = undefined, .group = undefined, .len = len };
+        for (plan.copy[0..len], plan.group[0..len], 0..) |*c, *g, i| {
+            g.* = @intCast(i % groups);
+            c.* = @intCast((i / groups) % copies);
+        }
+        return plan;
+    }
+};
+
+/// What a chain reads: the dispatches that read an expert matrix that the dispatch before read,
+/// and the distinct expert matrices of the whole chain.
+const ChainReads = struct {
+    reuse: u32,
+    distinct: u32,
+};
+
+/// The device side of the chain lines of one linear: the picks and the group arrays of each pick
+/// group, and one descriptor set for each dispatch of the plan.
+const ChainBench = struct {
+    ctxp: *const vulkan_ctx.Context,
+    /// A permutation of the experts. Group g picks the `used` experts at `g * used`.
+    picks: [experts_max]u32,
+    groups: u32,
+    group_buffers: [chain_groups_max]GroupBuffers,
+    /// The first `made` entries of `group_buffers` hold buffers.
+    made: u32,
+    pool: vk.DescriptorPool,
+    sets: [rate_mod.chain_max]vk.DescriptorSet,
+    plan: ChainPlan,
+
+    const GroupBuffers = struct {
+        offsets: kernels.DeviceBuffer,
+        order: kernels.DeviceBuffer,
+        used_list: kernels.DeviceBuffer,
+
+        fn deinit(self: *GroupBuffers) void {
+            self.used_list.deinit();
+            self.order.deinit();
+            self.offsets.deinit();
+        }
+    };
+
+    fn init(
+        ctxp: *const vulkan_ctx.Context,
+        rate: *rate_mod.Rate,
+        setup: *const Setup,
+        kernel: *const kernels.LinearGroup,
+        len: u32,
+        seed: u64,
+    ) !ChainBench {
+        std.debug.assert(len >= 1 and len <= rate_mod.chain_max);
+        const linear = setup.linear;
+        var bench: ChainBench = .{
+            .ctxp = ctxp,
+            .picks = undefined,
+            .groups = @min(linear.experts / used, len),
+            .group_buffers = undefined,
+            .made = 0,
+            .pool = .null_handle,
+            .sets = undefined,
+            .plan = undefined,
+        };
+        errdefer bench.deinit();
+
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const all = bench.picks[0..linear.experts];
+        for (all, 0..) |*e, i| {
+            e.* = @intCast(i);
+        }
+        prng.random().shuffle(u32, all);
+
+        while (bench.made < bench.groups) {
+            const g = bench.made;
+            const gb = &bench.group_buffers[g];
+            gb.* = .{
+                .offsets = .{ .ctx = ctxp },
+                .order = .{ .ctx = ctxp },
+                .used_list = .{ .ctx = ctxp },
+            };
+            bench.made += 1;
+            const groups: Groups = .init(bench.groupPicks(g), linear.experts);
+            try gb.offsets.ensure((linear.experts + 1) * @sizeOf(u32));
+            try gb.order.ensure(used * @sizeOf(u32));
+            try gb.used_list.ensure((linear.experts + 1) * @sizeOf(u32));
+            try rate.upload(&gb.offsets, groups.offsets());
+            try rate.upload(&gb.order, groups.order[0..groups.pairs]);
+            try rate.upload(&gb.used_list, groups.usedList());
+        }
+
+        const sizes = [_]vk.DescriptorPoolSize{.{
+            .type = .storage_buffer,
+            .descriptor_count = rate_mod.chain_max * bindings_max,
+        }};
+        const pool_info: vk.DescriptorPoolCreateInfo = .{
+            .max_sets = rate_mod.chain_max,
+            .pool_size_count = sizes.len,
+            .p_pool_sizes = &sizes,
+        };
+        bench.pool = try ctxp.vkd.createDescriptorPool(ctxp.device, &pool_info, null);
+        const layouts = [_]vk.DescriptorSetLayout{kernel.setLayout()} ** rate_mod.chain_max;
+        const set_info: vk.DescriptorSetAllocateInfo = .{
+            .descriptor_pool = bench.pool,
+            .descriptor_set_count = len,
+            .p_set_layouts = &layouts,
+        };
+        try ctxp.vkd.allocateDescriptorSets(ctxp.device, &set_info, &bench.sets);
+
+        bench.plan = .init(len, bench.groups, setup.copies);
+        for (bench.sets[0..len], 0..) |set, i| {
+            var store: [bindings_max]vk.DescriptorBufferInfo = undefined;
+            const infos = bench.dispatchInfos(setup, kernel, @intCast(i), &store);
+            kernels.updateStorageBindings(ctxp, set, infos);
+        }
+        return bench;
+    }
+
+    fn deinit(self: *ChainBench) void {
+        if (self.pool != .null_handle) {
+            self.ctxp.vkd.destroyDescriptorPool(self.ctxp.device, self.pool, null);
+        }
+        for (self.group_buffers[0..self.made]) |*gb| {
+            gb.deinit();
+        }
+    }
+
+    fn groupPicks(self: *const ChainBench, g: u32) []const u32 {
+        std.debug.assert(g < self.groups);
+        return self.picks[g * used ..][0..used];
+    }
+
+    /// The bindings of dispatch `i` of the plan.
+    fn dispatchInfos(
+        self: *const ChainBench,
+        setup: *const Setup,
+        kernel: *const kernels.LinearGroup,
+        i: u32,
+        store: *[bindings_max]vk.DescriptorBufferInfo,
+    ) []const vk.DescriptorBufferInfo {
+        std.debug.assert(i < self.plan.len);
+        const gb = &self.group_buffers[self.plan.group[i]];
+        const views: GroupViews = .{
+            .input = whole(&setup.b.input),
+            .output = whole(&setup.b.output),
+            .offsets = whole(&gb.offsets),
+            .order = whole(&gb.order),
+            .used_list = whole(&gb.used_list),
+        };
+        return bindingsOf(kernel, &setup.weights[self.plan.copy[i]], views, store);
+    }
+
+    fn reads(self: *const ChainBench, experts_count: u32) ChainReads {
+        return chainReads(&self.plan, self.picks[0 .. self.groups * used], experts_count);
+    }
+};
+
+/// A chain of one grouped kernel over the sets of a plan, a barrier after each dispatch.
+const GroupChain = struct {
+    kernel: *const kernels.LinearGroup,
+    shape: kernels.LinearGroup.Shape,
+    sets: []const vk.DescriptorSet,
+
+    pub fn recordChain(self: GroupChain, cb: vk.CommandBuffer) void {
+        for (self.sets) |set| {
+            self.kernel.recordInto(cb, set, self.shape);
+            rate_mod.barrierShader(self.kernel.ctx, cb);
+        }
+    }
+};
+
+/// The chain fields of one line.
+const ChainLine = struct {
+    len: u32,
+    spread: rate_mod.Spread,
+    bytes: u64,
+    reads: ChainReads,
+    bits_vs_lone: u32,
+    err: f64,
+};
+
+/// One production blob of the dump: the name of its blob, its SPIR-V, and the bindings and the
+/// push range of its kernel.
+const ProdBlob = struct {
+    label: []const u8,
+    spv: []align(@alignOf(u32)) const u8,
+    bindings: u32,
+    push_bytes: u32,
 };
 
 // -- api --------------------------------------------------------------------
@@ -506,8 +750,8 @@ pub fn moeCheck(ctx: context.Context, opts: Options) !void {
             return args.fail(ctx.io, "unknown study '{s}' (expected q2down)", .{name});
         }
     }
-    if (opts.dump_isa != null and opts.study == null) {
-        return args.fail(ctx.io, "moe --dump-isa needs --study q2down", .{});
+    if (opts.chain > rate_mod.chain_max) {
+        return args.fail(ctx.io, "--chain must be 0..{d}", .{rate_mod.chain_max});
     }
 
     var options = ctx.vk_options;
@@ -520,6 +764,7 @@ pub fn moeCheck(ctx: context.Context, opts: Options) !void {
 
     _ = try gpu_selftest_roof.printDevice(ctx, ctxp);
     if (opts.dump_isa) |dir_path| {
+        if (opts.study == null) return dumpProduction(ctx, ctxp, dir_path);
         return dumpQ2Down(ctx, ctxp, dir_path);
     }
 
@@ -527,9 +772,10 @@ pub fn moeCheck(ctx: context.Context, opts: Options) !void {
     rate.* = try rate_mod.Rate.init(ctxp);
     defer rate.deinit();
 
-    try w.print("moe seed={d} repeat={d} experts={d} used={d} prefill_rows={d}\n", .{
+    try w.print("moe seed={d} repeat={d} chain={d} experts={d} used={d} prefill_rows={d}\n", .{
         opts.seed,
         opts.repeat,
+        opts.chain,
         experts,
         used,
         prefill_rows,
@@ -540,7 +786,7 @@ pub fn moeCheck(ctx: context.Context, opts: Options) !void {
         bad += try runQ2Down(ctx, ctxp, rate, opts);
     } else {
         for (linears, 0..) |linear, i| {
-            bad += try runLinear(ctx, ctxp, rate, linear, opts.seed +% i, opts.repeat);
+            bad += try runLinear(ctx, ctxp, rate, linear, opts.seed +% i, opts);
         }
         for (reduce_shapes, 0..) |shape, i| {
             const seed = opts.seed +% linears.len +% i;
@@ -632,6 +878,35 @@ pub fn pickMargin(keys: []const f32, k: u32, scratch: []f32) f32 {
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/// The reads of `plan`, where group g picks `picks[g * used ..][0..used]` of `experts_count`.
+fn chainReads(plan: *const ChainPlan, picks: []const u32, experts_count: u32) ChainReads {
+    std.debug.assert(plan.len >= 1 and plan.len <= rate_mod.chain_max);
+    std.debug.assert(picks.len % used == 0);
+    std.debug.assert(experts_count <= experts_max);
+    var seen: std.StaticBitSet(copies_max * experts_max) = .initEmpty();
+    var reads: ChainReads = .{ .reuse = 0, .distinct = 0 };
+    for (0..plan.len) |i| {
+        const group = picks[plan.group[i] * used ..][0..used];
+        for (group) |e| {
+            std.debug.assert(e < experts_count);
+            const at = plan.copy[i] * experts_max + e;
+            reads.distinct += @intFromBool(!seen.isSet(at));
+            seen.set(at);
+        }
+        if (i == 0) continue;
+        if (plan.copy[i] != plan.copy[i - 1]) continue;
+
+        const before = picks[plan.group[i - 1] * used ..][0..used];
+        for (group) |e| {
+            if (std.mem.indexOfScalar(u32, before, e) == null) continue;
+
+            reads.reuse += 1;
+            break;
+        }
+    }
+    return reads;
+}
 
 /// Pick `used` distinct experts of `expert_count` for each row.
 fn fillIds(random: std.Random, ids: []u32, expert_count: u32) void {
@@ -740,11 +1015,11 @@ fn rowSum(linear: Linear, host: []const u8, e: u32, j: u32, x: []const f32) f64 
 fn bindingsOf(
     kernel: *const kernels.LinearGroup,
     weight: *const Weight,
-    b: *const Buffers,
+    views: GroupViews,
     out: *[bindings_max]vk.DescriptorBufferInfo,
 ) []const vk.DescriptorBufferInfo {
     var at: usize = 0;
-    out[at] = whole(&b.input);
+    out[at] = views.input;
     at += 1;
     switch (weight.*) {
         .q2_0 => |*wt| {
@@ -765,10 +1040,10 @@ fn bindingsOf(
             }
         },
     }
-    out[at] = whole(&b.output);
-    out[at + 1] = whole(&b.offsets);
-    out[at + 2] = whole(&b.order);
-    out[at + 3] = whole(&b.used_list);
+    out[at] = views.output;
+    out[at + 1] = views.offsets;
+    out[at + 2] = views.order;
+    out[at + 3] = views.used_list;
     at += 4;
     if (kernel.tableView()) |view| {
         out[at] = view;
@@ -801,8 +1076,9 @@ fn runLinear(
     rate: *rate_mod.Rate,
     linear: Linear,
     seed: u64,
-    repeat: u32,
+    opts: Options,
 ) !u32 {
+    const repeat = opts.repeat;
     const w = &ctx.stdout.interface;
     const quant = quantOf(linear.kind);
     const pw = linear.pairWidth();
@@ -832,6 +1108,14 @@ fn runLinear(
     const tolerance = quant.tolerance.relative;
     var bad: u32 = 0;
 
+    var chain_bench: ?ChainBench = null;
+    defer if (chain_bench) |*cb| cb.deinit();
+    if (opts.chain >= 1) {
+        chain_bench = try .init(ctxp, rate, &setup, &kernel, opts.chain, seed);
+    }
+    const lone_words = try ctx.gpa.alloc(u32, used * pw);
+    defer ctx.gpa.free(lone_words);
+
     // Decode: the picks of row 0, so 8 slots of 1 pair.
     const decode_groups: Groups = .init(ids[0..used], linear.experts);
     try b.upload(rate, &decode_groups);
@@ -847,10 +1131,18 @@ fn runLinear(
             @memcpy(pairs_words, run.words);
         }
         const err = exactError(linear, setup.host, ids, setup.input, run.words, used);
-        const ok = diffs == 0 and err <= tolerance;
+        var ok = diffs == 0 and err <= tolerance;
+        var chain: ?ChainLine = null;
+        if (chain_bench) |*cb| {
+            const blank = no_want[0..lone_words.len];
+            const lone = lone_words;
+            const line = try chainLine(rate, &setup, &kernel, cb, shape, set, lone, blank, repeat);
+            ok = ok and line.reads.reuse == 0 and line.bits_vs_lone == 0 and line.err <= tolerance;
+            chain = line;
+        }
         bad += @intFromBool(!ok);
         const bits: Bits = .{ .name = "bits_vs_sets1", .diffs = diffs };
-        try printLine(w, linear, shape, decode_bytes, copies, rates, err, bits, ok);
+        try printLine(w, linear, shape, decode_bytes, copies, rates, err, bits, chain, ok);
     }
 
     // Prefill: one chunk of 128 rows at the sets of the rule.
@@ -872,8 +1164,52 @@ fn runLinear(
     const ok = diffs == 0 and err <= tolerance;
     bad += @intFromBool(!ok);
     const bits: Bits = .{ .name = "bits_vs_one_row", .diffs = diffs };
-    try printLine(w, linear, shape, prefill_bytes, copies, rates, err, bits, ok);
+    try printLine(w, linear, shape, prefill_bytes, copies, rates, err, bits, null, ok);
     return bad;
+}
+
+/// The chain fields of one decode line: the chain time, and the output of the chain against a
+/// lone dispatch of its last group and against the f64 sums. `lone` takes the words of one step,
+/// and `blank` holds as many words for the `want` of the lone run.
+fn chainLine(
+    rate: *rate_mod.Rate,
+    setup: *const Setup,
+    kernel: *const kernels.LinearGroup,
+    bench: *const ChainBench,
+    shape: kernels.LinearGroup.Shape,
+    lone_set: vk.DescriptorSet,
+    lone: []u32,
+    blank: []const u32,
+    repeat: u32,
+) !ChainLine {
+    const linear = setup.linear;
+    const plan = &bench.plan;
+    std.debug.assert(shape.rows == 1);
+    std.debug.assert(lone.len == used * linear.pairWidth());
+    std.debug.assert(blank.len == lone.len);
+    const sets = bench.sets[0..plan.len];
+    const chain: GroupChain = .{ .kernel = kernel, .shape = shape, .sets = sets };
+    const spread = try rate.timeChain(chain, plan.len, repeat);
+
+    const last = plan.len - 1;
+    var store: [bindings_max]vk.DescriptorBufferInfo = undefined;
+    const infos = bench.dispatchInfos(setup, kernel, last, &store);
+    var recorder: GroupRecorder = .{ .kernel = kernel };
+    const one = try rate.check(&recorder, .{shape}, lone_set, infos, &setup.b.output, blank);
+    @memcpy(lone, one.words);
+
+    const words = try rate.checkChain(chain, &setup.b.output, lone.len);
+    const picks = bench.groupPicks(plan.group[last]);
+    const reads = bench.reads(linear.experts);
+    const row_bytes = @as(u64, linear.n) * linear.rowBytes();
+    return .{
+        .len = plan.len,
+        .spread = spread,
+        .bytes = reads.distinct * row_bytes,
+        .reads = reads,
+        .bits_vs_lone = rate_mod.bitDiff(lone, words).count,
+        .err = exactError(linear, setup.host, picks, setup.input, words, used),
+    };
 }
 
 /// The outputs of the first `alone_rows` rows, each as a step of its own: its input at row 0 and
@@ -1126,6 +1462,94 @@ fn dumpQ2Down(ctx: context.Context, ctxp: *const vulkan_ctx.Context, dir_path: [
     try w.flush();
 }
 
+/// Write the statistics and the driver ISA of the production blobs that the K-quant design reads
+/// to `dir_path` as `prod-<blob>.txt`. It runs no dispatch.
+fn dumpProduction(
+    ctx: context.Context,
+    ctxp: *const vulkan_ctx.Context,
+    dir_path: []const u8,
+) !void {
+    const w = &ctx.stdout.interface;
+    const io = ctx.io;
+    try std.Io.Dir.cwd().createDirPath(io, dir_path);
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+
+    const Quant = kernels.LinearGroup.Quant;
+    const Epilogue = kernels.gated_residual.GatedResidualEpilogue;
+    const gated = kernels.spirv_gated;
+    const k_quants = [_]Quant{
+        Quant.q4_k_swiglu_frames,
+        Quant.q5_k_swiglu_frames,
+        Quant.q5_k_frames,
+        Quant.q6_k_frames,
+    };
+    const blob_rows = [_]u32{ 1, kernels.LinearGroup.rows_max };
+    var blobs: [k_quants.len * blob_rows.len + 4]ProdBlob = undefined;
+    for (k_quants, 0..) |quant, i| {
+        for (blob_rows, 0..) |rows, j| {
+            const label = try std.fmt.allocPrint(ctx.arena, "linear_{t}_frames_rows{d}", .{
+                quant.kind,
+                rows,
+            });
+            blobs[i * blob_rows.len + j] = .{
+                .label = label,
+                .spv = quant.spvs[rows - 1],
+                .bindings = quant.bindings(),
+                .push_bytes = group_push_bytes,
+            };
+        }
+    }
+    const tail = blobs[k_quants.len * blob_rows.len ..];
+    tail[0] = .{
+        .label = "linear_iq2_xxs_situ_frames_rows1",
+        .spv = Quant.iq2_xxs_situ_frames.spvs[0],
+        .bindings = Quant.iq2_xxs_situ_frames.bindings(),
+        .push_bytes = group_push_bytes,
+    };
+    tail[1] = .{
+        .label = "gdn_decode_fused_sigmoid",
+        .spv = &gated.gdn_decode_fused_sigmoid_spv,
+        .bindings = gdn_fused_bindings,
+        .push_bytes = gdn_push_bytes,
+    };
+    tail[2] = .{
+        .label = "gated_residual_epilogue",
+        .spv = &gated.gated_residual_epilogue_spv,
+        .bindings = Epilogue.bindings,
+        .push_bytes = @sizeOf(Epilogue.Push),
+    };
+    tail[3] = .{
+        .label = "gated_residual_epilogue_ffn",
+        .spv = &gated.gated_residual_epilogue_ffn_spv,
+        .bindings = Epilogue.bindings_ffn,
+        .push_bytes = @sizeOf(Epilogue.Push),
+    };
+
+    const flags = kernels.pipeline_stats.captureFlags(ctxp, true);
+    for (blobs) |blob| {
+        const pipeline = try kernels.Pipeline.initFlags(
+            ctxp,
+            blob.spv,
+            blob.bindings,
+            blob.push_bytes,
+            flags,
+        );
+        defer pipeline.deinit(ctxp);
+        const handle = pipeline.handle;
+        try gpu_selftest_roof.dumpKernel(ctx, ctxp, dir, dir_path, "prod", blob.label, handle);
+    }
+    // `ops_vulkan` exports the blob of the Qwen3.5 GDN step through `GdnDecode` alone, and that
+    // pipeline holds no capture flags.
+    try w.print("isa kernel=gdn_decode skipped reason=ops_vulkan exports no such blob\n", .{});
+    try w.print("prod isa blobs={d} dir={s} stats={s}\n", .{
+        blobs.len,
+        dir_path,
+        if (ctxp.pipeline_stats) "driver" else "none (the driver has no executable properties)",
+    });
+    try w.flush();
+}
+
 fn shapeOf(linear: Linear, rows: u32, sets: ?u32) kernels.LinearGroup.Shape {
     return .{
         .k = linear.k,
@@ -1161,6 +1585,7 @@ fn printLine(
     rates: rate_mod.Rates,
     err: f64,
     bits: Bits,
+    chain: ?ChainLine,
     ok: bool,
 ) !void {
     var rule = shape;
@@ -1168,7 +1593,7 @@ fn printLine(
     try w.print(
         "moe expert linear={s} quant={t} k={d} n={d} rows={d} slots={d} segments={d} sets={d} " ++
             "rule_sets={d} weight_MiB={d:.1} copies={d} us={d:.1} GBps={d:.1} hot_GBps={d:.1} " ++
-            "rel_max_vs_exact={e:.2} {s}={d} check={s}\n",
+            "rel_max_vs_exact={e:.2} {s}={d} ",
         .{
             linear.name,
             linear.kind,
@@ -1187,9 +1612,26 @@ fn printLine(
             err,
             bits.name,
             bits.diffs,
-            if (ok) "ok" else "BAD",
         },
     );
+    if (chain) |c| {
+        try w.print(
+            "chain={d} chain_us_min={d:.2} chain_us_med={d:.2} chain_us_max={d:.2} " ++
+                "chain_MiB={d:.1} chain_reuse={d} chain_bits_vs_lone={d} " ++
+                "chain_rel_max_vs_exact={e:.2} ",
+            .{
+                c.len,
+                c.spread.min_ns / 1000.0,
+                c.spread.median_ns / 1000.0,
+                c.spread.max_ns / 1000.0,
+                @as(f64, @floatFromInt(c.bytes)) / bytes_per_mib,
+                c.reads.reuse,
+                c.bits_vs_lone,
+                c.err,
+            },
+        );
+    }
+    try w.print("check={s}\n", .{if (ok) "ok" else "BAD"});
     try w.flush();
 }
 
@@ -1366,4 +1808,24 @@ test "blockBytes and weightValue: one Q2_0 block of known codes" {
     try std.testing.expectEqual(@as(u32, 18), blockBytes(.q2_0));
     try std.testing.expectEqual(@as(f64, -0.5), weightValue(.q2_0, &block, 0));
     try std.testing.expectEqual(@as(f64, 1.0), weightValue(.q2_0, &block, 3));
+}
+
+test "chainReads: a plan over disjoint groups reads no expert of the dispatch before it" {
+    var picks: [qwen4_experts]u32 = undefined;
+    for (&picks, 0..) |*e, i| {
+        e.* = @intCast(i);
+    }
+    const groups = qwen4_experts / used;
+    const plan: ChainPlan = .init(40, groups, 2);
+    const reads = chainReads(&plan, &picks, qwen4_experts);
+    try std.testing.expectEqual(@as(u32, 0), reads.reuse);
+    try std.testing.expectEqual(@as(u32, 40 * used), reads.distinct);
+
+    // The same group on the same copy for each dispatch reads one group of experts again and again.
+    var same = plan;
+    @memset(&same.group, 0);
+    @memset(&same.copy, 0);
+    const again = chainReads(&same, &picks, qwen4_experts);
+    try std.testing.expectEqual(@as(u32, 39), again.reuse);
+    try std.testing.expectEqual(@as(u32, used), again.distinct);
 }

@@ -11,6 +11,12 @@
 //!
 //! One run. Each run is one submit that stamps the kernel alone, and `submitOnce` waits before it
 //! returns. So the host gap between runs does not count.
+//!
+//! Chain. `timeChain` stamps one submit of many dispatches and divides by their count. The device
+//! then runs at the clock of a model step, which a lone dispatch does not reach. A chain with a
+//! `recordBefore` method records that work into the submit before the first stamp, so the work
+//! is not timed. `checkChain` runs the same chain once with no stamps, and it reads the output
+//! back for the value check of the chain line.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -27,6 +33,9 @@ const kernels = if (build_options.use_vulkan) zigferencer.ops_vulkan else void;
 /// The most runs of one line.
 pub const repeat_max: u32 = 64;
 
+/// The most dispatches of one chain. A chain line binds one descriptor set for each dispatch.
+pub const chain_max: u32 = 64;
+
 /// The untimed runs before each line.
 pub const warm_runs: u32 = 5;
 
@@ -35,10 +44,11 @@ const output_clear_word: u32 = 0xFFFF_FFFF;
 
 // -- types ------------------------------------------------------------------
 
-/// The median and the fastest run of one line, in nanoseconds.
+/// The median, the fastest, and the slowest run of one line, in nanoseconds.
 pub const Spread = struct {
     median_ns: f64,
     min_ns: f64,
+    max_ns: f64,
 };
 
 /// The rates of one kernel in GB/s of the byte count that the caller gives.
@@ -135,6 +145,53 @@ pub const Rate = struct {
         };
     }
 
+    /// Time `chain.recordChain(cb)`, which records `dispatches` dispatches into one submit between
+    /// the two stamps. Returns the spread of the time of one dispatch: a run over `dispatches`.
+    /// A chain keeps the device busy as a model step does, so a lone dispatch can run slower.
+    pub fn timeChain(self: *Rate, chain: anytype, dispatches: u32, repeat: u32) !Spread {
+        std.debug.assert(dispatches >= 1);
+        std.debug.assert(dispatches <= chain_max);
+        std.debug.assert(repeat >= 1 and repeat <= repeat_max);
+        const run: ChainRun(@TypeOf(chain)) = .{ .rate = self, .chain = chain };
+        for (0..warm_runs) |_| {
+            try kernels.submitOnce(self.ctx, .dispatch, run);
+            _ = try self.profile.collect() orelse return error.TimestampMissing;
+        }
+
+        var samples: [repeat_max]f64 = undefined;
+        for (samples[0..repeat]) |*s| {
+            try kernels.submitOnce(self.ctx, .dispatch, run);
+            const readout = try self.profile.collect() orelse return error.TimestampMissing;
+            const ticks: f64 = @floatFromInt(readout.gpu_end - readout.gpu_start);
+            s.* = ticks * readout.period_ns / @as(f64, @floatFromInt(dispatches));
+        }
+
+        return spreadOf(samples[0..repeat]);
+    }
+
+    /// One run of `chain` with no stamps, and the first `count` words of `out` after it. The
+    /// output holds NaN words before the run, so a chain that skips a word cannot pass a compare.
+    /// The words stay valid until the next call that stages data.
+    pub fn checkChain(
+        self: *Rate,
+        chain: anytype,
+        out: *const kernels.DeviceBuffer,
+        count: usize,
+    ) ![]const u32 {
+        const bytes = @as(u64, count) * @sizeOf(u32);
+        std.debug.assert(count >= 1);
+        std.debug.assert(bytes <= out.capacity);
+        try self.staging.ensure(bytes);
+        const run: ChainCheck(@TypeOf(chain)) = .{
+            .rate = self,
+            .chain = chain,
+            .out = out.buffer,
+            .bytes = bytes,
+        };
+        try kernels.submitOnce(self.ctx, .dispatch, run);
+        return self.staging.sliceTyped(u32, @intCast(count));
+    }
+
     /// One more run of `kernel` on `infos`, and its `out` words compared with `want`. The output
     /// holds NaN words before the run, so a word that the kernel skips cannot keep an old value.
     pub fn check(
@@ -160,6 +217,18 @@ pub const Rate = struct {
         try kernels.submitOnce(self.ctx, .dispatch, recorder);
         const words = self.staging.sliceTyped(u32, @intCast(want.len));
         return .{ .words = words, .diff = bitDiff(want, words) };
+    }
+
+    /// The first `count` words of `buffer`, with no run before the copy. A check of a kernel that
+    /// writes a buffer in place reads it here, because `check` fills its output before the run.
+    /// The words stay valid until the next call that stages data.
+    pub fn read(self: *Rate, buffer: *const kernels.DeviceBuffer, count: usize) ![]const u32 {
+        const bytes = @as(u64, count) * @sizeOf(u32);
+        std.debug.assert(bytes <= buffer.capacity);
+        try self.staging.ensure(bytes);
+        const recorder: ReadBack = .{ .rate = self, .buffer = buffer.buffer, .bytes = bytes };
+        try kernels.submitOnce(self.ctx, .copy, recorder);
+        return self.staging.sliceTyped(u32, @intCast(count));
     }
 
     fn timedRun(
@@ -199,6 +268,71 @@ const Upload = struct {
         return .{ .copies = 1, .bytes = self.bytes };
     }
 };
+
+/// Copies the first `bytes` of `buffer` to the staging buffer, after the writes of the submits
+/// before it.
+const ReadBack = struct {
+    rate: *Rate,
+    buffer: vk.Buffer,
+    bytes: u64,
+
+    pub fn record(self: ReadBack, cb: vk.CommandBuffer) kernels.Recorded {
+        const ctx = self.rate.ctx;
+        memoryBarrier(ctx, cb, .{ .all_commands_bit = true }, .{ .transfer_bit = true });
+        const region = [_]vk.BufferCopy{.{ .src_offset = 0, .dst_offset = 0, .size = self.bytes }};
+        ctx.vkd.cmdCopyBuffer(cb, self.buffer, self.rate.staging.buffer, &region);
+        memoryBarrier(ctx, cb, .{ .transfer_bit = true }, .{ .host_bit = true });
+        return .{ .copies = 1, .bytes = self.bytes };
+    }
+};
+
+/// Records one run of a chain between the two stamps.
+fn ChainRun(comptime Chain: type) type {
+    return struct {
+        rate: *Rate,
+        chain: Chain,
+
+        pub fn record(self: @This(), cb: vk.CommandBuffer) kernels.Recorded {
+            if (@hasDecl(Chain, "recordBefore")) {
+                self.chain.recordBefore(cb);
+            }
+
+            self.rate.profile.begin(cb);
+            self.chain.recordChain(cb);
+            self.rate.profile.end(cb);
+            return .{};
+        }
+    };
+}
+
+/// Records one run of a chain with no stamps: the fill of the output, the chain, and the copy of
+/// the output to the staging buffer.
+fn ChainCheck(comptime Chain: type) type {
+    return struct {
+        rate: *Rate,
+        chain: Chain,
+        out: vk.Buffer,
+        bytes: u64,
+
+        pub fn record(self: @This(), cb: vk.CommandBuffer) kernels.Recorded {
+            const r = self.rate;
+            const compute: vk.PipelineStageFlags = .{ .compute_shader_bit = true };
+            const transfer: vk.PipelineStageFlags = .{ .transfer_bit = true };
+            if (@hasDecl(Chain, "recordBefore")) {
+                self.chain.recordBefore(cb);
+            }
+
+            r.ctx.vkd.cmdFillBuffer(cb, self.out, 0, self.bytes, output_clear_word);
+            memoryBarrier(r.ctx, cb, transfer, compute);
+            self.chain.recordChain(cb);
+            memoryBarrier(r.ctx, cb, compute, transfer);
+            const copy: vk.BufferCopy = .{ .src_offset = 0, .dst_offset = 0, .size = self.bytes };
+            r.ctx.vkd.cmdCopyBuffer(cb, self.out, r.staging.buffer, &.{copy});
+            memoryBarrier(r.ctx, cb, transfer, .{ .host_bit = true });
+            return .{ .copies = 1, .bytes = self.bytes };
+        }
+    };
+}
 
 /// Records one run of the kernel between the two stamps. A run with `out` also fills the output
 /// first, and copies it to the staging buffer after. A run that never collects the stamps leaves
@@ -249,15 +383,17 @@ pub fn median(samples: []f64) f64 {
     return (samples[mid - 1] + samples[mid]) / 2.0;
 }
 
-/// The median and the fastest of `samples`. The median sorts the samples in place.
+/// The median, the fastest, and the slowest of `samples`. The median sorts the samples in place.
 pub fn spreadOf(samples: []f64) Spread {
     std.debug.assert(samples.len >= 1);
     var min_ns = samples[0];
+    var max_ns = samples[0];
     for (samples) |s| {
         min_ns = @min(min_ns, s);
+        max_ns = @max(max_ns, s);
     }
 
-    return .{ .median_ns = median(samples), .min_ns = min_ns };
+    return .{ .median_ns = median(samples), .min_ns = min_ns, .max_ns = max_ns };
 }
 
 /// Bytes over nanoseconds, as GB/s.
@@ -280,6 +416,17 @@ pub fn bitDiff(want: []const u32, got: []const u32) BitDiff {
     }
 
     return diff;
+}
+
+/// The barrier between two dispatches of a chain: the barrier of the fused runner between two
+/// kernels of a step.
+pub fn barrierShader(ctx: *const vulkan_ctx.Context, cb: vk.CommandBuffer) void {
+    const barriers = [_]vk.MemoryBarrier{.{
+        .src_access_mask = .{ .shader_write_bit = true },
+        .dst_access_mask = .{ .shader_read_bit = true, .shader_write_bit = true },
+    }};
+    const compute: vk.PipelineStageFlags = .{ .compute_shader_bit = true };
+    ctx.vkd.cmdPipelineBarrier(cb, compute, compute, .{}, &barriers, null, null);
 }
 
 // -- helpers ----------------------------------------------------------------
@@ -315,11 +462,12 @@ test "bitDiff: the count and the first index of the differing words" {
     try std.testing.expectEqual(@as(u32, 1), diff.first);
 }
 
-test "spreadOf and gbPerS: the median, the fastest run, and the rate" {
+test "spreadOf and gbPerS: the median, the fastest and slowest runs, and the rate" {
     var samples = [_]f64{ 30, 10, 20 };
     const spread = spreadOf(&samples);
     try std.testing.expectEqual(@as(f64, 20), spread.median_ns);
     try std.testing.expectEqual(@as(f64, 10), spread.min_ns);
+    try std.testing.expectEqual(@as(f64, 30), spread.max_ns);
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), gbPerS(2000, 1000), 1e-12);
 }
 

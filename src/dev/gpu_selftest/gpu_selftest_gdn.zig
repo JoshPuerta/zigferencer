@@ -1,5 +1,11 @@
 //! The Gated DeltaNet checks of `gpu-selftest`: the decode step and the chunked prefill scan,
 //! against the CPU reference in `ops/gdn.zig`.
+//!
+//! Chain. `--chain N` then times the fused sigmoid blob of Qwen4 at its GDN shape. The chain line
+//! records N dispatches of one token in one submit, a barrier after each, and dispatch i reads
+//! token row i. So the chain is the decode of N tokens of one slot. The run line times one
+//! dispatch over a prefill chunk of one slot. Each line then runs its dispatches once more from
+//! the first state, and it compares the readout, the state, and the conv ring with `gdn.step`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -10,10 +16,12 @@ const zigferencer = @import("zigferencer");
 const context = zigferencer.cli.context;
 const gdn = zigferencer.gdn;
 // These imports resolve to `void` on a CPU build, so the file still compiles there.
+const vk = if (build_options.use_vulkan) @import("vulkan") else void;
 const vulkan_ctx = if (build_options.use_vulkan) zigferencer.vulkan_ctx else void;
 const kernels = if (build_options.use_vulkan) zigferencer.ops_vulkan else void;
 
 const gpu_selftest_common = @import("gpu_selftest_common.zig");
+const rate_mod = @import("gpu_selftest_rate.zig");
 
 // -- constants --------------------------------------------------------------
 
@@ -43,7 +51,33 @@ const gdn_head_dim: u32 = 128;
 const gdn_conv_kernel: u32 = 4;
 const gdn_eps: f32 = 1e-6;
 
+/// The GDN shape of Qwen4-35B-A3B: 16 key heads and 32 value heads of 128, the shape of the fused
+/// sigmoid case of the kernel tests.
+const qwen4_dims: gdn.Dims = .{
+    .n_k_heads = 16,
+    .n_v_heads = 32,
+    .head_dim = gdn_head_dim,
+    .conv_kernel = gdn_conv_kernel,
+    .output_gate = .sigmoid,
+};
+
+/// The tokens of the run line: one prefill chunk of the fused runner.
+const run_tokens: u32 = 128;
+
+/// The token rows of the chain inputs: enough for the run line and for the longest chain.
+const chain_rows: u32 = @max(run_tokens, rate_mod.chain_max);
+
+/// The bindings of the fused sigmoid blob, in the order of `GdnDecode.runFused`.
+const fused_bindings = 9;
+
 // -- types ------------------------------------------------------------------
+
+/// The flags of `gpu-selftest gdn`.
+pub const Options = struct {
+    repeat: u32,
+    /// The dispatches of the chain line, 1 to `rate_mod.chain_max`. 0 runs the checks alone.
+    chain: u32 = 0,
+};
 
 /// The random inputs of one GDN check. `n_tokens` is 1 for the decode step.
 const GdnInputs = struct {
@@ -65,11 +99,75 @@ const GdnInputs = struct {
 /// What one GDN run produces: every readout row, the final state, and the final conv_state.
 const GdnOutputs = struct { o: []f32, state: []f32, conv: []f32 };
 
+/// The inputs of the fused sigmoid lines on the host, `chain_rows` token rows.
+const FusedInputs = struct {
+    qkv_gate: []f32,
+    beta_alpha: []f32,
+    conv_w: []f32,
+    ssm_a: []f32,
+    dt_bias: []f32,
+    ssm_norm: []f32,
+    state0: []f32,
+    conv0: []f32,
+};
+
+/// A chain of the fused sigmoid blob: `dispatches` dispatches of `tokens` token rows each, a
+/// barrier after each. Dispatch i reads the token rows from `i * tokens`.
+const FusedChain = struct {
+    kernel: *const kernels.GdnDecode,
+    set: vk.DescriptorSet,
+    tokens: u32,
+    dispatches: u32,
+
+    pub fn recordChain(self: FusedChain, cb: vk.CommandBuffer) void {
+        const d = qwen4_dims;
+        for (0..self.dispatches) |i| {
+            self.kernel.recordRun(
+                cb,
+                self.set,
+                @intCast(d.n_k_heads),
+                @intCast(d.n_v_heads),
+                @intCast(d.head_dim),
+                @intCast(d.conv_kernel),
+                gdn_eps,
+                self.tokens,
+                @as(u32, @intCast(i)) * self.tokens,
+                0,
+                0,
+            );
+            rate_mod.barrierShader(self.kernel.ctx, cb);
+        }
+    }
+};
+
+/// The device buffers of the fused sigmoid lines, in binding order.
+const FusedBuffers = struct {
+    bufs: [fused_bindings]kernels.DeviceBuffer,
+
+    const state_at = 6;
+    const conv_at = 7;
+    const out_at = 8;
+
+    fn deinit(self: *FusedBuffers) void {
+        for (&self.bufs) |*b| {
+            b.deinit();
+        }
+    }
+};
+
 // -- api --------------------------------------------------------------------
 
 /// Check the GDN GPU kernels against the CPU `gdn.step`: the decode step, the
 /// sequential chunk path, and the chunked-parallel prefill, on one Context.
-pub fn gdnCheck(ctx: context.Context) !void {
+pub fn gdnCheck(ctx: context.Context, opts: Options) !void {
+    const args = zigferencer.cli.args;
+    if (opts.chain > rate_mod.chain_max) {
+        return args.fail(ctx.io, "--chain must be 0..{d}", .{rate_mod.chain_max});
+    }
+    if (opts.chain >= 1 and (opts.repeat < 1 or opts.repeat > rate_mod.repeat_max)) {
+        return args.fail(ctx.io, "--repeat must be 1..{d}", .{rate_mod.repeat_max});
+    }
+
     var ctxp = try ctx.arena.create(vulkan_ctx.Context);
     ctxp.* = try vulkan_ctx.Context.init(ctx.arena, ctx.vk_options);
     defer ctxp.deinit();
@@ -101,10 +199,200 @@ pub fn gdnCheck(ctx: context.Context) !void {
         }
     }
 
+    if (opts.chain >= 1) {
+        if (!try fusedChainLines(ctx, ctxp, opts)) {
+            all_ok = false;
+        }
+    }
+
     if (!all_ok) return error.BitCheckFailed;
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/// The chain line and the run line of the fused sigmoid blob, then their RESULT line. Returns
+/// whether both lines pass.
+fn fusedChainLines(ctx: context.Context, ctxp: *const vulkan_ctx.Context, opts: Options) !bool {
+    std.debug.assert(opts.chain >= 1 and opts.chain <= rate_mod.chain_max);
+    const w = &ctx.stdout.interface;
+    const rate = try ctx.arena.create(rate_mod.Rate);
+    rate.* = try rate_mod.Rate.init(ctxp);
+    defer rate.deinit();
+
+    var kernel = try kernels.GdnDecode.initForm(ctxp, .fused_sigmoid);
+    defer kernel.deinit();
+
+    const in = try fusedInputs(ctx.arena, 0x6D_C4A1);
+    var b: FusedBuffers = .{ .bufs = @splat(.{ .ctx = ctxp }) };
+    defer b.deinit();
+    const vd = qwen4_dims.valueDim();
+    const host = [fused_bindings][]const f32{
+        in.qkv_gate, in.beta_alpha, in.conv_w, in.ssm_a, in.dt_bias,
+        in.ssm_norm, in.state0,     in.conv0,  &.{},
+    };
+    var infos: [fused_bindings]vk.DescriptorBufferInfo = undefined;
+    for (&b.bufs, host, &infos, 0..) |*buf, src, *info, i| {
+        const len = if (i == FusedBuffers.out_at) chain_rows * vd else src.len;
+        try buf.ensure(@as(u64, len) * @sizeOf(f32));
+        if (src.len >= 1) {
+            try rate.upload(buf, @ptrCast(src));
+        }
+        info.* = .{ .buffer = buf.buffer, .offset = 0, .range = buf.capacity };
+    }
+    kernels.updateStorageBindings(ctxp, kernel.oneshot.desc_set, &infos);
+
+    try w.print("gdn chain seed=0x6DC4A1 repeat={d} chain={d}\n", .{ opts.repeat, opts.chain });
+    var bad: u32 = 0;
+    const set = kernel.oneshot.desc_set;
+    const forms = [_]FusedChain{
+        .{ .kernel = &kernel, .set = set, .tokens = 1, .dispatches = opts.chain },
+        .{ .kernel = &kernel, .set = set, .tokens = run_tokens, .dispatches = 1 },
+    };
+    for (forms) |chain| {
+        bad += @intFromBool(!try fusedLine(ctx, rate, &b, in, chain, opts.repeat));
+    }
+
+    try w.print("gdn chain RESULT: {s} (lines that fail the check: {d})\n", .{
+        if (bad == 0) "PASS" else "FAIL",
+        bad,
+    });
+    try w.flush();
+    return bad == 0;
+}
+
+/// One line of the fused sigmoid blob: the time of one dispatch of `chain`, then one more run
+/// from the first state against `gdn.step` over the same token rows.
+fn fusedLine(
+    ctx: context.Context,
+    rate: *rate_mod.Rate,
+    b: *const FusedBuffers,
+    in: FusedInputs,
+    chain: FusedChain,
+    repeat: u32,
+) !bool {
+    const w = &ctx.stdout.interface;
+    const d = qwen4_dims;
+    const tokens = chain.tokens * chain.dispatches;
+    std.debug.assert(tokens >= 1 and tokens <= chain_rows);
+    const spread = try rate.timeChain(chain, chain.dispatches, repeat);
+
+    // The timed runs moved the state, so the check starts again from the first state.
+    try rate.upload(&b.bufs[FusedBuffers.state_at], @ptrCast(in.state0));
+    try rate.upload(&b.bufs[FusedBuffers.conv_at], @ptrCast(in.conv0));
+    const o_len = tokens * d.valueDim();
+    const o_words = try rate.checkChain(chain, &b.bufs[FusedBuffers.out_at], o_len);
+    const o = try ctx.arena.dupe(f32, @ptrCast(o_words));
+    const st_words = try rate.read(&b.bufs[FusedBuffers.state_at], d.stateLen());
+    const st = try ctx.arena.dupe(f32, @ptrCast(st_words));
+    const cv_words = try rate.read(&b.bufs[FusedBuffers.conv_at], d.convStateLen());
+    const cv = try ctx.arena.dupe(f32, @ptrCast(cv_words));
+
+    const want = try fusedCpuReference(ctx.arena, in, tokens);
+    const err = @max(relErr(o, want.o), relErr(st, want.state));
+    const conv_diffs = rate_mod.bitDiff(@ptrCast(want.conv), @ptrCast(cv)).count;
+    const ok = err <= kernels.GdnDecode.requires.tolerance.relative and conv_diffs == 0;
+    const prefix = if (chain.dispatches == 1) "us" else "chain_us";
+    try w.print(
+        "gdn {s} form=fused_sigmoid n_k={d} n_v={d} head_dim={d} tokens={d} dispatches={d} " ++
+            "{s}_min={d:.2} {s}_med={d:.2} {s}_max={d:.2} rel_max_vs_cpu={e:.2} " ++
+            "conv_bits_vs_cpu={d} check={s}\n",
+        .{
+            if (chain.dispatches == 1) "run" else "chain",
+            d.n_k_heads,
+            d.n_v_heads,
+            d.head_dim,
+            chain.tokens,
+            chain.dispatches,
+            prefix,
+            spread.min_ns / 1000.0,
+            prefix,
+            spread.median_ns / 1000.0,
+            prefix,
+            spread.max_ns / 1000.0,
+            err,
+            conv_diffs,
+            if (ok) "ok" else "BAD",
+        },
+    );
+    try w.flush();
+    return ok;
+}
+
+/// Random inputs of the fused sigmoid lines, with the ranges of the fused sigmoid kernel test.
+fn fusedInputs(a: Allocator, seed: u64) !FusedInputs {
+    const d = qwen4_dims;
+    const rows: usize = chain_rows;
+    const in: FusedInputs = .{
+        .qkv_gate = try a.alloc(f32, rows * (d.convDim() + d.valueDim())),
+        .beta_alpha = try a.alloc(f32, rows * 2 * d.n_v_heads),
+        .conv_w = try a.alloc(f32, d.conv_kernel * d.convDim()),
+        .ssm_a = try a.alloc(f32, d.n_v_heads),
+        .dt_bias = try a.alloc(f32, d.n_v_heads),
+        .ssm_norm = try a.alloc(f32, d.head_dim),
+        .state0 = try a.alloc(f32, d.stateLen()),
+        .conv0 = try a.alloc(f32, d.convStateLen()),
+    };
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    gpu_selftest_common.fillN(r, in.qkv_gate, 1.0);
+    gpu_selftest_common.fillN(r, in.beta_alpha, 1.0);
+    gpu_selftest_common.fillN(r, in.conv_w, 0.25);
+    gpu_selftest_common.fillN(r, in.dt_bias, 1.0);
+    gpu_selftest_common.fillN(r, in.ssm_norm, 1.0);
+    gpu_selftest_common.fillN(r, in.state0, 1.0);
+    gpu_selftest_common.fillN(r, in.conv0, 1.0);
+    for (in.ssm_a) |*v| {
+        v.* = -(r.float(f32) + 0.5);
+    }
+    return in;
+}
+
+/// The first `tokens` token rows of `in` through `gdn.step` with the sigmoid gate.
+fn fusedCpuReference(a: Allocator, in: FusedInputs, tokens: u32) !GdnOutputs {
+    const d = qwen4_dims;
+    const cd = d.convDim();
+    const vd = d.valueDim();
+    const nv = d.n_v_heads;
+    const out: GdnOutputs = .{
+        .o = try a.alloc(f32, @as(usize, tokens) * vd),
+        .state = try a.dupe(f32, in.state0),
+        .conv = try a.dupe(f32, in.conv0),
+    };
+    const row = try a.alloc(f32, cd + vd);
+    for (0..tokens) |t| {
+        @memcpy(row, in.qkv_gate[t * (cd + vd) ..][0 .. cd + vd]);
+        const qg = gdn.splitQkvGate(d, row);
+        const ba = gdn.splitBetaAlpha(d, in.beta_alpha[t * 2 * nv ..][0 .. 2 * nv]);
+        gdn.step(
+            d,
+            qg.qkv,
+            qg.z,
+            ba.a,
+            ba.b,
+            in.conv_w,
+            in.ssm_a,
+            in.dt_bias,
+            in.ssm_norm,
+            gdn_eps,
+            out.state,
+            out.conv,
+            out.o[t * vd ..][0..vd],
+        );
+    }
+    return out;
+}
+
+/// The largest error over the largest value of `want`.
+fn relErr(got: []const f32, want: []const f32) f64 {
+    std.debug.assert(got.len == want.len);
+    var err: f64 = 0;
+    var top: f64 = 0;
+    for (got, want) |g, v| {
+        err = @max(err, @abs(@as(f64, g) - v));
+        top = @max(top, @abs(@as(f64, v)));
+    }
+    return if (top > 0) err / top else err;
+}
 
 /// Check the chunked-parallel prefill (a conv, a scan, and a norm dispatch) against
 /// T CPU `gdn.step` calls that carry the same state and conv_state. This is the
