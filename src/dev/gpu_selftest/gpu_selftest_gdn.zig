@@ -67,8 +67,33 @@ const run_tokens: u32 = 128;
 /// The token rows of the chain inputs: enough for the run line and for the longest chain.
 const chain_rows: u32 = @max(run_tokens, rate_mod.chain_max);
 
-/// The bindings of the fused sigmoid blob, in the order of `GdnDecode.runFused`.
-const fused_bindings = 9;
+const fused_bindings = kernels.GdnDecode.n_bindings_fused;
+
+/// The GDN layers of Qwen4-35B-A3B: 10 groups of 3 GDN layers and 1 attention layer. A decode
+/// token reads and writes the state of each, so the regions line reads that many state regions.
+const qwen4_gdn_layers: u32 = 30;
+
+/// The cap of the state and conv regions of the regions line on the device.
+const regions_bytes_max: u64 = 256 * 1024 * 1024;
+
+/// The parts of the fused sigmoid lines that the GDN study reads, so that its lines run the same
+/// inputs against the same reference.
+pub const fused_parts = struct {
+    pub const dims = qwen4_dims;
+    pub const eps = gdn_eps;
+    pub const rows = chain_rows;
+    pub const run_rows = run_tokens;
+    pub const bindings = fused_bindings;
+    pub const Inputs = FusedInputs;
+    pub const Outputs = GdnOutputs;
+    pub const Chain = FusedChain;
+    pub const inputs = fusedInputs;
+    pub const cpuReference = fusedCpuReference;
+    pub const relError = relErr;
+    pub const gdn_layers = qwen4_gdn_layers;
+    pub const regionCopies = fusedRegionCopies;
+    pub const regionsText = fusedRegionsText;
+};
 
 // -- types ------------------------------------------------------------------
 
@@ -112,16 +137,20 @@ const FusedInputs = struct {
 };
 
 /// A chain of the fused sigmoid blob: `dispatches` dispatches of `tokens` token rows each, a
-/// barrier after each. Dispatch i reads the token rows from `i * tokens`.
+/// barrier after each. Dispatch i reads the token rows from `i * tokens`, and the state and the
+/// conv ring of region `i % regions`.
 const FusedChain = struct {
     kernel: *const kernels.GdnDecode,
     set: vk.DescriptorSet,
     tokens: u32,
     dispatches: u32,
+    regions: u32 = 1,
 
     pub fn recordChain(self: FusedChain, cb: vk.CommandBuffer) void {
         const d = qwen4_dims;
+        std.debug.assert(self.regions >= 1 and self.regions <= qwen4_gdn_layers);
         for (0..self.dispatches) |i| {
+            const region: u32 = @intCast(i % self.regions);
             self.kernel.recordRun(
                 cb,
                 self.set,
@@ -132,8 +161,8 @@ const FusedChain = struct {
                 gdn_eps,
                 self.tokens,
                 @as(u32, @intCast(i)) * self.tokens,
-                0,
-                0,
+                region * @as(u32, @intCast(d.stateLen())),
+                region * @as(u32, @intCast(d.convStateLen())),
             );
             rate_mod.barrierShader(self.kernel.ctx, cb);
         }
@@ -226,9 +255,13 @@ fn fusedChainLines(ctx: context.Context, ctxp: *const vulkan_ctx.Context, opts: 
     var b: FusedBuffers = .{ .bufs = @splat(.{ .ctx = ctxp }) };
     defer b.deinit();
     const vd = qwen4_dims.valueDim();
+    const regions = @min(opts.chain, qwen4_gdn_layers);
+    const states = try fusedRegionCopies(ctx.arena, in.state0, regions);
+    const convs = try fusedRegionCopies(ctx.arena, in.conv0, regions);
+    std.debug.assert((states.len + convs.len) * @sizeOf(f32) <= regions_bytes_max);
     const host = [fused_bindings][]const f32{
         in.qkv_gate, in.beta_alpha, in.conv_w, in.ssm_a, in.dt_bias,
-        in.ssm_norm, in.state0,     in.conv0,  &.{},
+        in.ssm_norm, states,        convs,     &.{},
     };
     var infos: [fused_bindings]vk.DescriptorBufferInfo = undefined;
     for (&b.bufs, host, &infos, 0..) |*buf, src, *info, i| {
@@ -247,8 +280,16 @@ fn fusedChainLines(ctx: context.Context, ctxp: *const vulkan_ctx.Context, opts: 
     const forms = [_]FusedChain{
         .{ .kernel = &kernel, .set = set, .tokens = 1, .dispatches = opts.chain },
         .{ .kernel = &kernel, .set = set, .tokens = run_tokens, .dispatches = 1 },
+        .{
+            .kernel = &kernel,
+            .set = set,
+            .tokens = 1,
+            .dispatches = opts.chain,
+            .regions = regions,
+        },
     };
-    for (forms) |chain| {
+    const lines = if (regions > 1) forms[0..] else forms[0..2];
+    for (lines) |chain| {
         bad += @intFromBool(!try fusedLine(ctx, rate, &b, in, chain, opts.repeat));
     }
 
@@ -277,32 +318,38 @@ fn fusedLine(
     const spread = try rate.timeChain(chain, chain.dispatches, repeat);
 
     // The timed runs moved the state, so the check starts again from the first state.
-    try rate.upload(&b.bufs[FusedBuffers.state_at], @ptrCast(in.state0));
-    try rate.upload(&b.bufs[FusedBuffers.conv_at], @ptrCast(in.conv0));
+    const states = try fusedRegionCopies(ctx.arena, in.state0, chain.regions);
+    const convs = try fusedRegionCopies(ctx.arena, in.conv0, chain.regions);
+    try rate.upload(&b.bufs[FusedBuffers.state_at], @ptrCast(states));
+    try rate.upload(&b.bufs[FusedBuffers.conv_at], @ptrCast(convs));
     const o_len = tokens * d.valueDim();
     const o_words = try rate.checkChain(chain, &b.bufs[FusedBuffers.out_at], o_len);
     const o = try ctx.arena.dupe(f32, @ptrCast(o_words));
-    const st_words = try rate.read(&b.bufs[FusedBuffers.state_at], d.stateLen());
+    const st_words = try rate.read(&b.bufs[FusedBuffers.state_at], states.len);
     const st = try ctx.arena.dupe(f32, @ptrCast(st_words));
-    const cv_words = try rate.read(&b.bufs[FusedBuffers.conv_at], d.convStateLen());
+    const cv_words = try rate.read(&b.bufs[FusedBuffers.conv_at], convs.len);
     const cv = try ctx.arena.dupe(f32, @ptrCast(cv_words));
 
-    const want = try fusedCpuReference(ctx.arena, in, tokens);
+    const want = try fusedCpuReference(ctx.arena, in, tokens, chain.regions);
     const err = @max(relErr(o, want.o), relErr(st, want.state));
     const conv_diffs = rate_mod.bitDiff(@ptrCast(want.conv), @ptrCast(cv)).count;
     const ok = err <= kernels.GdnDecode.requires.tolerance.relative and conv_diffs == 0;
     const prefix = if (chain.dispatches == 1) "us" else "chain_us";
+    const one = if (chain.dispatches == 1) "run" else "chain";
+    const name = if (chain.regions > 1) "regions" else one;
+    var text_buf: [64]u8 = undefined;
     try w.print(
         "gdn {s} form=fused_sigmoid n_k={d} n_v={d} head_dim={d} tokens={d} dispatches={d} " ++
-            "{s}_min={d:.2} {s}_med={d:.2} {s}_max={d:.2} rel_max_vs_cpu={e:.2} " ++
+            "{s}{s}_min={d:.2} {s}_med={d:.2} {s}_max={d:.2} rel_max_vs_cpu={e:.2} " ++
             "conv_bits_vs_cpu={d} check={s}\n",
         .{
-            if (chain.dispatches == 1) "run" else "chain",
+            name,
             d.n_k_heads,
             d.n_v_heads,
             d.head_dim,
             chain.tokens,
             chain.dispatches,
+            try fusedRegionsText(&text_buf, chain.regions),
             prefix,
             spread.min_ns / 1000.0,
             prefix,
@@ -347,19 +394,21 @@ fn fusedInputs(a: Allocator, seed: u64) !FusedInputs {
     return in;
 }
 
-/// The first `tokens` token rows of `in` through `gdn.step` with the sigmoid gate.
-fn fusedCpuReference(a: Allocator, in: FusedInputs, tokens: u32) !GdnOutputs {
+/// The first `tokens` token rows of `in` through `gdn.step` with the sigmoid gate. Token t steps
+/// the state and the conv ring of region `t % regions`, and each region starts from the inputs.
+fn fusedCpuReference(a: Allocator, in: FusedInputs, tokens: u32, regions: u32) !GdnOutputs {
     const d = qwen4_dims;
     const cd = d.convDim();
     const vd = d.valueDim();
     const nv = d.n_v_heads;
     const out: GdnOutputs = .{
         .o = try a.alloc(f32, @as(usize, tokens) * vd),
-        .state = try a.dupe(f32, in.state0),
-        .conv = try a.dupe(f32, in.conv0),
+        .state = try fusedRegionCopies(a, in.state0, regions),
+        .conv = try fusedRegionCopies(a, in.conv0, regions),
     };
     const row = try a.alloc(f32, cd + vd);
     for (0..tokens) |t| {
+        const region = t % regions;
         @memcpy(row, in.qkv_gate[t * (cd + vd) ..][0 .. cd + vd]);
         const qg = gdn.splitQkvGate(d, row);
         const ba = gdn.splitBetaAlpha(d, in.beta_alpha[t * 2 * nv ..][0 .. 2 * nv]);
@@ -374,12 +423,32 @@ fn fusedCpuReference(a: Allocator, in: FusedInputs, tokens: u32) !GdnOutputs {
             in.dt_bias,
             in.ssm_norm,
             gdn_eps,
-            out.state,
-            out.conv,
+            out.state[region * d.stateLen() ..][0..d.stateLen()],
+            out.conv[region * d.convStateLen() ..][0..d.convStateLen()],
             out.o[t * vd ..][0..vd],
         );
     }
     return out;
+}
+
+/// `regions` copies of `one`, back to back: the first state of each region.
+fn fusedRegionCopies(a: Allocator, one: []const f32, regions: u32) ![]f32 {
+    std.debug.assert(regions >= 1 and regions <= qwen4_gdn_layers);
+    std.debug.assert(one.len * regions * @sizeOf(f32) <= regions_bytes_max);
+    const all = try a.alloc(f32, one.len * regions);
+    for (0..regions) |i| {
+        @memcpy(all[i * one.len ..][0..one.len], one);
+    }
+    return all;
+}
+
+/// The fields of a line over more than one region: the regions and the MiB of their state and
+/// conv rings. A line of one region prints no field.
+fn fusedRegionsText(buf: *[64]u8, regions: u32) ![]const u8 {
+    if (regions == 1) return "";
+    const words = regions * (qwen4_dims.stateLen() + qwen4_dims.convStateLen());
+    const mib = @as(f64, @floatFromInt(words * @sizeOf(f32))) / (1024.0 * 1024.0);
+    return std.fmt.bufPrint(buf, "regions={d} state_MiB={d:.2} ", .{ regions, mib });
 }
 
 /// The largest error over the largest value of `want`.

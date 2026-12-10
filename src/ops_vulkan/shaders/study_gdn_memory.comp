@@ -1,0 +1,212 @@
+// study_gdn_memory: the memory form of the Qwen4 GDN step with every float operation pinned, for a
+// study of the native compiler. Only `gpu-selftest gdn --study g1` runs it.
+//
+// What
+//   A copy of `gdn_decode.comp` under FUSED_PROJ and SIGMOID_GATE. Each float local and each
+//   helper result is `precise` under PRECISE, and no other part changes. So the blob shows the
+//   effect of the pin alone against `gdn_decode_fused_sigmoid`. It is also the order reference
+//   of the forms of `study_gdn_hold.comp`.
+//
+// Math
+//   The step of `gdn_decode.comp`. Each sum runs in the order of its loop: the taps in ring order,
+//   then the new input, and the key index i ascending.
+//
+// Schedule
+//   grid       (n_k, 1, 1)
+//   workgroup  128 lanes. Workgroup ki owns key head ki and every vh with vh % n_k = ki.
+//   lane       Lane j owns element j of q, k, and each v, and column j of each state.
+//
+//     pass 1  conv   each lane convolves its q, k, and v channels, then stages q and k in LDS
+//     pass 2  norm   each lane sums q . q and k . k over LDS, then rewrites its q and k elements
+//     pass 3  delta  for each value head, the recurrence, then the gated norm through `osh`
+//
+// Memory
+//   qsh, ksh, osh: 128 f32 each, 1536 B of LDS. Each state word goes to memory between the two
+//   key loops, as in `gdn_decode.comp`.
+//
+// Hardware
+//   The schedule and the loads of `gdn_decode.comp`. A NoContraction mark keeps a multiply and
+//   the add after it apart, so the native compiler can fuse no pair of this blob.
+//
+// Numerics
+//   Tolerance: `GdnDecode` declares `.relative = 1e-4` against `gdn.step`. The GPU `exp`,
+//   sigmoid, silu, and `inversesqrt` differ from the CPU intrinsics.
+//
+// Bindings
+//   0     readonly   f32  qkv[rows * (convDim + value_dim)]  q | k | v | z of each batched row
+//   1     readonly   f32  beta_alpha[rows * 2 * n_v]         beta_in | alpha of each batched row
+//   2     readonly   f32  conv_w[K * convDim]                depthwise conv weights, [c * K + tap]
+//   3     readonly   f32  ssm_a[n_v]                         already -exp(A_log), no batch row
+//   4     readonly   f32  dt_bias[n_v]                       no batch row
+//   5     readonly   f32  ssm_norm[D]                        gated-RMSNorm weight
+//   6     readwrite  f32  state[n_v * D * D]                 per slot, [vh * D * D + i * D + j]
+//   7     readwrite  f32  conv_state[(K-1) * convDim]        per slot ring, [t * convDim + c]
+//   8     writeonly  f32  o_out[rows * value_dim]            readout, tiled head order
+//   push  uint D, K, n_k, n_v, float eps, uint n_tokens, row0, state_off, conv_off
+//
+// Defines
+//   PRECISE  every float local and helper result is `precise`. Without it the copy is open.
+
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// -- configuration ----------------------------------------------------------
+#ifdef PRECISE
+#define PREC precise
+#else
+#define PREC
+#endif
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0)  readonly  buffer B0  { float qkv[]; };
+layout(std430, set = 0, binding = 1)  readonly  buffer B1  { float beta_alpha[]; };
+layout(std430, set = 0, binding = 2)  readonly  buffer B2  { float conv_w[]; };
+layout(std430, set = 0, binding = 3)  readonly  buffer B3  { float ssm_a[]; };
+layout(std430, set = 0, binding = 4)  readonly  buffer B4  { float dt_bias[]; };
+layout(std430, set = 0, binding = 5)  readonly  buffer B5  { float ssm_norm[]; };
+layout(std430, set = 0, binding = 6)            buffer B6  { float state[]; };
+layout(std430, set = 0, binding = 7)            buffer B7  { float conv_state[]; };
+layout(std430, set = 0, binding = 8)  writeonly buffer B8  { float o_out[]; };
+
+layout(push_constant) uniform Params {
+    uint  D;
+    uint  K;
+    uint  n_k;
+    uint  n_v;
+    float eps;
+    uint  n_tokens;
+    uint  row0;
+    uint  state_off;
+    uint  conv_off;
+} p;
+
+const uint MAX_V_PER_K = 8u;
+
+#define QKV_STRIDE (convDim + value_dim)
+#define AB_STRIDE (2u * p.n_v)
+#define Z_AT(vh) qkv[qkv_off + convDim + (vh) * D + j]
+#define ALPHA_AT(vh) beta_alpha[ab_off + p.n_v + (vh)]
+#define BETA_AT(vh) beta_alpha[ab_off + (vh)]
+
+shared float qsh[128];
+shared float ksh[128];
+shared float osh[128];
+
+// -- helpers ----------------------------------------------------------------
+float silu(float x) {
+    PREC float y = x / (1.0 + exp(-x));
+    return y;
+}
+
+float sigmoidf(float x) {
+    PREC float y = 1.0 / (1.0 + exp(-x));
+    return y;
+}
+
+float softplusf(float x) {
+    PREC float y = (x > 20.0) ? x : log(1.0 + exp(x));
+    return y;
+}
+
+float conv_silu(uint c, uint qkv_off, uint K, uint convDim) {
+    float xin = qkv[qkv_off + c];
+    PREC float acc = 0.0;
+    for (uint t = 0u; t + 1u < K; t++) {
+        acc += conv_w[c * K + t] * conv_state[p.conv_off + t * convDim + c];
+    }
+
+    acc += conv_w[c * K + (K - 1u)] * xin;
+    for (uint t = 0u; t + 2u < K; t++) {
+        conv_state[p.conv_off + t * convDim + c] = conv_state[p.conv_off + (t + 1u) * convDim + c];
+    }
+
+    conv_state[p.conv_off + (K - 2u) * convDim + c] = xin;
+    return silu(acc);
+}
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint ki = gl_WorkGroupID.x;
+    uint j = gl_LocalInvocationID.x;
+    uint D = p.D;
+    uint K = p.K;
+    uint key_dim = p.n_k * D;
+    uint value_dim = p.n_v * D;
+    uint convDim = 2u * key_dim + value_dim;
+    uint v_per_k = p.n_v / p.n_k;
+    float eps = p.eps;
+
+    for (uint t = 0u; t < p.n_tokens; t++) {
+        uint qkv_off = (p.row0 + t) * QKV_STRIDE;
+        uint v_off   = (p.row0 + t) * value_dim;
+        uint ab_off  = (p.row0 + t) * AB_STRIDE;
+
+        // Pass 1: conv and SiLU of the q and k of this key head and the v of its value heads.
+        float qv = conv_silu(ki * D + j, qkv_off, K, convDim);
+        float kv = conv_silu(key_dim + ki * D + j, qkv_off, K, convDim);
+        float vconv[MAX_V_PER_K];
+        for (uint vk = 0u; vk < v_per_k; vk++) {
+            uint vh = ki + vk * p.n_k;
+            vconv[vk] = conv_silu(2u * key_dim + vh * D + j, qkv_off, K, convDim);
+        }
+
+        qsh[j] = qv;
+        ksh[j] = kv;
+        barrier();
+
+        // Pass 2: L2-norm q and k over the key head, and scale q by 1/sqrt(D) once per key head.
+        PREC float ssq = 0.0;
+        PREC float ssk = 0.0;
+        for (uint i = 0u; i < D; i++) {
+            ssq += qsh[i] * qsh[i];
+            ssk += ksh[i] * ksh[i];
+        }
+
+        PREC float qn = qsh[j] * inversesqrt(ssq + eps) * inversesqrt(float(D));
+        PREC float kn = ksh[j] * inversesqrt(ssk + eps);
+        barrier();  // every lane has read `qsh` and `ksh` before any lane rewrites them
+
+        qsh[j] = qn;
+        ksh[j] = kn;
+        barrier();
+
+        // Pass 3: the recurrence and the gated norm of each value head of this key head.
+        for (uint vk = 0u; vk < v_per_k; vk++) {
+            uint vh = ki + vk * p.n_k;
+            PREC float ga = ALPHA_AT(vh) + dt_bias[vh];
+            PREC float g = ssm_a[vh] * softplusf(ga);
+            float decay = exp(g);
+            float beta = sigmoidf(BETA_AT(vh));
+            uint sbase = p.state_off + vh * D * D;
+
+            PREC float kvmem = 0.0;
+            for (uint i = 0u; i < D; i++) {
+                PREC float sij = state[sbase + i * D + j] * decay;
+                state[sbase + i * D + j] = sij;
+                kvmem += sij * ksh[i];
+            }
+
+            PREC float delta = (vconv[vk] - kvmem) * beta;
+            PREC float oj = 0.0;
+            for (uint i = 0u; i < D; i++) {
+                PREC float sij = state[sbase + i * D + j] + ksh[i] * delta;
+                state[sbase + i * D + j] = sij;
+                oj += sij * qsh[i];
+            }
+
+            osh[j] = oj;
+            barrier();
+
+            PREC float sso = 0.0;
+            for (uint i = 0u; i < D; i++) {
+                sso += osh[i] * osh[i];
+            }
+
+            PREC float invo = inversesqrt(sso / float(D) + eps);
+            PREC float outv = oj * invo * ssm_norm[j] * sigmoidf(Z_AT(vh));
+            o_out[v_off + vh * D + j] = outv;
+            barrier();  // every lane is done with `osh` before the next head or token reuses it
+        }
+    }
+}

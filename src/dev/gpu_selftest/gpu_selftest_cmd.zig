@@ -19,11 +19,13 @@ const args = zigferencer.cli.args;
 
 const gpu_selftest_attn = @import("gpu_selftest_attn.zig");
 const gpu_selftest_gdn = @import("gpu_selftest_gdn.zig");
+const gpu_selftest_gdn_study = @import("gpu_selftest_gdn_study.zig");
 const gpu_selftest_matmul = @import("gpu_selftest_matmul.zig");
 const gpu_selftest_roof = @import("gpu_selftest_roof.zig");
 const gpu_selftest_span = @import("gpu_selftest_span.zig");
 const gpu_selftest_moe = @import("gpu_selftest_moe.zig");
 const gpu_selftest_gated = @import("gpu_selftest_gated.zig");
+const gpu_selftest_epi_study = @import("gpu_selftest_epi_study.zig");
 const rate_mod = @import("gpu_selftest_rate.zig");
 
 // -- types ------------------------------------------------------------------
@@ -54,8 +56,10 @@ const Flags = struct {
         \\rates. moe --study q2down runs the study forms of the grouped Q2_0 down
         \\in place of the check, and moe --study kq the study forms of the Q4_K
         \\gate-up of Qwen4-35B-A3B. gated times chains of the gated residual epilogues
-        \\of Qwen4-35B-A3B and checks them against the CPU epilogue. attn and
-        \\matmul read no flag, and gdn reads --chain and --repeat alone.
+        \\of Qwen4-35B-A3B and checks them against the CPU epilogue, and gated
+        \\--study e0 runs the study forms of the epilogues and of the top k. attn
+        \\and matmul read no flag, and gdn reads --chain and --repeat. gdn --study
+        \\g1 runs the study forms of the Qwen4 GDN step in place of the check.
         \\
         ,
     };
@@ -70,14 +74,17 @@ const Flags = struct {
             .default = std.fmt.comptimePrint("{d}", .{gpu_selftest_roof.roof_mib_default}),
         },
         .dump_isa = args.Doc{
-            .text = "roof, moe: write the statistics and the driver ISA of each kernel\n" ++
-                "to DIR/roof-<kernel>.txt, DIR/q2down-<form>.txt with --study q2down,\n" ++
-                "DIR/kq-<form>.txt with --study kq, or DIR/prod-<blob>.txt with no\n" ++
-                "study, and run no dispatch",
+            .text = "roof, moe, gdn, gated: write the statistics and the driver ISA of\n" ++
+                "each kernel to DIR/roof-<kernel>.txt, DIR/q2down-<form>.txt with\n" ++
+                "--study q2down, DIR/kq-<form>.txt with --study kq, or\n" ++
+                "DIR/prod-<blob>.txt with no study, and run no dispatch. gdn: with\n" ++
+                "--study g1, DIR/g1-<form>.txt. gated: with --study e0,\n" ++
+                "DIR/e0-<form>.txt",
             .value = "DIR",
         },
         .study = args.Doc{
-            .text = "moe: run the study NAME in place of the check (q2down, kq)",
+            .text = "moe, gdn, gated: run the study NAME in place of the check\n" ++
+                "(moe: q2down, kq. gdn: g1. gated: e0)",
             .value = "NAME",
         },
         .chain = args.Doc{
@@ -113,6 +120,14 @@ pub fn run(ctx: context.Context) !void {
     }
 
     if (std.mem.eql(u8, which, "gdn")) {
+        if (flags.study) |study| {
+            return gpu_selftest_gdn_study.studyCheck(ctx, .{
+                .study = study,
+                .repeat = flags.repeat,
+                .chain = flags.chain,
+                .dump_isa = flags.dump_isa,
+            });
+        }
         return gpu_selftest_gdn.gdnCheck(ctx, .{ .repeat = flags.repeat, .chain = flags.chain });
     }
 
@@ -142,6 +157,14 @@ pub fn run(ctx: context.Context) !void {
     }
 
     if (std.mem.eql(u8, which, "gated")) {
+        if (flags.study) |name| {
+            return gpu_selftest_epi_study.studyCheck(ctx, name, .{
+                .repeat = flags.repeat,
+                .seed = flags.seed,
+                .chain = flags.chain,
+                .dump_isa = flags.dump_isa,
+            });
+        }
         return gpu_selftest_gated.gatedCheck(ctx, .{
             .repeat = flags.repeat,
             .seed = flags.seed,

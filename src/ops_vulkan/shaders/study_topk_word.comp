@@ -1,0 +1,284 @@
+// study_topk_word: the word form of the softmax router top k, for a study of the native compiler.
+// It gives the ids, the weights, and the one-row group arrays of the production blobs.
+//
+// What
+//   A copy of `moe_topk.comp` under SOFTMAX in which each key becomes one 32-bit word whose integer
+//   order is the rank order of the production kernel. A lane walks the words once for both of its
+//   experts. With `write_groups` 1, a dispatch of one row also writes the arrays of `moe_groups`.
+//
+// Math
+//   The word of a key with the bits b:
+//
+//     NaN (exponent all ones, mantissa not 0)   0
+//     b = 0x80000000 (-0)                       0x80000000, the word of +0
+//     sign bit set                              ~b
+//     sign bit clear                            b | 0x80000000
+//
+//   The map is strictly monotone on the keys that are not NaN, with -0 and +0 as one key, and
+//   each such word is at least 0x007FFFFF, the word of -inf. So the rank of production is
+//
+//     rank(e) = #{j : w_j > w_e} + #{j < e : w_j == w_e}
+//
+//   The pads up to a multiple of WALK_STEP take word 0 and an id above every expert. One row of k
+//   distinct picks: offsets[e] = #{r : ids[r] < e}, offsets[E] = k, slot(r) = #{r' : ids[r'] <
+//   ids[r]}, order[slot(r)] = r, used[0] = k, used[1 + slot(r)] = ids[r].
+//
+// Schedule
+//   grid       (rows, 1, 1). Workgroup r owns row r.
+//   workgroup  128 lanes. Lane L owns the experts L and L + 128.
+//
+//     pass 1  words    each lane writes the words of its experts and of the pads to LDS
+//     pass 2  ranks    each lane walks the words, WALK_READS uvec4 reads a step, for both experts
+//     pass 3  q        lanes i < k take q_i of pick i
+//     pass 4  sum      lane 0 adds the q in rank order
+//     pass 5  weights  lanes i < k divide. With `write_groups`, the lanes write the group arrays.
+//
+// Memory
+//   LDS at EXPERTS_MAX = 256 and USED_MAX = 16. The driver limit is 32 KiB.
+//
+//     lds_words   [64] uvec4  1 KiB  the word of each expert
+//     lds_ids     [16] u32    64 B   the picks in rank order
+//     lds_picked  [16] f32    64 B   the logit of each pick
+//     lds_q       [16] f32    64 B   q of each pick, and lds_total the sum
+//
+// Hardware
+//   Pass 2: every lane reads the same uvec4 at each step, so the LDS read is one broadcast. A lane
+//   does experts / 4 reads and 2 * experts integer compares, with no branch in the walk.
+//
+// Numerics
+//   Tolerance: `MoeTopK` declares `.relative = 1e-6` on the weights against `routeWeights`. The
+//   ids and the group arrays are integers. The weights take the operations of the production
+//   kernel in the same order on the same logits, so they keep its bits.
+//
+// Bindings
+//   0     readonly   f32   logits[logits_off + rows * logits_stride]
+//   1     unused           the bias binding of the sigmoid form
+//   2     writeonly  u32   ids[ids_off + rows * used]
+//   3     writeonly  f32   weights[weights_off + rows * used]
+//   4     writeonly  u32   offsets[experts + 1], with write_groups
+//   5     writeonly  u32   order[used], with write_groups
+//   6     writeonly  u32   used[1 + experts], with write_groups
+//   push  uint experts, used, float scale, uint logits_off, ids_off, weights_off,
+//         logits_stride, write_groups
+//
+// Defines
+//   EXPERTS_MAX  the most experts, from `limits.moe_experts_max`, 2 per lane at most
+//   USED_MAX     the most picks of a row, from `limits.moe_used_max`
+
+#version 450
+
+// -- configuration ----------------------------------------------------------
+// The shader table gives the same values to the host wrapper that refuses a larger router.
+#if !defined(EXPERTS_MAX) || !defined(USED_MAX)
+#error "EXPERTS_MAX and USED_MAX must come from the build (the vulkan_shaders table)"
+#endif
+
+#extension GL_EXT_control_flow_attributes : require
+#define LANES 128u
+#define WALK_READS 4u
+#define WALK_STEP (4u * WALK_READS)
+#define SIGN_BIT 0x80000000u
+#define EXP_BITS 0x7F800000u
+#define MANT_BITS 0x007FFFFFu
+
+// The build defines carry a `u` suffix that `#if` does not accept, so a failed bound is an
+// array of size 0 in an unused type: a compile error that names the bound that failed.
+struct ExpertsMaxMustBe2PerLane {
+    int at[EXPERTS_MAX <= 2u * LANES ? 1 : 0];
+};
+
+struct ExpertsMaxMustFillWalkSteps {
+    int at[EXPERTS_MAX % WALK_STEP == 0u ? 1 : 0];
+};
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer LogitsBuf {
+    float data[];
+} logits_buf;
+
+layout(std430, set = 0, binding = 2) writeonly buffer IdsBuf {
+    uint data[];
+} ids_buf;
+
+layout(std430, set = 0, binding = 3) writeonly buffer WeightsBuf {
+    float data[];
+} weights_buf;
+
+layout(std430, set = 0, binding = 4) writeonly buffer OffsetsBuf {
+    uint data[];
+} offsets_buf;
+
+layout(std430, set = 0, binding = 5) writeonly buffer OrderBuf {
+    uint data[];
+} order_buf;
+
+layout(std430, set = 0, binding = 6) writeonly buffer UsedBuf {
+    uint data[];
+} used_buf;
+
+layout(push_constant) uniform Params {
+    uint experts;
+    uint used;
+    float scale;
+    uint logits_off;
+    uint ids_off;
+    uint weights_off;
+    uint logits_stride;
+    uint write_groups;
+} params;
+
+shared uvec4 lds_words[EXPERTS_MAX / 4u];
+shared uint lds_ids[USED_MAX];
+shared float lds_picked[USED_MAX];
+shared float lds_q[USED_MAX];
+shared float lds_total[1];
+
+// -- helpers ----------------------------------------------------------------
+
+// The word of a key: the NaN test reads the bits, so no float control can fold it.
+uint keyWord(uint b) {
+    bool nan = (b & EXP_BITS) == EXP_BITS && (b & MANT_BITS) != 0u;
+    uint c = b == SIGN_BIT ? 0u : b;
+    uint word = (c & SIGN_BIT) != 0u ? ~c : (c | SIGN_BIT);
+    return nan ? 0u : word;
+}
+
+// 1 when expert j with word wj comes before expert e with word we.
+uint before(uint wj, uint j, uint we, uint e) {
+    return uint(wj > we) | (uint(wj == we) & uint(j < e));
+}
+
+// The picks of the row with an expert below x. The picks are distinct.
+uint picksBelow(uint x, uint used) {
+    uint count = 0u;
+    for (uint r = 0u; r < used; ++r) {
+        count += uint(lds_ids[r] < x);
+    }
+
+    return count;
+}
+
+#define WALK_WORD(c) \
+    rank0 += before(v[c], j + (c), word0, e0); \
+    rank1 += before(v[c], j + (c), word1, e1);
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint local = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint experts = params.experts;
+    uint used = params.used;
+    uint padded = (experts + WALK_STEP - 1u) / WALK_STEP * WALK_STEP;
+    uint base = params.logits_off + row * params.logits_stride;
+    uint e0 = local;
+    uint e1 = local + LANES;
+
+    // Every pick has a defined value before pass 3 reads it.
+    for (uint i = local; i < USED_MAX; i += LANES) {
+        lds_ids[i] = 0u;
+    }
+
+    // Pass 1: the word of each expert of this lane. A pad takes word 0.
+    float key0 = 0.0;
+    float key1 = 0.0;
+    uint word0 = 0u;
+    uint word1 = 0u;
+    if (e0 < experts) {
+        key0 = logits_buf.data[base + e0];
+        word0 = keyWord(floatBitsToUint(key0));
+    }
+
+    if (e1 < experts) {
+        key1 = logits_buf.data[base + e1];
+        word1 = keyWord(floatBitsToUint(key1));
+    }
+
+    if (e0 < padded) {
+        lds_words[e0 / 4u][e0 % 4u] = word0;
+    }
+
+    if (e1 < padded) {
+        lds_words[e1 / 4u][e1 % 4u] = word1;
+    }
+
+    barrier();
+
+    // Pass 2: the rank of each expert of this lane. An expert in the first k writes its id.
+    uint rank0 = 0u;
+    uint rank1 = 0u;
+    for (uint q = 0u; q < padded / 4u; q += WALK_READS) {
+        [[unroll]] for (uint i = 0u; i < WALK_READS; ++i) {
+            uvec4 v = lds_words[q + i];
+            uint j = 4u * (q + i);
+            WALK_WORD(0)
+            WALK_WORD(1)
+            WALK_WORD(2)
+            WALK_WORD(3)
+        }
+    }
+
+    if (e0 < experts && rank0 < used) {
+        lds_ids[rank0] = e0;
+        lds_picked[rank0] = key0;
+        ids_buf.data[params.ids_off + row * used + rank0] = e0;
+    }
+
+    if (e1 < experts && rank1 < used) {
+        lds_ids[rank1] = e1;
+        lds_picked[rank1] = key1;
+        ids_buf.data[params.ids_off + row * used + rank1] = e1;
+    }
+
+    barrier();
+
+    // Pass 3: q of each pick from its logit and the logit of rank 0, as the production lane 0.
+    if (local < used) {
+        precise float q = exp(lds_picked[local] - lds_picked[0]);
+        lds_q[local] = q;
+    }
+
+    barrier();
+
+    // Pass 4: the sum of the picked q in rank order.
+    if (local == 0u) {
+        precise float sum = 0.0;
+        for (uint i = 0u; i < used; ++i) {
+            sum += lds_q[i];
+        }
+
+        lds_total[0] = sum;
+    }
+
+    barrier();
+
+    // Pass 5: each weight, then the group arrays of one row of distinct picks.
+    if (local < used) {
+        precise float w = lds_q[local] / lds_total[0];
+        w = w * params.scale;
+        weights_buf.data[params.weights_off + row * used + local] = w;
+    }
+
+    if (params.write_groups == 0u) return;
+
+    if (e0 < experts) {
+        offsets_buf.data[e0] = picksBelow(e0, used);
+    }
+
+    if (e1 < experts) {
+        offsets_buf.data[e1] = picksBelow(e1, used);
+    }
+
+    if (local == 0u) {
+        offsets_buf.data[experts] = used;
+        used_buf.data[0] = used;
+    }
+
+    if (local < used) {
+        uint id = lds_ids[local];
+        uint slot = picksBelow(id, used);
+        order_buf.data[slot] = local;
+        used_buf.data[1u + slot] = id;
+    }
+}

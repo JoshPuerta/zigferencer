@@ -1,0 +1,445 @@
+// study_epi_hold: the hold form of the gated residual epilogue, for a study of the native compiler.
+// Each form gives the bits of `gated_residual_epilogue` or of its FFN_SUM blob.
+//
+// What
+//   A copy of `gated_residual_epilogue.comp` in which each lane loads each value once, before its
+//   first store, in straight-line code. The command `gpu-selftest gated --study e0` runs the plain
+//   form, FFN form A (every pick written out), and FFN form B (a rolled loop over the picks).
+//
+// Math
+//   The operations and their order are those of `gated_residual_epilogue.comp`:
+//
+//     w_s      = 2 * (1 / (1 + exp(-(p[R + s] / S))))
+//     a_j      = (0 + rw_0 * down_0j) + rw_1 * down_1j + ...      FFN_SUM, rank ascending
+//     a_j      = a_j + (1 / (1 + exp(-router[256]))) * shared_j   FFN_SUM
+//     H_sj     = a_j                                               source embed
+//     H_sj     = H_sj + a_j * w_s                                  source unit
+//     ss_s     = sum_j H_sj^2                                      t ascending, then a tree
+//     Hn_sj    = (H_sj * (1 / sqrt(ss_s / d + eps))) * norm_w_sj   when norm is 1
+//
+//   A held value is the value that the production lane loads at the same step, so each result
+//   keeps the bits of the production blob.
+//
+// Schedule
+//   The grid, the workgroup, the lane map, and the tree are those of the production kernel.
+//
+//     pass 1  load   the inject outputs, a_j or the picks, and H of 4 streams and 8 trips
+//     pass 1  write  the new H, its stores, the squares, then the loads of the norm weight
+//     pass 2  tree   8 levels fold the 4 columns of partials, one barrier a level
+//     pass 3  norm   Hn from the held H
+//
+//   A push with d > 256 * HOLD_TRIPS, or with used > HOLD_PICKS under FFN_SUM, takes the reload
+//   path: the loops of the production kernel with the stream loop written out.
+//   HOLD_PICK_LOOP (form B) loads the picks in a rolled loop to `used`, before the loads of H.
+//
+// Memory
+//   LDS holds one column of 256 partials a stream, as the production kernel.
+//
+//     lds_sum  [STREAMS * 256] f32  4 KiB
+//
+//   A lane holds 32 H, 32 norm weights, and 8 a_j. Form A adds 64 downs, 8 route weights, and 8
+//   shared values before the first store. Form B holds 8 sums and 8 downs across its pick loop.
+//
+// Hardware
+//   No private array takes a run-time index, so no compiler has cause to put one in scratch
+//   memory. Every load of pass 1 comes before the first store of H, so no load waits for a store
+//   to an address that the compiler cannot tell apart.
+//
+// Numerics
+//   Tolerance: `GatedResidualEpilogue` declares `.relative = 1e-4`, the bound of the norm. Each
+//   form must give the bits of its production blob, and the selftest counts the words that
+//   differ. Every add and multiply is `precise`. No unroll hint: the macros write each loop out,
+//   because the unroll of `spirv-opt` drops NoContraction.
+//
+// Bindings
+//   0     readonly   f32  a[]           row i at a_off + i * a_rstride: unit output or embedding
+//   1     readonly   f32  proj[]        row i at i * p_rstride: R down, then S inject outputs
+//   2     readonly   f32  norm_w[S * d] the norm weight of the next unit, stream s at s * d
+//   3     readwrite  f32  h[rows * S * d]
+//   4     writeonly  f32  hn[rows * S * d]
+//   FFN_SUM: 0 downs, 1 route_w, 2 shared, 3 router, 4 proj, 5 norm_w, 6 h, 7 hn.
+//   0     readonly   f32  downs[rows * k * d]   pair i * k + r at (i * k + r) * d
+//   1     readonly   f32  route_w[rows * k]     the route weights, rank order
+//   2     readonly   f32  shared[rows * d]      the shared expert down
+//   3     readonly   f32  router[]              row i at i * router_rstride, gate at router_col
+//   5     readonly   f32  norm_w[S * d]
+//   6     readwrite  f32  h[rows * S * d]
+//   7     writeonly  f32  hn[rows * S * d]
+//   push  uint d, streams, rank, source, norm, a_off, a_rstride, p_rstride, used,
+//         router_rstride, router_col, float eps. source: 0 embed, 1 unit, 2 none.
+//
+// Defines
+//   FFN_SUM         a_j is the expert sum and the gated shared expert. Source must be unit.
+//   HOLD_PICK_LOOP  FFN_SUM form B: the picks in a rolled loop that adds into 8 sums.
+
+#version 450
+
+// -- configuration ----------------------------------------------------------
+// `gated_residual.lanes` and `gated_residual.streams` hold the same values on the host.
+#define LANES 256u
+#define STREAMS 4u
+#define SOURCE_EMBED 0u
+#define SOURCE_UNIT 1u
+#define HOLD_TRIPS 8u
+#define HOLD_PICKS 8u
+
+#define EACH_TRIP(F) F(0u) F(1u) F(2u) F(3u) F(4u) F(5u) F(6u) F(7u)
+#define EACH_STREAM(F) F(0u) F(1u) F(2u) F(3u)
+#define EACH_STREAM_OF(F, t) F(t, 0u) F(t, 1u) F(t, 2u) F(t, 3u)
+#define EACH_PICK_OF(F, t) F(0u, t) F(1u, t) F(2u, t) F(3u, t) F(4u, t) F(5u, t) F(6u, t) F(7u, t)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+#ifdef FFN_SUM
+layout(std430, set = 0, binding = 0) readonly buffer DownsBuf {
+    float data[];
+} downs_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer RouteBuf {
+    float data[];
+} route_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer SharedBuf {
+    float data[];
+} shared_buf;
+
+layout(std430, set = 0, binding = 3) readonly buffer RouterBuf {
+    float data[];
+} router_buf;
+
+layout(std430, set = 0, binding = 4) readonly buffer ProjBuf {
+    float data[];
+} proj_buf;
+
+layout(std430, set = 0, binding = 5) readonly buffer NormBuf {
+    float data[];
+} norm_buf;
+
+layout(std430, set = 0, binding = 6) buffer HBuf {
+    float data[];
+} h_buf;
+
+layout(std430, set = 0, binding = 7) writeonly buffer HnBuf {
+    float data[];
+} hn_buf;
+#else
+layout(std430, set = 0, binding = 0) readonly buffer ABuf {
+    float data[];
+} a_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer ProjBuf {
+    float data[];
+} proj_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer NormBuf {
+    float data[];
+} norm_buf;
+
+layout(std430, set = 0, binding = 3) buffer HBuf {
+    float data[];
+} h_buf;
+
+layout(std430, set = 0, binding = 4) writeonly buffer HnBuf {
+    float data[];
+} hn_buf;
+#endif
+
+layout(push_constant) uniform Params {
+    uint d;
+    uint streams;
+    uint rank;
+    uint source;
+    uint norm;
+    uint a_off;
+    uint a_rstride;
+    uint p_rstride;
+    uint used;
+    uint router_rstride;
+    uint router_col;
+    float eps;
+} params;
+
+shared float lds_sum[STREAMS * LANES];
+
+// -- helpers ----------------------------------------------------------------
+
+// The inject weight of one stream from its loaded output, in the order of `injectWeights`.
+float injectWeightOf(float p) {
+    precise float x = p / float(params.streams);
+    precise float den = 1.0 + exp(-x);
+    precise float w = 2.0 * (1.0 / den);
+    return w;
+}
+
+#ifdef FFN_SUM
+// The gate of the shared expert from its loaded logit, in the order of `moe.addSharedExpert`.
+float sharedGateOf(float z) {
+    precise float den = 1.0 + exp(-z);
+    precise float gate = 1.0 / den;
+    return gate;
+}
+
+// The reload path: the output of the MoE unit at entry j, as the production kernel.
+float unitValue(uint row, uint j, float gate) {
+    uint d = params.d;
+    uint k = params.used;
+    precise float acc = 0.0;
+    for (uint r = 0u; r < k; r++) {
+        precise float term = route_buf.data[row * k + r] * downs_buf.data[(row * k + r) * d + j];
+        acc = acc + term;
+    }
+
+    precise float shared_term = gate * shared_buf.data[row * d + j];
+    precise float sum = acc + shared_term;
+    return sum;
+}
+#else
+float unitValue(uint row, uint j, float gate) {
+    return a_buf.data[params.a_off + row * params.a_rstride + j];
+}
+#endif
+
+// The entry of trip t of this lane, and whether the row holds it. The host asserts d % 256 == 0.
+#define TRIP_J(t) (local + (t) * LANES)
+#define TRIP_ON(t) ((t) * LANES < d)
+#define HELD(t, s) ((t) * STREAMS + (s))
+
+#define LOAD_P(s) \
+    if (params.source == SOURCE_UNIT) { \
+        held_p[s] = proj_buf.data[row * params.p_rstride + params.rank + (s)]; \
+    }
+
+#define ZERO_A(t) held_a[t] = 0.0;
+#define ZERO_PART(s) part[s] = 0.0;
+#define ZERO_SUM(t) held_sum[t] = 0.0;
+
+#define LOAD_A(t) \
+    if (TRIP_ON(t) && takes_a) { \
+        held_a[t] = a_buf.data[params.a_off + row * params.a_rstride + TRIP_J(t)]; \
+    }
+
+#define WEIGHT_OF(s) held_w[s] = params.source == SOURCE_UNIT ? injectWeightOf(held_p[s]) : 0.0;
+
+#define LOAD_H(t, s) \
+    if (TRIP_ON(t)) { \
+        held_h[HELD(t, s)] = h_buf.data[h_off + (s) * d + TRIP_J(t)]; \
+    }
+#define LOAD_H_TRIP(t) EACH_STREAM_OF(LOAD_H, t)
+
+#define LOAD_NORM_W(t, s) \
+    if (TRIP_ON(t)) { \
+        held_nw[HELD(t, s)] = norm_buf.data[(s) * d + TRIP_J(t)]; \
+    }
+#define LOAD_NORM_W_TRIP(t) EACH_STREAM_OF(LOAD_NORM_W, t)
+
+// Pass 1 of one held entry: the order of the production lane, then the store and the square.
+#define WRITE_HELD(t, s) \
+    if (TRIP_ON(t)) { \
+        precise float hv = held_h[HELD(t, s)]; \
+        if (params.source == SOURCE_EMBED) { \
+            hv = held_a[t]; \
+        } else if (params.source == SOURCE_UNIT) { \
+            precise float term = held_a[t] * held_w[s]; \
+            hv = hv + term; \
+        } \
+        h_buf.data[h_off + (s) * d + TRIP_J(t)] = hv; \
+        held_h[HELD(t, s)] = hv; \
+        precise float sq = hv * hv; \
+        precise float next = part[s] + sq; \
+        part[s] = next; \
+    }
+#define WRITE_HELD_TRIP(t) EACH_STREAM_OF(WRITE_HELD, t)
+
+// Pass 1 of the reload path at entry j: the inner stream loop of the production kernel.
+#define WRITE_RELOAD(s) \
+    { \
+        uint at = h_off + (s) * d + j; \
+        precise float hv = h_buf.data[at]; \
+        if (params.source == SOURCE_EMBED) { \
+            hv = a; \
+        } else if (params.source == SOURCE_UNIT) { \
+            precise float term = a * held_w[s]; \
+            hv = hv + term; \
+        } \
+        h_buf.data[at] = hv; \
+        precise float sq = hv * hv; \
+        precise float next = part[s] + sq; \
+        part[s] = next; \
+    }
+
+#define PART_TO_LDS(s) lds_sum[(s) * LANES + local] = part[s];
+
+#define INV_OF(s) \
+    { \
+        precise float mean = lds_sum[(s) * LANES] / float(d) + params.eps; \
+        inv[s] = 1.0 / sqrt(mean); \
+    }
+
+#define NORM_HELD(t, s) \
+    if (TRIP_ON(t)) { \
+        precise float x = held_h[HELD(t, s)] * inv[s]; \
+        precise float y = x * held_nw[HELD(t, s)]; \
+        hn_buf.data[h_off + (s) * d + TRIP_J(t)] = y; \
+    }
+#define NORM_HELD_TRIP(t) EACH_STREAM_OF(NORM_HELD, t)
+
+#define NORM_RELOAD(s) \
+    { \
+        uint at = h_off + (s) * d + j; \
+        precise float x = h_buf.data[at] * inv[s]; \
+        precise float y = x * norm_buf.data[(s) * d + j]; \
+        hn_buf.data[at] = y; \
+    }
+
+#ifdef FFN_SUM
+#define LOAD_SHARED(t) \
+    if (TRIP_ON(t)) { \
+        held_shared[t] = shared_buf.data[row * d + TRIP_J(t)]; \
+    }
+
+// The unit value of trip t from the held sum of the picks: the shared add of `unitValue`.
+#define UNIT_FROM_SUM(t) \
+    if (TRIP_ON(t)) { \
+        precise float shared_term = gate * held_shared[t]; \
+        precise float sum = held_sum[t] + shared_term; \
+        held_a[t] = sum; \
+    }
+
+#ifdef HOLD_PICK_LOOP
+// Form B: one pick adds its term into the sum of each trip.
+#define PICK_ADD(t) \
+    if (TRIP_ON(t)) { \
+        precise float term = rw * downs_buf.data[(row * k + r) * d + TRIP_J(t)]; \
+        precise float next = held_sum[t] + term; \
+        held_sum[t] = next; \
+    }
+#else
+#define LOAD_RW(r, t) \
+    if ((r) < k) { \
+        held_rw[r] = route_buf.data[row * k + (r)]; \
+    }
+
+#define LOAD_DOWN(r, t) \
+    if ((r) < k && TRIP_ON(t)) { \
+        held_down[(r) * HOLD_TRIPS + (t)] = downs_buf.data[(row * k + (r)) * d + TRIP_J(t)]; \
+    }
+#define LOAD_DOWN_TRIP(t) EACH_PICK_OF(LOAD_DOWN, t)
+
+// Form A: the sum of the picks of trip t from zero, rank ascending, as `unitValue`.
+#define PICK_TERM(r, t) \
+    if ((r) < k) { \
+        precise float term = held_rw[r] * held_down[(r) * HOLD_TRIPS + (t)]; \
+        precise float next = acc + term; \
+        acc = next; \
+    }
+#define SUM_PICKS(t) \
+    if (TRIP_ON(t)) { \
+        precise float acc = 0.0; \
+        EACH_PICK_OF(PICK_TERM, t) \
+        held_sum[t] = acc; \
+    }
+#endif
+#endif
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint local = gl_LocalInvocationID.x;
+    uint d = params.d;
+    uint n_streams = params.streams;
+    uint h_off = row * n_streams * d;
+    bool takes_a = params.source == SOURCE_UNIT || params.source == SOURCE_EMBED;
+
+#ifdef FFN_SUM
+    uint k = params.used;
+    bool hold = d <= HOLD_TRIPS * LANES && k <= HOLD_PICKS;
+    float gate_z = router_buf.data[row * params.router_rstride + params.router_col];
+#else
+    bool hold = d <= HOLD_TRIPS * LANES;
+    float gate = 0.0;
+#endif
+
+    float held_p[STREAMS];
+    float held_w[STREAMS];
+    float held_a[HOLD_TRIPS];
+    float held_h[HOLD_TRIPS * STREAMS];
+    float held_nw[HOLD_TRIPS * STREAMS];
+    float part[STREAMS];
+    EACH_STREAM(LOAD_P)
+    EACH_TRIP(ZERO_A)
+    EACH_STREAM(ZERO_PART)
+
+    // Pass 1: every load of the lane, then the new H of each stream, its store, and its square.
+    if (hold) {
+#ifdef FFN_SUM
+        float held_sum[HOLD_TRIPS];
+        float held_shared[HOLD_TRIPS];
+#ifdef HOLD_PICK_LOOP
+        EACH_TRIP(ZERO_SUM)
+        for (uint r = 0u; r < k; r++) {
+            float rw = route_buf.data[row * k + r];
+            EACH_TRIP(PICK_ADD)
+        }
+
+        EACH_TRIP(LOAD_SHARED)
+        EACH_TRIP(LOAD_H_TRIP)
+#else
+        float held_rw[HOLD_PICKS];
+        float held_down[HOLD_PICKS * HOLD_TRIPS];
+        EACH_PICK_OF(LOAD_RW, 0u)
+        EACH_TRIP(LOAD_DOWN_TRIP)
+        EACH_TRIP(LOAD_SHARED)
+        EACH_TRIP(LOAD_H_TRIP)
+        EACH_TRIP(SUM_PICKS)
+#endif
+        float gate = sharedGateOf(gate_z);
+        EACH_TRIP(UNIT_FROM_SUM)
+#else
+        EACH_TRIP(LOAD_A)
+        EACH_TRIP(LOAD_H_TRIP)
+#endif
+        EACH_STREAM(WEIGHT_OF)
+        EACH_TRIP(WRITE_HELD_TRIP)
+        if (params.norm != 0u) {
+            EACH_TRIP(LOAD_NORM_W_TRIP)
+        }
+    } else {
+#ifdef FFN_SUM
+        float gate = sharedGateOf(gate_z);
+#endif
+        EACH_STREAM(WEIGHT_OF)
+        for (uint j = local; j < d; j += LANES) {
+            float a = takes_a ? unitValue(row, j, gate) : 0.0;
+            EACH_STREAM(WRITE_RELOAD)
+        }
+    }
+
+    EACH_STREAM(PART_TO_LDS)
+    barrier();
+
+    // Pass 2: entry i of each column takes entry i + h at level h.
+    for (uint h = LANES / 2u; h > 0u; h >>= 1) {
+        for (uint e = local; e < n_streams * h; e += LANES) {
+            uint c = e / h;
+            uint i = e - c * h;
+            precise float sum = lds_sum[c * LANES + i] + lds_sum[c * LANES + i + h];
+            lds_sum[c * LANES + i] = sum;
+        }
+
+        barrier();
+    }
+
+    if (params.norm == 0u) return;
+
+    // Pass 3: the norm of each stream from the held H, or from the H that this lane wrote.
+    float inv[STREAMS];
+    EACH_STREAM(INV_OF)
+    if (hold) {
+        EACH_TRIP(NORM_HELD_TRIP)
+    } else {
+        for (uint j = local; j < d; j += LANES) {
+            EACH_STREAM(NORM_RELOAD)
+        }
+    }
+}

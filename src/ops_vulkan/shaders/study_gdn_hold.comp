@@ -1,0 +1,283 @@
+// study_gdn_hold: the hold form and the lanes form of the Qwen4 GDN step, for a study of the
+// native compiler. Only `gpu-selftest gdn --study g1` runs them.
+//
+// What
+//   The step of `study_gdn_memory.comp`, with the state of a value head held in registers. The
+//   hold form keeps the grid of today and holds one value head at a time. The lanes form gives
+//   each value head its own 128 lanes and holds the state for the whole run of tokens. Each form
+//   keeps every operation and every sum order of the memory form.
+//
+// Math
+//   The terms of `study_gdn_memory.comp`. Each sum keeps the order of the memory form: the taps
+//   in ring order, then the new input, and the key index i ascending through `EACH_KEY`.
+//
+//     held_i = held_i * decay            kvmem = kvmem + held_i * k_i    i = 0, 1, ..., 127
+//     delta  = (v - kvmem) * beta
+//     held_i = held_i + k_i * delta      o_j   = o_j + held_i * q_i      i = 0, 1, ..., 127
+//
+//   A store and a load of an f32 give back the same bits. So a state that stays in registers
+//   between two tokens gives the bits of a state that goes to memory between them.
+//
+// Schedule
+//   grid       (n_k, 1, 1)
+//   workgroup  hold: 128 lanes. lanes: 128 * V_PER_K lanes, lane group g = lane / 128.
+//   lane       Lane j of group g owns column j of value head ki + g * n_k. The hold form has
+//              one group and walks the value heads of key head ki in turn.
+//
+//     pass 1  conv   the lanes of group 0 convolve q and k with 4 taps and stage them in LDS
+//     pass 2  norm   the lanes of group 0 sum q . q and k . k over LDS and rewrite q and k
+//     pass 3  delta  each value head: the conv of its v, the two key walks over `held`, and the
+//                    gated norm through the `osh` region of its group
+//
+//   The hold form loads `held` before the walks of each value head and stores it after them.
+//   The lanes form loads `held` once before the token loop and stores it once after it.
+//
+// Memory
+//   qsh, ksh: 128 f32 each. osh: 128 f32 for each group. The lanes form at V_PER_K = 2 takes
+//   2048 B of LDS. `held` is 128 f32 of each lane with constant indexes only.
+//
+// Hardware
+//   Each walk is a macro list, so `held` takes no run-time index and stays in registers. The
+//   conv issues its 7 loads before its first add. The state loads of one value head have no
+//   store before them, so a lane issues them in one wait. The loops that move `held` hold no
+//   float operation, and their unroll keeps every NoContraction mark of the walks.
+//
+// Numerics
+//   Tolerance: `GdnDecode` declares `.relative = 1e-4` against `gdn.step`. Under PRECISE each
+//   form must give the bits of `study_gdn_memory.comp` under PRECISE.
+//
+// Bindings
+//   0     readonly   f32  qkv[rows * (convDim + value_dim)]  q | k | v | z of each batched row
+//   1     readonly   f32  beta_alpha[rows * 2 * n_v]         beta_in | alpha of each batched row
+//   2     readonly   f32  conv_w[4 * convDim]                depthwise conv weights, [c * 4 + tap]
+//   3     readonly   f32  ssm_a[n_v]                         already -exp(A_log), no batch row
+//   4     readonly   f32  dt_bias[n_v]                       no batch row
+//   5     readonly   f32  ssm_norm[D]                        gated-RMSNorm weight
+//   6     readwrite  f32  state[n_v * D * D]                 per slot, [vh * D * D + i * D + j]
+//   7     readwrite  f32  conv_state[3 * convDim]            per slot ring, [t * convDim + c]
+//   8     writeonly  f32  o_out[rows * value_dim]            readout, tiled head order
+//   push  as `study_gdn_memory.comp`. D must be 128 and K must be 4.
+//
+// Defines
+//   PRECISE     every float local and each helper result is `precise`
+//   HEAD_LANES  the lanes form. Without it, the hold form.
+//   V_PER_K     the lane groups of the lanes form: n_v / n_k of the shape that it runs
+
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+// -- configuration ----------------------------------------------------------
+#ifdef PRECISE
+#define PREC precise
+#else
+#define PREC
+#endif
+
+#ifdef HEAD_LANES
+#ifndef V_PER_K
+#error "the lanes form takes V_PER_K from the build"
+#endif
+#define LANES_X (128 * V_PER_K)
+#define GROUP_HEADS 1u
+#else
+#define LANES_X 128
+#define GROUP_HEADS v_per_k
+#endif
+
+layout(local_size_x = LANES_X, local_size_y = 1, local_size_z = 1) in;
+
+const uint HEAD_DIM = 128u;
+const uint CONV_TAPS = 4u;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0)  readonly  buffer B0  { float qkv[]; };
+layout(std430, set = 0, binding = 1)  readonly  buffer B1  { float beta_alpha[]; };
+layout(std430, set = 0, binding = 2)  readonly  buffer B2  { float conv_w[]; };
+layout(std430, set = 0, binding = 3)  readonly  buffer B3  { float ssm_a[]; };
+layout(std430, set = 0, binding = 4)  readonly  buffer B4  { float dt_bias[]; };
+layout(std430, set = 0, binding = 5)  readonly  buffer B5  { float ssm_norm[]; };
+layout(std430, set = 0, binding = 6)            buffer B6  { float state[]; };
+layout(std430, set = 0, binding = 7)            buffer B7  { float conv_state[]; };
+layout(std430, set = 0, binding = 8)  writeonly buffer B8  { float o_out[]; };
+
+layout(push_constant) uniform Params {
+    uint  D;
+    uint  K;
+    uint  n_k;
+    uint  n_v;
+    float eps;
+    uint  n_tokens;
+    uint  row0;
+    uint  state_off;
+    uint  conv_off;
+} p;
+
+#define QKV_STRIDE (convDim + value_dim)
+#define AB_STRIDE (2u * p.n_v)
+#define Z_AT(vh) qkv[qkv_off + convDim + (vh) * D + j]
+#define ALPHA_AT(vh) beta_alpha[ab_off + p.n_v + (vh)]
+#define BETA_AT(vh) beta_alpha[ab_off + (vh)]
+
+// The key indexes 0 to 127 in ascending order.
+#define EACH8(F, b) F((b)) F((b) + 1u) F((b) + 2u) F((b) + 3u) \
+    F((b) + 4u) F((b) + 5u) F((b) + 6u) F((b) + 7u)
+#define EACH_KEY(F) EACH8(F, 0u) EACH8(F, 8u) EACH8(F, 16u) EACH8(F, 24u) \
+    EACH8(F, 32u) EACH8(F, 40u) EACH8(F, 48u) EACH8(F, 56u) \
+    EACH8(F, 64u) EACH8(F, 72u) EACH8(F, 80u) EACH8(F, 88u) \
+    EACH8(F, 96u) EACH8(F, 104u) EACH8(F, 112u) EACH8(F, 120u)
+
+#define DECAY_READ(i) { PREC float s = held[i] * decay; held[i] = s; kvmem += s * ksh[i]; }
+#define WRITE_READ(i) { PREC float s = held[i] + ksh[i] * delta; held[i] = s; oj += s * qsh[i]; }
+
+shared float qsh[128];
+shared float ksh[128];
+shared float osh[LANES_X];
+
+float held[HEAD_DIM];
+
+// -- helpers ----------------------------------------------------------------
+float silu(float x) {
+    PREC float y = x / (1.0 + exp(-x));
+    return y;
+}
+
+float sigmoidf(float x) {
+    PREC float y = 1.0 / (1.0 + exp(-x));
+    return y;
+}
+
+float softplusf(float x) {
+    PREC float y = (x > 20.0) ? x : log(1.0 + exp(x));
+    return y;
+}
+
+// The conv of channel c at 4 taps: every load first, the adds in the order of the memory form,
+// then the ring moves by three stores of the loaded values.
+float conv_held(uint c, uint qkv_off, uint convDim) {
+    float xin = qkv[qkv_off + c];
+    float r0 = conv_state[p.conv_off + c];
+    float r1 = conv_state[p.conv_off + convDim + c];
+    float r2 = conv_state[p.conv_off + 2u * convDim + c];
+    float w0 = conv_w[c * CONV_TAPS];
+    float w1 = conv_w[c * CONV_TAPS + 1u];
+    float w2 = conv_w[c * CONV_TAPS + 2u];
+    float w3 = conv_w[c * CONV_TAPS + 3u];
+    PREC float acc = 0.0;
+    acc += w0 * r0;
+    acc += w1 * r1;
+    acc += w2 * r2;
+    acc += w3 * xin;
+    conv_state[p.conv_off + c] = r1;
+    conv_state[p.conv_off + convDim + c] = r2;
+    conv_state[p.conv_off + 2u * convDim + c] = xin;
+    return silu(acc);
+}
+
+void loadHeld(uint sbase, uint j) {
+    [[unroll]] for (uint i = 0u; i < HEAD_DIM; i++) {
+        held[i] = state[sbase + i * HEAD_DIM + j];
+    }
+}
+
+void storeHeld(uint sbase, uint j) {
+    [[unroll]] for (uint i = 0u; i < HEAD_DIM; i++) {
+        state[sbase + i * HEAD_DIM + j] = held[i];
+    }
+}
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint ki = gl_WorkGroupID.x;
+    uint group = gl_LocalInvocationID.x / HEAD_DIM;
+    uint j = gl_LocalInvocationID.x % HEAD_DIM;
+    uint D = p.D;
+    uint key_dim = p.n_k * D;
+    uint value_dim = p.n_v * D;
+    uint convDim = 2u * key_dim + value_dim;
+    uint v_per_k = p.n_v / p.n_k;
+    float eps = p.eps;
+    uint ob = group * HEAD_DIM;
+#ifdef HEAD_LANES
+    uint lane_base = p.state_off + (ki + group * p.n_k) * HEAD_DIM * HEAD_DIM;
+    loadHeld(lane_base, j);
+#endif
+
+    for (uint t = 0u; t < p.n_tokens; t++) {
+        uint qkv_off = (p.row0 + t) * QKV_STRIDE;
+        uint v_off   = (p.row0 + t) * value_dim;
+        uint ab_off  = (p.row0 + t) * AB_STRIDE;
+
+        // Pass 1: conv and SiLU of the q and k of this key head.
+        if (group == 0u) {
+            qsh[j] = conv_held(ki * D + j, qkv_off, convDim);
+            ksh[j] = conv_held(key_dim + ki * D + j, qkv_off, convDim);
+        }
+
+        barrier();
+
+        // Pass 2: L2-norm q and k over the key head, and scale q by 1/sqrt(D) once per key head.
+        PREC float qn = 0.0;
+        PREC float kn = 0.0;
+        if (group == 0u) {
+            PREC float ssq = 0.0;
+            PREC float ssk = 0.0;
+            for (uint i = 0u; i < D; i++) {
+                ssq += qsh[i] * qsh[i];
+                ssk += ksh[i] * ksh[i];
+            }
+
+            qn = qsh[j] * inversesqrt(ssq + eps) * inversesqrt(float(D));
+            kn = ksh[j] * inversesqrt(ssk + eps);
+        }
+
+        barrier();  // every lane has read `qsh` and `ksh` before any lane rewrites them
+
+        if (group == 0u) {
+            qsh[j] = qn;
+            ksh[j] = kn;
+        }
+
+        barrier();
+
+        // Pass 3: the recurrence and the gated norm of the value heads of this lane group.
+        for (uint h = 0u; h < GROUP_HEADS; h++) {
+            uint vk = group + h;
+            uint vh = ki + vk * p.n_k;
+            PREC float ga = ALPHA_AT(vh) + dt_bias[vh];
+            PREC float g = ssm_a[vh] * softplusf(ga);
+            float decay = exp(g);
+            float beta = sigmoidf(BETA_AT(vh));
+            float vj = conv_held(2u * key_dim + vh * D + j, qkv_off, convDim);
+#ifndef HEAD_LANES
+            uint sbase = p.state_off + vh * HEAD_DIM * HEAD_DIM;
+            loadHeld(sbase, j);
+#endif
+
+            PREC float kvmem = 0.0;
+            EACH_KEY(DECAY_READ)
+            PREC float delta = (vj - kvmem) * beta;
+            PREC float oj = 0.0;
+            EACH_KEY(WRITE_READ)
+#ifndef HEAD_LANES
+            storeHeld(sbase, j);
+#endif
+
+            osh[ob + j] = oj;
+            barrier();
+
+            PREC float sso = 0.0;
+            for (uint i = 0u; i < D; i++) {
+                sso += osh[ob + i] * osh[ob + i];
+            }
+
+            PREC float invo = inversesqrt(sso / float(D) + eps);
+            PREC float outv = oj * invo * ssm_norm[j] * sigmoidf(Z_AT(vh));
+            o_out[v_off + vh * D + j] = outv;
+            barrier();  // every lane is done with `osh` before the next head or token reuses it
+        }
+    }
+
+#ifdef HEAD_LANES
+    storeHeld(lane_base, j);
+#endif
+}

@@ -153,6 +153,9 @@ const study_forms = [_][]const u8{ "rows_named", "all_named", "late_levels", "ou
 /// The push range of `LinearGroup`: the seven words of its push constants.
 pub const group_push_bytes: u32 = 7 * @sizeOf(u32);
 
+/// The push block of `moe_groups.comp`: pairs, experts, and ids_off.
+const groups_push_bytes: u32 = 3 * @sizeOf(u32);
+
 /// The pick groups of a chain: disjoint sets of `used` experts.
 const chain_groups_max: u32 = experts_max / used;
 
@@ -1498,7 +1501,7 @@ fn dumpProduction(
         Quant.q6_k_frames,
     };
     const blob_rows = [_]u32{ 1, kernels.LinearGroup.rows_max };
-    var blobs: [k_quants.len * blob_rows.len + 5]ProdBlob = undefined;
+    var blobs: [k_quants.len * blob_rows.len + 6]ProdBlob = undefined;
     for (k_quants, 0..) |quant, i| {
         for (blob_rows, 0..) |rows, j| {
             const label = try std.fmt.allocPrint(ctx.arena, "linear_{t}_frames_rows{d}", .{
@@ -1531,6 +1534,12 @@ fn dumpProduction(
         .spv = kernels.gdn_decode_spv,
         .bindings = Gdn.n_bindings,
         .push_bytes = @sizeOf(Gdn.Push),
+    };
+    tail[5] = .{
+        .label = "moe_groups",
+        .spv = kernels.moe_groups_spv,
+        .bindings = kernels.MoeGroups.bindings,
+        .push_bytes = groups_push_bytes,
     };
     tail[2] = .{
         .label = "gated_residual_epilogue",
