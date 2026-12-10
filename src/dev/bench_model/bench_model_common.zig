@@ -86,6 +86,8 @@ pub const Options = struct {
     /// Off keeps the expert frames of the boot fill, so a run on one text gives the value of the
     /// exchanges.
     expert_exchanges: ExpertExchanges = .on,
+    /// The output sets of the grouped expert linears at a step of one row. 0 takes the rule.
+    group_sets: u32 = 0,
 
     pub const docs_from = flags_mod.EngineDocs;
     pub const positional = "pub_name";
@@ -175,6 +177,13 @@ pub const Options = struct {
             .text = "on exchanges a host expert into a device frame after a step.\n" ++
                 "off keeps the frames of the boot fill: each pick outside the\n" ++
                 "device frames reads its host frame. Needs the expert frames",
+        },
+        .group_sets = args.Doc{
+            .group = "gpu (fused-GPU build only)",
+            .text = "the output sets of each grouped expert linear at a step of\n" ++
+                "one row: 1, 2, 4, or 8. 0 takes the rule. A set count moves no bit",
+            .value = "N",
+            .default = "0",
         },
         .gpu_layers = args.Doc{
             .group = "gpu (fused-GPU build only)",
@@ -390,6 +399,7 @@ fn refuseGpuFlags(io: std.Io, opt: Options) error{UsageError}!void {
         if (opt.profile_decode) return args.fail(io, "--profile-decode " ++ need_fused, .{});
     }
 
+    if (groupSetsProblem(opt)) |problem| return args.fail(io, "{s}", .{problem});
     if (opt.expert_exchanges == .off and try frames_flags.budgetOf(io, opt.frames) == null) {
         return args.fail(io, "--expert-exchanges off needs the expert frames", .{});
     }
@@ -409,6 +419,19 @@ fn refuseGpuFlags(io: std.Io, opt: Options) error{UsageError}!void {
             .{},
         );
     }
+}
+
+/// The reason `opt` cannot run `--group-sets`, or null when it can. The fused bench checks that
+/// the runner takes the count.
+fn groupSetsProblem(opt: Options) ?[]const u8 {
+    comptime std.debug.assert(limits.group_sets_max == 8);
+    if (opt.group_sets == 0) return null;
+    if (!use_fused) return "--group-sets requires -Dops-backend=vulkan_fused";
+    if (opt.engine.gpu_layers != null) return "--group-sets does not combine with --gpu-layers";
+    if (!std.math.isPowerOfTwo(opt.group_sets) or opt.group_sets > limits.group_sets_max) {
+        return "--group-sets must be 0, 1, 2, 4, or 8";
+    }
+    return null;
 }
 
 /// The reason `opt` cannot run `--profile-after`, or null when it can. The fit in the window waits
@@ -487,6 +510,16 @@ test "profileAfterProblem: the flag needs --profile-decode alone, and 0 always r
         .profile_prefill = true,
         .profile_after = 1,
     }) != null);
+}
+
+test "groupSetsProblem: 0 takes the rule, and a count is a power of two up to the bound" {
+    try std.testing.expect(groupSetsProblem(.{}) == null);
+    try std.testing.expect(groupSetsProblem(.{ .group_sets = 3 }) != null);
+    try std.testing.expect(groupSetsProblem(.{ .group_sets = 16 }) != null);
+    for ([_]u32{ 1, 2, 4, 8 }) |n| {
+        const problem = groupSetsProblem(.{ .group_sets = n });
+        try std.testing.expectEqual(!use_fused, problem != null);
+    }
 }
 
 test "refuseBadFlags: --expert-exchanges off needs the expert frames" {

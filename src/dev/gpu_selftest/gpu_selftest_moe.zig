@@ -41,7 +41,8 @@
 //! rows. A line at k = 1024 has no tail unit, and the IQ4_NL down of 8 rows is the anchor.
 //! `bits_vs_prod` counts the outputs whose bits differ from the production line of the same step,
 //! and `bits_vs_one_row` those of the first rows that differ from a step of that row alone. Both
-//! must be 0. `--dump-isa DIR` writes the statistics and the ISA of each blob as
+//! must be 0. `rel_max_vs_exact` reads every pair of the step, so each row of a chunk has a
+//! reference outside the blob. `--dump-isa DIR` writes the statistics and the ISA of each blob as
 //! `q2down-<form>.txt`, and it runs no dispatch.
 //!
 //! Production dump. `--dump-isa DIR` with no study writes the statistics and the ISA of the
@@ -133,7 +134,7 @@ const topk_rows: u32 = 1024;
 /// a pick can flip only where the margin of the CPU keys is under twice that error.
 const pick_margin_bound: f32 = 4e-6;
 
-const bytes_per_mib: f64 = 1 << 20;
+pub const bytes_per_mib: f64 = 1 << 20;
 
 /// The bindings of the widest grouped kernel, the Q6_K frame form.
 pub const bindings_max = 14;
@@ -151,11 +152,6 @@ const study_forms = [_][]const u8{ "rows_named", "all_named", "late_levels", "ou
 
 /// The push range of `LinearGroup`: the seven words of its push constants.
 pub const group_push_bytes: u32 = 7 * @sizeOf(u32);
-
-/// The bindings and the push range of the fused sigmoid GDN blob: the 9 buffers and the 9 words
-/// of `GdnDecode`, which keeps them private.
-const gdn_fused_bindings: u32 = 9;
-const gdn_push_bytes: u32 = 9 * @sizeOf(u32);
 
 /// The pick groups of a chain: disjoint sets of `used` experts.
 const chain_groups_max: u32 = experts_max / used;
@@ -184,7 +180,7 @@ comptime {
 pub const Options = struct {
     repeat: u32,
     seed: u64,
-    /// The study that runs in place of the check: `q2down` alone.
+    /// The study that runs in place of the check: `q2down` or `kq`.
     study: ?[]const u8 = null,
     /// Write the ISA of the study blobs to this directory, and run no dispatch. With no study,
     /// write the ISA of the production blobs.
@@ -559,14 +555,14 @@ const ChainPlan = struct {
 
 /// What a chain reads: the dispatches that read an expert matrix that the dispatch before read,
 /// and the distinct expert matrices of the whole chain.
-const ChainReads = struct {
+pub const ChainReads = struct {
     reuse: u32,
     distinct: u32,
 };
 
 /// The device side of the chain lines of one linear: the picks and the group arrays of each pick
 /// group, and one descriptor set for each dispatch of the plan.
-const ChainBench = struct {
+pub const ChainBench = struct {
     ctxp: *const vulkan_ctx.Context,
     /// A permutation of the experts. Group g picks the `used` experts at `g * used`.
     picks: [experts_max]u32,
@@ -590,7 +586,7 @@ const ChainBench = struct {
         }
     };
 
-    fn init(
+    pub fn init(
         ctxp: *const vulkan_ctx.Context,
         rate: *rate_mod.Rate,
         setup: *const Setup,
@@ -664,7 +660,7 @@ const ChainBench = struct {
         return bench;
     }
 
-    fn deinit(self: *ChainBench) void {
+    pub fn deinit(self: *ChainBench) void {
         if (self.pool != .null_handle) {
             self.ctxp.vkd.destroyDescriptorPool(self.ctxp.device, self.pool, null);
         }
@@ -718,7 +714,7 @@ const GroupChain = struct {
 };
 
 /// The chain fields of one line.
-const ChainLine = struct {
+pub const ChainLine = struct {
     len: u32,
     spread: rate_mod.Spread,
     bytes: u64,
@@ -893,6 +889,9 @@ pub fn exactError(
 ) f64 {
     const k = linear.k;
     const pw = linear.pairWidth();
+    std.debug.assert(pairs >= 1);
+    std.debug.assert(pairs <= ids.len);
+    std.debug.assert(words.len >= @as(usize, pairs) * pw);
     var rel_max: f64 = 0;
     for (0..pairs) |p| {
         const in_row = if (linear.gateUp()) p / used else p;
@@ -928,6 +927,50 @@ pub fn shapeOf(linear: Linear, rows: u32, sets: ?u32) kernels.LinearGroup.Shape 
         .beta = situ_beta,
         .linear_beta = situ_linear_beta,
         .group_sets = sets,
+    };
+}
+
+/// The chain fields of one decode line: the chain time, and the output of the chain against a
+/// lone dispatch of its last group and against the f64 sums. `lone` takes the words of one step,
+/// and `blank` holds as many words for the `want` of the lone run.
+pub fn chainLine(
+    rate: *rate_mod.Rate,
+    setup: *const Setup,
+    kernel: *const kernels.LinearGroup,
+    bench: *const ChainBench,
+    shape: kernels.LinearGroup.Shape,
+    lone_set: vk.DescriptorSet,
+    lone: []u32,
+    blank: []const u32,
+    repeat: u32,
+) !ChainLine {
+    const linear = setup.linear;
+    const plan = &bench.plan;
+    std.debug.assert(shape.rows == 1);
+    std.debug.assert(lone.len == used * linear.pairWidth());
+    std.debug.assert(blank.len == lone.len);
+    const sets = bench.sets[0..plan.len];
+    const chain: GroupChain = .{ .kernel = kernel, .shape = shape, .sets = sets };
+    const spread = try rate.timeChain(chain, plan.len, repeat);
+
+    const last = plan.len - 1;
+    var store: [bindings_max]vk.DescriptorBufferInfo = undefined;
+    const infos = bench.dispatchInfos(setup, kernel, last, &store);
+    var recorder: GroupRecorder = .{ .kernel = kernel };
+    const one = try rate.check(&recorder, .{shape}, lone_set, infos, &setup.b.output, blank);
+    @memcpy(lone, one.words);
+
+    const words = try rate.checkChain(chain, &setup.b.output, lone.len);
+    const picks = bench.groupPicks(plan.group[last]);
+    const reads = bench.reads(linear.experts);
+    const row_bytes = @as(u64, linear.n) * linear.rowBytes();
+    return .{
+        .len = plan.len,
+        .spread = spread,
+        .bytes = reads.distinct * row_bytes,
+        .reads = reads,
+        .bits_vs_lone = rate_mod.bitDiff(lone, words).count,
+        .err = exactError(linear, setup.host, picks, setup.input, words, used),
     };
 }
 
@@ -1188,50 +1231,6 @@ fn runLinear(
     return bad;
 }
 
-/// The chain fields of one decode line: the chain time, and the output of the chain against a
-/// lone dispatch of its last group and against the f64 sums. `lone` takes the words of one step,
-/// and `blank` holds as many words for the `want` of the lone run.
-fn chainLine(
-    rate: *rate_mod.Rate,
-    setup: *const Setup,
-    kernel: *const kernels.LinearGroup,
-    bench: *const ChainBench,
-    shape: kernels.LinearGroup.Shape,
-    lone_set: vk.DescriptorSet,
-    lone: []u32,
-    blank: []const u32,
-    repeat: u32,
-) !ChainLine {
-    const linear = setup.linear;
-    const plan = &bench.plan;
-    std.debug.assert(shape.rows == 1);
-    std.debug.assert(lone.len == used * linear.pairWidth());
-    std.debug.assert(blank.len == lone.len);
-    const sets = bench.sets[0..plan.len];
-    const chain: GroupChain = .{ .kernel = kernel, .shape = shape, .sets = sets };
-    const spread = try rate.timeChain(chain, plan.len, repeat);
-
-    const last = plan.len - 1;
-    var store: [bindings_max]vk.DescriptorBufferInfo = undefined;
-    const infos = bench.dispatchInfos(setup, kernel, last, &store);
-    var recorder: GroupRecorder = .{ .kernel = kernel };
-    const one = try rate.check(&recorder, .{shape}, lone_set, infos, &setup.b.output, blank);
-    @memcpy(lone, one.words);
-
-    const words = try rate.checkChain(chain, &setup.b.output, lone.len);
-    const picks = bench.groupPicks(plan.group[last]);
-    const reads = bench.reads(linear.experts);
-    const row_bytes = @as(u64, linear.n) * linear.rowBytes();
-    return .{
-        .len = plan.len,
-        .spread = spread,
-        .bytes = reads.distinct * row_bytes,
-        .reads = reads,
-        .bits_vs_lone = rate_mod.bitDiff(lone, words).count,
-        .err = exactError(linear, setup.host, picks, setup.input, words, used),
-    };
-}
-
 /// The outputs of the first `alone_rows` rows, each as a step of its own: its input at row 0 and
 /// its picks alone. The full input goes back to the input buffer at the end.
 fn oneRowWords(
@@ -1375,14 +1374,7 @@ fn studyLinear(
                 @memcpy(out, run.words);
             }
             const one_diffs = rate_mod.bitDiff(alone, run.words[0..alone.len]).count;
-            const err = exactError(
-                linear,
-                setup.host,
-                setup.ids,
-                setup.input,
-                run.words,
-                alone_rows * used,
-            );
+            const err = exactError(linear, setup.host, setup.ids, setup.input, run.words, pairs);
             const prod_diffs: ?u32 = if (f == 0) null else run.diff.count;
             const ok = (prod_diffs orelse 0) == 0 and one_diffs == 0 and
                 err <= form.quant.tolerance.relative;
@@ -1498,6 +1490,7 @@ fn dumpProduction(
     const Quant = kernels.LinearGroup.Quant;
     const Epilogue = kernels.gated_residual.GatedResidualEpilogue;
     const gated = kernels.spirv_gated;
+    const Gdn = kernels.GdnDecode;
     const k_quants = [_]Quant{
         Quant.q4_k_swiglu_frames,
         Quant.q5_k_swiglu_frames,
@@ -1505,7 +1498,7 @@ fn dumpProduction(
         Quant.q6_k_frames,
     };
     const blob_rows = [_]u32{ 1, kernels.LinearGroup.rows_max };
-    var blobs: [k_quants.len * blob_rows.len + 4]ProdBlob = undefined;
+    var blobs: [k_quants.len * blob_rows.len + 5]ProdBlob = undefined;
     for (k_quants, 0..) |quant, i| {
         for (blob_rows, 0..) |rows, j| {
             const label = try std.fmt.allocPrint(ctx.arena, "linear_{t}_frames_rows{d}", .{
@@ -1530,8 +1523,14 @@ fn dumpProduction(
     tail[1] = .{
         .label = "gdn_decode_fused_sigmoid",
         .spv = &gated.gdn_decode_fused_sigmoid_spv,
-        .bindings = gdn_fused_bindings,
-        .push_bytes = gdn_push_bytes,
+        .bindings = Gdn.n_bindings_fused,
+        .push_bytes = @sizeOf(Gdn.Push),
+    };
+    tail[4] = .{
+        .label = "gdn_decode",
+        .spv = kernels.gdn_decode_spv,
+        .bindings = Gdn.n_bindings,
+        .push_bytes = @sizeOf(Gdn.Push),
     };
     tail[2] = .{
         .label = "gated_residual_epilogue",
@@ -1559,9 +1558,6 @@ fn dumpProduction(
         const handle = pipeline.handle;
         try gpu_selftest_roof.dumpKernel(ctx, ctxp, dir, dir_path, "prod", blob.label, handle);
     }
-    // `ops_vulkan` exports the blob of the Qwen3.5 GDN step through `GdnDecode` alone, and that
-    // pipeline holds no capture flags.
-    try w.print("isa kernel=gdn_decode skipped reason=ops_vulkan exports no such blob\n", .{});
     try w.print("prod isa blobs={d} dir={s} stats={s}\n", .{
         blobs.len,
         dir_path,

@@ -193,6 +193,9 @@ pub const Qwen4FusedRunner = struct {
     frames: frame_plans.FramePlans,
     /// The boot fill of the frames.
     fill: FramesFill,
+    /// The output sets of the grouped expert linears at a step of one row, 1 to
+    /// `limits.group_sets_max`. Null takes the rule. A dev bench sets it to compare counts.
+    decode_group_sets: ?u32,
 
     /// A reused slot inherits the states of the previous conversation unless it is reset.
     pub const has_recurrent_state: bool = true;
@@ -428,6 +431,7 @@ pub const Qwen4FusedRunner = struct {
             .fail_record_at = if (builtin.is_test) null else {},
             .frames = undefined, // built right below, before any read
             .fill = .{ .bytes = 0, .seconds = 0 },
+            .decode_group_sets = null,
         };
         errdefer self.commands.deinit();
         // The weight upload writes the arenas, so they go only after its submits end.
@@ -968,6 +972,7 @@ pub const Qwen4FusedRunner = struct {
             .stage_out = self.commands.stage_out.buffer,
             .layer_sets = self.layer_sets,
             .shared = &self.shared,
+            .decode_group_sets = self.decode_group_sets,
         };
     }
 

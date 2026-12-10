@@ -52,7 +52,8 @@ const Flags = struct {
         \\the K-quant expert linears of Qwen4-35B-A3B at a decode step and a
         \\prefill chunk, the router forms, and the router picks, and prints their
         \\rates. moe --study q2down runs the study forms of the grouped Q2_0 down
-        \\in place of the check. gated times chains of the gated residual epilogues
+        \\in place of the check, and moe --study kq the study forms of the Q4_K
+        \\gate-up of Qwen4-35B-A3B. gated times chains of the gated residual epilogues
         \\of Qwen4-35B-A3B and checks them against the CPU epilogue. attn and
         \\matmul read no flag, and gdn reads --chain and --repeat alone.
         \\
@@ -71,11 +72,12 @@ const Flags = struct {
         .dump_isa = args.Doc{
             .text = "roof, moe: write the statistics and the driver ISA of each kernel\n" ++
                 "to DIR/roof-<kernel>.txt, DIR/q2down-<form>.txt with --study q2down,\n" ++
-                "or DIR/prod-<blob>.txt with no study, and run no dispatch",
+                "DIR/kq-<form>.txt with --study kq, or DIR/prod-<blob>.txt with no\n" ++
+                "study, and run no dispatch",
             .value = "DIR",
         },
         .study = args.Doc{
-            .text = "moe: run the study NAME in place of the check (q2down)",
+            .text = "moe: run the study NAME in place of the check (q2down, kq)",
             .value = "NAME",
         },
         .chain = args.Doc{

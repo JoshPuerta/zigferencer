@@ -68,6 +68,7 @@ const StepRow = step_row.StepRow;
 const View = vk.DescriptorBufferInfo;
 const WeightQuant = layer_kernels.WeightQuant;
 const assert = std.debug.assert;
+const log = std.log.scoped(.runner);
 
 const barrierShader = fused_commands.barrierShader;
 const barrierShaderToTransfer = fused_commands.barrierShaderToTransfer;
@@ -644,6 +645,8 @@ pub const Program = struct {
     stage_out: vk.Buffer,
     layer_sets: []LayerSets,
     shared: *SharedSets,
+    /// The output sets of the grouped expert linears at a step of one row. Null takes the rule.
+    decode_group_sets: ?u32 = null,
 
     // -- sets ---------------------------------------------------------------
 
@@ -1368,14 +1371,32 @@ pub const Program = struct {
         // times the expert linears alone.
         prof.mark(cb, .initOne(.ffn_norm), null);
 
-        k.gateUp(f.gate_up_quant).recordInto(cb, sets.gate_up, .{
+        const group_sets = if (n == 1) self.decode_group_sets else null;
+        const gate_up: LinearGroup.Shape = .{
             .k = l.d,
             .n = 2 * l.ffn,
             .experts = l.experts,
             .rows = n,
             .used = l.used,
             .pair_div = l.used,
-        });
+            .group_sets = group_sets,
+        };
+        const down: LinearGroup.Shape = .{
+            .k = l.ffn,
+            .n = l.d,
+            .experts = l.experts,
+            .rows = n,
+            .used = l.used,
+            .pair_div = 1,
+            .group_sets = group_sets,
+        };
+        if (group_sets != null and layer == 0) {
+            log.debug("grouped linears: 1 row, gate_up sets {d}, down sets {d} (override)", .{
+                gate_up.sets(),
+                down.sets(),
+            });
+        }
+        k.gateUp(f.gate_up_quant).recordInto(cb, sets.gate_up, gate_up);
         self.matmul(cb, sets.shared_gate_up, "ffn_gate_up_shexp", n, l.d, 2 * l.shared_ffn);
         barrierShader(vkd, cb);
         prof.mark(cb, .initOne(.gate_up_proj), null);
@@ -1405,14 +1426,7 @@ pub const Program = struct {
         }
         prof.mark(cb, .initOne(.swiglu), null);
 
-        k.downOf(f.down_quant).recordInto(cb, sets.down_group, .{
-            .k = l.ffn,
-            .n = l.d,
-            .experts = l.experts,
-            .rows = n,
-            .used = l.used,
-            .pair_div = 1,
-        });
+        k.downOf(f.down_quant).recordInto(cb, sets.down_group, down);
         self.matmul(cb, sets.shared_down, "ffn_down_shexp", n, l.shared_ffn, l.d);
         barrierShader(vkd, cb);
         prof.mark(cb, .initOne(.down_proj), null);

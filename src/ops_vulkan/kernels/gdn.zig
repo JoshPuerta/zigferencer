@@ -36,11 +36,11 @@ pub const GdnDecode = struct {
     bufs: [11]HostBuffer,
     form: Form = .split_silu,
 
-    const n_bindings = 11;
+    pub const n_bindings = 11;
 
     /// The bindings of the `fused_sigmoid` form: q | k | v | z, beta_in | alpha, conv_w, ssm_a,
     /// dt_bias, ssm_norm, state, conv_state, o_out.
-    const n_bindings_fused = 9;
+    pub const n_bindings_fused = 9;
 
     /// The input layout and the gate of the gated norm.
     pub const Form = enum {
@@ -59,7 +59,7 @@ pub const GdnDecode = struct {
         .tolerance = .{ .relative = 1e-4 },
     };
 
-    const Push = extern struct {
+    pub const Push = extern struct {
         d: u32,
         k: u32,
         n_k: u32,

@@ -74,6 +74,7 @@ pub fn bench(comptime Family: type, b: *const Bench) !void {
         frames,
     );
     defer runner.deinit();
+    try setGroupSets(runner, ctx.io, opt.group_sets);
     // The counters of the expert frames follow the report of the runs or of the profile.
     defer if (frames != null) printFrames(runner, ctx.io);
 
@@ -113,6 +114,17 @@ fn printFrames(runner: anytype, io: Io) void {
         runner.printFrames(&fw.interface) catch {};
         fw.interface.flush() catch {};
     }
+}
+
+/// Give the `--group-sets` count to a runner that takes it, or refuse it.
+fn setGroupSets(runner: anytype, io: Io, group_sets: u32) error{UsageError}!void {
+    if (group_sets == 0) return;
+    const Runner = std.meta.Child(@TypeOf(runner));
+    if (comptime !@hasField(Runner, "decode_group_sets")) {
+        const text = "--group-sets: this runner takes no count of output sets";
+        return zigferencer.cli.args.fail(io, text, .{});
+    }
+    runner.decode_group_sets = group_sets;
 }
 
 /// The counter sum of the expert frames of a runner: optional, or `?void` for a runner without
