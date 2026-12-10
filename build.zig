@@ -247,13 +247,18 @@ const vulkan_shaders = [_]ShaderRow{
     spanFamily("linear_iq2_xxs_situ_frames", "linear_iq2_xxs_group", &.{ "SITU", frames_define }) ++
     table_experts.rows ++ table_gated.rows ++ study_shaders;
 
-/// The four forms of the grouped Q2_0 expert down at 8 rows that `gpu-selftest moe --study q2down`
-/// compares with the production blob. No runner binds them.
+/// The study forms that `gpu-selftest moe --study q2down` and `--study kq` compare with the
+/// production blobs: the grouped Q2_0 down at 8 rows, and the Q4_K gate-up at one row. No runner
+/// binds them.
 const study_shaders = [_]ShaderRow{
     studyQ2Down("study_q2_down_rows_named", "VARIANT=1"),
     studyQ2Down("study_q2_down_all_named", "VARIANT=2"),
     studyQ2Down("study_q2_down_late_levels", "VARIANT=3"),
     studyQ2Down("study_q2_down_outer_outputs", "VARIANT=4"),
+    studyKq("study_kq_column", "VARIANT=1"),
+    studyKq("study_kq_unit", "VARIANT=2"),
+    studyKq("study_kq_walk", "VARIANT=3"),
+    studyKq("study_kq_walk_unit", "VARIANT=4"),
 };
 
 /// The quantize epilogue of the q8 input form. The mix and control blobs that write an expert
@@ -1009,6 +1014,18 @@ fn wireVulkan(b: *std.Build, config: Config, modules: Modules) void {
 fn studyQ2Down(comptime name: []const u8, comptime variant: []const u8) ShaderRow {
     const defines = spanDefines(limits.span_rows_max) ++ [_][]const u8{ "GROUPED", variant };
     return spanVariant(name, "study_q2_down", &defines);
+}
+
+/// One study form of `study_kq.comp`: the defines of the Q4_K gate-up frame blob at one row and its
+/// variant. The column form includes the production body, and the others include the study body.
+fn studyKq(comptime name: []const u8, comptime variant: []const u8) ShaderRow {
+    const defines = spanDefines(1) ++ [_][]const u8{ "SWIGLU", frames_define, variant };
+    return .{
+        .name = name,
+        .source = "study_kq",
+        .defines = &defines,
+        .includes = &.{ "span_body.glsl", "study_kq_body.glsl" },
+    };
 }
 
 fn addShaderImport(b: *std.Build, exe_mod: *Module, shader: ShaderRow) void {

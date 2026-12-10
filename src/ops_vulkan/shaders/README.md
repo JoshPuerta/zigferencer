@@ -36,6 +36,7 @@ that kernels include.
 | `q8_quantize.glsl` | The include file with the q8 epilogue: a kernel copies its output row to shared memory, and the file writes the 8-bit values and the scale of each block of 32. `inkling_mix` and `inkling_control` include it with `Q8` in a q8 build. |
 | `linear_iq4_nl_group.comp` | The IQ4_NL expert down over the pairs of a step, grouped by expert. The Q2_0 form compiles `linear_q2_0_span.comp` with `GROUPED`. With `FRAMES`, each grouped kernel reads the device part or the host part of the frame of its expert. |
 | `study_q2_down.comp` | Four forms of the grouped Q2_0 expert down at 8 rows, each with the bits of the production blob. Only `gpu-selftest moe --study q2down` runs them. |
+| `study_kq.comp`, `study_kq_body.glsl` | Four forms of the Q4_K expert gate-up at one row: the byte column decode, the block unit, the segment walk, and both. Each form has the bits of the production blob. Only `gpu-selftest moe --study kq` runs them. |
 | `linear_q6_k_span.comp` | The Q6_K head of 1 to 8 rows over the span map. With `SOFTCAP`, the softcap of the file in the store. |
 | `moe_topk.comp` | The router top k of each row and the route weights of its picks. |
 | `moe_groups.comp` | The pairs of a step sorted by expert, and the list of the used experts. |

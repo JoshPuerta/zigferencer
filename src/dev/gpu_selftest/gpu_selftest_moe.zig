@@ -64,6 +64,7 @@ const quant_decode = zigferencer.quant_decode;
 const naive = zigferencer.ops;
 const rate_mod = @import("gpu_selftest_rate.zig");
 const gpu_selftest_roof = @import("gpu_selftest_roof.zig");
+const gpu_selftest_kq = @import("gpu_selftest_kq.zig");
 // These imports resolve to `void` on a CPU build, so the file still compiles there.
 const vk = if (build_options.use_vulkan) @import("vulkan") else void;
 const vulkan_ctx = if (build_options.use_vulkan) zigferencer.vulkan_ctx else void;
@@ -73,7 +74,7 @@ const kernels = if (build_options.use_vulkan) zigferencer.ops_vulkan else void;
 
 /// The expert shape of Inkling-2-Mini: 128 experts, 8 picks, width 2304, expert width 1152.
 const experts: u32 = 128;
-const used: u32 = 8;
+pub const used: u32 = 8;
 const width: u32 = 2304;
 const expert_width: u32 = 1152;
 
@@ -115,7 +116,7 @@ const exact_stride: u32 = 7;
 /// The weight copies of one linear hold at least this many bytes, four times a 128 MiB last-level
 /// cache, so a run finds its weights out of that cache.
 const rotate_bytes: u64 = 512 << 20;
-const copies_max: u32 = 8;
+pub const copies_max: u32 = 8;
 
 /// The output sets of the decode sweep.
 const sets_sweep = [_]u32{ 1, 2, 4, 8 };
@@ -135,7 +136,7 @@ const pick_margin_bound: f32 = 4e-6;
 const bytes_per_mib: f64 = 1 << 20;
 
 /// The bindings of the widest grouped kernel, the Q6_K frame form.
-const bindings_max = 14;
+pub const bindings_max = 14;
 
 /// The steps of the study: one prefill chunk, and a chunk of 16 rows, about one pair for each
 /// group slot.
@@ -149,7 +150,7 @@ const study_k_even: u32 = 1024;
 const study_forms = [_][]const u8{ "rows_named", "all_named", "late_levels", "outer_outputs" };
 
 /// The push range of `LinearGroup`: the seven words of its push constants.
-const group_push_bytes: u32 = 7 * @sizeOf(u32);
+pub const group_push_bytes: u32 = 7 * @sizeOf(u32);
 
 /// The bindings and the push range of the fused sigmoid GDN blob: the 9 buffers and the 9 words
 /// of `GdnDecode`, which keeps them private.
@@ -160,7 +161,7 @@ const gdn_push_bytes: u32 = 9 * @sizeOf(u32);
 const chain_groups_max: u32 = experts_max / used;
 
 /// The grouped expert linears of Inkling-2-Mini, then the K-quant expert linears of Qwen4.
-const linears = [_]Linear{
+pub const linears = [_]Linear{
     .{ .name = "gate_up", .kind = .iq2_xxs_situ, .k = width, .n = 2 * expert_width },
     .{ .name = "down", .kind = .iq4_nl, .k = expert_width, .n = width },
     .{ .name = "down", .kind = .q2_0, .k = expert_width, .n = width },
@@ -210,12 +211,12 @@ const Linear = struct {
     }
 
     /// The outputs of one pair: n raw outputs, or n / 2 acts under SiTU.
-    fn pairWidth(self: Linear) u32 {
+    pub fn pairWidth(self: Linear) u32 {
         return if (self.gateUp()) self.n / 2 else self.n;
     }
 
     /// The file bytes of one expert row.
-    fn rowBytes(self: Linear) u64 {
+    pub fn rowBytes(self: Linear) u64 {
         return @as(u64, self.k) / blockValues(self.kind) * blockBytes(self.kind);
     }
 
@@ -226,14 +227,14 @@ const Linear = struct {
 };
 
 /// The groups of one step on the host: the CPU arrays of `ExpertGroups`, and the used list.
-const Groups = struct {
+pub const Groups = struct {
     offsets_store: [experts_max + 1]u32,
     order: [prefill_rows * used]u32,
     used_store: [experts_max + 1]u32,
     pairs: u32,
     experts: u32,
 
-    fn init(ids: []const u32, expert_count: u32) Groups {
+    pub fn init(ids: []const u32, expert_count: u32) Groups {
         std.debug.assert(ids.len >= 1);
         std.debug.assert(ids.len <= prefill_rows * used);
         std.debug.assert(expert_count >= 1);
@@ -264,7 +265,7 @@ const Groups = struct {
     }
 
     /// The expert matrix bytes that a step reads: each used expert once for each chunk.
-    fn readBytes(self: *const Groups, row_bytes: u64, n: u32, chunk_rows: u32) u64 {
+    pub fn readBytes(self: *const Groups, row_bytes: u64, n: u32, chunk_rows: u32) u64 {
         const offs = self.offsets();
         var bytes: u64 = 0;
         for (0..self.experts) |e| {
@@ -277,7 +278,7 @@ const Groups = struct {
 };
 
 /// Gives `recordInto` of the grouped kernel the argument form of the rate harness.
-const GroupRecorder = struct {
+pub const GroupRecorder = struct {
     kernel: *const kernels.LinearGroup,
 
     pub fn recordInto(
@@ -308,7 +309,7 @@ const ReduceRecorder = struct {
 
 /// The host data and the device weight copies of one linear from one seed, and its buffers. The
 /// fill draws the weight, the input, and the picks, in this order.
-const Setup = struct {
+pub const Setup = struct {
     linear: Linear,
     host: []u8,
     input: []f32,
@@ -318,7 +319,7 @@ const Setup = struct {
     copies: u32,
     b: Buffers,
 
-    fn init(
+    pub fn init(
         ctx: context.Context,
         ctxp: *const vulkan_ctx.Context,
         rate: *rate_mod.Rate,
@@ -381,7 +382,7 @@ const Setup = struct {
         return setup;
     }
 
-    fn deinit(self: *Setup, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: *Setup, gpa: std.mem.Allocator) void {
         self.b.deinit();
         for (self.weights[0..self.copies]) |*wt| {
             wt.deinit();
@@ -392,7 +393,7 @@ const Setup = struct {
     }
 
     /// The bindings of each weight copy for `kernel`, in `store`.
-    fn copyInfos(
+    pub fn copyInfos(
         self: *const Setup,
         kernel: *const kernels.LinearGroup,
         store: *[copies_max][bindings_max]vk.DescriptorBufferInfo,
@@ -508,7 +509,7 @@ const Buffers = struct {
         self.input.deinit();
     }
 
-    fn upload(self: *Buffers, rate: *rate_mod.Rate, g: *const Groups) !void {
+    pub fn upload(self: *Buffers, rate: *rate_mod.Rate, g: *const Groups) !void {
         try rate.upload(&self.offsets, g.offsets());
         try rate.upload(&self.order, g.order[0..g.pairs]);
         try rate.upload(&self.used_list, g.usedList());
@@ -745,9 +746,10 @@ pub fn moeCheck(ctx: context.Context, opts: Options) !void {
         return args.fail(ctx.io, "--repeat must be 1..{d}", .{rate_mod.repeat_max});
     }
 
+    const kq = if (opts.study) |name| std.mem.eql(u8, name, "kq") else false;
     if (opts.study) |name| {
-        if (!std.mem.eql(u8, name, "q2down")) {
-            return args.fail(ctx.io, "unknown study '{s}' (expected q2down)", .{name});
+        if (!kq and !std.mem.eql(u8, name, "q2down")) {
+            return args.fail(ctx.io, "unknown study '{s}' (expected q2down or kq)", .{name});
         }
     }
     if (opts.chain > rate_mod.chain_max) {
@@ -765,6 +767,7 @@ pub fn moeCheck(ctx: context.Context, opts: Options) !void {
     _ = try gpu_selftest_roof.printDevice(ctx, ctxp);
     if (opts.dump_isa) |dir_path| {
         if (opts.study == null) return dumpProduction(ctx, ctxp, dir_path);
+        if (kq) return gpu_selftest_kq.dump(ctx, ctxp, dir_path);
         return dumpQ2Down(ctx, ctxp, dir_path);
     }
 
@@ -782,7 +785,9 @@ pub fn moeCheck(ctx: context.Context, opts: Options) !void {
     });
     try w.flush();
     var bad: u32 = 0;
-    if (opts.study != null) {
+    if (kq) {
+        bad += try gpu_selftest_kq.run(ctx, ctxp, rate, opts);
+    } else if (opts.study != null) {
         bad += try runQ2Down(ctx, ctxp, rate, opts);
     } else {
         for (linears, 0..) |linear, i| {
@@ -877,6 +882,55 @@ pub fn pickMargin(keys: []const f32, k: u32, scratch: []f32) f32 {
     return scratch[k - 1] - scratch[k];
 }
 
+/// The largest error of the checked outputs of `pairs` pairs against their f64 sums.
+pub fn exactError(
+    linear: Linear,
+    host: []const u8,
+    ids: []const u32,
+    input: []const f32,
+    words: []const u32,
+    pairs: u32,
+) f64 {
+    const k = linear.k;
+    const pw = linear.pairWidth();
+    var rel_max: f64 = 0;
+    for (0..pairs) |p| {
+        const in_row = if (linear.gateUp()) p / used else p;
+        const x = input[in_row * k ..][0..k];
+        var scale_max: f64 = 0;
+        var err_max: f64 = 0;
+        var c: u32 = 0;
+        while (c < pw) : (c += exact_stride) {
+            const sum = rowSum(linear, host, ids[p], c, x);
+            const up_at = linear.n / 2 + c;
+            const up = if (linear.gateUp()) rowSum(linear, host, ids[p], up_at, x) else 0;
+            const want = if (linear.gateUp()) activationExact(linear.kind, sum, up) else sum;
+            const got: f32 = @bitCast(words[p * pw + c]);
+            scale_max = @max(scale_max, @abs(want));
+            err_max = @max(err_max, @abs(@as(f64, got) - want));
+        }
+        if (scale_max > 0) {
+            rel_max = @max(rel_max, err_max / scale_max);
+        }
+    }
+    return rel_max;
+}
+
+/// The shape of `linear` at `rows` rows. Null `sets` takes the rule count of output sets.
+pub fn shapeOf(linear: Linear, rows: u32, sets: ?u32) kernels.LinearGroup.Shape {
+    return .{
+        .k = linear.k,
+        .n = linear.n,
+        .experts = linear.experts,
+        .rows = rows,
+        .used = used,
+        .pair_div = if (linear.gateUp()) used else 1,
+        .beta = situ_beta,
+        .linear_beta = situ_linear_beta,
+        .group_sets = sets,
+    };
+}
+
 // -- helpers ----------------------------------------------------------------
 
 /// The reads of `plan`, where group g picks `picks[g * used ..][0..used]` of `experts_count`.
@@ -962,40 +1016,6 @@ fn quantOf(kind: Kind) kernels.LinearGroup.Quant {
 /// The activation of a gate and up pair of `kind` in f64.
 fn activationExact(kind: Kind, gate: f64, up: f64) f64 {
     return if (kind == .iq2_xxs_situ) situExact(gate, up) else swigluExact(gate, up);
-}
-
-/// The largest error of the checked outputs of `pairs` pairs against their f64 sums.
-fn exactError(
-    linear: Linear,
-    host: []const u8,
-    ids: []const u32,
-    input: []const f32,
-    words: []const u32,
-    pairs: u32,
-) f64 {
-    const k = linear.k;
-    const pw = linear.pairWidth();
-    var rel_max: f64 = 0;
-    for (0..pairs) |p| {
-        const in_row = if (linear.gateUp()) p / used else p;
-        const x = input[in_row * k ..][0..k];
-        var scale_max: f64 = 0;
-        var err_max: f64 = 0;
-        var c: u32 = 0;
-        while (c < pw) : (c += exact_stride) {
-            const sum = rowSum(linear, host, ids[p], c, x);
-            const up_at = linear.n / 2 + c;
-            const up = if (linear.gateUp()) rowSum(linear, host, ids[p], up_at, x) else 0;
-            const want = if (linear.gateUp()) activationExact(linear.kind, sum, up) else sum;
-            const got: f32 = @bitCast(words[p * pw + c]);
-            scale_max = @max(scale_max, @abs(want));
-            err_max = @max(err_max, @abs(@as(f64, got) - want));
-        }
-        if (scale_max > 0) {
-            rel_max = @max(rel_max, err_max / scale_max);
-        }
-    }
-    return rel_max;
 }
 
 /// The f64 sum of output row j of expert e over one input row.
@@ -1548,20 +1568,6 @@ fn dumpProduction(
         if (ctxp.pipeline_stats) "driver" else "none (the driver has no executable properties)",
     });
     try w.flush();
-}
-
-fn shapeOf(linear: Linear, rows: u32, sets: ?u32) kernels.LinearGroup.Shape {
-    return .{
-        .k = linear.k,
-        .n = linear.n,
-        .experts = linear.experts,
-        .rows = rows,
-        .used = used,
-        .pair_div = if (linear.gateUp()) used else 1,
-        .beta = situ_beta,
-        .linear_beta = situ_linear_beta,
-        .group_sets = sets,
-    };
 }
 
 /// A Qwen4 expert linear.

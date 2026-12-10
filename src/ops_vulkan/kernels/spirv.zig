@@ -42,6 +42,7 @@ const ordered_prefixes = [_][]const u8{
     "linear_iq2_xxs_situ_rows",
     "linear_iq2_xxs_situ_frames_rows",
     "study_q2_down_",
+    "study_kq_",
 };
 
 const spirv_magic: u32 = 0x07230203;
@@ -872,6 +873,39 @@ pub const study_q2_down_spvs = [_][]align(@alignOf(u32)) const u8{
     &study_q2_down_outer_outputs_spv,
 };
 
+pub const study_kq_column_spv: [
+    @embedFile(
+        "study_kq_column.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("study_kq_column.spv").*;
+
+pub const study_kq_unit_spv: [
+    @embedFile(
+        "study_kq_unit.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("study_kq_unit.spv").*;
+
+pub const study_kq_walk_spv: [
+    @embedFile(
+        "study_kq_walk.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("study_kq_walk.spv").*;
+
+pub const study_kq_walk_unit_spv: [
+    @embedFile(
+        "study_kq_walk_unit.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("study_kq_walk_unit.spv").*;
+
+/// The study forms of the Q4_K expert gate-up at one row, in the order of their VARIANT. Only the
+/// developer selftest reads them.
+pub const study_kq_spvs = [_][]align(@alignOf(u32)) const u8{
+    &study_kq_column_spv,
+    &study_kq_unit_spv,
+    &study_kq_walk_spv,
+    &study_kq_walk_unit_spv,
+};
+
 /// The blobs of the q8 input form, in a build with `-Dmatmul-input=q8` alone.
 pub const q8 = if (build_options.matmul_input == .q8) @import("spirv_q8.zig") else struct {
     pub const ordered_blobs = [_][]const u8{};
@@ -1027,6 +1061,10 @@ const base_spv_names = [_]SpvName{
     .{ .code = &study_q2_down_all_named_spv, .name = "study_q2_down_all_named" },
     .{ .code = &study_q2_down_late_levels_spv, .name = "study_q2_down_late_levels" },
     .{ .code = &study_q2_down_outer_outputs_spv, .name = "study_q2_down_outer_outputs" },
+    .{ .code = &study_kq_column_spv, .name = "study_kq_column" },
+    .{ .code = &study_kq_unit_spv, .name = "study_kq_unit" },
+    .{ .code = &study_kq_walk_spv, .name = "study_kq_walk" },
+    .{ .code = &study_kq_walk_unit_spv, .name = "study_kq_walk_unit" },
 };
 
 // -- types ------------------------------------------------------------------
