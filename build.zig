@@ -212,6 +212,10 @@ const vulkan_shaders = [_]ShaderRow{
     .{ .name = "memory_roof_read" },
     .{ .name = "hadamard_rotate", .defines = &hadamard_defines, .includes = &hadamard_includes },
     .variant("gdn_decode_grouped", "gdn_decode", &gdn_grouped_defines),
+    table_gated.gdnLanes("gdn_decode_heads1", &.{}, 1),
+    table_gated.gdnLanes("gdn_decode_heads2", &.{}, 2),
+    table_gated.gdnLanes("gdn_decode_grouped_heads2", &gdn_grouped_defines, 2),
+    table_gated.gdnLanes("gdn_decode_grouped_heads3", &gdn_grouped_defines, 3),
     .variant("gdn_chunk_scan_grouped", "gdn_chunk_scan", &gdn_scan_grouped_defines),
     .variant("gdn_chunk_norm_grouped", "gdn_chunk_norm", &gdn_grouped_defines),
     .{ .name = "inkling_mix" },
@@ -268,6 +272,8 @@ const study_shaders = [_]ShaderRow{
         "HEAD_LANES",
         "V_PER_K=2",
     }),
+    .variant("study_gdn_precise_halves", "study_gdn_parts", &.{ "V_PER_K=2", "PARTS=2" }),
+    .variant("study_gdn_precise_quarters", "study_gdn_parts", &.{ "V_PER_K=2", "PARTS=4" }),
     // The form that `gpu-selftest gated --study e0` compares with the top k.
     .{ .name = "study_topk_word", .defines = &moe_topk_defines },
 };

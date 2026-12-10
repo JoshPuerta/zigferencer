@@ -1,22 +1,18 @@
-// gdn_decode: the Gated DeltaNet step of one Qwen3.5 GDN layer, one workgroup per key head.
+// gdn_decode: the Gated DeltaNet step of one GDN layer, one workgroup per key head.
 //
 // What
 //   The kernel runs a causal depthwise conv1d with SiLU, the L2 norm of q and k, the q scale, the
-//   gated delta recurrence, and a gated RMSNorm. It mirrors `step` in ops/gdn.zig. Decoupled heads
-//   are legal: n_v can be a multiple of n_k. The 9B runs n_k = 16 and n_v = 32, and the 2B runs
-//   n_v = n_k. One dispatch serves one token of decode or a run of same-slot rows of a batch.
+//   gated delta recurrence, and a gated RMSNorm. It mirrors `step` in ops/gdn.zig. n_v can be a
+//   multiple of n_k. One dispatch serves one token of decode or a run of same-slot rows of a batch.
+//   Two forms: the memory form serves every shape, and the lanes form holds the state in registers.
 //
 // Math
-//   Channel c holds a ring of its K - 1 last inputs, with ring[0, c] the oldest:
+//   Channel c holds a ring of its K - 1 last inputs, ring[0, c] the oldest. Then x_c enters:
 //
 //     y_c = silu(sum_{tap<K-1} conv_w[c * K + tap] ring[tap, c] + conv_w[c * K + K-1] x_c)
 //
-//   The ring then shifts by one, and x_c enters at ring[K-2, c]. For key head ki:
-//
-//     q_n = q * inversesqrt(q . q + eps) * inversesqrt(D)
-//     k_n = k * inversesqrt(k . k + eps)
-//
-//   For each value head vh = ki + vk * n_k, with S the D x D state of vh:
+//   For key head ki: q_n = q * inversesqrt(q . q + eps) * inversesqrt(D) and k_n = k *
+//   inversesqrt(k . k + eps). For each value head vh = ki + vk * n_k, with S its D x D state:
 //
 //     g     = ssm_a[vh] * softplus(alpha[vh] + dt_bias[vh])
 //     S'    = exp(g) * S
@@ -29,8 +25,9 @@
 //
 // Schedule
 //   grid       (n_k, 1, 1)
-//   workgroup  128 lanes. Workgroup ki owns key head ki and every vh with vh % n_k = ki.
-//   lane       Lane j owns element j of q, k, and each v, and column j of each state.
+//   workgroup  memory form: 128 lanes. Lanes form: 128 * V_PER_K lanes, lane group vk = lane / 128.
+//   lane       Lane j of group vk owns element j of q, k, and v, and column j of value head
+//              ki + vk * n_k. The memory form has one group and walks the value heads in turn.
 //
 //                  q channels     k channels             v channels
 //                +--------------+----------------------+--------------------------+
@@ -40,31 +37,30 @@
 //                +--------------+----------------------+--------------------------+
 //
 //   The channels of two workgroups are disjoint, so `conv_state` advances in place with no race.
-//   Token t takes the state and the ring from token t - 1 through global memory, so the token
-//   loop equals n_tokens decode dispatches. Only the batched rows shift, by row0 + t. Each runs:
+//   Token t takes the ring from token t - 1, so a run equals n_tokens single dispatches.
 //
-//     pass 1  conv   each lane convolves its q, k, and v channels, then stages q and k in LDS
-//     pass 2  norm   each lane sums q . q and k . k over LDS, then rewrites its q and k elements
-//     pass 3  delta  for each value head, the recurrence, then the gated norm through `osh`
+//     pass 1  conv   q and k, staged in LDS. The memory form also convolves each v here.
+//     pass 2  norm   sum q . q and k . k over LDS, rewrite q and k. The lanes form: group 0 only.
+//     pass 3  delta  for each value head of the lane: the two key walks, the gated norm via `osh`
+//
+//   The memory form reads and writes the state in each walk. The lanes form loads `held` before
+//   the token loop and stores it after the loop.
 //
 // Memory
-//   The arrays hold 128 elements, the head width, and take 1536 B. The driver limit is 32 KiB.
-//
-//     qsh, ksh  [128] f32 each  512 B each  q and k, then q_n and k_n
-//     osh       [128] f32       512 B       readout row of one value head
+//   qsh, ksh: 128 f32 each. osh: 128 f32 for each lane group. The lanes form at V_PER_K = 3
+//   takes 2560 B of LDS. `held`: the 128 state words of a lane, constant indexes only.
 //
 // Hardware
-//   Waves: 128 lanes are 4 wave32 waves, one lane per head index. A barrier waits for all four.
-//   Registers: each lane holds `vconv`, MAX_V_PER_K = 8 floats, from pass 1 into pass 3.
-//   Passes 1 to 3: the barriers of a token stay on chip at low cost. One dispatch per run removes
-//   the n_tokens - 1 host pipeline barriers and dispatches per layer.
-//   Pass 3: at one i, the lanes of a wave read adjacent elements of the state at key index i, so
-//   the loads coalesce.
+//   A memory-form walk stores each state word before it loads the next, so a lane waits once for
+//   each key index. The lanes form issues the 128 state loads of a lane in one wait. Each walk
+//   of the lanes form is a macro list, so `held` stays in registers. The loops that move `held`
+//   hold no float operation, so their unroll keeps every NoContraction mark of the walks.
+//   At one key index, the lanes of a wave read adjacent state words, so the loads coalesce.
 //
 // Numerics
-//   Tolerance: `GdnDecode` declares `.relative = 1e-4`. The GPU `exp`, sigmoid, silu, and
-//   `inversesqrt` differ from the CPU intrinsics. The cross-lane reductions are redundant
-//   sequential sums over LDS, i ascending, and they hold the CPU summation order.
+//   Tolerance: `GdnDecode` declares `.relative = 1e-4`. Every float local and helper result is
+//   `precise`, so no driver can fuse a multiply and an add. Each sum runs in a fixed order: the
+//   taps in ring order, then x_c, and the key index ascending. So the two forms give equal bits.
 //
 // Bindings
 //   0     readonly   f32  qkv[rows * convDim]          q | k | v of each batched row
@@ -79,23 +75,36 @@
 //   9     readwrite  f32  conv_state[(K-1) * convDim]  per slot ring, [t * convDim + c]
 //   10    writeonly  f32  o_out[rows * value_dim]      readout, before `ssm_out`
 //   push  uint D, K, n_k, n_v, float eps, uint n_tokens, row0, state_off, conv_off
-//   key_dim = n_k * D, value_dim = n_v * D, convDim = 2 * key_dim + value_dim, and v_per_k =
-//   n_v / n_k, at most 8. D must be 128. n_tokens is 1 for decode and the run length for a batch.
+//   key_dim = n_k * D, value_dim = n_v * D, convDim = 2 * key_dim + value_dim. D must be 128.
+//   v_per_k = n_v / n_k is at most 8, and the lanes form needs v_per_k = V_PER_K and K = 4.
 //   rows reaches row0 + n_tokens. state_off and conv_off are element offsets of the slot region.
-//   row0, state_off, and conv_off at zero address the first slot, the single-slot case.
 //
 // Defines
-//   GROUPED_HEADS  o_out holds the value heads in the grouped order: value head ki + vk * n_k is
-//                  head ki * v_per_k + vk of o_out. Without the define, o_out holds the tiled
-//                  order, head vh at head vh. Every other buffer holds the tiled order.
-//   FUSED_PROJ     The Qwen4 inputs: binding 0 holds rows of q | k | v | z, convDim + value_dim
-//                  each (`gdn.splitQkvGate`), binding 1 holds rows of beta_in | alpha, 2 n_v each
-//                  (`gdn.splitBetaAlpha`), and bindings 2 to 8 hold conv_w to o_out in order.
-//   SIGMOID_GATE   The gated norm takes sigmoid(z_j) in place of silu(z_j) (`gdn.OutputGate`).
+//   GROUPED_HEADS  o_out holds value head ki + vk * n_k at head ki * v_per_k + vk.
+//   FUSED_PROJ     Qwen4 inputs: binding 0 holds q | k | v | z rows, binding 1 holds beta_in |
+//                  alpha rows (2 n_v each), and bindings 2 to 8 hold conv_w to o_out in order.
+//   SIGMOID_GATE   The gated norm takes sigmoid(z_j) in place of silu(z_j).
+//   HEAD_LANES     The lanes form, with V_PER_K, HEAD_DIM (128), and CONV_TAPS (4) from the build.
 
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+// -- configuration ----------------------------------------------------------
+#ifdef HEAD_LANES
+#if !defined(V_PER_K) || !defined(HEAD_DIM) || !defined(CONV_TAPS)
+#error "the lanes form takes V_PER_K, HEAD_DIM, and CONV_TAPS from the build"
+#endif
+#if HEAD_DIM != 128 || CONV_TAPS != 4
+#error "the key list and the conv of the lanes form hold 128 keys and 4 taps"
+#endif
+#define LANES_X (HEAD_DIM * V_PER_K)
+#define GROUP_HEADS 1u
+#else
+#define LANES_X 128
+#define GROUP_HEADS v_per_k
+#endif
+
+layout(local_size_x = LANES_X, local_size_y = 1, local_size_z = 1) in;
 
 // -- bindings ---------------------------------------------------------------
 #ifdef FUSED_PROJ
@@ -164,20 +173,46 @@ const uint MAX_V_PER_K = 8u;
 #define GATE(x) silu(x)
 #endif
 
+// The key indexes 0 to 127 in ascending order.
+#define EACH8(F, b) F((b)) F((b) + 1u) F((b) + 2u) F((b) + 3u) \
+    F((b) + 4u) F((b) + 5u) F((b) + 6u) F((b) + 7u)
+#define EACH_KEY(F) EACH8(F, 0u) EACH8(F, 8u) EACH8(F, 16u) EACH8(F, 24u) \
+    EACH8(F, 32u) EACH8(F, 40u) EACH8(F, 48u) EACH8(F, 56u) \
+    EACH8(F, 64u) EACH8(F, 72u) EACH8(F, 80u) EACH8(F, 88u) \
+    EACH8(F, 96u) EACH8(F, 104u) EACH8(F, 112u) EACH8(F, 120u)
+
+#define DECAY_READ(i) { precise float s = held[i] * decay; held[i] = s; kvmem += s * ksh[i]; }
+#define WRITE_READ(i) { precise float s = held[i] + ksh[i] * delta; held[i] = s; oj += s * qsh[i]; }
+
 shared float qsh[128];
 shared float ksh[128];
-shared float osh[128];
+shared float osh[LANES_X];
+
+#ifdef HEAD_LANES
+float held[HEAD_DIM];
+#endif
 
 // -- helpers ----------------------------------------------------------------
-float silu(float x) { return x / (1.0 + exp(-x)); }
-float sigmoidf(float x) { return 1.0 / (1.0 + exp(-x)); }
-float softplusf(float x) { return (x > 20.0) ? x : log(1.0 + exp(x)); }
+float silu(float x) {
+    precise float y = x / (1.0 + exp(-x));
+    return y;
+}
+
+float sigmoidf(float x) {
+    precise float y = 1.0 / (1.0 + exp(-x));
+    return y;
+}
+
+float softplusf(float x) {
+    precise float y = (x > 20.0) ? x : log(1.0 + exp(x));
+    return y;
+}
 
 // Causal conv of K taps and SiLU for channel c at batched row `qkv_off`. It advances the ring of
 // channel c in the slot region at `p.conv_off`, and the ring carries across the tokens of the run.
 float conv_silu(uint c, uint qkv_off, uint K, uint convDim) {
     float xin = qkv[qkv_off + c];
-    float acc = 0.0;
+    precise float acc = 0.0;
     for (uint t = 0u; t + 1u < K; t++) {
         acc += conv_w[c * K + t] * conv_state[p.conv_off + t * convDim + c];
     }
@@ -191,10 +226,47 @@ float conv_silu(uint c, uint qkv_off, uint K, uint convDim) {
     return silu(acc);
 }
 
+#ifdef HEAD_LANES
+// The conv of `conv_silu` at 4 taps: every load first, the adds in the same order, then the ring
+// moves by three stores of the loaded values.
+float conv_held(uint c, uint qkv_off, uint convDim) {
+    float xin = qkv[qkv_off + c];
+    float r0 = conv_state[p.conv_off + c];
+    float r1 = conv_state[p.conv_off + convDim + c];
+    float r2 = conv_state[p.conv_off + 2u * convDim + c];
+    float w0 = conv_w[c * CONV_TAPS];
+    float w1 = conv_w[c * CONV_TAPS + 1u];
+    float w2 = conv_w[c * CONV_TAPS + 2u];
+    float w3 = conv_w[c * CONV_TAPS + 3u];
+    precise float acc = 0.0;
+    acc += w0 * r0;
+    acc += w1 * r1;
+    acc += w2 * r2;
+    acc += w3 * xin;
+    conv_state[p.conv_off + c] = r1;
+    conv_state[p.conv_off + convDim + c] = r2;
+    conv_state[p.conv_off + 2u * convDim + c] = xin;
+    return silu(acc);
+}
+
+void loadHeld(uint sbase, uint j) {
+    [[unroll]] for (uint i = 0u; i < HEAD_DIM; i++) {
+        held[i] = state[sbase + i * HEAD_DIM + j];
+    }
+}
+
+void storeHeld(uint sbase, uint j) {
+    [[unroll]] for (uint i = 0u; i < HEAD_DIM; i++) {
+        state[sbase + i * HEAD_DIM + j] = held[i];
+    }
+}
+#endif
+
 // -- main -------------------------------------------------------------------
 void main() {
-    uint ki = gl_WorkGroupID.x;       // key head
-    uint j = gl_LocalInvocationID.x;  // value-dim lane 0..D-1, with D == local_size_x
+    uint ki = gl_WorkGroupID.x;
+    uint vk_lane = gl_LocalInvocationID.x / 128u;
+    uint j = gl_LocalInvocationID.x % 128u;
     uint D = p.D;
     uint K = p.K;
     uint key_dim = p.n_k * D;
@@ -202,13 +274,25 @@ void main() {
     uint convDim = 2u * key_dim + value_dim;
     uint v_per_k = p.n_v / p.n_k;
     float eps = p.eps;
+#ifdef HEAD_LANES
+    uint lane_vh = ki + vk_lane * p.n_k;
+    uint lane_base = p.state_off + lane_vh * HEAD_DIM * HEAD_DIM;
+    loadHeld(lane_base, j);
+#endif
 
     for (uint t = 0u; t < p.n_tokens; t++) {
         uint qkv_off = (p.row0 + t) * QKV_STRIDE;
         uint v_off   = (p.row0 + t) * value_dim;
         uint ab_off  = (p.row0 + t) * AB_STRIDE;
 
-        // Pass 1: conv and SiLU of the q and k of this key head and the v of its value heads.
+        // Pass 1: conv and SiLU of the q and k of this key head. The memory form also convolves
+        // the v of each value head here, and the lanes form convolves it in pass 3.
+#ifdef HEAD_LANES
+        if (vk_lane == 0u) {
+            qsh[j] = conv_held(ki * D + j, qkv_off, convDim);
+            ksh[j] = conv_held(key_dim + ki * D + j, qkv_off, convDim);
+        }
+#else
         float qv = conv_silu(ki * D + j, qkv_off, K, convDim);
         float kv = conv_silu(key_dim + ki * D + j, qkv_off, K, convDim);
         float vconv[MAX_V_PER_K];
@@ -219,61 +303,97 @@ void main() {
 
         qsh[j] = qv;
         ksh[j] = kv;
+#endif
+
         barrier();
 
         // Pass 2: L2-norm q and k over the key head, and scale q by 1/sqrt(D) once per key head.
-        float ssq = 0.0;
-        float ssk = 0.0;
+        // In the lanes form, the lanes of group 0 do it and the other lanes reach the barriers.
+#ifdef HEAD_LANES
+        precise float qn = 0.0;
+        precise float kn = 0.0;
+        if (vk_lane == 0u) {
+            precise float ssq = 0.0;
+            precise float ssk = 0.0;
+            for (uint i = 0u; i < D; i++) {
+                ssq += qsh[i] * qsh[i];
+                ssk += ksh[i] * ksh[i];
+            }
+
+            qn = qsh[j] * inversesqrt(ssq + eps) * inversesqrt(float(D));
+            kn = ksh[j] * inversesqrt(ssk + eps);
+        }
+#else
+        precise float ssq = 0.0;
+        precise float ssk = 0.0;
         for (uint i = 0u; i < D; i++) {
             ssq += qsh[i] * qsh[i];
             ssk += ksh[i] * ksh[i];
         }
 
-        float qn = qsh[j] * inversesqrt(ssq + eps) * inversesqrt(float(D));
-        float kn = ksh[j] * inversesqrt(ssk + eps);
+        precise float qn = qsh[j] * inversesqrt(ssq + eps) * inversesqrt(float(D));
+        precise float kn = ksh[j] * inversesqrt(ssk + eps);
+#endif
+
         barrier();  // every lane has read `qsh` and `ksh` before any lane rewrites them
 
-        qsh[j] = qn;
-        ksh[j] = kn;
+        if (vk_lane == 0u) {
+            qsh[j] = qn;
+            ksh[j] = kn;
+        }
+
         barrier();
 
-        // Pass 3: the recurrence and the gated norm of each value head of this key head.
-        for (uint vk = 0u; vk < v_per_k; vk++) {
+        // Pass 3: the recurrence and the gated norm of each value head of this lane group.
+        for (uint h = 0u; h < GROUP_HEADS; h++) {
+            uint vk = vk_lane + h;
             uint vh = ki + vk * p.n_k;
-            // `ssm_a` and `dt_bias` are per-layer weights and carry no batch row.
-            // `alpha` and `beta_in` are per-token projections at offset `ab_off`.
-            float g = ssm_a[vh] * softplusf(ALPHA_AT(vh) + dt_bias[vh]);
+            precise float ga = ALPHA_AT(vh) + dt_bias[vh];
+            precise float g = ssm_a[vh] * softplusf(ga);
             float decay = exp(g);
             float beta = sigmoidf(BETA_AT(vh));
+#ifdef HEAD_LANES
+            float vj = conv_held(2u * key_dim + vh * D + j, qkv_off, convDim);
+            precise float kvmem = 0.0;
+            EACH_KEY(DECAY_READ)
+            precise float delta = (vj - kvmem) * beta;
+            precise float oj = 0.0;
+            EACH_KEY(WRITE_READ)
+#else
             uint sbase = p.state_off + vh * D * D;
-
-            float kvmem = 0.0;
+            precise float kvmem = 0.0;
             for (uint i = 0u; i < D; i++) {
-                float sij = state[sbase + i * D + j] * decay;
+                precise float sij = state[sbase + i * D + j] * decay;
                 state[sbase + i * D + j] = sij;
                 kvmem += sij * ksh[i];
             }
 
-            float delta = (vconv[vk] - kvmem) * beta;
-            float oj = 0.0;
+            precise float delta = (vconv[vk] - kvmem) * beta;
+            precise float oj = 0.0;
             for (uint i = 0u; i < D; i++) {
-                float sij = state[sbase + i * D + j] + ksh[i] * delta;
+                precise float sij = state[sbase + i * D + j] + ksh[i] * delta;
                 state[sbase + i * D + j] = sij;
                 oj += sij * qsh[i];
             }
+#endif
 
-            osh[j] = oj;
+            uint ob = vk_lane * 128u;
+            osh[ob + j] = oj;
             barrier();
 
-            float sso = 0.0;
+            precise float sso = 0.0;
             for (uint i = 0u; i < D; i++) {
-                sso += osh[i] * osh[i];
+                sso += osh[ob + i] * osh[ob + i];
             }
 
-            float invo = inversesqrt(sso / float(D) + eps);
-            o_out[v_off + OUT_HEAD(ki, vk, vh) * D + j] =
-                oj * invo * ssm_norm[j] * GATE(Z_AT(vh));
+            precise float invo = inversesqrt(sso / float(D) + eps);
+            precise float outv = oj * invo * ssm_norm[j] * GATE(Z_AT(vh));
+            o_out[v_off + OUT_HEAD(ki, vk, vh) * D + j] = outv;
             barrier();  // every lane is done with `osh` before the next head or token reuses it
         }
     }
+
+#ifdef HEAD_LANES
+    storeHeld(lane_base, j);
+#endif
 }

@@ -142,6 +142,14 @@ pub const gdn_head_dim: u32 = 128;
 /// The Qwen3.5-2B runs 1 and the Qwen3.5-9B runs 2.
 pub const gdn_max_v_per_k: u32 = 8;
 
+/// CONV_TAPS of the lanes form of `gdn_decode.comp`: its conv names each tap. A card with another
+/// tap count runs the memory form.
+pub const gdn_conv_taps: u32 = 4;
+
+/// The value heads of a key head that the lanes form of `gdn_decode.comp` has a blob for. The lanes
+/// blob of a count runs 128 lanes for each value head. Every other count runs the memory form.
+pub const gdn_lanes_v_per_k = [_]u32{ 1, 2, 3 };
+
 /// HADAMARD_BLOCK of `hadamard_block.glsl`: the values of one block of the Hadamard input rotation.
 /// The stages of that file cover 10 index bits, so the rotating kernels take this block only.
 pub const hadamard_block: u32 = 1024;

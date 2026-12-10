@@ -40,6 +40,7 @@ that kernels include.
 | `study_kq.comp`, `study_kq_body.glsl` | Four forms of the Q4_K expert gate-up at one row: the byte column decode, the block unit, the segment walk, and both. Each form has the bits of the production blob. Only `gpu-selftest moe --study kq` runs them. |
 | `study_gdn_memory.comp` | The GDN step of Qwen4 with every float operation `precise` and no other change. Only `gpu-selftest gdn --study g1` runs it. |
 | `study_gdn_hold.comp` | The GDN step of Qwen4 with the state of a value head in registers: the hold form, and with `HEAD_LANES` the lanes form. Under `PRECISE` each form gives the bits of `study_gdn_memory.comp`. Only `gpu-selftest gdn --study g1` runs them. |
+| `study_gdn_parts.comp` | The lanes form of the Qwen4 GDN step with each state column split over 2 or 4 lanes, and each sum passed from lane to lane in key order. Only `gpu-selftest gdn --study g1` runs it. |
 | `study_topk_word.comp` | The word form of the softmax top k, with the ids, the weights, and the one-row group arrays of the production blobs. Only `gpu-selftest gated --study e0` runs it. |
 | `linear_q6_k_span.comp` | The Q6_K head of 1 to 8 rows over the span map. With `SOFTCAP`, the softcap of the file in the store. |
 | `moe_topk.comp` | The router top k of each row and the route weights of its picks. At one row the softmax form also writes the arrays of `moe_groups.comp`. |
@@ -59,7 +60,7 @@ that kernels include.
 | `attention_split_body.glsl` | The include file with the shared main of `attention_split.comp`, so the plain blobs and the `REL_BIAS` blobs share one source. |
 | `attention_merge.comp` | The second pass: the ordered merge of the split records. With `REL_BIAS`, the merge starts from the sink record and ends with the output gate. |
 | `kv_commit_f16.comp` | The f32 to f16 narrowing of the KV commit scratch. |
-| `gdn_decode.comp` | The Gated-DeltaNet step of one token. |
+| `gdn_decode.comp` | The Gated-DeltaNet step of one token or of a run of rows of one slot. The memory form serves every shape. With `HEAD_LANES`, the lanes form gives each value head 128 lanes and holds the state in registers for the run. Every float operation is `precise`, so both forms give equal bits. |
 | `gdn_chunk_conv.comp` | The conv and norm frontend of chunked GDN prefill. |
 | `gdn_chunk_scan.comp` | The chunked delta-rule scan. |
 | `gdn_chunk_norm.comp` | The gated RMSNorm of chunked GDN prefill. |

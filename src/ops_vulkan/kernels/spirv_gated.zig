@@ -20,6 +20,8 @@ const ordered_blobs = [_][]const u8{
     "gated_residual_rank",
     "gated_residual_mix",
     "engram_gate",
+    "gdn_decode_fused_sigmoid",
+    "gdn_decode_fused_sigmoid_heads2",
 };
 
 /// The families of one blob per row count under the same rule, as `ordered_prefixes` of
@@ -75,6 +77,12 @@ pub const gdn_decode_fused_sigmoid_spv: [
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("gdn_decode_fused_sigmoid.spv").*;
 
+pub const gdn_decode_fused_sigmoid_heads2_spv: [
+    @embedFile(
+        "gdn_decode_fused_sigmoid_heads2.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("gdn_decode_fused_sigmoid_heads2.spv").*;
+
 /// The name of each blob of this file. `spirv.spv_names` holds them in a trace build.
 pub const spv_name_list = [_]SpvName{
     .{ .code = &gated_residual_epilogue_spv, .name = "gated_residual_epilogue" },
@@ -88,6 +96,7 @@ pub const spv_name_list = [_]SpvName{
     .{ .code = &gated_residual_mix_spv, .name = "gated_residual_mix" },
     .{ .code = &engram_gate_spv, .name = "engram_gate" },
     .{ .code = &gdn_decode_fused_sigmoid_spv, .name = "gdn_decode_fused_sigmoid" },
+    .{ .code = &gdn_decode_fused_sigmoid_heads2_spv, .name = "gdn_decode_fused_sigmoid_heads2" },
 };
 
 // -- tests ------------------------------------------------------------------

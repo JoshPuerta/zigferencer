@@ -1,10 +1,13 @@
 //! The study `g1` of `gpu-selftest gdn`: the forms of the GDN step of Qwen4 against the
 //! production blob, at the shape and on the inputs of the fused sigmoid lines.
 //!
-//! Forms. `prod` is `gdn_decode_fused_sigmoid`. `prod_precise` is its text with every float
-//! operation pinned, so it shows the effect of the pin alone. `hold` and `hold_precise` keep the
-//! state words of one value head in registers. `lanes_precise` gives each value head its own
-//! lanes and keeps its state in registers for the whole run.
+//! Forms. `prod` is `gdn_decode_fused_sigmoid`, the pinned memory form. `prod_precise` is the
+//! study copy of the memory form with every float operation pinned. `hold` and `hold_precise`
+//! keep the state words of one value head in registers. `lanes_precise` gives each value head
+//! its own lanes and keeps its state in registers for the whole run. `halves_precise` and
+//! `quarters_precise` split each state column of the lanes form over 2 and 4 lanes.
+//! `landed_lanes_precise` is the production lanes blob of this shape,
+//! `gdn_decode_fused_sigmoid_heads2`.
 //!
 //! Lines. Each form has a chain line (N dispatches of one token in one submit) and a run line
 //! (one dispatch of a prefill chunk of one slot). Each line then runs its dispatches once more
@@ -45,10 +48,29 @@ const input_seed: u64 = 0x6D_C4A1;
 /// The lane groups of `study_gdn_precise_lanes`: its `V_PER_K` in `build.zig`.
 const lanes_v_per_k: u32 = 2;
 
-/// The forms in the order of `kernels.study_gdn_spvs`, after `prod`.
-const study_labels = [_][]const u8{ "prod_precise", "hold", "hold_precise", "lanes_precise" };
+/// The forms in the order of `kernels.study_gdn_spvs`, after `prod`, and the lane groups of 128
+/// lanes of each: `V_PER_K` times `PARTS` in `build.zig`.
+const study_labels = [_][]const u8{
+    "prod_precise",
+    "hold",
+    "hold_precise",
+    "lanes_precise",
+    "halves_precise",
+    "quarters_precise",
+};
+const study_groups = [study_labels.len]u32{
+    1,
+    1,
+    1,
+    lanes_v_per_k,
+    2 * lanes_v_per_k,
+    4 * lanes_v_per_k,
+};
 
-const form_count = 1 + study_labels.len;
+/// The lanes blob that `GdnDecode` binds for the Qwen4 shape, timed beside the study forms.
+const landed_label = "landed_lanes_precise";
+
+const form_count = 2 + study_labels.len;
 const prod_at = 0;
 const prod_precise_at = 1;
 
@@ -81,7 +103,7 @@ const Grid = struct {
     fn of(ctxp: *const vulkan_ctx.Context, groups: u32) error{GridOverLimit}!Grid {
         const d = parts.dims;
         assert(groups >= 1);
-        assert(groups == 1 or groups == d.n_v_heads / d.n_k_heads);
+        assert(groups == 1 or groups % (d.n_v_heads / d.n_k_heads) == 0);
         const grid: Grid = .{ .x = @intCast(d.n_k_heads), .local = @intCast(d.head_dim * groups) };
         const lim = ctxp.physical_device_props.limits;
         if (grid.local > lim.max_compute_work_group_invocations) return error.GridOverLimit;
@@ -246,15 +268,20 @@ fn formList() [form_count]Form {
         .groups = 1,
         .pinned = false,
     };
-    for (study_labels, kernels.study_gdn_spvs, 1..) |label, spv, i| {
-        const lanes = std.mem.eql(u8, label, "lanes_precise");
+    for (study_labels, study_groups, kernels.study_gdn_spvs, 1..) |label, groups, spv, i| {
         forms[i] = .{
             .label = label,
             .spv = spv,
-            .groups = if (lanes) lanes_v_per_k else 1,
+            .groups = groups,
             .pinned = std.mem.endsWith(u8, label, "_precise"),
         };
     }
+    forms[form_count - 1] = .{
+        .label = landed_label,
+        .spv = &kernels.spirv_gated.gdn_decode_fused_sigmoid_heads2_spv,
+        .groups = lanes_v_per_k,
+        .pinned = true,
+    };
     assert(std.mem.eql(u8, forms[prod_precise_at].label, "prod_precise"));
     return forms;
 }

@@ -27,6 +27,12 @@ const ordered_blobs = [_][]const u8{
     "linear_q8_0_reduce",
     "linear_q4_0_reduce",
     "linear_f32_reduce",
+    "gdn_decode",
+    "gdn_decode_grouped",
+    "gdn_decode_heads1",
+    "gdn_decode_heads2",
+    "gdn_decode_grouped_heads2",
+    "gdn_decode_grouped_heads3",
 };
 
 /// The families of one blob per row count. A blob joins the rule when its name starts with a
@@ -328,6 +334,30 @@ pub const gdn_decode_grouped_spv: [
         "gdn_decode_grouped.spv",
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("gdn_decode_grouped.spv").*;
+
+pub const gdn_decode_heads1_spv: [
+    @embedFile(
+        "gdn_decode_heads1.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("gdn_decode_heads1.spv").*;
+
+pub const gdn_decode_heads2_spv: [
+    @embedFile(
+        "gdn_decode_heads2.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("gdn_decode_heads2.spv").*;
+
+pub const gdn_decode_grouped_heads2_spv: [
+    @embedFile(
+        "gdn_decode_grouped_heads2.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("gdn_decode_grouped_heads2.spv").*;
+
+pub const gdn_decode_grouped_heads3_spv: [
+    @embedFile(
+        "gdn_decode_grouped_heads3.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("gdn_decode_grouped_heads3.spv").*;
 
 pub const gdn_chunk_scan_grouped_spv: [
     @embedFile(
@@ -933,6 +963,18 @@ pub const study_gdn_precise_lanes_spv: [
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("study_gdn_precise_lanes.spv").*;
 
+pub const study_gdn_precise_halves_spv: [
+    @embedFile(
+        "study_gdn_precise_halves.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("study_gdn_precise_halves.spv").*;
+
+pub const study_gdn_precise_quarters_spv: [
+    @embedFile(
+        "study_gdn_precise_quarters.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("study_gdn_precise_quarters.spv").*;
+
 /// The study forms of the Qwen4 GDN step: `prod_precise`, `hold`, `hold_precise`, and
 /// `lanes_precise`, in this order. Only the developer selftest reads them.
 pub const study_gdn_spvs = [_][]align(@alignOf(u32)) const u8{
@@ -940,6 +982,8 @@ pub const study_gdn_spvs = [_][]align(@alignOf(u32)) const u8{
     &study_gdn_open_hold_spv,
     &study_gdn_precise_hold_spv,
     &study_gdn_precise_lanes_spv,
+    &study_gdn_precise_halves_spv,
+    &study_gdn_precise_quarters_spv,
 };
 
 pub const study_topk_word_spv: [
@@ -1018,6 +1062,10 @@ const base_spv_names = [_]SpvName{
     .{ .code = &memory_roof_read_spv, .name = "memory_roof_read" },
     .{ .code = &hadamard_rotate_spv, .name = "hadamard_rotate" },
     .{ .code = &gdn_decode_grouped_spv, .name = "gdn_decode_grouped" },
+    .{ .code = &gdn_decode_heads1_spv, .name = "gdn_decode_heads1" },
+    .{ .code = &gdn_decode_heads2_spv, .name = "gdn_decode_heads2" },
+    .{ .code = &gdn_decode_grouped_heads2_spv, .name = "gdn_decode_grouped_heads2" },
+    .{ .code = &gdn_decode_grouped_heads3_spv, .name = "gdn_decode_grouped_heads3" },
     .{ .code = &gdn_chunk_scan_grouped_spv, .name = "gdn_chunk_scan_grouped" },
     .{ .code = &gdn_chunk_norm_grouped_spv, .name = "gdn_chunk_norm_grouped" },
     .{ .code = &inkling_mix_spv, .name = "inkling_mix" },
@@ -1116,6 +1164,8 @@ const base_spv_names = [_]SpvName{
     .{ .code = &study_gdn_open_hold_spv, .name = "study_gdn_open_hold" },
     .{ .code = &study_gdn_precise_hold_spv, .name = "study_gdn_precise_hold" },
     .{ .code = &study_gdn_precise_lanes_spv, .name = "study_gdn_precise_lanes" },
+    .{ .code = &study_gdn_precise_halves_spv, .name = "study_gdn_precise_halves" },
+    .{ .code = &study_gdn_precise_quarters_spv, .name = "study_gdn_precise_quarters" },
     .{ .code = &study_topk_word_spv, .name = "study_topk_word" },
 };
 
