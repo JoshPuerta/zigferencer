@@ -1256,6 +1256,8 @@ fn framesSetup(
         .picks = m.experts_used,
         .strides = strides,
         .resident = homes.resident,
+        // The policy fit read Qwen4 routes alone, so this family keeps the control unit defaults.
+        .family_policy = .{},
     });
 }
 

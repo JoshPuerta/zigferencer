@@ -228,6 +228,16 @@ pub const Qwen4FusedRunner = struct {
     pub const FramesBudget = frame_plans.FramesBudget;
     pub const FramesError = frame_plans.FramesError;
 
+    /// The frames policy of the family, fitted on the routes of Qwen4 texts.
+    pub const frames_policy: expert_frames.Policy = .{
+        // An exchange costs more than a host read on the device of record, so a long memory keeps
+        // the counts steady and the exchanges few.
+        .key_rule = .{ .aged_count = .{ .half_life = 128 } },
+        // The margin is above the ratio of the exchange price to the host read price on the
+        // device of record. So a pick takes a device frame only when its count pays for the copies.
+        .margin = 6,
+    };
+
     pub const StepError = step_row.Error || RowError || error{PositionNotNext};
 
     /// The refusals of a row set that the kernels cannot read. The header states the row rule of
@@ -1456,6 +1466,7 @@ fn framesSetup(
         .picks = m.experts_used,
         .strides = strides,
         .resident = homes.resident,
+        .family_policy = Qwen4FusedRunner.frames_policy,
     });
 }
 
@@ -1572,4 +1583,69 @@ test "layerTables: the device-shaped card numbers 2 attention layers and 4 GDN l
     try testing.expectEqual(@as(?u32, 0), tables.kv_index[2]);
     try testing.expectEqual(@as(?u32, 1), tables.kv_index[5]);
     try testing.expectEqual(@as(?u32, 3), tables.gdn_index[4]);
+}
+
+test "expert_frames: the Qwen4 policy replays a route sequence to its known counters" {
+    const experts = 16;
+    const dev = 8;
+    const steps = 300;
+    const picks_per_step = 4;
+    const option: Qwen4FusedRunner.FramesOption = .{ .budget = .{ .device_frames = dev } };
+    var t: expert_frames.ExpertFrames = try .init(testing.allocator, .{
+        .experts = experts,
+        .frames = experts,
+        .dev = dev,
+        .protocol = .read_through,
+        .policy = Qwen4FusedRunner.frames_policy,
+        .exchange_budget = option.spare_frames,
+        .row_picks = picks_per_step,
+    });
+    defer t.deinit(testing.allocator);
+
+    var made: [experts]expert_frames.Pair = undefined;
+    var copy_buf: [3][experts]expert_frames.FrameCopy = undefined;
+    var x: u64 = 2;
+    var host_reads: u64 = 0;
+    var deferred: u64 = 0;
+    for (0..steps) |step| {
+        // The first half favors experts 8 to 13 and the second half 2 to 7, so the keys age out.
+        const base: u64 = if (step < steps / 2) 8 else 2;
+        var picks: [picks_per_step]u32 = undefined;
+        var n: usize = 0;
+        var draws: u32 = 0;
+        while (n < picks_per_step) : (draws += 1) {
+            assert(draws < 64);
+            x = x *% 6364136223846793005 +% 1442695040888963407;
+            const r = x >> 33;
+            const e: u32 = @intCast(if ((r >> 8) % 4 == 0) r % experts else base + r % 6);
+            if (std.mem.indexOfScalar(u32, picks[0..n], e) == null) {
+                picks[n] = e;
+                n += 1;
+            }
+        }
+
+        host_reads += t.misses(&picks);
+        t.touch(&picks);
+        const plan = t.planExchanges(&picks, &made);
+        deferred += plan.deferred();
+        _ = try t.record(plan, .{
+            .victims_to_spare = &copy_buf[0],
+            .host_to_device = &copy_buf[1],
+            .spare_to_host = &copy_buf[2],
+        });
+        try t.submit();
+    }
+
+    var device: u32 = 0;
+    for (0..experts) |e| {
+        if (t.onDevice(@intCast(e))) {
+            device |= @as(u32, 1) << @intCast(e);
+        }
+    }
+
+    // Margin 2, half-life 64, or the defaults of the control unit give other counters here.
+    try testing.expectEqual(@as(u64, 609), host_reads);
+    try testing.expectEqual(@as(u64, 10), t.counters.exchanges);
+    try testing.expectEqual(@as(u64, 599), deferred);
+    try testing.expectEqual(@as(u32, 0x7f08), device);
 }

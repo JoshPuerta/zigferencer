@@ -9,7 +9,8 @@
 //! Counters. Each run must do the work that it claims to check. At every count the picks are the
 //! rows times the layers times the picks of a row. With 8 device frames no pick reads a host
 //! frame. With none every pick reads a host frame. With 4 some picks read a host frame, and the
-//! run with the recency key exchanges frames. No plan of another epoch reaches `record`.
+//! run with the recency key exchanges frames. No plan of another epoch reaches `record`. A run
+//! with no policy in its option holds the policy of the family in every table.
 //!
 //! Scrub. After each run every frame holds the bytes of the expert that its table names: the gate
 //! bytes and then the up bytes in part 0, and the down bytes in the parts after it.
@@ -90,9 +91,9 @@ fn planOf(loaded: *const loader.Loaded, n_slots: u32) !kv_budget.KvPlan {
     );
 }
 
-/// A runner with `dev` device frames per layer.
+/// A runner with `dev` device frames per layer and the policy of the family.
 fn initRunner(ctx: *const Context, loaded: *const loader.Loaded, dev: u32, n_slots: u32) !*Runner {
-    return initPolicy(ctx, loaded, dev, n_slots, .{});
+    return initPolicy(ctx, loaded, dev, n_slots, null);
 }
 
 fn initPolicy(
@@ -100,7 +101,7 @@ fn initPolicy(
     loaded: *const loader.Loaded,
     dev: u32,
     n_slots: u32,
-    policy: zigferencer.expert_frames.Policy,
+    policy: ?zigferencer.expert_frames.Policy,
 ) !*Runner {
     return Runner.initOptions(testing.allocator, ctx, loaded, .{
         .plan = try planOf(loaded, n_slots),
@@ -256,15 +257,24 @@ test "frames: the routes and the logits are equal at 8, 4, and 0 device frames" 
     defer ctx.deinit();
 
     var first: ?Trace = null;
-    const Run = struct { dev: u32, policy: zigferencer.expert_frames.Policy = .{} };
+    const Run = struct {
+        dev: u32,
+        policy: ?zigferencer.expert_frames.Policy = null,
+    };
     const runs = [_]Run{
-        .{ .dev = experts }, .{ .dev = experts / 2 },                .{ .dev = 0 },
-        .{ .dev = 1 },       .{ .dev = experts / 2, .policy = lru },
+        .{ .dev = experts },
+        .{ .dev = experts / 2 },
+        .{ .dev = 0 },
+        .{ .dev = 1 },
+        .{ .dev = experts / 2, .policy = lru },
     };
     for (runs) |run| {
         const dev = run.dev;
         const r = try initPolicy(&ctx, &loaded, dev, 1, run.policy);
         defer r.deinit();
+        for (r.frames.tables) |*table| {
+            try testing.expectEqual(run.policy orelse Runner.frames_policy, table.config.policy);
+        }
         var got: Trace = .{};
         try runCalls(arena, r, &got);
         if (first) |want| {
@@ -289,8 +299,10 @@ test "frames: the routes and the logits are equal at 8, 4, and 0 device frames" 
             try testing.expectEqual(@as(u64, 0), c.exchanges);
         } else {
             try testing.expect(c.host_reads > 0);
-            if (run.policy.margin == 0) {
-                try testing.expect(c.exchanges > 0);
+            if (run.policy) |policy| {
+                if (policy.margin == 0) {
+                    try testing.expect(c.exchanges > 0);
+                }
             }
         }
 

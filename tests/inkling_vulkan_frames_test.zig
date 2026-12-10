@@ -99,9 +99,10 @@ fn planOf(loaded: *const loader.Loaded, n_slots: u32) !kv_budget.KvPlan {
     );
 }
 
-/// A runner with `dev` device frames per layer, or with frames off for null.
+/// A runner with `dev` device frames per layer and the policy of the family, or with frames off
+/// for null.
 fn initRunner(ctx: *const Context, loaded: *const loader.Loaded, dev: ?u32, n_slots: u32) !*Runner {
-    return initPolicy(ctx, loaded, dev, n_slots, .{});
+    return initPolicy(ctx, loaded, dev, n_slots, null);
 }
 
 fn initPolicy(
@@ -109,7 +110,7 @@ fn initPolicy(
     loaded: *const loader.Loaded,
     dev: ?u32,
     n_slots: u32,
-    policy: zigferencer.expert_frames.Policy,
+    policy: ?zigferencer.expert_frames.Policy,
 ) !*Runner {
     return Runner.initOptions(testing.allocator, ctx, loaded, .{
         .plan = try planOf(loaded, n_slots),
@@ -122,6 +123,12 @@ fn initPolicy(
 /// The recency key with no margin: each host pick that finds a victim takes its frame, so a plan
 /// rides on nearly every recording.
 const lru: zigferencer.expert_frames.Policy = .{ .key_rule = .recency, .margin = 0 };
+
+/// The policy of the family: the aged count with a half-life of 64 steps, and a margin of 2.
+const family_policy: zigferencer.expert_frames.Policy = .{
+    .key_rule = .{ .aged_count = .{ .half_life = 64 } },
+    .margin = 2,
+};
 
 /// The sink that keeps the expert items of a walk.
 const ExpertSink = struct {
@@ -269,7 +276,7 @@ test "frames: the routes and the logits are equal at every count of device frame
     }
 
     var first: ?Trace = null;
-    const Run = struct { dev: u32, policy: zigferencer.expert_frames.Policy = .{} };
+    const Run = struct { dev: u32, policy: ?zigferencer.expert_frames.Policy = null };
     const runs = [_]Run{
         .{ .dev = experts },             .{ .dev = used }, .{ .dev = 1 }, .{ .dev = 0 },
         .{ .dev = used, .policy = lru },
@@ -278,6 +285,9 @@ test "frames: the routes and the logits are equal at every count of device frame
         const dev = run.dev;
         const r = try initPolicy(&ctx, loaded, dev, 1, run.policy);
         defer r.deinit();
+        for (r.frames.?.tables) |*table| {
+            try testing.expectEqual(run.policy orelse family_policy, table.config.policy);
+        }
         var got: Trace = .{};
         try runCalls(arena, r, &got);
         try expectSameBits(off.logits.items, got.logits.items);

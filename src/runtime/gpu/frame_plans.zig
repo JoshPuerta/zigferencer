@@ -61,7 +61,8 @@ pub const FramesOption = struct {
     budget: FramesBudget,
     /// The spare frames of each size class, and the most exchanges of one layer per step.
     spare_frames: u32 = 8,
-    policy: expert_frames.Policy = .{},
+    /// Null takes `SetupInput.family_policy`, the policy of the model family.
+    policy: ?expert_frames.Policy = null,
     /// False keeps each expert in the frame of the boot fill: no plan reaches a step, and each
     /// pick outside the device frames reads its host frame. A measurement compares the two forms.
     exchanges: bool = true,
@@ -173,6 +174,8 @@ pub const SetupInput = struct {
     strides: []const []const u64,
     /// The device bytes of the weights outside the frames.
     resident: u64,
+    /// The policy of the tables when the option names none.
+    family_policy: expert_frames.Policy,
 };
 
 /// The frame plan of a file and the device bytes that it adds to the preflight.
@@ -242,6 +245,7 @@ pub fn FramePlansOf(comptime Store: type, comptime Stage: type) type {
             assert(n_layers <= limits.max_layers);
             assert(config.stage_rows >= config.step_rows_max);
             assert(config.step_rows_max >= 1);
+            assert(config.option.policy != null);
             const budget = config.option.spare_frames;
             const experts = config.experts;
 
@@ -259,7 +263,7 @@ pub fn FramePlansOf(comptime Store: type, comptime Stage: type) type {
                     .frames = experts,
                     .dev = config.dev,
                     .protocol = .read_through,
-                    .policy = config.option.policy,
+                    .policy = config.option.policy.?,
                     .exchange_budget = budget,
                     .row_picks = config.picks,
                 });
@@ -577,8 +581,10 @@ pub fn framesSetup(
 
     const stride = frame_store.tableStride(in.experts, ctx.buffer_limits.offset_alignment);
     const table_bytes = n_layers * stride;
+    var resolved = option;
+    resolved.policy = option.policy orelse in.family_policy;
     return .{
-        .option = option,
+        .option = resolved,
         .frame_plan = plan,
         .strides = in.strides,
         .weights = in.resident + plan.device_bytes + table_bytes,
@@ -680,6 +686,7 @@ fn testPlansWith(exchanges: bool) !TestPlans {
         .option = .{
             .budget = .{ .device_frames = 4 },
             .spare_frames = FakeStore.spare,
+            .policy = .{},
             .exchanges = exchanges,
         },
         .experts = 8,

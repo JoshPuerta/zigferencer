@@ -192,6 +192,9 @@ The host frames must fit a host budget. On the `other` driver entry the budget i
 On the `vulkan_on_d3d12` entry the budget is the lower of those figures and 7 GiB, because a failed
 allocation of host-visible memory removes the device there.
 The runner gets the plan as its frames option, so it allocates the planned bytes and no more.
+The runner gives `framesSetup` in `src/runtime/gpu/frame_plans.zig` the frames policy of its
+family: the half-life of the key and the margin of an exchange. A frames option with no policy
+takes that policy.
 
 ## The promise
 

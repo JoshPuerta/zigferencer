@@ -537,6 +537,21 @@ The Qwen4 fused runner declares its frame needs, and its expert kernels have the
 
 The counters of the frames count the rows, the picks, the host reads, the exchanges, the deferred host picks, and the refused and dropped plans. One exchange is one load and one eviction: a host expert moves into a device frame, and its victim moves into the host frame. `bench-model` and `dump` print the sums at the end. A GPU profile of `bench-model` times the exchanges of a step on the line `frame_exchange` and prints the counters of that step on the line `expert frames step:`. With `ZIGFERENCER_LOG=info,frames=debug`, each step logs one line of its counters. `bench-model --expert-exchanges off` keeps the frames of the boot fill, so two runs of one text give the value of the exchanges.
 
+The policy of a table picks the host experts that take a device frame. The key of an expert is an aged count: one count for each pick, and every count halves after `half_life` steps. A host pick takes the frame of the device expert with the least key when its key is above `margin` times that key. A plan holds at most `spare_frames` pairs in each layer. A runner gives the policy of its family to `framesSetup`. The Qwen4 constants make the frames time of a decode token small: the host reads times the price of a host read, plus the exchanges times the price of an exchange. The fit replayed the routes of a prose, a code, and a chat text of Qwen4-35B-A3B through a copy of the control unit. Inkling-2 keeps the defaults of the control unit, because the fit read Qwen4 routes alone.
+
+| Family | `half_life` | `margin` | `spare_frames` |
+| --- | --- | --- | --- |
+| Qwen4 | 128 | 6 | 8 |
+| Inkling-2 | 64 | 2 | 8 |
+
+The prices of the device of record: an RX 6800 XT on the AMD driver under Windows, Qwen4-35B-A3B UD-Q4_K_XL, `--expert-frames auto` with 134 device frames, decode steps.
+
+| Price | Value | Source |
+| --- | --- | --- |
+| Host read of one frame | 58.7 us | the warm runs of one text with the exchanges on and off |
+| Exchange of one pair | 191.6 us | four GPU profiles of one decode step, `frame_exchange` over 11 exchanges |
+| Ratio of an exchange to a host read | 3.3 | |
+
 ### Why Fixed Slots (No Paged Attention Yet)
 
 Each slot reserves its full `window` upfront, even for short conversations. Production engines like vLLM use **PagedAttention** (fixed-size memory blocks mapped through a per-session block table) to eliminate internal fragmentation and share prefix blocks across sessions without copying.
