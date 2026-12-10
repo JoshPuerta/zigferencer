@@ -23,6 +23,10 @@
 //!
 //! Comptime. `FramePlansOf` takes the store and the stage as types, so the unit tests run the
 //! sequence of the runner against a store and a stage without a device.
+//!
+//! Step record. With the `frames` log scope at debug, `notePicks` logs one line for each step: the
+//! change of the counter sum since the line before. The lines give a series of loads and
+//! evictions over a text. The scope is off by default, and then the step reads no counter.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -34,6 +38,7 @@ const kv_budget = @import("../../core/kv_budget.zig");
 const limits = @import("../../core/limits.zig");
 const record_ring = @import("../../core/record_ring.zig");
 const vulkan_ctx = @import("../../ops_vulkan/vulkan_ctx.zig");
+const core_log = @import("../../core/utils/log.zig");
 const fused_commands = @import("fused_commands.zig");
 const frame_store = @import("frame_store.zig");
 
@@ -44,6 +49,7 @@ const VramPreflight = fused_commands.VramPreflight;
 const assert = std.debug.assert;
 
 const log = std.log.scoped(.runner);
+const log_frames = std.log.scoped(.frames);
 
 /// The test runner fails a test that logs an error, and a refusal test expects these lines.
 const refusal_level: std.log.Level = if (builtin.is_test) .debug else .err;
@@ -56,6 +62,9 @@ pub const FramesOption = struct {
     /// The spare frames of each size class, and the most exchanges of one layer per step.
     spare_frames: u32 = 8,
     policy: expert_frames.Policy = .{},
+    /// False keeps each expert in the frame of the boot fill: no plan reaches a step, and each
+    /// pick outside the device frames reads its host frame. A measurement compares the two forms.
+    exchanges: bool = true,
 };
 
 pub const FramesBudget = union(enum) {
@@ -75,8 +84,11 @@ pub const FrameCounters = struct {
     picks: u64 = 0,
     /// The picks that a kernel read from a host frame. The other picks read a device frame.
     host_reads: u64 = 0,
+    /// The pairs that the tables took. One pair is one load and one eviction: a host expert moves
+    /// into a device frame, and its victim moves into the host frame.
     exchanges: u64 = 0,
-    /// The host picks that the exchange budget left in their host frames.
+    /// The distinct host picks of a step that its plan left in their host frames: past the
+    /// exchange budget, with no victim left, or under the margin of the policy.
     deferred: u64 = 0,
     /// The plans that `record` refused. The sequence of the header keeps it at zero.
     refused: u64 = 0,
@@ -89,10 +101,27 @@ pub const FrameCounters = struct {
         }
     }
 
+    /// The counts from `before` to `self`. The counters only count up, so `before` comes first.
+    pub fn since(self: FrameCounters, before: FrameCounters) FrameCounters {
+        var out: FrameCounters = undefined;
+        inline for (std.meta.fields(FrameCounters)) |field| {
+            const now = @field(self, field.name);
+            const then = @field(before, field.name);
+            assert(now >= then);
+            @field(out, field.name) = now - then;
+        }
+
+        return out;
+    }
+
     pub fn print(self: FrameCounters, w: *std.Io.Writer) !void {
+        try w.print("{f}\n", .{self});
+    }
+
+    pub fn format(self: FrameCounters, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print(
             "rows={d} picks={d} host_reads={d} exchanges={d} deferred={d} refused={d} " ++
-                "dropped={d}\n",
+                "dropped={d}",
             .{
                 self.rows,     self.picks,   self.host_reads, self.exchanges,
                 self.deferred, self.refused, self.dropped,
@@ -201,6 +230,9 @@ pub fn FramePlansOf(comptime Store: type, comptime Stage: type) type {
         gather: []u32,
         distinct: []u32,
         counters: []FrameCounters,
+        /// The steps that `notePicks` noted, and the counter sum of the last step record.
+        steps: u64,
+        logged: FrameCounters,
 
         /// The tables of `config` in boot order over `store` and `route_stage`. On success the
         /// plans own both. On an error the caller keeps them.
@@ -270,6 +302,8 @@ pub fn FramePlansOf(comptime Store: type, comptime Stage: type) type {
                 .gather = gather,
                 .distinct = distinct,
                 .counters = counters,
+                .steps = 0,
+                .logged = .{},
             };
         }
 
@@ -451,9 +485,36 @@ pub fn FramePlansOf(comptime Store: type, comptime Stage: type) type {
                 const distinct = expert_frames.unionOf(self.gather[0..gathered], self.distinct);
                 const pairs = self.pairs[layer * budget ..][0..budget];
                 const plan = table.planExchanges(distinct, pairs);
+                if (!self.option.exchanges) {
+                    assert(queued.* == null);
+                    c.deferred += plan.host_picks;
+                    continue;
+                }
                 c.deferred += plan.deferred();
                 queued.* = if (plan.pairs.len > 0) plan else null;
             }
+
+            self.logStep(n);
+        }
+
+        /// Log the change of the counter sum since the last step record, at the `frames` scope.
+        fn logStep(self: *Self, n: u32) void {
+            defer self.steps += 1;
+            if (!core_log.enabled(.frames, .debug)) return;
+
+            if (self.steps == 0) {
+                log_frames.debug("expert frames steps: one line for each step, the change of " ++
+                    "the sum of every layer since the line before. rows, picks, host_reads, " ++
+                    "and deferred count the picks of the step. exchanges, refused, and dropped " ++
+                    "count the plans that the submits took or lost. One exchange is one load " ++
+                    "and one eviction: a host expert moves into a device frame, and its " ++
+                    "victim moves into the host frame", .{});
+            }
+            const sum = self.total();
+            const step = sum.since(self.logged);
+            assert(step.rows == n);
+            self.logged = sum;
+            log_frames.debug("expert frames step {d}: {f}", .{ self.steps, step });
         }
     };
 }
@@ -611,8 +672,16 @@ const test_layers = [_]u32{ 0, 1 };
 const test_rows = 2;
 
 fn testPlans() !TestPlans {
+    return testPlansWith(true);
+}
+
+fn testPlansWith(exchanges: bool) !TestPlans {
     return TestPlans.init(testing.allocator, .{ .dev = 4, .host = 4 }, .{}, .{
-        .option = .{ .budget = .{ .device_frames = 4 }, .spare_frames = FakeStore.spare },
+        .option = .{
+            .budget = .{ .device_frames = 4 },
+            .spare_frames = FakeStore.spare,
+            .exchanges = exchanges,
+        },
         .experts = 8,
         .dev = 4,
         .picks = 2,
@@ -749,4 +818,61 @@ test "FramePlans: a route id past the experts refuses and changes no table" {
     try testing.expectError(error.RouteIdOutOfRange, p.notePicks(test_rows, &ring));
     try testing.expectEqual(clock, p.tables[1].clock);
     try testing.expectEqual(@as(u64, 0), p.total().picks);
+}
+
+test "FramePlans: with the exchanges off, the boot frames stay and each host pick defers" {
+    var p = try testPlansWith(false);
+    defer p.deinit(testing.allocator);
+    var ring: Ring = .{};
+    for (&p.route_stage.ids, 0..) |*id, i| {
+        id.* = @as(u32, 6) + @as(u32, @intCast(i % 2));
+    }
+
+    // The steps of `queuePlans` queue a plan in each layer with the exchanges on.
+    const steps = 16;
+    for (0..steps) |_| {
+        try p.notePicks(test_rows, &ring);
+    }
+
+    p.recordPlans(.null_handle, .batch, &ring);
+    try testing.expect(p.held == null);
+    try testing.expectEqual(@as(u32, 0), p.store.recorded);
+    for (p.queued) |q| {
+        try testing.expect(q == null);
+    }
+
+    // Experts 6 and 7 stay in host frames: each pick reads its host frame, and each step defers
+    // both distinct host picks of each layer.
+    const sum = p.total();
+    try testing.expectEqual(@as(u64, steps * test_rows), sum.rows);
+    try testing.expectEqual(sum.picks, sum.host_reads);
+    try testing.expectEqual(@as(u64, steps * 2 * test_layers.len), sum.deferred);
+    try testing.expectEqual(@as(u64, 0), sum.exchanges);
+    try testing.expectEqual(@as(u64, steps), p.steps);
+}
+
+test "FrameCounters: since gives the counts of one step, and the line names each counter" {
+    const before: FrameCounters = .{ .rows = 3, .picks = 24, .host_reads = 5, .exchanges = 2 };
+    const after: FrameCounters = .{
+        .rows = 4,
+        .picks = 32,
+        .host_reads = 9,
+        .exchanges = 3,
+        .deferred = 1,
+        .refused = 0,
+        .dropped = 2,
+    };
+    const step = after.since(before);
+    try testing.expectEqual(@as(u64, 1), step.rows);
+    try testing.expectEqual(@as(u64, 8), step.picks);
+    try testing.expectEqual(@as(u64, 4), step.host_reads);
+    try testing.expectEqual(@as(u64, 1), step.exchanges);
+    try testing.expectEqual(@as(u64, 2), step.dropped);
+    try testing.expectEqual(after, after.since(.{}));
+
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try step.print(&w);
+    try testing.expectEqualStrings("rows=1 picks=8 host_reads=4 exchanges=1 deferred=1 " ++
+        "refused=0 dropped=2\n", w.buffered());
 }

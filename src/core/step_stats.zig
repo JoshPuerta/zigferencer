@@ -3,9 +3,10 @@
 //! Stat. It folds one timed host step into a sum, a max, a min, and a count, so a run keeps its
 //! summary in fixed space and the hot path allocates nothing.
 //!
-//! DecodeHost. It names the six host steps of one decode step: record, submit, speculate, wait,
-//! the logits copy, and the sampler argmax. The fused runners fill the steps up to the copy and
-//! the ring counts. The decode loop fills the argmax. The bench report prints the result.
+//! DecodeHost. It names the seven host steps of one decode step: the input stage, record, submit,
+//! speculate, wait, the logits copy, and the sampler argmax. The fused runners fill the steps up
+//! to the copy and the ring counts. The decode loop fills the argmax. The bench report prints the
+//! result.
 //!
 //! Ring counts. A hit submits a buffer that the previous step recorded. A miss records on the
 //! critical path. A wasted record is a speculative record that no step submitted. The ring counts
@@ -79,6 +80,9 @@ pub const RingCounts = struct {
 };
 
 pub const DecodeHost = struct {
+    /// The input row into the input stage: the embedding, and the engram entries of a model with
+    /// an engram table. They read the mapped file, so a cold page of the file shows here.
+    stage: Stat = .{},
     /// The record on the critical path. A ring hit adds a sample near zero.
     record: Stat = .{},
     submit: Stat = .{},

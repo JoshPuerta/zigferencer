@@ -1,5 +1,8 @@
 //! The whole-model GPU path of `bench-model`, on a fused build. Every run shares
 //! one runner, so the weights upload once.
+//!
+//! Comptime. `FramesSum` gives the counter type of a runner with expert frames, and `?void` for
+//! a runner without them, so one profile path serves every family.
 
 const std = @import("std");
 const zigferencer = @import("zigferencer");
@@ -54,7 +57,12 @@ pub fn bench(comptime Family: type, b: *const Bench) !void {
         false,
     );
     const budget = try frames_flags.budgetOf(ctx.io, opt.frames);
-    const frames = try frames_flags.runnerOption(Family.Fused, ctx.io, f.frames, budget);
+    var frames = try frames_flags.runnerOption(Family.Fused, ctx.io, f.frames, budget);
+    if (comptime boot_resources.FramesOptionOf(Family.Fused) != void) {
+        if (frames) |*option| {
+            option.exchanges = opt.expert_exchanges == .on;
+        }
+    }
     const runner = try boot_resources.initFused(
         Family.Fused,
         ctx.gpa,
@@ -107,6 +115,32 @@ fn printFrames(runner: anytype, io: Io) void {
     }
 }
 
+/// The counter sum of the expert frames of a runner: optional, or `?void` for a runner without
+/// expert frames.
+fn FramesSum(comptime RunnerPtr: type) type {
+    const Runner = std.meta.Child(RunnerPtr);
+    if (!@hasDecl(Runner, "framesTotal")) return ?void;
+    return @typeInfo(@TypeOf(Runner.framesTotal)).@"fn".return_type.?;
+}
+
+fn framesSum(runner: anytype) FramesSum(@TypeOf(runner)) {
+    if (comptime FramesSum(@TypeOf(runner)) == ?void) return null;
+    return runner.framesTotal();
+}
+
+/// Print the frame counters of one profiled step: the change of the sum since `before`. So the
+/// `frame_exchange` line of the table has its exchange count. A failed write of a report line is
+/// not a failure of the bench.
+fn printStepFrames(runner: anytype, io: Io, before: FramesSum(@TypeOf(runner))) void {
+    if (comptime FramesSum(@TypeOf(runner)) == ?void) return;
+    const start = before orelse return;
+    const step = runner.framesTotal().?.since(start);
+    var buf: [256]u8 = undefined;
+    var fw: Io.File.Writer = .initStreaming(.stdout(), io, &buf);
+    fw.interface.print("expert frames step: {f}\n", .{step}) catch {};
+    fw.interface.flush() catch {};
+}
+
 /// One prefill chunk and one decode step before the timed runs. The two profile
 /// flags print the stage breakdown of these dispatches, and the runs follow.
 fn warmup(runner: anytype, io: Io, opt: common.Options, prompt_ids: []const u32) !void {
@@ -118,7 +152,9 @@ fn warmup(runner: anytype, io: Io, opt: common.Options, prompt_ids: []const u32)
     const last_id = prompt_ids[prompt_ids.len - 1];
 
     if (opt.profile_prefill) {
+        const before = framesSum(runner);
         try runner.profilePrefill(io, prompt_ids[0..chunk], 0, "warmup");
+        printStepFrames(runner, io, before);
     } else {
         _ = try runner.prefillBatch(prompt_ids[0..chunk], 0);
     }
@@ -126,7 +162,9 @@ fn warmup(runner: anytype, io: Io, opt: common.Options, prompt_ids: []const u32)
     if (opt.profile_decode) {
         const pos: u32 = @intCast(chunk);
         const token = try decodeUntimed(runner, io, last_id, pos, opt.profile_after);
+        const before = framesSum(runner);
         try runner.profileStep(io, token, pos + opt.profile_after, "warmup");
+        printStepFrames(runner, io, before);
     } else {
         _ = try runner.step(last_id, @intCast(chunk));
     }
@@ -155,7 +193,9 @@ fn profileLastChunk(runner: anytype, io: Io, prompt_ids: []const u32) !void {
         "profile from {d}",
         .{last_start},
     ) catch unreachable;
+    const before = framesSum(runner);
     try runner.profilePrefill(io, prompt_ids[last_start..], @intCast(last_start), tag);
+    printStepFrames(runner, io, before);
 }
 
 /// Prefill the prompt, which gives a realistic position and a populated KV and
@@ -170,7 +210,9 @@ fn profileOneStep(runner: anytype, io: Io, prompt_ids: []const u32, after: u32) 
         if (runner.draft_rows_max > 0) return profileDraftRound(runner, io, token, pos + after);
     }
 
+    const before = framesSum(runner);
     try runner.profileStep(io, token, pos + after, "profile");
+    printStepFrames(runner, io, before);
 }
 
 /// Profile one draft round from the pending `token` at `pos`: the draft steps, the verify step,

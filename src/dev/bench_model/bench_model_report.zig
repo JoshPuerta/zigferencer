@@ -173,6 +173,15 @@ fn printHostSteps(w: *Io.Writer, results: []const RunResult) !void {
         "host_ring: hits={d}  misses={d}  speculated={d}  wasted={d}\n",
         .{ r.hits, r.misses, r.speculated, r.wasted },
     );
+
+    // The stage reads the mapped file, so run 1 against a later run shows the cold pages.
+    if (results.len < 2) return;
+    try w.print("host_stage_ms by run:", .{});
+    for (results, 1..) |run, i| {
+        const stage = run.host.stage;
+        try w.print("  {d}: avg={d:.3} max={d:.3}", .{ i, stage.avgMs(), stage.maxMs() });
+    }
+    try w.print("\n", .{});
 }
 
 /// The draft rounds of every run, merged, in three lines. A plain run prints nothing. The `itl_ms`
@@ -381,6 +390,8 @@ test "printHostSteps: merged host steps print one line each, an untimed run prin
     try std.testing.expect(
         std.mem.find(u8, out, "host_ring: hits=0  misses=0  speculated=0  wasted=0\n") != null,
     );
+    try std.testing.expect(std.mem.find(u8, out, "host_stage_ms: avg=0.000  max=0.000") != null);
+    try std.testing.expect(std.mem.find(u8, out, "host_stage_ms by run:  1: avg=0.000") != null);
 
     w = .fixed(&buf);
     rr.host.ring = .{ .hits = 31, .misses = 1, .speculated = 32, .wasted = 1 };

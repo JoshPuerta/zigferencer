@@ -83,6 +83,9 @@ pub const Options = struct {
     /// The expert frames of a fused runner with experts. The default keeps every expert on the
     /// device.
     frames: frames_flags.Flags = .{},
+    /// Off keeps the expert frames of the boot fill, so a run on one text gives the value of the
+    /// exchanges.
+    expert_exchanges: ExpertExchanges = .on,
 
     pub const docs_from = flags_mod.EngineDocs;
     pub const positional = "pub_name";
@@ -167,6 +170,12 @@ pub const Options = struct {
             .text = "with --profile-decode: decode N steps untimed first, so the\n" ++
                 "timestamped step runs on a warm GPU",
         },
+        .expert_exchanges = args.Doc{
+            .group = boot_resources.expert_frames_doc.group,
+            .text = "on exchanges a host expert into a device frame after a step.\n" ++
+                "off keeps the frames of the boot fill: each pick outside the\n" ++
+                "device frames reads its host frame. Needs the expert frames",
+        },
         .gpu_layers = args.Doc{
             .group = "gpu (fused-GPU build only)",
             .text = "pin N GPU layers, bench the hybrid split runner.\n" ++
@@ -174,6 +183,9 @@ pub const Options = struct {
         },
     };
 };
+
+/// The value of `--expert-exchanges`.
+pub const ExpertExchanges = enum { on, off };
 
 /// The KV shape a run executed under. Zero slots means no device KV plan, and the report skips it.
 pub const PlanInfo = struct {
@@ -378,6 +390,9 @@ fn refuseGpuFlags(io: std.Io, opt: Options) error{UsageError}!void {
         if (opt.profile_decode) return args.fail(io, "--profile-decode " ++ need_fused, .{});
     }
 
+    if (opt.expert_exchanges == .off and try frames_flags.budgetOf(io, opt.frames) == null) {
+        return args.fail(io, "--expert-exchanges off needs the expert frames", .{});
+    }
     if (try frames_flags.budgetOf(io, opt.frames) != null) {
         if (!use_fused) {
             return args.fail(io, "the expert frames require -Dops-backend=vulkan_fused", .{});
@@ -472,6 +487,16 @@ test "profileAfterProblem: the flag needs --profile-decode alone, and 0 always r
         .profile_prefill = true,
         .profile_after = 1,
     }) != null);
+}
+
+test "refuseBadFlags: --expert-exchanges off needs the expert frames" {
+    const io = std.testing.io;
+    try refuseBadFlags(io, .{});
+    const off: Options = .{ .expert_exchanges = .off };
+    try std.testing.expectError(error.UsageError, refuseBadFlags(io, off));
+    if (use_fused) {
+        try refuseBadFlags(io, .{ .expert_exchanges = .off, .frames = .{ .expert_frames = "4" } });
+    }
 }
 
 test "DepthCurve: bucket steps and nanoseconds sum to the stream totals exactly" {

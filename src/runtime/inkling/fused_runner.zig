@@ -472,7 +472,9 @@ pub const InklingFusedRunner = struct {
         if (pos != self.next_pos[0]) return self.refuseStart(0, pos);
 
         try self.commands.checkWait();
+        const t_stage = core_log.now();
         self.embedRow(0, token_id);
+        self.commands.host.stage.add(time.rawElapsedNs(t_stage, core_log.now()));
         const key = gpu_profile.decodeKey(pos, self.commands.decode.level());
         const rec: DecodeRec = .{ .runner = self };
         const host = &self.commands.host;
@@ -837,6 +839,7 @@ pub const InklingFusedRunner = struct {
         prof.begin(cb);
         if (self.frames) |*f| {
             f.recordPlans(cb, at, &self.commands.decode.ring);
+            prof.mark(cb, .initOne(.frame_exchange), null);
         }
         const prog = self.program();
         try prog.recordStep(cb, prof, s, probe);

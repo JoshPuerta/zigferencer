@@ -198,7 +198,7 @@ it. A thread past the thread table records nothing, and its spans count as
 holds 1,048,576 spans (`limits.spans_per_thread`) of 24 bytes each, so it reserves 24 MiB
 of address space. Memory pages fill only as spans arrive. A thread that records nothing
 costs nothing. `ZIGFERENCER_TRACE_SPANS` sets the capacity, up to 4,194,304. The GPU
-records have their own fixed capacity, 65,536 records of 329 bytes
+records have their own fixed capacity, 65,536 records of 337 bytes
 (`limits.trace_gpu_records`). A full log drops the new entry and counts it.
 
 `bench-decode-host --mode gap` reads the GPU idle time from the end stamp of one
@@ -239,12 +239,13 @@ labels `copy`, `fill`, `clone`, and `dispatch`.
 One list names the ops of the CPU spans and of the GPU marks: `LayerOp` in
 `src/core/layer_op.zig`. It holds the ops of a decoder layer, then the two ops of a
 next-token block, `nextn_pair` and `nextn_proj`, then the ops of the runner: `embed`,
-`final_norm`, `lm_head`, the two transfers of a GPU step, `stage_in` (the input copy) and
-`readback` (the logits copy), and `hadamard_rotate`, the rotation passes of a GPU step on
-a model with folded weights. The last three ops are the parts of a GPU draft round outside
-its trunk step. `draft` is one draft step of the next-token block. `nextn_keys` is the block
-up to its KV commit, at the end of each step with drafting on. `commit` is the GDN replay of
-the matched rows, or the slab copy.
+`final_norm`, `lm_head`, the three transfers of a GPU step, and `hadamard_rotate`, the
+rotation passes of a GPU step on a model with folded weights. The three transfers are
+`stage_in` (the input copy), `readback` (the logits copy), and `frame_exchange` (the copies
+and the table words of the expert frame plans before the first dispatch). The list ends with
+the three parts of a GPU draft round outside its trunk step. `draft` is one draft step of the
+next-token block. `nextn_keys` is the block up to its KV commit, at the end of each step with
+drafting on. `commit` is the GDN replay of the matched rows, or the slab copy.
 
 Each op has a class: `matmul`, `attention`, `recurrent`, `elementwise`, `norm`, `transfer`,
 or `drafts`. The tables of `--profile-cpu-decode`, `--profile-decode`, and

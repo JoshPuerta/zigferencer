@@ -103,7 +103,7 @@ pub fn usedBy(op: LayerOp, family: Family) bool {
         .nextn_pair,
         .nextn_proj,
         => family == .qwen,
-        .stage_in, .readback, .hadamard_rotate => false,
+        .stage_in, .readback, .frame_exchange, .hadamard_rotate => false,
         .draft, .nextn_keys, .commit => false,
     };
 }
@@ -117,8 +117,8 @@ test "cpu profile: each family times a fixed op set" {
     for (std.enums.values(LayerOp)) |op| {
         // Only the GPU transfers, the GPU rotation pass, and the parts of a GPU draft round are
         // dead on the CPU.
-        const gpu_only = op == .stage_in or op == .readback or op == .hadamard_rotate or
-            op.class() == .drafts;
+        const gpu_only = op == .stage_in or op == .readback or op == .frame_exchange or
+            op == .hadamard_rotate or op.class() == .drafts;
         try std.testing.expectEqual(!gpu_only, usedBy(op, .llama) or usedBy(op, .qwen));
         if (usedBy(op, .llama)) {
             // One op has one name, so a Llama line is also a Qwen line.

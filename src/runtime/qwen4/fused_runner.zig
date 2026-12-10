@@ -539,7 +539,9 @@ pub const Qwen4FusedRunner = struct {
 
         try self.commands.checkWait();
         const row: StepRow = .{ .slot = 0, .token = token_id, .pos = pos, .want_logits = true };
+        const t_stage = core_log.now();
         self.stageRows(&.{row});
+        self.commands.host.stage.add(time.rawElapsedNs(t_stage, core_log.now()));
         const key = gpu_profile.decodeKey(pos, self.commands.decode.level());
         const rec: DecodeRec = .{ .runner = self };
         const host = &self.commands.host;
@@ -907,6 +909,7 @@ pub const Qwen4FusedRunner = struct {
         try vkd.beginCommandBuffer(cb, &.{ .flags = .{ .one_time_submit_bit = one_time } });
         prof.begin(cb);
         self.frames.recordPlans(cb, at, &self.commands.decode.ring);
+        prof.mark(cb, .initOne(.frame_exchange), null);
         const prog = self.program();
         prog.recordStep(cb, prof, s, probe);
         const stage = self.frames.route_stage.buffer;

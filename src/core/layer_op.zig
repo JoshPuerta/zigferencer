@@ -2,9 +2,9 @@
 //! mark time. Pure values, std only.
 //!
 //! Ops. `LayerOp` holds the ops of a decoder layer, then the two ops of a next-token block before
-//! its attention layer, then the ops of the runner: the embed, the final norm, the lm_head, the two
-//! transfers of a GPU step, the rotation pass of a GPU step, and the three parts of a GPU draft
-//! round outside its trunk step.
+//! its attention layer, then the ops of the runner: the embed, the final norm, the lm_head, the
+//! three transfers of a GPU step, the rotation pass of a GPU step, and the three parts of a GPU
+//! draft round outside its trunk step.
 //! A decoder layer calls each layer op at most once, so a layer op keys the binding of one call.
 //! Each op has one `OpClass`, so a profile table can group its lines.
 //!
@@ -94,6 +94,9 @@ pub const LayerOp = enum(u8) {
     stage_in,
     /// The copy of the logits rows out of a GPU step.
     readback,
+    /// The exchanges of the expert frames before the first dispatch of a GPU step: the frame
+    /// copies and the table words of each recorded plan.
+    frame_exchange,
     /// The Hadamard rotation of the input of a folded weight in a GPU step. The op that writes
     /// the input records it, so one step holds one pass for each rotating op.
     hadamard_rotate,
@@ -113,7 +116,7 @@ pub const LayerOp = enum(u8) {
             .rope, .attn_gate, .mixer_residual, .swiglu, .ffn_residual => .elementwise,
             .hadamard_rotate => .elementwise,
             .attn_norm, .qk_norm, .ffn_norm, .final_norm, .nextn_pair => .norm,
-            .kv_commit, .embed, .stage_in, .readback => .transfer,
+            .kv_commit, .embed, .stage_in, .readback, .frame_exchange => .transfer,
             .draft, .nextn_keys, .commit => .drafts,
         };
     }
