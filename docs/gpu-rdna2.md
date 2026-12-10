@@ -240,6 +240,14 @@ How the kernels use this:
   the source, so every index is a constant. The source does not unroll a loop of float
   operations with `[[unroll]]`, because the `spirv-opt` unroller drops NoContraction from its
   copies. A call past 8 states or a width past 2304 reads the states from memory in each pass.
+- The native driver can keep a loop of float terms with a large body, and then a per-lane array
+  that the loop indexes goes to scratch memory. The Q2_0 span kernels held
+  `partial[ROWS][OUTPUTS]` across a row loop of 16 dot products a row. At 8 rows that blob used
+  768 bytes of scratch and took 8163 us natively against 2853 us on Dozen. Macros now write out
+  the row, output, and slot loops of pass 1, so pass 1 indexes no array at run time. That form
+  took 2869 us natively and 2853 us on Dozen, with the same bits and no scratch
+  (`gpu-selftest moe --study q2down`, 128 rows). A unit test of `spirv.zig` holds the rule for
+  every Q2_0 span blob.
 - The Hadamard rotation runs 10 butterfly passes on a block of 1024 values in 5
   register stages of 2 passes. In each stage, the 4 values of a lane are the 4 values
   that the 2 passes pair, so a stage needs no other lane. Between two stages the block
@@ -259,8 +267,9 @@ How the kernels use this:
   lanes of the wave read adjacent blocks. Lane 0 then adds the 32 partial sums in LDS.
   A form with 2 outputs for each workgroup gave the same bits and was slower on both
   drivers. A decode step took 26.13 ms against 26.54 ms for Qwen3.5-9B and 7.64 ms
-  against 7.75 ms for Qwen3.5-2B on the native driver. On Dozen it took 24.59 ms
-  against 25.84 ms and 7.27 ms against 7.64 ms. Vulkan guarantees only 65535
+  against 7.75 ms for Qwen3.5-2B on the native driver. On Dozen the one-output form was
+  faster by 5 percent on both models. The Dozen times are WSL host times, which read 3 to 9
+  percent short, so they do not compare with the native times. Vulkan guarantees only 65535
   workgroups on each grid axis, and an lm_head of a registered model has up to 248320
   outputs. The loader takes up to `limits.max_vocab` (262144). So the groups past
   `limits.reduce_grid_x` (32768) fold onto the y axis of the grid.

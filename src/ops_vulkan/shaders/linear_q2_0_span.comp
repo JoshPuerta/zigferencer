@@ -59,15 +59,15 @@
 //
 // Hardware
 //   Pass 1: the 32 lanes of a wave own 32 adjacent words. Slot s of a word of group g reads vec4
-//   128g + m * s + p, so the lanes of one group read adjacent vec4s at each slot. A wave step that
-//   stays in one group reads 512 adjacent input bytes of a row per load. A step that crosses a
-//   group boundary reads two runs of adjacent vec4s, 512 bytes in all. The code load reads 128
-//   adjacent code bytes of an output. The scale load of a slot reads at most 3 adjacent f16
-//   values for the wave.
+//   128g + m * s + p, so the lanes of one group read adjacent vec4s at each slot: 512 input bytes
+//   of a row per load, in one run, or in two runs at a group boundary. The code load reads 128
+//   adjacent code bytes of an output, and the scale load of a slot at most 3 adjacent f16 values.
 //   Pass 2: a level reads adjacent floats of a line, so adjacent threads read different banks.
 //   Waves: the map takes groups of 32 lanes, and the only sync is the workgroup barrier. A driver
 //   that runs 64-lane waves gives the same bits.
 //   Tails: an output past n reads the codes of output n - 1 and writes nothing.
+//   Loops: macros write out the output, slot, and row loops of pass 1, so no local array takes a
+//   run-time index there. A driver that keeps such a loop puts `partial` in scratch memory.
 //
 // Numerics
 //   Tolerance: `LinearSpan.Quant.q2_0` declares `.relative = 1e-5` against the CPU sum.
@@ -107,6 +107,10 @@
 // The code words of one interleave group. `repackQ20ToScalesQuants` in `weights.zig` writes
 // that layout, and the batch and GEMM kernels read it.
 #define GROUP_WORDS 32u
+
+#if ROWS > 8 || OUTPUTS > 4
+#error "the written-out rows and outputs of pass 1 cover ROWS <= 8 and OUTPUTS <= 4"
+#endif
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -210,41 +214,119 @@ float add_term(float partial, float scale, float dot) {
 
 #define SPAN_UNITS words
 
-#define SPAN_UNIT(word_at, TIER) \
+// The input vec4 of each slot of the unit, for one interleave group of m words.
+#define UNIT_SLOTS(word_at) \
     uint group_word = word_at & ~(GROUP_WORDS - 1u); \
     uint m = min(GROUP_WORDS, words - group_word); \
     uint v0 = 4u * group_word + (word_at - group_word); \
     uint v1 = v0 + m; \
     uint v2 = v1 + m; \
-    uint v3 = v2 + m; \
-    vec4 levels[OUTPUTS][4]; \
-    vec4 scale[OUTPUTS]; \
-    for (uint o = 0u; o < OUTPUTS; ++o) { \
-        uint j = min(j0 + o, params.n - 1u); \
-        uint word = quants_##TIER.data[WEIGHT_ROW(j) * words + word_at]; \
-        uint scale_base = WEIGHT_ROW(j) * blocks; \
+    uint v3 = v2 + m;
+
+// The weight row of output o of the group. An output past n reads the row of output n - 1.
+#define OUTPUT_ROW(o) WEIGHT_ROW(min(j0 + (o), params.n - 1u))
+
+// The code word and the 4 slot scales of output o, then its 16 levels.
+#define DECODE_STEP(o, word_at, TIER) \
+    { \
+        uint word = quants_##TIER.data[OUTPUT_ROW(o) * words + word_at]; \
+        uint scale_base = OUTPUT_ROW(o) * blocks; \
         scale[o] = vec4( \
             float(scales_##TIER.data[scale_base + v0 / 16u]), \
             float(scales_##TIER.data[scale_base + v1 / 16u]), \
             float(scales_##TIER.data[scale_base + v2 / 16u]), \
             float(scales_##TIER.data[scale_base + v3 / 16u])); \
-        for (int s = 0; s < 4; ++s) { \
-            levels[o][s] = levels_at(word, 2 * s); \
-        } \
-    } \
-    for (uint r = 0u; r < ROWS; ++r) { \
+        levels[o][0] = levels_at(word, 0); \
+        levels[o][1] = levels_at(word, 2); \
+        levels[o][2] = levels_at(word, 4); \
+        levels[o][3] = levels_at(word, 6); \
+    }
+
+// The 4 terms of output o in row r, in slot order.
+#define TERMS_STEP(o, r, TIER) \
+    { \
+        float sum = add_term(partial[r][o], scale[o].x, level_dot4(levels[o][0], a0)); \
+        sum = add_term(sum, scale[o].y, level_dot4(levels[o][1], a1)); \
+        sum = add_term(sum, scale[o].z, level_dot4(levels[o][2], a2)); \
+        partial[r][o] = add_term(sum, scale[o].w, level_dot4(levels[o][3], a3)); \
+    }
+
+// Each written-out output expands STEP(o, x, TIER), and an output past OUTPUTS expands to nothing.
+#define OUT_0(STEP, x, TIER) STEP(0, x, TIER)
+#if OUTPUTS > 1
+#define OUT_1(STEP, x, TIER) STEP(1, x, TIER)
+#else
+#define OUT_1(STEP, x, TIER)
+#endif
+#if OUTPUTS > 2
+#define OUT_2(STEP, x, TIER) STEP(2, x, TIER)
+#else
+#define OUT_2(STEP, x, TIER)
+#endif
+#if OUTPUTS > 3
+#define OUT_3(STEP, x, TIER) STEP(3, x, TIER)
+#else
+#define OUT_3(STEP, x, TIER)
+#endif
+#define ALL_OUTPUTS(STEP, x, TIER) OUT_0(STEP, x, TIER) OUT_1(STEP, x, TIER) \
+    OUT_2(STEP, x, TIER) OUT_3(STEP, x, TIER)
+
+// The input vec4s of the slots in row r, then the terms of each output.
+#define ROW_STEP(r) \
+    { \
         uint base = INPUT_ROW(r) * (params.k / 4u); \
         vec4 a0 = input_buf.data[base + v0]; \
         vec4 a1 = input_buf.data[base + v1]; \
         vec4 a2 = input_buf.data[base + v2]; \
         vec4 a3 = input_buf.data[base + v3]; \
-        for (uint o = 0u; o < OUTPUTS; ++o) { \
-            float sum = add_term(partial[r][o], scale[o].x, level_dot4(levels[o][0], a0)); \
-            sum = add_term(sum, scale[o].y, level_dot4(levels[o][1], a1)); \
-            sum = add_term(sum, scale[o].z, level_dot4(levels[o][2], a2)); \
-            partial[r][o] = add_term(sum, scale[o].w, level_dot4(levels[o][3], a3)); \
-        } \
+        ALL_OUTPUTS(TERMS_STEP, r, buf) \
     }
+
+// Each written-out row expands ROW_STEP, and a row past ROWS expands to nothing.
+#define ROW_0 ROW_STEP(0)
+#if ROWS > 1
+#define ROW_1 ROW_STEP(1)
+#else
+#define ROW_1
+#endif
+#if ROWS > 2
+#define ROW_2 ROW_STEP(2)
+#else
+#define ROW_2
+#endif
+#if ROWS > 3
+#define ROW_3 ROW_STEP(3)
+#else
+#define ROW_3
+#endif
+#if ROWS > 4
+#define ROW_4 ROW_STEP(4)
+#else
+#define ROW_4
+#endif
+#if ROWS > 5
+#define ROW_5 ROW_STEP(5)
+#else
+#define ROW_5
+#endif
+#if ROWS > 6
+#define ROW_6 ROW_STEP(6)
+#else
+#define ROW_6
+#endif
+#if ROWS > 7
+#define ROW_7 ROW_STEP(7)
+#else
+#define ROW_7
+#endif
+#define ALL_ROWS ROW_0 ROW_1 ROW_2 ROW_3 ROW_4 ROW_5 ROW_6 ROW_7
+
+#define SPAN_UNIT(word_at, TIER) \
+    UNIT_SLOTS(word_at) \
+    vec4 levels[OUTPUTS][4]; \
+    vec4 scale[OUTPUTS]; \
+    ALL_OUTPUTS(DECODE_STEP, word_at, TIER) \
+    ALL_ROWS
 
 #ifdef GROUPED
 #define SPAN_STORE(g, r, o) \

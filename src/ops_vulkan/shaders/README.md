@@ -139,7 +139,10 @@ rows share one cache and differ by causal `t_len`. In `attention_multi_stream` t
   follow from the add order unrolls such a loop with a macro that calls `precise` helpers, as
   `linear_q8_0_reduce` and `inkling_mix` do. A loop that holds only loads can keep
   `[[unroll]]`. The `ordered_blobs` list of each blob file names the blobs that must mark every
-  float add, subtract, and multiply, and its test fails on a blob with an open one.
+  float add, subtract, and multiply, and its test fails on a blob with an open one. A per-lane
+  array that a kept loop indexes goes to scratch memory on the native driver. So
+  `linear_q2_0_span` writes out the loops of pass 1, and the `local_read_prefixes` test of
+  `spirv.zig` fails on a blob of those families that reads a local array at a run-time index.
 - **An include file holds a body that kernels share.** `hadamard_block.glsl` is the rotation of one
   block, so one source fixes the order of its operations. `span_body.glsl` is the span skeleton of
   the Q2_0, Q6_K, and grouped linears. A kernel gives it four hooks, `SPAN_SETUP`, `SPAN_UNITS`,

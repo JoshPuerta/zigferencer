@@ -266,7 +266,8 @@ test "spv_names holds an entry for every SPIR-V blob of this file" {
     try spirv.checkNames(@This(), &spv_name_list);
 }
 
-test "no one-row block unit blob indexes a local at a run-time index, and a chunk blob does" {
+test "no one-row block unit blob reads a local at a run-time index, and a chunk blob does" {
+    const spirv_local = @import("spirv_local.zig");
     const gpa = std.testing.allocator;
     const unit_blobs = [_][]align(@alignOf(u32)) const u8{
         &linear_q4_k_swiglu_frames_rows1_spv,
@@ -275,12 +276,13 @@ test "no one-row block unit blob indexes a local at a run-time index, and a chun
     };
     for (unit_blobs) |blob| {
         const words = std.mem.bytesAsSlice(u32, blob);
-        try std.testing.expectEqual(0, try spirv.localDynamicChains(gpa, words));
+        const none: spirv_local.LocalReads = .{ .reads = 0, .open = 0 };
+        try std.testing.expectEqual(none, try spirv_local.localReads(gpa, words));
     }
 
     // The chunk blobs keep the row and output loops of the span body, so the count sees them.
     const chunk = std.mem.bytesAsSlice(u32, &linear_q4_k_swiglu_frames_rows2_spv);
-    try std.testing.expect(try spirv.localDynamicChains(gpa, chunk) > 0);
+    try std.testing.expect((try spirv_local.localReads(gpa, chunk)).open > 0);
 }
 
 test "every blob of ordered_blobs marks each float add and multiply NoContraction" {
