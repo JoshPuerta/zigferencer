@@ -31,7 +31,6 @@ const ordered_blobs = [_][]const u8{
     "gdn_decode_grouped",
     "gdn_decode_heads1",
     "gdn_decode_heads2",
-    "gdn_decode_grouped_heads2",
     "gdn_decode_grouped_heads3",
 };
 
@@ -346,12 +345,6 @@ pub const gdn_decode_heads2_spv: [
         "gdn_decode_heads2.spv",
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("gdn_decode_heads2.spv").*;
-
-pub const gdn_decode_grouped_heads2_spv: [
-    @embedFile(
-        "gdn_decode_grouped_heads2.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("gdn_decode_grouped_heads2.spv").*;
 
 pub const gdn_decode_grouped_heads3_spv: [
     @embedFile(
@@ -1064,7 +1057,6 @@ const base_spv_names = [_]SpvName{
     .{ .code = &gdn_decode_grouped_spv, .name = "gdn_decode_grouped" },
     .{ .code = &gdn_decode_heads1_spv, .name = "gdn_decode_heads1" },
     .{ .code = &gdn_decode_heads2_spv, .name = "gdn_decode_heads2" },
-    .{ .code = &gdn_decode_grouped_heads2_spv, .name = "gdn_decode_grouped_heads2" },
     .{ .code = &gdn_decode_grouped_heads3_spv, .name = "gdn_decode_grouped_heads3" },
     .{ .code = &gdn_chunk_scan_grouped_spv, .name = "gdn_chunk_scan_grouped" },
     .{ .code = &gdn_chunk_norm_grouped_spv, .name = "gdn_chunk_norm_grouped" },
@@ -1293,6 +1285,19 @@ test "no blob of local_read_prefixes reads a local array at a run-time index in 
     const limits = @import("../../core/limits.zig");
     const checked = try spirv_local.checkLocalReads(@This(), &local_read_prefixes);
     try std.testing.expectEqual(local_read_prefixes.len * limits.span_rows_max, checked);
+}
+
+/// The lanes blobs of the GDN step. Each lane holds its state column in registers for a whole
+/// run, so no read of that column can go through a local array.
+const gdn_lanes_prefixes = [_][]const u8{ "gdn_decode_heads", "gdn_decode_grouped_heads" };
+
+test "no lanes blob of the GDN step reads a local array at a run-time index" {
+    const spirv_local = @import("spirv_local.zig");
+    const checked = try spirv_local.checkLocalReads(@This(), &gdn_lanes_prefixes);
+    const fused_prefixes = [_][]const u8{"gdn_decode_fused_sigmoid_heads"};
+    const checked_gated = try spirv_local.checkLocalReads(gated, &fused_prefixes);
+    try std.testing.expectEqual(3, checked);
+    try std.testing.expectEqual(1, checked_gated);
 }
 
 /// Parse every blob of `namespace`, and check that each blob that `names` lists or that a prefix

@@ -2,6 +2,7 @@
 //! step and the chunk-parallel prefill.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const vk = @import("vulkan");
 const limits = @import("../../core/limits.zig");
 const op_requires = @import("../../core/op_requires.zig");
@@ -16,6 +17,8 @@ const createComputePipeline = @import("pipeline.zig").createComputePipeline;
 const allocateOneSet = @import("pipeline.zig").allocateOneSet;
 const HostBuffer = @import("memory.zig").HostBuffer;
 const OneShot = @import("submit.zig").OneShot;
+
+const log = std.log.scoped(.gpu);
 
 // -- types ------------------------------------------------------------------
 
@@ -35,8 +38,72 @@ pub const GdnDecode = struct {
     oneshot: OneShot,
     bufs: [11]HostBuffer,
     form: Form = .split_silu,
+    /// The schedule of the bound blob. A lanes blob takes one value head count alone.
+    schedule: Schedule = .memory,
+    /// The SPIR-V of the bound blob, so a test can read the workgroup that it declares.
+    code: []align(@alignOf(u32)) const u8,
 
     pub const n_bindings = 11;
+
+    /// The two schedules of `gdn_decode.comp`. Both give equal bits.
+    pub const Schedule = union(enum) {
+        /// 128 lanes a key head walk its value heads in turn. It serves every shape.
+        memory,
+        /// 128 lanes for each value head of a key head, the state held for the run. The payload
+        /// is the value heads of a key head.
+        lanes: u32,
+
+        /// The lanes of one workgroup.
+        pub fn workgroupLanes(self: Schedule) u32 {
+            return switch (self) {
+                .memory => limits.gdn_head_dim,
+                .lanes => |v_per_k| limits.gdn_head_dim * v_per_k,
+            };
+        }
+
+        /// The LDS bytes of one workgroup: q, k, and one readout row for each lane group.
+        pub fn sharedBytes(self: Schedule) u32 {
+            const groups: u32 = switch (self) {
+                .memory => 1,
+                .lanes => |v_per_k| v_per_k,
+            };
+            return @sizeOf(f32) * limits.gdn_head_dim * (2 + groups);
+        }
+
+        /// The smallest limits that hold this workgroup.
+        pub fn fitExact(self: Schedule) Fit {
+            const lanes = self.workgroupLanes();
+            return .{ .invocations = lanes, .size_x = lanes, .shared_bytes = self.sharedBytes() };
+        }
+    };
+
+    /// The GDN shape of a card that picks the schedule.
+    pub const Heads = struct {
+        /// The value heads of a key head.
+        v_per_k: u32,
+        conv_taps: u32,
+    };
+
+    /// The compute limits of a device that a workgroup must fit.
+    pub const Fit = struct {
+        invocations: u32,
+        size_x: u32,
+        shared_bytes: u32,
+
+        pub fn of(l: vk.PhysicalDeviceLimits) Fit {
+            return .{
+                .invocations = l.max_compute_work_group_invocations,
+                .size_x = l.max_compute_work_group_size[0],
+                .shared_bytes = l.max_compute_shared_memory_size,
+            };
+        }
+
+        pub fn holds(self: Fit, schedule: Schedule) bool {
+            const lanes = schedule.workgroupLanes();
+            if (lanes > self.invocations or lanes > self.size_x) return false;
+            return schedule.sharedBytes() <= self.shared_bytes;
+        }
+    };
 
     /// The bindings of the `fused_sigmoid` form: q | k | v | z, beta_in | alpha, conv_w, ssm_a,
     /// dt_bias, ssm_norm, state, conv_state, o_out.
@@ -76,52 +143,133 @@ pub const GdnDecode = struct {
     pub const InitError = error{NoSuitableMemoryType} ||
         Pipeline.InitError || OneShot.InitError;
 
+    /// The memory form of the `split_silu` form in the tiled order.
     pub fn init(ctx: *const vulkan_ctx.Context) InitError!GdnDecode {
-        return initWith(ctx, .tiled);
+        return initBlob(ctx, .split_silu, .tiled, .memory);
     }
 
-    /// The kernel of `form`. The `split_silu` form writes the tiled order.
-    pub fn initForm(ctx: *const vulkan_ctx.Context, form: Form) InitError!GdnDecode {
-        switch (form) {
-            .split_silu => return initWith(ctx, .tiled),
-            .fused_sigmoid => {
-                const spv = &spirv.gated.gdn_decode_fused_sigmoid_spv;
-                const pipeline = try Pipeline.init(ctx, spv, n_bindings_fused, @sizeOf(Push));
-                errdefer pipeline.deinit(ctx);
-
-                const oneshot = try OneShot.init(ctx, pipeline.set_layout, n_bindings_fused);
-                return .{
-                    .ctx = ctx,
-                    .pipeline = pipeline,
-                    .oneshot = oneshot,
-                    .bufs = @splat(.{ .ctx = ctx }),
-                    .form = .fused_sigmoid,
-                };
-            },
-        }
+    /// The kernel of `form` for a card of `heads`. The `split_silu` form writes the tiled order.
+    pub fn initForm(ctx: *const vulkan_ctx.Context, form: Form, heads: Heads) InitError!GdnDecode {
+        return initBlob(ctx, form, .tiled, pick(ctx, form, .tiled, heads));
     }
 
-    /// The kernel that writes its output in `order`.
-    pub fn initWith(ctx: *const vulkan_ctx.Context, order: GdnHeadOrder) InitError!GdnDecode {
-        const spv: []align(@alignOf(u32)) const u8 = switch (order) {
-            .tiled => &spirv.gdn_decode_spv,
-            .grouped => &spirv.gdn_decode_grouped_spv,
+    /// The `split_silu` kernel for a card of `heads` that writes its output in `order`.
+    pub fn initWith(
+        ctx: *const vulkan_ctx.Context,
+        order: GdnHeadOrder,
+        heads: Heads,
+    ) InitError!GdnDecode {
+        return initBlob(ctx, .split_silu, order, pick(ctx, .split_silu, order, heads));
+    }
+
+    /// The blob of `form`, `order`, and `schedule`. A lanes schedule must name a blob of
+    /// `lanesSpv` that the device fits. The tests bind the memory form here as the order oracle.
+    pub fn initBlob(
+        ctx: *const vulkan_ctx.Context,
+        form: Form,
+        order: GdnHeadOrder,
+        schedule: Schedule,
+    ) InitError!GdnDecode {
+        // The fused form writes the tiled order alone.
+        assert(form == .split_silu or order == .tiled);
+        assert(Fit.of(ctx.physical_device_props.limits).holds(schedule));
+        const spv = blobSpv(form, order, schedule).?;
+        const bindings: u32 = switch (form) {
+            .split_silu => n_bindings,
+            .fused_sigmoid => n_bindings_fused,
         };
-        const pipeline = try Pipeline.init(ctx, spv, n_bindings, @sizeOf(Push));
+        const pipeline = try Pipeline.init(ctx, spv, bindings, @sizeOf(Push));
         errdefer pipeline.deinit(ctx);
 
-        const oneshot = try OneShot.init(ctx, pipeline.set_layout, n_bindings);
-
-        var bufs: [n_bindings]HostBuffer = undefined;
-        for (&bufs) |*b| {
-            b.* = .{ .ctx = ctx };
-        }
-
+        const oneshot = try OneShot.init(ctx, pipeline.set_layout, bindings);
         return .{
             .ctx = ctx,
             .pipeline = pipeline,
             .oneshot = oneshot,
-            .bufs = bufs,
+            .bufs = @splat(.{ .ctx = ctx }),
+            .form = form,
+            .schedule = schedule,
+            .code = spv,
+        };
+    }
+
+    /// The schedule of a card: the lanes blob of its value heads when one exists, the card has
+    /// `limits.gdn_conv_taps` taps, and the device fits the workgroup. Else the memory form, with
+    /// one log line when the device alone refuses the lanes blob.
+    pub fn pick(
+        ctx: *const vulkan_ctx.Context,
+        form: Form,
+        order: GdnHeadOrder,
+        heads: Heads,
+    ) Schedule {
+        const fit = Fit.of(ctx.physical_device_props.limits);
+        const schedule = pickFor(form, order, heads, fit);
+        const lanes: Schedule = .{ .lanes = heads.v_per_k };
+        if (schedule == .memory and pickFor(form, order, heads, lanes.fitExact()) != .memory) {
+            log.info("the device takes {d} lanes and {d} LDS bytes in a workgroup, and the GDN " ++
+                "lanes blob takes {d} and {d}: the GDN step runs the memory form", .{
+                @min(fit.invocations, fit.size_x),
+                fit.shared_bytes,
+                lanes.workgroupLanes(),
+                lanes.sharedBytes(),
+            });
+        }
+        return schedule;
+    }
+
+    /// `pick` on the limits `fit`, with no log.
+    pub fn pickFor(form: Form, order: GdnHeadOrder, heads: Heads, fit: Fit) Schedule {
+        if (heads.conv_taps != limits.gdn_conv_taps) return .memory;
+        if (lanesSpv(form, order, heads.v_per_k) == null) return .memory;
+        const lanes: Schedule = .{ .lanes = heads.v_per_k };
+        return if (fit.holds(lanes)) lanes else .memory;
+    }
+
+    /// The blob of `form`, `order`, and `schedule`. Null: the build holds no such lanes blob.
+    pub fn blobSpv(
+        form: Form,
+        order: GdnHeadOrder,
+        schedule: Schedule,
+    ) ?[]align(@alignOf(u32)) const u8 {
+        return switch (schedule) {
+            .memory => memorySpv(form, order),
+            .lanes => |v_per_k| lanesSpv(form, order, v_per_k),
+        };
+    }
+
+    fn memorySpv(form: Form, order: GdnHeadOrder) []align(@alignOf(u32)) const u8 {
+        return switch (form) {
+            .fused_sigmoid => &spirv.gated.gdn_decode_fused_sigmoid_spv,
+            .split_silu => switch (order) {
+                .tiled => &spirv.gdn_decode_spv,
+                .grouped => &spirv.gdn_decode_grouped_spv,
+            },
+        };
+    }
+
+    /// The lanes blob of `form`, `order`, and `v_per_k` value heads a key head. Null: no model on
+    /// record has the shape, so the build holds no blob for it.
+    pub fn lanesSpv(
+        form: Form,
+        order: GdnHeadOrder,
+        v_per_k: u32,
+    ) ?[]align(@alignOf(u32)) const u8 {
+        return switch (form) {
+            .fused_sigmoid => switch (v_per_k) {
+                2 => &spirv.gated.gdn_decode_fused_sigmoid_heads2_spv,
+                else => null,
+            },
+            .split_silu => switch (order) {
+                .tiled => switch (v_per_k) {
+                    1 => &spirv.gdn_decode_heads1_spv,
+                    2 => &spirv.gdn_decode_heads2_spv,
+                    else => null,
+                },
+                .grouped => switch (v_per_k) {
+                    3 => &spirv.gdn_decode_grouped_heads3_spv,
+                    else => null,
+                },
+            },
         };
     }
 
@@ -201,6 +349,12 @@ pub const GdnDecode = struct {
         std.debug.assert(n_k_heads >= 1);
         std.debug.assert(n_v_heads % n_k_heads == 0);
         std.debug.assert(n_v_heads / n_k_heads <= limits.gdn_max_v_per_k);
+        std.debug.assert(n_tokens >= 1);
+        // A lanes blob takes its lane groups from its build, not from the push.
+        if (self.schedule == .lanes) {
+            assert(n_v_heads / n_k_heads == self.schedule.lanes);
+            assert(conv_kernel == limits.gdn_conv_taps);
+        }
 
         // Bind the pipeline and the descriptor set.
         self.ctx.vkd.cmdBindPipeline(cb, .compute, self.pipeline.handle);
@@ -214,7 +368,10 @@ pub const GdnDecode = struct {
             null,
         );
 
-        // Push the run and dispatch one workgroup per key head.
+        // Push the run and dispatch one workgroup per key head. The lane groups of a workgroup
+        // own the value heads of its key head.
+        const groups = n_k_heads;
+        assert(groups <= max_workgroups_x);
         const push: Push = .{
             .d = head_dim,
             .k = conv_kernel,
@@ -234,7 +391,17 @@ pub const GdnDecode = struct {
             @sizeOf(Push),
             @ptrCast(&push),
         );
-        self.ctx.vkd.cmdDispatch(cb, n_k_heads, 1, 1);
+        self.ctx.vkd.cmdDispatch(cb, groups, 1, 1);
+    }
+
+    /// Whether the bound blob takes a card of these heads and taps. The memory form takes every
+    /// card that `recordRun` takes.
+    pub fn takes(self: *const GdnDecode, n_k_heads: u32, n_v_heads: u32, conv_kernel: u32) bool {
+        return switch (self.schedule) {
+            .memory => true,
+            .lanes => |v_per_k| n_v_heads == v_per_k * n_k_heads and
+                conv_kernel == limits.gdn_conv_taps,
+        };
     }
 
     pub const RunError = error{ DimMismatch, NoSuitableMemoryType } ||
@@ -278,6 +445,7 @@ pub const GdnDecode = struct {
         const conv_dim: usize = 2 * key_dim + value_dim;
         if (head_dim != limits.gdn_head_dim or n_v_heads % n_k_heads != 0) return error.DimMismatch;
         if (n_v_heads / n_k_heads > limits.gdn_max_v_per_k) return error.DimMismatch;
+        if (!self.takes(n_k_heads, n_v_heads, conv_kernel)) return error.DimMismatch;
         if (qkv.len != conv_dim or z.len != value_dim or o_out.len != value_dim) {
             return error.DimMismatch;
         }
@@ -318,37 +486,19 @@ pub const GdnDecode = struct {
 
         updateStorageBindings(self.ctx, self.oneshot.desc_set, &infos);
 
-        // Record the dispatch at the single-slot push defaults.
-        const push: Push = .{
-            .d = head_dim,
-            .k = conv_kernel,
-            .n_k = n_k_heads,
-            .n_v = n_v_heads,
-            .eps = eps,
-        };
-
+        // Record one dispatch at the single-slot push defaults.
         try self.ctx.vkd.resetCommandBuffer(self.oneshot.cmd_buffer, .{});
         const begin: vk.CommandBufferBeginInfo = .{ .flags = .{ .one_time_submit_bit = true } };
         try self.ctx.vkd.beginCommandBuffer(self.oneshot.cmd_buffer, &begin);
-        self.ctx.vkd.cmdBindPipeline(self.oneshot.cmd_buffer, .compute, self.pipeline.handle);
-        const sets = [_]vk.DescriptorSet{self.oneshot.desc_set};
-        self.ctx.vkd.cmdBindDescriptorSets(
+        self.recordInto(
             self.oneshot.cmd_buffer,
-            .compute,
-            self.pipeline.pipeline_layout,
-            0,
-            &sets,
-            null,
+            self.oneshot.desc_set,
+            n_k_heads,
+            n_v_heads,
+            head_dim,
+            conv_kernel,
+            eps,
         );
-        self.ctx.vkd.cmdPushConstants(
-            self.oneshot.cmd_buffer,
-            self.pipeline.pipeline_layout,
-            .{ .compute_bit = true },
-            0,
-            @sizeOf(Push),
-            @ptrCast(&push),
-        );
-        self.ctx.vkd.cmdDispatch(self.oneshot.cmd_buffer, n_k_heads, 1, 1);
         try self.ctx.vkd.endCommandBuffer(self.oneshot.cmd_buffer);
 
         // Submit, wait, and read the state, the ring, and the readout back.
@@ -396,6 +546,7 @@ pub const GdnDecode = struct {
         const conv_dim: usize = 2 * key_dim + value_dim;
         if (head_dim != limits.gdn_head_dim or n_v_heads % n_k_heads != 0) return error.DimMismatch;
         if (n_v_heads / n_k_heads > limits.gdn_max_v_per_k) return error.DimMismatch;
+        if (!self.takes(n_k_heads, n_v_heads, conv_kernel)) return error.DimMismatch;
         if (qkv.len != t * conv_dim or z.len != t * value_dim or o_out.len != t * value_dim) {
             return error.DimMismatch;
         }
@@ -493,6 +644,7 @@ pub const GdnDecode = struct {
         const conv_dim: usize = 2 * key_dim + value_dim;
         if (head_dim != limits.gdn_head_dim or n_v_heads % n_k_heads != 0) return error.DimMismatch;
         if (n_v_heads / n_k_heads > limits.gdn_max_v_per_k) return error.DimMismatch;
+        if (!self.takes(n_k_heads, n_v_heads, conv_kernel)) return error.DimMismatch;
         if (qkv_gate.len != t * (conv_dim + value_dim) or o_out.len != t * value_dim) {
             return error.DimMismatch;
         }

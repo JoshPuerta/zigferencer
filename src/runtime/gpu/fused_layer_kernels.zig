@@ -885,7 +885,14 @@ pub const OpResources = struct {
 
         if (ops.contains(.gdn)) {
             const order: kernels.GdnHeadOrder = if (plan.gdn_grouped) .grouped else .tiled;
-            self.gdn = try kernels.GdnDecode.initWith(ctx, order);
+            // `qwen_gpu_guard.requireShape` keeps the value heads a whole multiple of the key
+            // heads.
+            const g = card.gdn.?;
+            assert(g.group_count >= 1);
+            self.gdn = try kernels.GdnDecode.initWith(ctx, order, .{
+                .v_per_k = g.time_step_rank / g.group_count,
+                .conv_taps = g.conv_kernel,
+            });
             self.gdn_chunk = try kernels.GdnChunkParallel.initWith(ctx, order);
             for (&self.chunk_rows, chunkWidths(card)) |*buffer, width| {
                 try buffer.ensure(@as(u64, rows) * width * @sizeOf(f32));

@@ -365,6 +365,7 @@ pub const Kernels = struct {
         kv_dtype: dtype.KvDtype,
         row_matvec_max: u32,
         needs: Needs,
+        gdn_heads: kernels.GdnDecode.Heads,
     ) !void {
         self.linear = .initFill(null);
         errdefer self.deinitLinear();
@@ -383,7 +384,7 @@ pub const Kernels = struct {
         errdefer self.mix.deinit();
         self.engram_gate = try .init(ctx, shape);
         errdefer self.engram_gate.deinit();
-        self.gdn = try .initForm(ctx, .fused_sigmoid);
+        self.gdn = try .initForm(ctx, .fused_sigmoid, gdn_heads);
         errdefer self.gdn.deinit();
         self.qk_norm = try .init(ctx);
         errdefer self.qk_norm.deinit();
@@ -1684,6 +1685,15 @@ pub const ProbeCopies = struct {
 };
 
 // -- api --------------------------------------------------------------------
+
+/// The GDN shape of `card` that picks the blob of the GDN step. `checkCard` of the runner keeps
+/// the value heads a whole multiple of the key heads.
+pub fn gdnHeads(card: *const loader.ModelCard) kernels.GdnDecode.Heads {
+    const g = card.gdn.?;
+    assert(g.group_count >= 1);
+    assert(g.time_step_rank % g.group_count == 0);
+    return .{ .v_per_k = g.time_step_rank / g.group_count, .conv_taps = g.conv_kernel };
+}
 
 /// The frame form of the gate and up linear of an expert tensor at `quant`. The store of the
 /// kernel holds the SwiGLU.

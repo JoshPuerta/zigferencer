@@ -793,7 +793,10 @@ fn checkGdn(
         v.* = -(r.float(f32) + 0.5);
     }
 
-    var kernel = try kernels.GdnDecode.initForm(ctx, .fused_sigmoid);
+    var kernel = try kernels.GdnDecode.initForm(ctx, .fused_sigmoid, .{
+        .v_per_k = @intCast(dims.n_v_heads / dims.n_k_heads),
+        .conv_taps = @intCast(dims.conv_kernel),
+    });
     defer kernel.deinit();
 
     const st = try arena.dupe(f32, state0);

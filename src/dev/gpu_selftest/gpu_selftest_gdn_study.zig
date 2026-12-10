@@ -481,7 +481,7 @@ fn wrapperLine(
     prod: Result,
 ) !bool {
     const w = &ctx.stdout.interface;
-    var kernel = try kernels.GdnDecode.initForm(ctxp, .fused_sigmoid);
+    var kernel = try kernels.GdnDecode.initBlob(ctxp, .fused_sigmoid, .tiled, .memory);
     defer kernel.deinit();
     var infos: [parts.bindings]vk.DescriptorBufferInfo = undefined;
     for (&b.bufs, &infos) |*buf, *info| {

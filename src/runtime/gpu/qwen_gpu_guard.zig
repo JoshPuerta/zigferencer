@@ -2,7 +2,8 @@
 //! build compiles out the asserts of `GdnDecode.recordRun`, `GdnChunkParallel.recordConv`,
 //! `GdnChunkParallel.recordScan`, and `QwenQkNorm.recordRow`. A shape past those asserts overruns
 //! a shader array or writes garbage, so the fused runner refuses it here, before the first
-//! allocation. `qwen_layer.fusedGuard` is the one caller.
+//! allocation. `qwen_layer.fusedGuard` is the one caller. The asserts of a lanes blob need no rule
+//! here, because `GdnDecode.pick` binds the memory form for every shape that no lanes blob takes.
 //!
 //! This file touches no device, so a CPU test proves each refusal with an in-memory card.
 
@@ -91,6 +92,13 @@ test "requireShape: the file values of the 2B, the 9B, and the 27B pass" {
     try requireShape(&shapeCard(256, 16, 32));
     try requireShape(&shapeCard(256, 16, 48));
     try requireShape(&shapeCard(256, 2, 2 * limits.gdn_max_v_per_k));
+}
+
+test "requireShape: a shape with no lanes blob passes" {
+    var taps = shapeCard(256, 16, 32);
+    taps.gdn.?.conv_kernel = limits.gdn_conv_taps - 1;
+    try requireShape(&taps);
+    try requireShape(&shapeCard(256, 16, 64));
 }
 
 test "requireShape: a shape past a shader array is refused" {

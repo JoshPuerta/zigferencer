@@ -111,7 +111,7 @@ fn runDecode(
     in: *const Inputs,
     out: *Outputs,
 ) !void {
-    var kernel = try kernels.GdnDecode.initWith(ctx, order);
+    var kernel = try kernels.GdnDecode.initBlob(ctx, .split_silu, order, .memory);
     defer kernel.deinit();
 
     try kernel.run(

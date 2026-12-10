@@ -77,8 +77,9 @@ const Flags = struct {
             .text = "roof, moe, gdn, gated: write the statistics and the driver ISA of\n" ++
                 "each kernel to DIR/roof-<kernel>.txt, DIR/q2down-<form>.txt with\n" ++
                 "--study q2down, DIR/kq-<form>.txt with --study kq, or\n" ++
-                "DIR/prod-<blob>.txt with no study, and run no dispatch. gdn: with\n" ++
-                "--study g1, DIR/g1-<form>.txt. gated: with --study e0,\n" ++
+                "DIR/prod-<blob>.txt with no study, and run no dispatch. gdn:\n" ++
+                "DIR/gdn-<blob>.txt with no study, DIR/g1-<form>.txt with --study g1.\n" ++
+                "gated: with --study e0,\n" ++
                 "DIR/e0-<form>.txt",
             .value = "DIR",
         },
@@ -128,7 +129,11 @@ pub fn run(ctx: context.Context) !void {
                 .dump_isa = flags.dump_isa,
             });
         }
-        return gpu_selftest_gdn.gdnCheck(ctx, .{ .repeat = flags.repeat, .chain = flags.chain });
+        return gpu_selftest_gdn.gdnCheck(ctx, .{
+            .repeat = flags.repeat,
+            .chain = flags.chain,
+            .dump_isa = flags.dump_isa,
+        });
     }
 
     if (std.mem.eql(u8, which, "attn")) return gpu_selftest_attn.attnCheck(ctx);

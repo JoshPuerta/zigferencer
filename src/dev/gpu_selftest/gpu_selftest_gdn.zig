@@ -6,6 +6,10 @@
 //! token row i. So the chain is the decode of N tokens of one slot. The run line times one
 //! dispatch over a prefill chunk of one slot. Each line then runs its dispatches once more from
 //! the first state, and it compares the readout, the state, and the conv ring with `gdn.step`.
+//!
+//! Blobs. Each decode and chunk case runs the blob that a runner binds for its shape, and its
+//! header names the schedule. The 27B case writes the grouped order of its runner, so the check
+//! regroups the CPU readout.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -15,6 +19,7 @@ const zigferencer = @import("zigferencer");
 
 const context = zigferencer.cli.context;
 const gdn = zigferencer.gdn;
+const hadamard = zigferencer.hadamard;
 // These imports resolve to `void` on a CPU build, so the file still compiles there.
 const vk = if (build_options.use_vulkan) @import("vulkan") else void;
 const vulkan_ctx = if (build_options.use_vulkan) zigferencer.vulkan_ctx else void;
@@ -22,12 +27,16 @@ const kernels = if (build_options.use_vulkan) zigferencer.ops_vulkan else void;
 
 const gpu_selftest_common = @import("gpu_selftest_common.zig");
 const rate_mod = @import("gpu_selftest_rate.zig");
+const gpu_selftest_roof = @import("gpu_selftest_roof.zig");
 
 // -- constants --------------------------------------------------------------
 
 /// GDN head counts as `{ n_k, n_v }`: the 2B config, the decoupled 9B config, then the 27B config
 /// with ratio 3.
 const gdn_decode_heads = [_][2]u32{ .{ 16, 16 }, .{ 16, 32 }, .{ 16, 48 } };
+
+/// The value heads a key head of the 27B config, whose runner writes the grouped order.
+const grouped_v_per_k: u32 = 3;
 
 /// GDN chunk cases as `{ n_k, n_v, n_tokens }`.
 const gdn_chunk_cases = [_][3]u32{ .{ 16, 16, 7 }, .{ 16, 32, 7 }, .{ 16, 48, 7 } };
@@ -76,6 +85,42 @@ const qwen4_gdn_layers: u32 = 30;
 /// The cap of the state and conv regions of the regions line on the device.
 const regions_bytes_max: u64 = 256 * 1024 * 1024;
 
+/// The production blobs of the GDN step: the three memory blobs, then the lanes blobs.
+const isa_blobs = [_]IsaBlob{
+    .{ .label = "gdn_decode", .form = .split_silu, .order = .tiled, .schedule = .memory },
+    .{ .label = "gdn_decode_grouped", .form = .split_silu, .order = .grouped, .schedule = .memory },
+    .{
+        .label = "gdn_decode_fused_sigmoid",
+        .form = .fused_sigmoid,
+        .order = .tiled,
+        .schedule = .memory,
+    },
+    .{
+        .label = "gdn_decode_heads1",
+        .form = .split_silu,
+        .order = .tiled,
+        .schedule = .{ .lanes = 1 },
+    },
+    .{
+        .label = "gdn_decode_heads2",
+        .form = .split_silu,
+        .order = .tiled,
+        .schedule = .{ .lanes = 2 },
+    },
+    .{
+        .label = "gdn_decode_grouped_heads3",
+        .form = .split_silu,
+        .order = .grouped,
+        .schedule = .{ .lanes = 3 },
+    },
+    .{
+        .label = "gdn_decode_fused_sigmoid_heads2",
+        .form = .fused_sigmoid,
+        .order = .tiled,
+        .schedule = .{ .lanes = 2 },
+    },
+};
+
 /// The parts of the fused sigmoid lines that the GDN study reads, so that its lines run the same
 /// inputs against the same reference.
 pub const fused_parts = struct {
@@ -102,6 +147,16 @@ pub const Options = struct {
     repeat: u32,
     /// The dispatches of the chain line, 1 to `rate_mod.chain_max`. 0 runs the checks alone.
     chain: u32 = 0,
+    /// Write the statistics and the ISA of each production blob here, in place of the checks.
+    dump_isa: ?[]const u8 = null,
+};
+
+/// A production blob of `gdn_decode.comp` and its name.
+const IsaBlob = struct {
+    label: []const u8,
+    form: kernels.GdnDecode.Form,
+    order: kernels.GdnHeadOrder,
+    schedule: kernels.GdnDecode.Schedule,
 };
 
 /// The random inputs of one GDN check. `n_tokens` is 1 for the decode step.
@@ -184,6 +239,42 @@ const FusedBuffers = struct {
     }
 };
 
+/// The `split_silu` kernel that a Qwen3.5 runner binds for a shape, and its head order.
+const BoundKernel = struct {
+    kernel: kernels.GdnDecode,
+    order: kernels.GdnHeadOrder,
+
+    fn init(ctxp: *const vulkan_ctx.Context, n_k: u32, n_v: u32) !BoundKernel {
+        std.debug.assert(n_k >= 1 and n_v % n_k == 0);
+        const v_per_k = n_v / n_k;
+        const order: kernels.GdnHeadOrder = if (v_per_k == grouped_v_per_k) .grouped else .tiled;
+        const heads: kernels.GdnDecode.Heads = .{
+            .v_per_k = v_per_k,
+            .conv_taps = gdn_conv_kernel,
+        };
+        return .{ .kernel = try .initWith(ctxp, order, heads), .order = order };
+    }
+
+    /// `gdnCpuReference`, with each readout row in the order of the kernel.
+    fn cpuReference(self: *const BoundKernel, a: Allocator, in: GdnInputs) !GdnOutputs {
+        const out = try gdnCpuReference(a, in);
+        if (self.order == .tiled) return out;
+
+        const regroup: hadamard.HeadRegroup = .{
+            .head_dim = gdn_head_dim,
+            .key_heads = in.n_k,
+            .repeat = in.n_v / in.n_k,
+        };
+        const width = regroup.width();
+        const tiled = try a.dupe(f32, out.o);
+        for (0..in.n_tokens) |t| {
+            const at = t * width;
+            hadamard.regroupHeads(tiled[at..][0..width], out.o[at..][0..width], regroup);
+        }
+        return out;
+    }
+};
+
 // -- api --------------------------------------------------------------------
 
 /// Check the GDN GPU kernels against the CPU `gdn.step`: the decode step, the
@@ -197,19 +288,22 @@ pub fn gdnCheck(ctx: context.Context, opts: Options) !void {
         return args.fail(ctx.io, "--repeat must be 1..{d}", .{rate_mod.repeat_max});
     }
 
+    var options = ctx.vk_options;
+    if (opts.dump_isa != null) {
+        options.pipeline_stats = true;
+    }
     var ctxp = try ctx.arena.create(vulkan_ctx.Context);
-    ctxp.* = try vulkan_ctx.Context.init(ctx.arena, ctx.vk_options);
+    ctxp.* = try vulkan_ctx.Context.init(ctx.arena, options);
     defer ctxp.deinit();
 
-    var k = try kernels.GdnDecode.init(ctxp);
-    defer k.deinit();
+    if (opts.dump_isa) |dir_path| return dumpBlobs(ctx, ctxp, dir_path);
 
     var kp = try kernels.GdnChunkParallel.init(ctxp);
     defer kp.deinit();
 
     var all_ok = true;
     for (gdn_decode_heads) |h| {
-        if (!try gdnCheckDims(ctx, &k, h[0], h[1])) {
+        if (!try gdnCheckDims(ctx, ctxp, h[0], h[1])) {
             all_ok = false;
         }
     }
@@ -217,7 +311,7 @@ pub fn gdnCheck(ctx: context.Context, opts: Options) !void {
     // One dispatch loops T tokens, so the compare shows that `recordChunk` carries
     // the state and the conv_state.
     for (gdn_chunk_cases) |c| {
-        if (!try gdnChunkCheckDims(ctx, &k, c[0], c[1], c[2])) {
+        if (!try gdnChunkCheckDims(ctx, ctxp, c[0], c[1], c[2])) {
             all_ok = false;
         }
     }
@@ -239,6 +333,40 @@ pub fn gdnCheck(ctx: context.Context, opts: Options) !void {
 
 // -- helpers ----------------------------------------------------------------
 
+/// Write the statistics and the driver ISA of each production blob to `dir_path` as
+/// `gdn-<blob>.txt`. It runs no dispatch.
+fn dumpBlobs(ctx: context.Context, ctxp: *const vulkan_ctx.Context, dir_path: []const u8) !void {
+    const w = &ctx.stdout.interface;
+    const io = ctx.io;
+    try std.Io.Dir.cwd().createDirPath(io, dir_path);
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+
+    const flags = kernels.pipeline_stats.captureFlags(ctxp, true);
+    for (isa_blobs) |blob| {
+        const bindings: u32 = switch (blob.form) {
+            .split_silu => kernels.GdnDecode.n_bindings,
+            .fused_sigmoid => kernels.GdnDecode.n_bindings_fused,
+        };
+        const pipeline = try kernels.Pipeline.initFlags(
+            ctxp,
+            kernels.GdnDecode.blobSpv(blob.form, blob.order, blob.schedule).?,
+            bindings,
+            @sizeOf(kernels.GdnDecode.Push),
+            flags,
+        );
+        defer pipeline.deinit(ctxp);
+        const handle = pipeline.handle;
+        try gpu_selftest_roof.dumpKernel(ctx, ctxp, dir, dir_path, "gdn", blob.label, handle);
+    }
+    try w.print("gdn isa blobs={d} dir={s} stats={s}\n", .{
+        isa_blobs.len,
+        dir_path,
+        if (ctxp.pipeline_stats) "driver" else "none (the driver has no executable properties)",
+    });
+    try w.flush();
+}
+
 /// The chain line and the run line of the fused sigmoid blob, then their RESULT line. Returns
 /// whether both lines pass.
 fn fusedChainLines(ctx: context.Context, ctxp: *const vulkan_ctx.Context, opts: Options) !bool {
@@ -248,7 +376,11 @@ fn fusedChainLines(ctx: context.Context, ctxp: *const vulkan_ctx.Context, opts: 
     rate.* = try rate_mod.Rate.init(ctxp);
     defer rate.deinit();
 
-    var kernel = try kernels.GdnDecode.initForm(ctxp, .fused_sigmoid);
+    const heads: kernels.GdnDecode.Heads = .{
+        .v_per_k = qwen4_dims.n_v_heads / qwen4_dims.n_k_heads,
+        .conv_taps = qwen4_dims.conv_kernel,
+    };
+    var kernel = try kernels.GdnDecode.initForm(ctxp, .fused_sigmoid, heads);
     defer kernel.deinit();
 
     const in = try fusedInputs(ctx.arena, 0x6D_C4A1);
@@ -274,7 +406,12 @@ fn fusedChainLines(ctx: context.Context, ctxp: *const vulkan_ctx.Context, opts: 
     }
     kernels.updateStorageBindings(ctxp, kernel.oneshot.desc_set, &infos);
 
-    try w.print("gdn chain seed=0x6DC4A1 repeat={d} chain={d}\n", .{ opts.repeat, opts.chain });
+    try w.print("gdn chain seed=0x6DC4A1 repeat={d} chain={d} schedule={s} v_per_k={d}\n", .{
+        opts.repeat,
+        opts.chain,
+        @tagName(kernel.schedule),
+        lanesOf(kernel.schedule),
+    });
     var bad: u32 = 0;
     const set = kernel.oneshot.desc_set;
     const forms = [_]FusedChain{
@@ -452,6 +589,13 @@ fn fusedRegionsText(buf: *[64]u8, regions: u32) ![]const u8 {
 }
 
 /// The largest error over the largest value of `want`.
+fn lanesOf(schedule: kernels.GdnDecode.Schedule) u32 {
+    return switch (schedule) {
+        .memory => 0,
+        .lanes => |v_per_k| v_per_k,
+    };
+}
+
 fn relErr(got: []const f32, want: []const f32) f64 {
     std.debug.assert(got.len == want.len);
     var err: f64 = 0;
@@ -514,13 +658,16 @@ fn gdnChunkParallelCheckDims(
 /// token loop. This is the prefill counterpart of `gdnCheckDims`.
 fn gdnChunkCheckDims(
     ctx: context.Context,
-    k: *kernels.GdnDecode,
+    ctxp: *const vulkan_ctx.Context,
     n_k: u32,
     n_v: u32,
     n_tokens: u32,
 ) !bool {
+    var bound = try BoundKernel.init(ctxp, n_k, n_v);
+    defer bound.kernel.deinit();
+    const k = &bound.kernel;
     const in = try gdnInputs(ctx.arena, n_k, n_v, n_tokens, 0x5EED + n_v, 0.5);
-    const cpu = try gdnCpuReference(ctx.arena, in);
+    const cpu = try bound.cpuReference(ctx.arena, in);
     const gpu = try gdnOutputsFor(ctx.arena, in);
     try k.runChunk(
         n_tokens,
@@ -543,13 +690,22 @@ fn gdnChunkCheckDims(
     );
 
     const w = &ctx.stdout.interface;
-    try w.print("GDN chunk GPU vs CPU (n_k={d}, n_v={d}, T={d}):\n", .{ n_k, n_v, n_tokens });
+    try w.print("GDN chunk GPU vs CPU (n_k={d}, n_v={d}, T={d}, order={s}, schedule={s}):\n", .{
+        n_k,
+        n_v,
+        n_tokens,
+        @tagName(bound.order),
+        @tagName(k.schedule),
+    });
     return gdnCompare(w, cpu, gpu, 1e-5, 1e-3);
 }
 
-fn gdnCheckDims(ctx: context.Context, k: *kernels.GdnDecode, n_k: u32, n_v: u32) !bool {
+fn gdnCheckDims(ctx: context.Context, ctxp: *const vulkan_ctx.Context, n_k: u32, n_v: u32) !bool {
+    var bound = try BoundKernel.init(ctxp, n_k, n_v);
+    defer bound.kernel.deinit();
+    const k = &bound.kernel;
     const in = try gdnInputs(ctx.arena, n_k, n_v, 1, 0xC0FFEE + n_v, 0.5);
-    const cpu = try gdnCpuReference(ctx.arena, in);
+    const cpu = try bound.cpuReference(ctx.arena, in);
     const gpu = try gdnOutputsFor(ctx.arena, in);
     try k.run(
         n_k,
@@ -571,7 +727,13 @@ fn gdnCheckDims(ctx: context.Context, k: *kernels.GdnDecode, n_k: u32, n_v: u32)
     );
 
     const w = &ctx.stdout.interface;
-    try w.print("GDN GPU vs CPU (n_k={d}, n_v={d}, head_dim={d}):\n", .{ n_k, n_v, gdn_head_dim });
+    try w.print("GDN GPU vs CPU (n_k={d}, n_v={d}, head_dim={d}, order={s}, schedule={s}):\n", .{
+        n_k,
+        n_v,
+        gdn_head_dim,
+        @tagName(bound.order),
+        @tagName(k.schedule),
+    });
     return gdnCompare(w, cpu, gpu, 1e-5, 1e-3);
 }
 

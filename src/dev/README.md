@@ -32,7 +32,7 @@ module holds no path back, so the release binary cannot hold a file of this dire
 | `gpu_selftest/gpu_selftest_cmd.zig` | `gpu-selftest`: the choice of kernel family. |
 | `gpu_selftest/gpu_selftest_attn.zig` | The attention checks. |
 | `gpu_selftest/gpu_selftest_matmul.zig` | The matmul check. |
-| `gpu_selftest/gpu_selftest_gdn.zig` | The Gated DeltaNet checks. `--chain N` adds the chain line and the run line of the fused sigmoid blob of Qwen4, and a chain line over the state regions of 30 GDN layers. |
+| `gpu_selftest/gpu_selftest_gdn.zig` | The Gated DeltaNet checks, each on the blob that a runner binds for its shape. `--chain N` adds the chain line and the run line of the fused sigmoid blob of Qwen4, and a chain line over the state regions of 30 GDN layers. `--dump-isa DIR` writes the driver ISA of each production blob to `DIR/gdn-<blob>.txt`. |
 | `gpu_selftest/gpu_selftest_gdn_study.zig` | `gpu-selftest gdn --study g1`: the chain lines and the run line of each form of the Qwen4 GDN step against the production blob and `gdn.step`. `--dump-isa DIR` writes the driver ISA of each form to `DIR/g1-<form>.txt`. |
 | `gpu_selftest/gpu_selftest_roof.zig` | The memory roof: the copy, read, and Q8_0 matvec rates of device memory, and its memory types. `--dump-isa DIR` writes the driver ISA of its kernels. The moe study reads its `dumpKernel`. |
 | `gpu_selftest/gpu_selftest_span.zig` | The span check: the Q2_0 span matvec of 1 to 8 rows against the f64 sum and a one-row dispatch, and its rates. |
