@@ -35,7 +35,9 @@
 //! Qwen4 file. `buildQwen4` writes the Qwen4 family at tiny widths with every role of
 //! `qwen4/weights.zig`, the dtypes of each kind of the real file, and one tensor of a next-token
 //! block. With two shards the engram table lies alone in the second file, as in the real model,
-//! and the split keys hold the types of the real file.
+//! and the split keys hold the types of the real file. The engram table is IQ4_NL by default.
+//! `table_dtype` writes it as BF16 or as f32 with the same values, so the two files differ in the
+//! table dtype alone.
 //!
 //! Device-shaped Qwen4 file. `buildQwen4Device` writes the card of `qwen4DeviceCard` with the
 //! quant types of the real file: Q8_0 matrices, an F32 router, BF16 and F16 engram weights, a Q6_K
@@ -287,7 +289,12 @@ pub const Qwen4Options = struct {
     second_tensors: ?i32 = null,
     /// The second shard also holds the token table, a name of the first shard.
     repeat_name: bool = false,
+    /// The dtype of the engram table. The BF16 and the f32 table hold the same values.
+    table_dtype: TableDtype = .iq4_nl,
 };
+
+/// The dtypes of the engram table of the Qwen4 file.
+pub const TableDtype = enum { iq4_nl, bf16, f32 };
 
 /// The two Qwen4 files: the tiny CPU file and the device-shaped file.
 const Qwen4Shape = enum { tiny, device };
@@ -301,6 +308,8 @@ const Qwen4Spec = struct {
     /// The value class of an f32 tensor, and its sign.
     fill: FillKind = .query,
     negative: bool = false,
+    /// An f32 tensor holds the values of the BF16 form of the tensor, so both forms are equal.
+    bf16_values: bool = false,
 };
 
 /// The split keys of one Qwen4 shard, and whether it is the first shard, which holds the card.
@@ -837,7 +846,7 @@ fn buildQwen4Of(arena: Allocator, shape: Qwen4Shape, options: Qwen4Options) ![]B
         .device => qwen4DeviceCard(),
     };
     var specs: std.ArrayList(Qwen4Spec) = .empty;
-    try qwen4Specs(arena, &c, shape, &specs);
+    try qwen4Specs(arena, &c, shape, options.table_dtype, &specs);
 
     // The engram table is the last spec. With two shards it moves to the second file.
     const n_first = if (options.shards == 2) specs.items.len - 1 else specs.items.len;
@@ -874,6 +883,7 @@ fn qwen4Specs(
     arena: Allocator,
     c: *const loader.ModelCard,
     shape: Qwen4Shape,
+    table_dtype: TableDtype,
     specs: *std.ArrayList(Qwen4Spec),
 ) !void {
     const q = c.qwen4.?;
@@ -935,7 +945,12 @@ fn qwen4Specs(
         .{
             .name = qwen4_weights.engram_table_tensor,
             .dims = .{ q.engram.entry_width, qwen4_table_rows, 0 },
-            .dtype = .iq4_nl,
+            .dtype = switch (table_dtype) {
+                .iq4_nl => .iq4_nl,
+                .bf16 => .bf16,
+                .f32 => .f32,
+            },
+            .bf16_values = true,
         },
     };
     try specs.appendSlice(arena, &model);
@@ -1128,12 +1143,16 @@ fn writeQwen4Data(w: Writer, sp: Qwen4Spec, seed: usize) !void {
     const n_bytes = qwen4SpecBytes(sp);
     switch (sp.dtype) {
         .f32 => for (0..n_bytes / 4) |i| {
+            if (sp.bf16_values) {
+                try w.int(u32, @as(u32, bf16Bits(seed, i)) << 16);
+                continue;
+            }
+
             const value = fillValue(sp.fill, seed, i);
             try w.int(u32, @bitCast(if (sp.negative) -value else value));
         },
-        // The high bits fix a small exponent, so each half value is finite and below 1.
         .bf16 => for (0..n_bytes / 2) |i| {
-            try w.int(u16, 0x3c00 | @as(u16, @truncate(hash(seed, i) & 0x80ff)));
+            try w.int(u16, bf16Bits(seed, i));
         },
         .f16 => for (0..n_bytes / 2) |i| {
             try w.int(u16, 0x2c00 | @as(u16, @truncate(hash(seed, i) & 0x83ff)));
@@ -1157,6 +1176,12 @@ fn writeQwen4Data(w: Writer, sp: Qwen4Spec, seed: usize) !void {
         },
         else => unreachable, // The file holds the 8 types above.
     }
+}
+
+/// Value `i` of a BF16 tensor. The high bits fix a small exponent, so the value is finite and
+/// below 1.
+fn bf16Bits(seed: usize, i: usize) u16 {
+    return 0x3c00 | @as(u16, @truncate(hash(seed, i) & 0x80ff));
 }
 
 /// The tensors of the file: every layer weight at the dims of the card, the weights of the

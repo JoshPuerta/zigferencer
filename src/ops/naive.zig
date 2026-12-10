@@ -31,6 +31,8 @@
 //!   gives +2. The format allows it, so a kernel must decode it.
 //! - Q4_K, Q5_K, IQ2_XXS, and IQ4_NL: `quant_decode.zig` holds their index maps, their dequants,
 //!   and their linears. This file re-exports them, and a Q4_K or an IQ4_NL table can embed.
+//! - BF16 and F16: a table of either widens each value of the row to f32 with the exact widen of
+//!   `io/gguf/widen.zig`.
 //!
 //! Batch. A batched linear runs `batch` input rows against one weight. Row b reads
 //! `inputs[b * in ..][0..in]` and writes `outs[b * out_stride ..][0..out]`. `out_stride` lets a
@@ -59,6 +61,7 @@ const limits = @import("../core/limits.zig");
 const op_requires = @import("../core/op_requires.zig");
 const quant_decode = @import("quant_decode.zig");
 const Tensor = @import("../core/tensor.zig").Tensor;
+const widen = @import("../io/gguf/widen.zig");
 
 // -- constants --------------------------------------------------------------
 
@@ -819,6 +822,16 @@ pub fn embedLookup(weight: Tensor, token_id: u32, dim: usize, dst: []f32) void {
             const embedding_bytes = (dim / block) * dtype.bytesPerBlock(.iq4_nl);
             const embedding_start = @as(usize, token_id) * embedding_bytes;
             dequantIq4Nl(weight.data[embedding_start..][0..embedding_bytes], dst[0..dim]);
+        },
+        .bf16, .f16 => {
+            const embedding_bytes = dim * dtype.bytesPerBlock(weight.dtype);
+            const embedding_start = @as(usize, token_id) * embedding_bytes;
+            const src = weight.data[embedding_start..][0..embedding_bytes];
+            if (weight.dtype == .bf16) {
+                widen.widenBf16(src, dst[0..dim]);
+            } else {
+                widen.widenF16(src, dst[0..dim]);
+            }
         },
         else => unreachable, // `requireWeights` refuses any other dtype at runner init
     }
@@ -1720,6 +1733,49 @@ test "Q2_0 dequant of real blocks matches the reference decode" {
     var embedding: [128]f32 = undefined;
     embedLookup(table, 1, 128, &embedding);
     try std.testing.expectEqualSlices(f32, want[128..256], &embedding);
+}
+
+test "a BF16 and an F16 table embed the bits of an f32 table of the same values" {
+    // Row 1 holds 1, -3.140625, -0, and the smallest subnormal of each half type. Row 0 is
+    // filler, so a lookup must skip one row.
+    const want = [4]u32{ 0x3f80_0000, 0xc049_0000, 0x8000_0000, 0x0001_0000 };
+    const halves = [2][4]u16{
+        .{ 0x3f80, 0xc049, 0x8000, 0x0001 },
+        .{ 0x3c00, 0xc248, 0x8000, 0x0001 },
+    };
+    const want_f16_tiny: u32 = 0x3380_0000;
+    for ([2]dtype.GgmlType{ .bf16, .f16 }, halves) |t, row| {
+        var bytes = [_]u8{0x55} ** 16;
+        for (row, 0..) |bits, i| {
+            std.mem.writeInt(u16, bytes[8 + 2 * i ..][0..2], bits, .little);
+        }
+
+        var values: [8]f32 = .{0} ** 8;
+        for (values[4..], want, 0..) |*v, bits, i| {
+            v.* = @bitCast(if (t == .f16 and i == 3) want_f16_tiny else bits);
+        }
+
+        const half: Tensor = .{
+            .dtype = t,
+            .n_dims = 2,
+            .shape = .{ 4, 2, 0, 0 },
+            .byte_stride = .{ 8, 0, 0, 0 },
+            .data = &bytes,
+        };
+        const full: Tensor = .{
+            .dtype = .f32,
+            .n_dims = 2,
+            .shape = .{ 4, 2, 0, 0 },
+            .byte_stride = .{ 16, 0, 0, 0 },
+            .data = std.mem.sliceAsBytes(&values),
+        };
+        var got: [4]f32 = undefined;
+        embedLookup(half, 1, 4, &got);
+        var reference: [4]f32 = undefined;
+        embedLookup(full, 1, 4, &reference);
+        const want_bytes = std.mem.sliceAsBytes(&reference);
+        try std.testing.expectEqualSlices(u8, want_bytes, std.mem.sliceAsBytes(&got));
+    }
 }
 
 test "Q2_0 decodes the codes 0, 1, 2, 3 as -1, 0, +1, +2 times the scale" {

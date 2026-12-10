@@ -14,8 +14,9 @@
 //! the table.
 //!
 //! Dtypes. A matrix is f32, Q8_0, Q4_K, Q5_K, Q6_K, BF16, or F16. A vector is f32, BF16, or F16. A
-//! table is f32, Q8_0, or IQ4_NL. The BF16 and F16 tensors widen to f32 at load
-//! (`io/gguf/widen.zig`), so a vector of either is an f32 vector for the step.
+//! table is f32, Q8_0, IQ4_NL, BF16, or F16. The BF16 and F16 tensors widen to f32 at load
+//! (`io/gguf/widen.zig`), so a vector of either is an f32 vector for the step. The engram table
+//! stays a view of the file, and the lookup widens each entry that it reads.
 //!
 //! Other tensors. A tensor that no role names gets one debug line and no refusal, as in the other
 //! families. The next-token blocks past the trunk stay unread.
@@ -155,7 +156,7 @@ pub const Kind = enum {
                 else => false,
             },
             .table => switch (d) {
-                .f32, .q8_0, .iq4_nl => true,
+                .f32, .q8_0, .iq4_nl, .bf16, .f16 => true,
                 else => false,
             },
         };

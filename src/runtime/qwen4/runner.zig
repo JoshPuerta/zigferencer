@@ -324,7 +324,7 @@ pub const Qwen4Runner = struct {
         const c = loaded.card;
         try weights_mod.requireCard(&c);
         const refs = try arena.dupe(loader.TensorRef, loaded.tensors);
-        try widen.widenHalfTensors(arena, refs);
+        try widenOutsideEngramTable(arena, refs);
         const weights = try weights_mod.bind(arena, &c, refs);
         const q = c.qwen4.?;
 
@@ -1165,6 +1165,23 @@ pub fn engramHash(
     }
 
     return hash;
+}
+
+/// Widen every half tensor of `refs` but the engram table. The lookup widens each entry that it
+/// reads, so the table stays a view of the file and takes no copy at twice its bytes.
+fn widenOutsideEngramTable(arena: Allocator, refs: []loader.TensorRef) Allocator.Error!void {
+    var at: usize = refs.len;
+    for (refs, 0..) |r, i| {
+        if (std.mem.eql(u8, r.name, weights_mod.engram_table_tensor)) {
+            at = i;
+        }
+    }
+
+    if (at == refs.len) return widen.widenHalfTensors(arena, refs);
+
+    try widen.widenHalfTensors(arena, refs[0..at]);
+    try widen.widenHalfTensors(arena, refs[at + 1 ..]);
+    assert(std.mem.eql(u8, refs[at].name, weights_mod.engram_table_tensor));
 }
 
 fn refuseHash(value: u64) error{EngramHashInvalid} {

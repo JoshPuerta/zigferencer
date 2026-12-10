@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const dtype = @import("../../core/dtype.zig");
 const loader = @import("../../io/gguf/loader.zig");
 const registry = @import("../../core/registry.zig");
 const process = @import("../../os/process.zig");
@@ -286,8 +287,16 @@ test "checkWeights: a missing role, a shape off the card, and a dtype off the ta
         fn normQuant(refs: []loader.TensorRef) void {
             find(refs, "blk.0.hc_attn_norm.weight").tensor.dtype = .q8_0;
         }
-        fn tableHalf(refs: []loader.TensorRef) void {
-            find(refs, loader.embed_tensor).tensor.dtype = .bf16;
+        fn tokensNoDecode(refs: []loader.TensorRef) void {
+            find(refs, loader.embed_tensor).tensor.dtype = .q5_1;
+        }
+        fn tableNoDecode(refs: []loader.TensorRef) void {
+            find(refs, weights.engram_table_tensor).tensor.dtype = .q5_1;
+        }
+        fn tableHalfShort(refs: []loader.TensorRef) void {
+            const t = &find(refs, weights.engram_table_tensor).tensor;
+            t.dtype = .bf16;
+            t.shape[1] = 25;
         }
     };
     const Case = struct { edit: Edit, want: weights.Error };
@@ -302,12 +311,22 @@ test "checkWeights: a missing role, a shape off the card, and a dtype off the ta
         .{ .edit = &E.expertsFlat, .want = error.BadTensorShape },
         .{ .edit = &E.routerQuant, .want = error.UnsupportedWeightDtype },
         .{ .edit = &E.normQuant, .want = error.UnsupportedWeightDtype },
-        .{ .edit = &E.tableHalf, .want = error.UnsupportedWeightDtype },
+        .{ .edit = &E.tokensNoDecode, .want = error.UnsupportedWeightDtype },
+        .{ .edit = &E.tableNoDecode, .want = error.UnsupportedWeightDtype },
+        .{ .edit = &E.tableHalfShort, .want = error.BadTensorShape },
     };
     for (cases) |c| {
         const refs = try arena.dupe(loader.TensorRef, loaded.tensors);
         c.edit(refs);
         try std.testing.expectError(c.want, weights.checkWeights(&loaded.card, refs));
+    }
+
+    // A BF16 or F16 table passes: the lookup widens each entry that it reads.
+    for ([_]dtype.GgmlType{ .bf16, .f16 }) |half| {
+        const refs = try arena.dupe(loader.TensorRef, loaded.tensors);
+        E.find(refs, weights.engram_table_tensor).tensor.dtype = half;
+        E.find(refs, loader.embed_tensor).tensor.dtype = half;
+        try weights.checkWeights(&loaded.card, refs);
     }
 
     // A tensor that no role reads passes, as the next-token block does.

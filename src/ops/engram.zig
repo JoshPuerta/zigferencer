@@ -663,3 +663,36 @@ test "real bytes: the hash selects entries whose IQ4_NL decode matches the check
     const want = std.mem.sliceAsBytes(&decoded[1]);
     try testing.expectEqualSlices(u8, want, std.mem.sliceAsBytes(&row));
 }
+
+test "real bytes: a BF16 table gives the checkpoint rows bit for bit at 256 bytes an entry" {
+    // 128 values of 2 bytes, so entry i starts at byte 256 i of the table data.
+    const entry_bytes = entryBytes(.bf16, 128);
+    try testing.expectEqual(@as(u64, 256), entry_bytes);
+    const offset = entryByteOffset(150053842, entry_bytes, qwen4_hash.table_entries);
+    try testing.expectEqual(@as(u64, 150053842 * 256), offset);
+    try testing.expect(qwen4_hash.table_entries * entry_bytes == 40960917504);
+
+    // The file stores each value little-endian. The f32 value has the 16 bits as its high half.
+    var bytes: [2 * 256]u8 = undefined;
+    var values: [2 * 128]f32 = undefined;
+    for (reference_entries, 0..) |entry, row| {
+        for (entry, 0..) |bits, v| {
+            std.mem.writeInt(u16, bytes[row * 256 + 2 * v ..][0..2], bits, .little);
+            values[row * 128 + v] = @bitCast(@as(u32, bits) << 16);
+        }
+    }
+
+    const table: Tensor = .{
+        .dtype = .bf16,
+        .n_dims = 2,
+        .shape = .{ 128, 2, 0, 0 },
+        .byte_stride = .{ 256, 0, 0, 0 },
+        .data = &bytes,
+    };
+    for (0..2) |row| {
+        var got: [128]f32 = undefined;
+        naive.embedLookup(table, @intCast(row), 128, &got);
+        const want = std.mem.sliceAsBytes(values[row * 128 ..][0..128]);
+        try testing.expectEqualSlices(u8, want, std.mem.sliceAsBytes(&got));
+    }
+}

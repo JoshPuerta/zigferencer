@@ -18,6 +18,8 @@
 //! Wide steps. A prefill chunk past the per-row matmul bound takes the batch kernel or the GEMM,
 //! so it compares against the bound only. A row past one attention split takes the split passes.
 //!
+//! Tables. A BF16 engram table gives the bits of an f32 table of the same values.
+//!
 //! Refusals. A bad row set, a decode step that fails after its submit, a window past the dense
 //! bound, and a short frame budget each give a typed error. The first leaves the state as it
 //! was. The second leaves the slot refusing until a reset. The last two allocate nothing.
@@ -98,7 +100,13 @@ const logits_bound: f64 = 2e-4;
 /// The parsed device-shaped file in one shard. The runners read no map, so the loaded value holds
 /// none.
 fn loadDevice(arena: Allocator) !loader.Loaded {
-    const files = try test_gguf.buildQwen4Device(arena, .{ .shards = 1 });
+    return loadDeviceTable(arena, .iq4_nl);
+}
+
+/// `loadDevice` with the engram table at `table_dtype`.
+fn loadDeviceTable(arena: Allocator, table_dtype: test_gguf.TableDtype) !loader.Loaded {
+    const options: test_gguf.Qwen4Options = .{ .shards = 1, .table_dtype = table_dtype };
+    const files = try test_gguf.buildQwen4Device(arena, options);
     const name = "qwen4-device.gguf";
     const parsed = try zigferencer.parser.parse(arena, files[0].bytes);
     const card = try loader.cardFromParsed(parsed, name, .debug);
@@ -433,6 +441,27 @@ test "Qwen4FusedRunner: a chunked prefill gives the logits of the decode of each
         try testing.expect(distinct >= decoded.len / 2);
         try expectSameBits(&decoded, &prefilled);
     }
+}
+
+test "Qwen4FusedRunner: a BF16 engram table gives the bits of an f32 table of the same values" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ctx = try vulkan_device.openContext(testing.allocator);
+    defer ctx.deinit();
+    const tables = [_]test_gguf.TableDtype{ .f32, .bf16, .iq4_nl };
+    var logits: [tables.len]Logits = undefined;
+    for (tables, &logits) |table_dtype, *out| {
+        const loaded = try loadDeviceTable(arena, table_dtype);
+        const r = try initRunner(&ctx, &loaded, .{});
+        defer r.deinit();
+        try decodeAll(r, &sequence, out);
+    }
+
+    try expectSameBits(&logits[0], &logits[1]);
+    // A table of other values moves the logits, so the run reads the table.
+    try testing.expect(!std.mem.eql(f32, &logits[0], &logits[2]));
 }
 
 /// The position where the clone test forks.

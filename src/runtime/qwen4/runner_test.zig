@@ -2,7 +2,8 @@
 //! give the bits of single steps, the thread count moves no bit, a clone continues as its source,
 //! a reset slot runs as a fresh one, a blob restore rolls back every state of a slot, the probe
 //! changes no value, a slot steps only at its next position, and the window stops at the dense
-//! bound.
+//! bound. On the device-shaped file, a BF16 engram table gives the bits of an f32 table of the
+//! same values.
 //!
 //! Window. The tiny card selects 8 positions in groups of 4, so its dense bound is 11 positions.
 //! Every sequence here fills that window, past the 9 inputs of the engram conv.
@@ -128,6 +129,17 @@ const RecordProbe = struct {
 fn loadFile(arena: Allocator) !loader.Loaded {
     const built = try test_gguf.buildQwen4(arena, .{ .shards = 1 });
     const name = "qwen4.gguf";
+    const parsed = try parser.parse(arena, built[0].bytes);
+    const card = try loader.cardFromParsed(parsed, name, .debug);
+    const refs = try loader.bindTensors(arena, parsed, built[0].bytes, name, .debug);
+    return .{ .shards = &.{}, .parsed = parsed, .card = card, .tensors = refs };
+}
+
+/// The parsed device-shaped file in one shard, with its engram table at `table_dtype`.
+fn loadDevice(arena: Allocator, table_dtype: test_gguf.TableDtype) !loader.Loaded {
+    const options: test_gguf.Qwen4Options = .{ .shards = 1, .table_dtype = table_dtype };
+    const built = try test_gguf.buildQwen4Device(arena, options);
+    const name = "qwen4-device.gguf";
     const parsed = try parser.parse(arena, built[0].bytes);
     const card = try loader.cardFromParsed(parsed, name, .debug);
     const refs = try loader.bindTensors(arena, parsed, built[0].bytes, name, .debug);
@@ -525,4 +537,32 @@ test "Sessions over the tiny Qwen4 file: a turn, a clone, and a reused slot" {
     }
 
     try testing.expectEqualSlices(u32, &stream, &again);
+}
+
+test "Qwen4Runner: a BF16 engram table gives the bits of an f32 table of the same values" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const tables = [_]test_gguf.TableDtype{ .f32, .bf16, .iq4_nl };
+    var logits: [tables.len][window * test_vocab]f32 = undefined;
+    for (tables, &logits) |table_dtype, *out| {
+        const loaded = try loadDevice(arena, table_dtype);
+        var t: TestRunner = undefined;
+        try t.init(arena, &loaded, .{});
+        defer t.deinit();
+
+        // The table stays a view of the file in its own dtype, so the lookup decodes it.
+        const want: dtype.GgmlType = switch (table_dtype) {
+            .f32 => .f32,
+            .bf16 => .bf16,
+            .iq4_nl => .iq4_nl,
+        };
+        try testing.expectEqual(want, t.runner.weights.engram_table.?.dtype);
+        try decodeAll(&t.runner, &sequence, out);
+    }
+
+    try expectSameBits(&logits[0], &logits[1]);
+    // A table of other values moves the logits, so the run reads the table.
+    try testing.expect(!std.mem.eql(f32, &logits[0], &logits[2]));
 }
