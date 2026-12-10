@@ -49,6 +49,7 @@
 //! router stay outside every bracket.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const span = @import("../../core/span.zig");
 const Tensor = @import("../../core/tensor.zig").Tensor;
 const dtype = @import("../../core/dtype.zig");
@@ -73,6 +74,7 @@ const gdn = @import("../../ops/gdn.zig");
 const moe = @import("../../ops/moe.zig");
 const card_qwen4 = @import("../../io/gguf/card/qwen4.zig");
 const weights_mod = @import("weights.zig");
+const file_map = @import("../../os/file_map.zig");
 
 const ops = @import("../cpu_ops.zig").ops;
 
@@ -143,6 +145,56 @@ const Widths = struct {
             .entries = e.heads() * e.entry_width,
             .engram_conv = (e.conv_kernel - 1) * e.convDilation() * state,
         };
+    }
+};
+
+/// The page ranges of the table rows that one step reads. A step adds every row, then issues one
+/// prefault before its first read, so the reads of cold pages wait together.
+pub const RowPrefault = struct {
+    ranges: []file_map.Range,
+    count: u32 = 0,
+    /// The prefaults that the OS refused. A refusal costs only speed, so the step goes on.
+    refused: u64 = 0,
+    /// True: every prefault takes the refusal path, so a test can compare the steps with and
+    /// without the prefault.
+    refuse_all: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+
+    pub fn init(allocator: Allocator, ranges_max: usize) Allocator.Error!RowPrefault {
+        assert(ranges_max >= 1);
+        return .{ .ranges = try allocator.alloc(file_map.Range, ranges_max) };
+    }
+
+    pub fn deinit(self: *RowPrefault, allocator: Allocator) void {
+        allocator.free(self.ranges);
+    }
+
+    /// Add the pages of row `index` of `table`, a table of `width` values a row.
+    pub fn addRow(self: *RowPrefault, table: Tensor, index: u64, width: u64) void {
+        assert(self.count < self.ranges.len);
+
+        const bytes = engram.entryRange(table.data, table.dtype, width, index);
+        self.ranges[self.count] = file_map.pageRange(bytes, std.heap.pageSize());
+        self.count += 1;
+    }
+
+    /// Ask the OS for the pages of every added row, and empty the list.
+    pub fn issue(self: *RowPrefault) void {
+        defer self.count = 0;
+        self.send(self.ranges[0..self.count]) catch |err| {
+            if (self.refused == 0) {
+                log.debug("the OS refused the prefault of the table pages ({t}). The lookups " ++
+                    "read the cold pages one after another", .{err});
+            }
+            self.refused += 1;
+        };
+    }
+
+    fn send(self: *const RowPrefault, ranges: []const file_map.Range) file_map.PrefaultError!void {
+        if (builtin.is_test) {
+            if (self.refuse_all) return error.PrefaultRefused;
+        }
+
+        return file_map.prefaultRanges(ranges, std.heap.pageSize());
     }
 };
 
@@ -282,6 +334,8 @@ pub const Qwen4Runner = struct {
     next_pos: []u32,
 
     scratch: Scratch,
+    /// The table entries of the rows of a step, `rows * heads` ranges.
+    prefault: RowPrefault,
     /// The compact logits rows, one for each slot.
     logits: []f32,
 
@@ -407,6 +461,7 @@ pub const Qwen4Runner = struct {
             .engram_history = try arena.alloc(u32, @as(usize, n_slots) * (widths.ngram - 1)),
             .next_pos = try arena.alloc(u32, n_slots),
             .scratch = try .init(arena, widths, c.n_heads, c.head_dim, rows_cap),
+            .prefault = try .init(arena, @as(usize, rows_cap) * widths.heads),
             .logits = try arena.alloc(f32, @as(usize, n_slots) * c.vocab_size),
         };
         @memset(runner.engram_history, hash.eos_id);
@@ -710,6 +765,14 @@ pub const Qwen4Runner = struct {
             engram.ngramIds(self.hash, history, r.token, ids);
             engram.entryIndexes(self.hash, ids, indexes);
             engram.advanceHistory(history, r.token);
+            for (indexes) |index| {
+                self.prefault.addRow(table, index, w.entry);
+            }
+        }
+
+        self.prefault.issue();
+        for (0..n) |i| {
+            const indexes = s.entry_indexes[i * w.heads ..][0..w.heads];
             for (indexes, 0..) |index, k| {
                 // The table holds every index of the hash, so the read stays inside the map.
                 assert(index < table.shape[1]);

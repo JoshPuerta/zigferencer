@@ -181,6 +181,17 @@ pub fn entryByteOffset(index: u64, entry_bytes: u64, table_entries: u64) u64 {
     return index * entry_bytes;
 }
 
+/// The bytes of entry `index` of a table of `t` entries of `width` values: every byte that a
+/// lookup of the entry reads, and no other byte. An embedding row is an entry of the token table.
+pub fn entryRange(data: []const u8, t: dtype.GgmlType, width: u64, index: u64) []const u8 {
+    const entry_bytes = entryBytes(t, width);
+    const table_entries = data.len / entry_bytes;
+    const start = entryByteOffset(index, entry_bytes, table_entries);
+    assert(start + entry_bytes <= data.len);
+
+    return data[@intCast(start)..][0..@intCast(entry_bytes)];
+}
+
 /// Steps 2 to 4 of the header: `out[s*d + j] = sigmoid(g_s) * value[j]`, with `d = value.len`.
 /// `key` and `query` are the normed key and query of every stream.
 pub fn gatedValues(key: []const f32, query: []const f32, value: []const f32, out: []f32) void {
@@ -694,5 +705,63 @@ test "real bytes: a BF16 table gives the checkpoint rows bit for bit at 256 byte
         naive.embedLookup(table, @intCast(row), 128, &got);
         const want = std.mem.sliceAsBytes(values[row * 128 ..][0..128]);
         try testing.expectEqualSlices(u8, want, std.mem.sliceAsBytes(&got));
+    }
+}
+
+test "entry_ranges_disjoint, entry_of_byte: the entry ranges of IQ4_NL and BF16 tile the table" {
+    var bf16_bytes: [2 * 256]u8 = undefined;
+    for (reference_entries, 0..) |entry, row| {
+        for (entry, 0..) |bits, v| {
+            std.mem.writeInt(u16, bf16_bytes[row * 256 + 2 * v ..][0..2], bits, .little);
+        }
+    }
+
+    const tables = [_]struct { t: dtype.GgmlType, entry_bytes: usize, data: []const u8 }{
+        .{ .t = .iq4_nl, .entry_bytes = 72, .data = std.mem.sliceAsBytes(&file_entries) },
+        .{ .t = .bf16, .entry_bytes = 256, .data = &bf16_bytes },
+    };
+    for (tables) |table| {
+        const n = table.data.len / table.entry_bytes;
+        const whole: Tensor = .{
+            .dtype = table.t,
+            .n_dims = 2,
+            .shape = .{ 128, @intCast(n), 0, 0 },
+            .byte_stride = .{ @intCast(table.entry_bytes), 0, 0, 0 },
+            .data = table.data,
+        };
+        var end: usize = @intFromPtr(table.data.ptr);
+        for (0..n) |i| {
+            const range = entryRange(table.data, table.t, 128, i);
+            try testing.expectEqual(table.entry_bytes, range.len);
+            try testing.expectEqual(end, @intFromPtr(range.ptr));
+            end += range.len;
+
+            // The range alone holds every byte of the lookup of its entry.
+            var one = whole;
+            one.shape[1] = 1;
+            one.data = range;
+            var want: [128]f32 = undefined;
+            var got: [128]f32 = undefined;
+            naive.embedLookup(whole, @intCast(i), 128, &want);
+            naive.embedLookup(one, 0, 128, &got);
+            const want_bytes = std.mem.sliceAsBytes(&want);
+            try testing.expectEqualSlices(u8, want_bytes, std.mem.sliceAsBytes(&got));
+        }
+        try testing.expectEqual(@intFromPtr(table.data.ptr) + table.data.len, end);
+    }
+}
+
+test "qwen4_table_bytes: the last entry range of the Qwen4 table ends at the end of the table" {
+    // The ranges are pointer sums, so a table address with no memory behind it is enough.
+    const tables = [_]struct { t: dtype.GgmlType, bytes: usize, entry_bytes: usize }{
+        .{ .t = .iq4_nl, .bytes = 11520258048, .entry_bytes = 72 },
+        .{ .t = .bf16, .bytes = 40960917504, .entry_bytes = 256 },
+    };
+    for (tables) |table| {
+        const base: [*]const u8 = @ptrFromInt(1 << 32);
+        const data = base[0..table.bytes];
+        const last = entryRange(data, table.t, 128, qwen4_hash.table_entries - 1);
+        try testing.expectEqual(table.entry_bytes, last.len);
+        try testing.expectEqual(@intFromPtr(base) + table.bytes, @intFromPtr(last.ptr) + last.len);
     }
 }

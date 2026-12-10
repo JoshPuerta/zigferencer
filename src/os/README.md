@@ -26,7 +26,7 @@ checks both rules.
 | `host_cpu_name.zig` | The CPU name that the OS states, for a CPU with no CPUID name. |
 | `host_gpu.zig` | `Gpu`: whether the host can drive the vulkan backends, and its label. The Vulkan loader file name of the OS, or null. |
 | `dynamic_library.zig` | Open a shared library by name, and find a symbol. |
-| `file_map.zig` | The populate flag, the heap-copy test, the prefault, and the refusal text of a file map. |
+| `file_map.zig` | The populate flag, the heap-copy test, the prefault of the whole map and of a list of page ranges, and the refusal text of a file map. |
 | `console.zig` | The UTF-8 output code page of a console. |
 | `process.zig` | The OS name, the process id, the resident memory, and the open files. |
 | `threads.zig` | The stack size of a pool worker, and the thread name in the kernel. |

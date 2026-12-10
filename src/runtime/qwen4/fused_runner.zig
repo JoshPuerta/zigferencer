@@ -178,9 +178,11 @@ pub const Qwen4FusedRunner = struct {
     history: []u32,
     /// The history of each slot after the rows of the step in flight.
     history_next: []u32,
-    /// The n-gram ids and the entry indexes of the row in flight.
+    /// The n-gram ids of the row in flight, and the entry indexes of every row of the step.
     ngram_ids: []u32,
     entry_indexes: []u64,
+    /// The embedding row and the table entries of the rows of a step, `rows_max * (heads + 1)`.
+    prefault: cpu_runner.RowPrefault,
     /// The compact logits rows of the last call.
     logits: []f32,
     /// The host stage of a probed step, sized at its first use.
@@ -425,6 +427,7 @@ pub const Qwen4FusedRunner = struct {
             .history_next = &.{},
             .ngram_ids = &.{},
             .entry_indexes = &.{},
+            .prefault = .{ .ranges = &.{} },
             .logits = &.{},
             .probe_stage = .{ .ctx = ctx },
             .probe_values = &.{},
@@ -855,23 +858,46 @@ pub const Qwen4FusedRunner = struct {
 
     /// The input row of each step row into the input stage: the embedding of the token, then the
     /// engram entries. The rows of a slot read its history in position order, and the history of
-    /// the step lands in `history_next`.
+    /// the step lands in `history_next`. The prefault of every row comes before the first read.
     fn stageRows(self: *Self, rows: []const StepRow) void {
+        @memcpy(self.history_next, self.history);
+        self.indexRows(rows);
+        self.prefault.issue();
+        self.readRows(rows);
+    }
+
+    /// The entry indexes of every row, and the pages of each row that `readRows` reads.
+    fn indexRows(self: *Self, rows: []const StepRow) void {
+        const e = self.params.engram;
+        const heads = e.heads();
+        for (rows, 0..) |r, i| {
+            self.prefault.addRow(self.embed.*, r.token, self.layout.d);
+            const table = self.engram_table orelse continue;
+            if (self.engram_layer == null) continue;
+
+            const history = self.slotHistory(self.history_next, r.slot);
+            const indexes = self.entry_indexes[i * heads ..][0..heads];
+            engram.ngramIds(self.hash, history, r.token, self.ngram_ids);
+            engram.entryIndexes(self.hash, self.ngram_ids, indexes);
+            engram.advanceHistory(history, r.token);
+            for (indexes) |index| {
+                self.prefault.addRow(table.*, index, e.entry_width);
+            }
+        }
+    }
+
+    fn readRows(self: *Self, rows: []const StepRow) void {
         const l = self.layout;
         const e = self.params.engram;
+        const heads = e.heads();
         const stage = self.commands.stage_in.sliceTyped(f32, rows.len * l.stage_row);
-        @memcpy(self.history_next, self.history);
         for (rows, 0..) |r, i| {
             const row = stage[i * l.stage_row ..][0..l.stage_row];
             ops.embedLookup(self.embed.*, r.token, l.d, row[0..l.d]);
             const table = self.engram_table orelse continue;
             if (self.engram_layer == null) continue;
 
-            const history = self.slotHistory(self.history_next, r.slot);
-            engram.ngramIds(self.hash, history, r.token, self.ngram_ids);
-            engram.entryIndexes(self.hash, self.ngram_ids, self.entry_indexes);
-            engram.advanceHistory(history, r.token);
-            for (self.entry_indexes, 0..) |index, k| {
+            for (self.entry_indexes[i * heads ..][0..heads], 0..) |index, k| {
                 // The table holds every index of the hash, so the read stays inside the map.
                 assert(index < table.shape[1]);
                 const dst = row[l.d + k * e.entry_width ..][0..e.entry_width];
@@ -1215,7 +1241,8 @@ pub const Qwen4FusedRunner = struct {
         @memset(self.history, self.hash.eos_id);
         self.history_next = try gpa.alloc(u32, history_len);
         self.ngram_ids = try gpa.alloc(u32, e.ngram_size);
-        self.entry_indexes = try gpa.alloc(u64, e.heads());
+        self.entry_indexes = try gpa.alloc(u64, @as(usize, rows_max) * e.heads());
+        self.prefault = try .init(gpa, @as(usize, rows_max) * (e.heads() + 1));
         self.layers = try gpa.alloc(upload.LayerWeights, self.card.n_layers);
         @memset(self.layers, .{});
         self.layer_sets = try gpa.alloc(fused_layers.LayerSets, self.card.n_layers);
@@ -1227,6 +1254,7 @@ pub const Qwen4FusedRunner = struct {
         gpa.free(self.probe_values);
         gpa.free(self.layer_sets);
         gpa.free(self.layers);
+        self.prefault.deinit(gpa);
         gpa.free(self.entry_indexes);
         gpa.free(self.ngram_ids);
         gpa.free(self.history_next);

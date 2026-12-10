@@ -18,7 +18,8 @@
 //! Wide steps. A prefill chunk past the per-row matmul bound takes the batch kernel or the GEMM,
 //! so it compares against the bound only. A row past one attention split takes the split passes.
 //!
-//! Tables. A BF16 engram table gives the bits of an f32 table of the same values.
+//! Tables. A BF16 engram table gives the bits of an f32 table of the same values. A refused
+//! prefault of the table pages fails no step and changes no bit.
 //!
 //! Refusals. A bad row set, a decode step that fails after its submit, a window past the dense
 //! bound, and a short frame budget each give a typed error. The first leaves the state as it
@@ -462,6 +463,37 @@ test "Qwen4FusedRunner: a BF16 engram table gives the bits of an f32 table of th
     try expectSameBits(&logits[0], &logits[1]);
     // A table of other values moves the logits, so the run reads the table.
     try testing.expect(!std.mem.eql(f32, &logits[0], &logits[2]));
+}
+
+test "Qwen4FusedRunner: a refused prefault fails no step and changes no bit" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const loaded = try loadDevice(arena_state.allocator());
+
+    var ctx = try vulkan_device.openContext(testing.allocator);
+    defer ctx.deinit();
+    var logits: [2][2]Logits = undefined;
+    for (&logits, [_]bool{ false, true }) |*out, refuse| {
+        for (out, 0..) |*run, prefill| {
+            const r = try initRunner(&ctx, &loaded, .{});
+            defer r.deinit();
+            r.prefault.refuse_all = refuse;
+            if (prefill == 0) {
+                try decodeAll(r, &sequence, run);
+            } else {
+                try prefillAll(r, run);
+            }
+
+            // The table of this test is heap memory, which a kernel with no swap refuses.
+            const steps: u64 = if (prefill == 0) sequence.len else chunks.len;
+            if (refuse) {
+                try testing.expectEqual(steps, r.prefault.refused);
+            }
+        }
+    }
+
+    try expectSameBits(&logits[0][0], &logits[1][0]);
+    try expectSameBits(&logits[0][1], &logits[1][1]);
 }
 
 /// The position where the clone test forks.

@@ -11,6 +11,7 @@
 //! Backend. Each invariant holds on every CPU backend, so every CPU build runs these tests.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const dtype = @import("../../core/dtype.zig");
 const kv_budget = @import("../../core/kv_budget.zig");
 const loader = @import("../../io/gguf/loader.zig");
@@ -21,7 +22,9 @@ const probe_mod = @import("../probe.zig");
 const runner_surface = @import("../runner_surface.zig");
 const Sessions = @import("../session.zig").Sessions;
 const test_gguf = @import("../testing/test_gguf.zig");
-const Qwen4Runner = @import("runner.zig").Qwen4Runner;
+const runner_mod = @import("runner.zig");
+const file_map = @import("../../os/file_map.zig");
+const Qwen4Runner = runner_mod.Qwen4Runner;
 
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -565,4 +568,56 @@ test "Qwen4Runner: a BF16 engram table gives the bits of an f32 table of the sam
     try expectSameBits(&logits[0], &logits[1]);
     // A table of other values moves the logits, so the run reads the table.
     try testing.expect(!std.mem.eql(f32, &logits[0], &logits[2]));
+}
+
+test "Qwen4Runner: a refused prefault fails no step and changes no bit" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const loaded = try loadFile(arena);
+    var hinted: [2][window * test_vocab]f32 = undefined;
+    var refused: [2][window * test_vocab]f32 = undefined;
+    try freshDecode(arena, &loaded, .{}, &sequence, &hinted[0]);
+    {
+        var t: TestRunner = undefined;
+        try t.init(arena, &loaded, .{});
+        defer t.deinit();
+        try prefillAll(&t.runner, &hinted[1]);
+    }
+
+    for (&refused, 0..) |*out, run| {
+        var t: TestRunner = undefined;
+        try t.init(arena, &loaded, .{});
+        defer t.deinit();
+        t.runner.prefault.refuse_all = true;
+        if (run == 0) {
+            try decodeAll(&t.runner, &sequence, out);
+            try testing.expectEqual(@as(u64, window), t.runner.prefault.refused);
+        } else {
+            try prefillAll(&t.runner, out);
+            try testing.expectEqual(@as(u64, chunks.len), t.runner.prefault.refused);
+        }
+        try testing.expectEqual(0, t.runner.prefault.count);
+    }
+
+    try expectSameBits(&hinted[0], &refused[0]);
+    try expectSameBits(&hinted[1], &refused[1]);
+}
+
+test "RowPrefault: a range outside every map counts one refusal and empties the list" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var prefault: runner_mod.RowPrefault = try .init(testing.allocator, 2);
+    defer prefault.deinit(testing.allocator);
+
+    // No process maps the first pages of the address space.
+    const page = std.heap.pageSize();
+    for (0..2) |n| {
+        prefault.ranges[0] = .{ .start = @ptrFromInt(page), .len = page };
+        prefault.count = 1;
+        prefault.issue();
+        try testing.expectEqual(@as(u64, n + 1), prefault.refused);
+        try testing.expectEqual(0, prefault.count);
+    }
 }
