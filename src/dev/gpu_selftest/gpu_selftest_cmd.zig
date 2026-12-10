@@ -31,6 +31,7 @@ const Flags = struct {
     repeat: u32 = gpu_selftest_roof.repeat_default,
     roof_mib: u32 = gpu_selftest_roof.roof_mib_default,
     dump_isa: ?[]const u8 = null,
+    study: ?[]const u8 = null,
     seed: u64 = gpu_selftest_roof.seed_default,
 
     pub const positional = "kernel";
@@ -46,7 +47,8 @@ const Flags = struct {
         \\its rate. moe checks the grouped expert linears of Inkling-2-Mini and
         \\the K-quant expert linears of Qwen4-35B-A3B at a decode step and a
         \\prefill chunk, the router forms, and the router picks, and prints their
-        \\rates. Only roof, span, and moe read the flags.
+        \\rates. Only roof, span, and moe read the flags. moe --study q2down runs
+        \\the study forms of the grouped Q2_0 down in place of the check.
         \\
         ,
     };
@@ -61,9 +63,14 @@ const Flags = struct {
             .default = std.fmt.comptimePrint("{d}", .{gpu_selftest_roof.roof_mib_default}),
         },
         .dump_isa = args.Doc{
-            .text = "roof: write the statistics and the driver ISA of the read and of\n" ++
-                "the matvec to DIR/roof-<kernel>.txt, and run no dispatch",
+            .text = "roof, moe: write the statistics and the driver ISA of each kernel\n" ++
+                "to DIR/roof-<kernel>.txt or DIR/q2down-<form>.txt, and run no dispatch.\n" ++
+                "moe needs --study q2down",
             .value = "DIR",
+        },
+        .study = args.Doc{
+            .text = "moe: run the study NAME in place of the check (q2down)",
+            .value = "NAME",
         },
         .seed = args.Doc{
             .text = "roof, span, moe: the seed of the random weights and input",
@@ -106,7 +113,12 @@ pub fn run(ctx: context.Context) !void {
     }
 
     if (std.mem.eql(u8, which, "moe")) {
-        return gpu_selftest_moe.moeCheck(ctx, .{ .repeat = flags.repeat, .seed = flags.seed });
+        return gpu_selftest_moe.moeCheck(ctx, .{
+            .repeat = flags.repeat,
+            .seed = flags.seed,
+            .study = flags.study,
+            .dump_isa = flags.dump_isa,
+        });
     }
 
     return args.fail(

@@ -27,6 +27,15 @@
 //! differ from `routeTopK` must have a margin between pick k and pick k + 1 under
 //! `pick_margin_bound`. The line prints the smallest margin and the rows under the bound.
 //!
+//! Study. `--study q2down` runs the grouped Q2_0 down of Inkling-2-Mini in place of the check:
+//! the production blob of 8 rows, the four forms of `study_q2_down.comp`, and the production blob
+//! of each row count R as the blob of 8 rows (`rows_blob=R`), at a chunk of 128 rows and of 16
+//! rows. A line at k = 1024 has no tail unit, and the IQ4_NL down of 8 rows is the anchor.
+//! `bits_vs_prod` counts the outputs whose bits differ from the production line of the same step,
+//! and `bits_vs_one_row` those of the first rows that differ from a step of that row alone. Both
+//! must be 0. `--dump-isa DIR` writes the statistics and the ISA of each blob as
+//! `q2down-<form>.txt`, and it runs no dispatch.
+//!
 //! Comptime. The `use_vulkan` build option turns the Vulkan imports into `void` on a CPU build, so
 //! the pure host logic and its tests compile there.
 
@@ -115,6 +124,20 @@ const bytes_per_mib: f64 = 1 << 20;
 /// The bindings of the widest grouped kernel, the Q6_K frame form.
 const bindings_max = 14;
 
+/// The steps of the study: one prefill chunk, and a chunk of 16 rows, about one pair for each
+/// group slot.
+const study_steps = [_]u32{ prefill_rows, 16 };
+
+/// The width of the study line with no tail unit: 64 code words, so each lane of the 2 segments
+/// of the down shape takes one.
+const study_k_even: u32 = 1024;
+
+/// The study forms, in the order of `kernels.study_q2_down_spvs`.
+const study_forms = [_][]const u8{ "rows_named", "all_named", "late_levels", "outer_outputs" };
+
+/// The push range of `LinearGroup`: the seven words of its push constants.
+const group_push_bytes: u32 = 7 * @sizeOf(u32);
+
 /// The grouped expert linears of Inkling-2-Mini, then the K-quant expert linears of Qwen4.
 const linears = [_]Linear{
     .{ .name = "gate_up", .kind = .iq2_xxs_situ, .k = width, .n = 2 * expert_width },
@@ -139,6 +162,10 @@ comptime {
 pub const Options = struct {
     repeat: u32,
     seed: u64,
+    /// The study that runs in place of the check: `q2down` alone.
+    study: ?[]const u8 = null,
+    /// Write the ISA of the study blobs to this directory, and run no dispatch.
+    dump_isa: ?[]const u8 = null,
 };
 
 const Kind = enum { q2_0, iq4_nl, iq2_xxs_situ, q4_k_swiglu, q5_k_swiglu, q5_k, q6_k };
@@ -255,6 +282,136 @@ const ReduceRecorder = struct {
     }
 };
 
+/// The host data and the device weight copies of one linear from one seed, and its buffers. The
+/// fill draws the weight, the input, and the picks, in this order.
+const Setup = struct {
+    linear: Linear,
+    host: []u8,
+    input: []f32,
+    ids: []u32,
+    /// The first `copies` entries hold a weight.
+    weights: [copies_max]Weight,
+    copies: u32,
+    b: Buffers,
+
+    fn init(
+        ctx: context.Context,
+        ctxp: *const vulkan_ctx.Context,
+        rate: *rate_mod.Rate,
+        linear: Linear,
+        seed: u64,
+    ) !Setup {
+        const pairs_max = prefill_rows * used;
+        var setup: Setup = .{
+            .linear = linear,
+            .host = &.{},
+            .input = &.{},
+            .ids = &.{},
+            .weights = undefined,
+            .copies = 0,
+            .b = .{
+                .input = .{ .ctx = ctxp },
+                .output = .{ .ctx = ctxp },
+                .offsets = .{ .ctx = ctxp },
+                .order = .{ .ctx = ctxp },
+                .used_list = .{ .ctx = ctxp },
+            },
+        };
+        errdefer setup.deinit(ctx.gpa);
+
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        setup.host = try ctx.gpa.alloc(u8, linear.weightBytes());
+        fillWeight(random, linear.kind, setup.host);
+        const input_rows: u32 = if (linear.gateUp()) prefill_rows else pairs_max;
+        setup.input = try ctx.gpa.alloc(f32, @as(usize, input_rows) * linear.k);
+        for (setup.input) |*x| {
+            x.* = random.float(f32) * 2 - 1;
+        }
+        setup.ids = try ctx.gpa.alloc(u32, pairs_max);
+        fillIds(random, setup.ids, linear.experts);
+
+        const copies = copyCount(linear.weightBytes());
+        const rows_all = linear.experts * linear.n;
+        const host = setup.host;
+        while (setup.copies < copies) : (setup.copies += 1) {
+            setup.weights[setup.copies] = switch (linear.kind) {
+                .q2_0 => .{ .q2_0 = try kernels.Q80Weight.initQ20(ctxp, host, linear.k, rows_all) },
+                .iq4_nl => .{ .planes = try .initOwned(ctxp, .iq4_nl, host, linear.k, rows_all) },
+                .iq2_xxs_situ => .{
+                    .planes = try .initOwned(ctxp, .iq2_xxs, host, linear.k, rows_all),
+                },
+                .q4_k_swiglu, .q5_k_swiglu, .q5_k, .q6_k => .{
+                    .frames = try .init(ctxp, rate, linear, host),
+                },
+            };
+        }
+
+        const b = &setup.b;
+        try b.input.ensure(setup.input.len * @sizeOf(f32));
+        try b.output.ensure(@as(u64, pairs_max) * linear.pairWidth() * @sizeOf(f32));
+        try b.offsets.ensure((linear.experts + 1) * @sizeOf(u32));
+        try b.order.ensure(pairs_max * @sizeOf(u32));
+        try b.used_list.ensure((linear.experts + 1) * @sizeOf(u32));
+        try rate.upload(&b.input, @ptrCast(setup.input));
+        return setup;
+    }
+
+    fn deinit(self: *Setup, gpa: std.mem.Allocator) void {
+        self.b.deinit();
+        for (self.weights[0..self.copies]) |*wt| {
+            wt.deinit();
+        }
+        gpa.free(self.ids);
+        gpa.free(self.input);
+        gpa.free(self.host);
+    }
+
+    /// The bindings of each weight copy for `kernel`, in `store`.
+    fn copyInfos(
+        self: *const Setup,
+        kernel: *const kernels.LinearGroup,
+        store: *[copies_max][bindings_max]vk.DescriptorBufferInfo,
+        out: *[copies_max][]const vk.DescriptorBufferInfo,
+    ) []const []const vk.DescriptorBufferInfo {
+        for (self.weights[0..self.copies], 0..) |*wt, i| {
+            out[i] = bindingsOf(kernel, wt, &self.b, &store[i]);
+        }
+        return out[0..self.copies];
+    }
+};
+
+/// One form of the study: its label in the lines, its quant, and the rows of the blob that runs a
+/// chunk of 8 or more rows. A form with `short` also runs the steps under `prefill_rows` rows.
+const StudyForm = struct {
+    label: []const u8,
+    quant: kernels.LinearGroup.Quant,
+    blob_rows: u32,
+    short: bool,
+};
+
+/// The values of one study line.
+const StudyLine = struct {
+    label: []const u8,
+    shape: kernels.LinearGroup.Shape,
+    blob_rows: u32,
+    bytes: u64,
+    copies: u32,
+    rates: rate_mod.Rates,
+    err: f64,
+    /// Null on the line of the reference form.
+    prod_diffs: ?u32,
+    one_diffs: u32,
+    ok: bool,
+};
+
+/// One blob of the study dump: its label, its SPIR-V, and its bindings.
+const IsaBlob = struct {
+    label: []const u8,
+    spv: []align(@alignOf(u32)) const u8,
+    bindings: u32,
+};
+
 /// The bit compare of one line: its name and the outputs that differ.
 const Bits = struct {
     name: []const u8,
@@ -344,11 +501,27 @@ pub fn moeCheck(ctx: context.Context, opts: Options) !void {
         return args.fail(ctx.io, "--repeat must be 1..{d}", .{rate_mod.repeat_max});
     }
 
+    if (opts.study) |name| {
+        if (!std.mem.eql(u8, name, "q2down")) {
+            return args.fail(ctx.io, "unknown study '{s}' (expected q2down)", .{name});
+        }
+    }
+    if (opts.dump_isa != null and opts.study == null) {
+        return args.fail(ctx.io, "moe --dump-isa needs --study q2down", .{});
+    }
+
+    var options = ctx.vk_options;
+    if (opts.dump_isa != null) {
+        options.pipeline_stats = true;
+    }
     const ctxp = try ctx.arena.create(vulkan_ctx.Context);
-    ctxp.* = try vulkan_ctx.Context.init(ctx.arena, ctx.vk_options);
+    ctxp.* = try vulkan_ctx.Context.init(ctx.arena, options);
     defer ctxp.deinit();
 
     _ = try gpu_selftest_roof.printDevice(ctx, ctxp);
+    if (opts.dump_isa) |dir_path| {
+        return dumpQ2Down(ctx, ctxp, dir_path);
+    }
 
     const rate = try ctx.arena.create(rate_mod.Rate);
     rate.* = try rate_mod.Rate.init(ctxp);
@@ -363,13 +536,18 @@ pub fn moeCheck(ctx: context.Context, opts: Options) !void {
     });
     try w.flush();
     var bad: u32 = 0;
-    for (linears, 0..) |linear, i| {
-        bad += try runLinear(ctx, ctxp, rate, linear, opts.seed +% i, opts.repeat);
+    if (opts.study != null) {
+        bad += try runQ2Down(ctx, ctxp, rate, opts);
+    } else {
+        for (linears, 0..) |linear, i| {
+            bad += try runLinear(ctx, ctxp, rate, linear, opts.seed +% i, opts.repeat);
+        }
+        for (reduce_shapes, 0..) |shape, i| {
+            const seed = opts.seed +% linears.len +% i;
+            bad += try runReduce(ctx, ctxp, rate, shape, seed, opts.repeat);
+        }
+        bad += try runTopK(ctx, ctxp, opts.seed +% linears.len +% reduce_shapes.len);
     }
-    for (reduce_shapes, 0..) |shape, i| {
-        bad += try runReduce(ctx, ctxp, rate, shape, opts.seed +% linears.len +% i, opts.repeat);
-    }
-    bad += try runTopK(ctx, ctxp, opts.seed +% linears.len +% reduce_shapes.len);
 
     try w.print("moe RESULT: {s} (lines that fail the check: {d})\n", .{
         if (bad == 0) "PASS" else "FAIL",
@@ -627,43 +805,11 @@ fn runLinear(
 ) !u32 {
     const w = &ctx.stdout.interface;
     const quant = quantOf(linear.kind);
-    const k = linear.k;
     const pw = linear.pairWidth();
-    var prng: std.Random.DefaultPrng = .init(seed);
-    const random = prng.random();
-
-    const host = try ctx.gpa.alloc(u8, linear.weightBytes());
-    defer ctx.gpa.free(host);
-    fillWeight(random, linear.kind, host);
-
+    var setup: Setup = try .init(ctx, ctxp, rate, linear, seed);
+    defer setup.deinit(ctx.gpa);
+    const ids = setup.ids;
     const pairs_max = prefill_rows * used;
-    const input_rows: u32 = if (linear.gateUp()) prefill_rows else pairs_max;
-    const input = try ctx.gpa.alloc(f32, @as(usize, input_rows) * k);
-    defer ctx.gpa.free(input);
-    for (input) |*x| {
-        x.* = random.float(f32) * 2 - 1;
-    }
-    const ids = try ctx.gpa.alloc(u32, pairs_max);
-    defer ctx.gpa.free(ids);
-    fillIds(random, ids, linear.experts);
-
-    const copies = copyCount(linear.weightBytes());
-    var weights: [copies_max]Weight = undefined; // `built` entries hold a weight
-    var built: u32 = 0;
-    defer for (weights[0..built]) |*wt| {
-        wt.deinit();
-    };
-    const rows_all = linear.experts * linear.n;
-    while (built < copies) : (built += 1) {
-        weights[built] = switch (linear.kind) {
-            .q2_0 => .{ .q2_0 = try kernels.Q80Weight.initQ20(ctxp, host, k, rows_all) },
-            .iq4_nl => .{ .planes = try .initOwned(ctxp, .iq4_nl, host, k, rows_all) },
-            .iq2_xxs_situ => .{ .planes = try .initOwned(ctxp, .iq2_xxs, host, k, rows_all) },
-            .q4_k_swiglu, .q5_k_swiglu, .q5_k, .q6_k => .{
-                .frames = try .init(ctxp, rate, linear, host),
-            },
-        };
-    }
 
     var kernel = try kernels.LinearGroup.init(ctxp, quant);
     defer kernel.deinit();
@@ -671,26 +817,11 @@ fn runLinear(
     defer oneshot.deinit(ctxp);
     const set = oneshot.desc_set;
 
-    var b: Buffers = .{
-        .input = .{ .ctx = ctxp },
-        .output = .{ .ctx = ctxp },
-        .offsets = .{ .ctx = ctxp },
-        .order = .{ .ctx = ctxp },
-        .used_list = .{ .ctx = ctxp },
-    };
-    defer b.deinit();
-    try b.input.ensure(input.len * @sizeOf(f32));
-    try b.output.ensure(@as(u64, pairs_max) * pw * @sizeOf(f32));
-    try b.offsets.ensure((linear.experts + 1) * @sizeOf(u32));
-    try b.order.ensure(pairs_max * @sizeOf(u32));
-    try b.used_list.ensure((linear.experts + 1) * @sizeOf(u32));
-    try rate.upload(&b.input, @ptrCast(input));
-
     var info_store: [copies_max][bindings_max]vk.DescriptorBufferInfo = undefined;
-    var copy_infos: [copies_max][]const vk.DescriptorBufferInfo = undefined;
-    for (weights[0..copies], 0..) |*wt, i| {
-        copy_infos[i] = bindingsOf(&kernel, wt, &b, &info_store[i]);
-    }
+    var info_slices: [copies_max][]const vk.DescriptorBufferInfo = undefined;
+    const all = setup.copyInfos(&kernel, &info_store, &info_slices);
+    const copies = setup.copies;
+    const b = &setup.b;
 
     const words = try ctx.gpa.alloc(u32, @as(usize, pairs_max) * pw);
     defer ctx.gpa.free(words);
@@ -707,16 +838,15 @@ fn runLinear(
     const decode_bytes = decode_groups.readBytes(linear.rowBytes(), linear.n, 1);
     for (sets_sweep, 0..) |sets, t| {
         const shape = shapeOf(linear, 1, sets);
-        const all = copy_infos[0..copies];
         const rates = try rate.time(&recorder, .{shape}, set, all, decode_bytes, repeat);
         const pairs_words = words[0 .. used * pw];
         const want = if (t == 0) no_want[0..pairs_words.len] else pairs_words;
-        const run = try rate.check(&recorder, .{shape}, set, copy_infos[0], &b.output, want);
+        const run = try rate.check(&recorder, .{shape}, set, all[0], &b.output, want);
         const diffs: u32 = if (t == 0) 0 else run.diff.count;
         if (t == 0) {
             @memcpy(pairs_words, run.words);
         }
-        const err = exactError(linear, host, ids, input, run.words, used);
+        const err = exactError(linear, setup.host, ids, setup.input, run.words, used);
         const ok = diffs == 0 and err <= tolerance;
         bad += @intFromBool(!ok);
         const bits: Bits = .{ .name = "bits_vs_sets1", .diffs = diffs };
@@ -729,37 +859,271 @@ fn runLinear(
     const chunk = limits.span_rows_max;
     const prefill_bytes = prefill_groups.readBytes(linear.rowBytes(), linear.n, chunk);
     const shape = shapeOf(linear, prefill_rows, null);
-    const all = copy_infos[0..copies];
     const rates = try rate.time(&recorder, .{shape}, set, all, prefill_bytes, repeat);
-    const run = try rate.check(&recorder, .{shape}, set, copy_infos[0], &b.output, no_want);
+    const run = try rate.check(&recorder, .{shape}, set, all[0], &b.output, no_want);
     @memcpy(words, run.words);
-    const err = exactError(linear, host, ids, input, words, alone_rows * used);
+    const err = exactError(linear, setup.host, ids, setup.input, words, alone_rows * used);
 
-    // The first rows again, each as a step of its own: its input at row 0 and its picks alone.
-    var diffs: u32 = 0;
-    const alone = try ctx.gpa.alloc(u32, used * pw);
+    const alone = try ctx.gpa.alloc(u32, alone_rows * used * pw);
     defer ctx.gpa.free(alone);
-    for (0..alone_rows) |row| {
-        const row_ids = ids[row * used ..][0..used];
-        const in_rows: u32 = if (linear.gateUp()) 1 else used;
-        const first_row = if (linear.gateUp()) row else row * used;
-        try rate.upload(&b.input, @ptrCast(input[first_row * k ..][0 .. in_rows * k]));
-        const groups: Groups = .init(row_ids, linear.experts);
-        try b.upload(rate, &groups);
-        const one_shape = shapeOf(linear, 1, null);
-        const blank = no_want[0 .. used * pw];
-        const one = try rate.check(&recorder, .{one_shape}, set, copy_infos[0], &b.output, blank);
-        @memcpy(alone, one.words);
-        const step = words[row * used * pw ..][0 .. used * pw];
-        diffs += rate_mod.bitDiff(step, alone).count;
-    }
-    try rate.upload(&b.input, @ptrCast(input));
+    try oneRowWords(rate, &setup, &recorder, set, all[0], alone, no_want);
+    const diffs = rate_mod.bitDiff(words[0..alone.len], alone).count;
 
     const ok = diffs == 0 and err <= tolerance;
     bad += @intFromBool(!ok);
     const bits: Bits = .{ .name = "bits_vs_one_row", .diffs = diffs };
     try printLine(w, linear, shape, prefill_bytes, copies, rates, err, bits, ok);
     return bad;
+}
+
+/// The outputs of the first `alone_rows` rows, each as a step of its own: its input at row 0 and
+/// its picks alone. The full input goes back to the input buffer at the end.
+fn oneRowWords(
+    rate: *rate_mod.Rate,
+    setup: *Setup,
+    recorder: *GroupRecorder,
+    set: vk.DescriptorSet,
+    infos: []const vk.DescriptorBufferInfo,
+    alone: []u32,
+    no_want: []const u32,
+) !void {
+    const linear = setup.linear;
+    const k = linear.k;
+    const pw = linear.pairWidth();
+    std.debug.assert(alone.len == alone_rows * used * pw);
+    std.debug.assert(no_want.len >= used * pw);
+    const b = &setup.b;
+    for (0..alone_rows) |row| {
+        const row_ids = setup.ids[row * used ..][0..used];
+        const in_rows: u32 = if (linear.gateUp()) 1 else used;
+        const first_row = if (linear.gateUp()) row else row * used;
+        try rate.upload(&b.input, @ptrCast(setup.input[first_row * k ..][0 .. in_rows * k]));
+        const groups: Groups = .init(row_ids, linear.experts);
+        try b.upload(rate, &groups);
+        const one_shape = shapeOf(linear, 1, null);
+        const blank = no_want[0 .. used * pw];
+        const one = try rate.check(recorder, .{one_shape}, set, infos, &b.output, blank);
+        @memcpy(alone[row * used * pw ..][0 .. used * pw], one.words);
+    }
+    try rate.upload(&b.input, @ptrCast(setup.input));
+}
+
+/// The lines of `--study q2down`. Returns the count of the lines that fail the check.
+fn runQ2Down(
+    ctx: context.Context,
+    ctxp: *const vulkan_ctx.Context,
+    rate: *rate_mod.Rate,
+    opts: Options,
+) !u32 {
+    const rows_max = kernels.LinearGroup.rows_max;
+    const prod = kernels.LinearGroup.Quant.q2_0;
+    var forms: [1 + study_forms.len + rows_max]StudyForm = undefined;
+    forms[0] = .{ .label = "form=prod", .quant = prod, .blob_rows = rows_max, .short = true };
+    for (study_forms, kernels.study_q2_down_spvs, 1..) |name, spv, i| {
+        var quant = prod;
+        quant.spvs[rows_max - 1] = spv;
+        const label = try std.fmt.allocPrint(ctx.arena, "form={s}", .{name});
+        forms[i] = .{ .label = label, .quant = quant, .blob_rows = rows_max, .short = true };
+    }
+    // The blob of R rows takes the place of the blob of 8, so a chunk of 128 rows runs it.
+    for (forms[1 + study_forms.len ..], 1..) |*form, rows| {
+        var quant = prod;
+        quant.spvs[rows_max - 1] = prod.spvs[rows - 1];
+        const label = try std.fmt.allocPrint(ctx.arena, "rows_blob={d}", .{rows});
+        form.* = .{ .label = label, .quant = quant, .blob_rows = @intCast(rows), .short = false };
+    }
+
+    // The down linears of `linears` keep their seeds, so the prod line reads the weights of the
+    // q2_0 line of the check.
+    const down = linears[2];
+    const anchor = linears[1];
+    comptime std.debug.assert(linears[2].kind == .q2_0);
+    comptime std.debug.assert(linears[1].kind == .iq4_nl);
+    const even: Linear = .{ .name = "down", .kind = .q2_0, .k = study_k_even, .n = width };
+    const anchor_form: StudyForm = .{
+        .label = "form=iq4_nl_rows8",
+        .quant = kernels.LinearGroup.Quant.iq4_nl,
+        .blob_rows = rows_max,
+        .short = false,
+    };
+    const one_step = [_]u32{prefill_rows};
+    const even_seed = opts.seed +% linears.len +% reduce_shapes.len +% 1;
+    const anchor_forms = [_]StudyForm{anchor_form};
+    const steps = &study_steps;
+    const once = &one_step;
+    const repeat = opts.repeat;
+
+    var bad: u32 = 0;
+    bad += try studyLinear(ctx, ctxp, rate, down, opts.seed +% 2, &forms, steps, repeat);
+    bad += try studyLinear(ctx, ctxp, rate, even, even_seed, forms[0..1], once, repeat);
+    bad += try studyLinear(ctx, ctxp, rate, anchor, opts.seed +% 1, &anchor_forms, once, repeat);
+    return bad;
+}
+
+/// The study lines of one linear: each form at each step that it runs. The first form is the
+/// reference of `bits_vs_prod`, and it must run every step. Returns the count of the bad lines.
+fn studyLinear(
+    ctx: context.Context,
+    ctxp: *const vulkan_ctx.Context,
+    rate: *rate_mod.Rate,
+    linear: Linear,
+    seed: u64,
+    forms: []const StudyForm,
+    steps: []const u32,
+    repeat: u32,
+) !u32 {
+    std.debug.assert(forms.len >= 1);
+    std.debug.assert(forms[0].short or steps.len == 1);
+    const w = &ctx.stdout.interface;
+    const pw = linear.pairWidth();
+    var setup: Setup = try .init(ctx, ctxp, rate, linear, seed);
+    defer setup.deinit(ctx.gpa);
+    const words_len = @as(usize, prefill_rows) * used * pw;
+    const refs = try ctx.gpa.alloc(u32, steps.len * words_len);
+    defer ctx.gpa.free(refs);
+    const no_want = try ctx.gpa.alloc(u32, words_len);
+    defer ctx.gpa.free(no_want);
+    @memset(no_want, 0);
+    const alone = try ctx.gpa.alloc(u32, alone_rows * used * pw);
+    defer ctx.gpa.free(alone);
+
+    var bad: u32 = 0;
+    for (forms, 0..) |form, f| {
+        var kernel = try kernels.LinearGroup.init(ctxp, form.quant);
+        defer kernel.deinit();
+        const oneshot = try kernels.OneShot.init(ctxp, kernel.setLayout(), form.quant.bindings());
+        defer oneshot.deinit(ctxp);
+        const set = oneshot.desc_set;
+        var info_store: [copies_max][bindings_max]vk.DescriptorBufferInfo = undefined;
+        var info_slices: [copies_max][]const vk.DescriptorBufferInfo = undefined;
+        const all = setup.copyInfos(&kernel, &info_store, &info_slices);
+        var recorder: GroupRecorder = .{ .kernel = &kernel };
+        if (f == 0) {
+            try oneRowWords(rate, &setup, &recorder, set, all[0], alone, no_want);
+        }
+
+        for (steps, 0..) |rows, t| {
+            if (rows != prefill_rows and !form.short) continue;
+
+            const pairs = rows * used;
+            const out = refs[t * words_len ..][0 .. pairs * pw];
+            const groups: Groups = .init(setup.ids[0..pairs], linear.experts);
+            try setup.b.upload(rate, &groups);
+            const shape = shapeOf(linear, rows, null);
+            const chunk = @min(rows, form.blob_rows);
+            const bytes = groups.readBytes(linear.rowBytes(), linear.n, chunk);
+            const rates = try rate.time(&recorder, .{shape}, set, all, bytes, repeat);
+            const want = if (f == 0) no_want[0..out.len] else out;
+            const run = try rate.check(&recorder, .{shape}, set, all[0], &setup.b.output, want);
+            if (f == 0) {
+                @memcpy(out, run.words);
+            }
+            const one_diffs = rate_mod.bitDiff(alone, run.words[0..alone.len]).count;
+            const err = exactError(
+                linear,
+                setup.host,
+                setup.ids,
+                setup.input,
+                run.words,
+                alone_rows * used,
+            );
+            const prod_diffs: ?u32 = if (f == 0) null else run.diff.count;
+            const ok = (prod_diffs orelse 0) == 0 and one_diffs == 0 and
+                err <= form.quant.tolerance.relative;
+            bad += @intFromBool(!ok);
+            try printStudyLine(w, .{
+                .label = form.label,
+                .shape = shape,
+                .blob_rows = form.blob_rows,
+                .bytes = bytes,
+                .copies = setup.copies,
+                .rates = rates,
+                .err = err,
+                .prod_diffs = prod_diffs,
+                .one_diffs = one_diffs,
+                .ok = ok,
+            });
+        }
+    }
+    return bad;
+}
+
+fn printStudyLine(w: *std.Io.Writer, line: StudyLine) !void {
+    var prod_buffer: [16]u8 = undefined;
+    const prod_text = if (line.prod_diffs) |d|
+        try std.fmt.bufPrint(&prod_buffer, "{d}", .{d})
+    else
+        "-";
+    try w.print(
+        "q2down {s} k={d} n={d} rows={d} slots={d} segments={d} sets={d} blob_rows={d} " ++
+            "weight_MiB={d:.1} copies={d} us={d:.1} GBps={d:.1} hot_GBps={d:.1} " ++
+            "rel_max_vs_exact={e:.2} bits_vs_prod={s} bits_vs_one_row={d} check={s}\n",
+        .{
+            line.label,
+            line.shape.k,
+            line.shape.n,
+            line.shape.rows,
+            line.shape.slots(),
+            line.shape.segments(),
+            line.shape.sets(),
+            line.blob_rows,
+            @as(f64, @floatFromInt(line.bytes)) / bytes_per_mib,
+            line.copies,
+            line.rates.median_ns / 1000.0,
+            line.rates.median_gbps,
+            line.rates.hot_gbps,
+            line.err,
+            prod_text,
+            line.one_diffs,
+            if (line.ok) "ok" else "BAD",
+        },
+    );
+    try w.flush();
+}
+
+/// Write the statistics and the driver ISA of each study blob to `dir_path` as
+/// `q2down-<label>.txt`. It runs no dispatch.
+fn dumpQ2Down(ctx: context.Context, ctxp: *const vulkan_ctx.Context, dir_path: []const u8) !void {
+    const w = &ctx.stdout.interface;
+    const io = ctx.io;
+    try std.Io.Dir.cwd().createDirPath(io, dir_path);
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+
+    const last = kernels.LinearGroup.rows_max - 1;
+    const q2 = kernels.LinearGroup.Quant.q2_0;
+    const iq4 = kernels.LinearGroup.Quant.iq4_nl;
+    var blobs: [3 + study_forms.len]IsaBlob = undefined;
+    blobs[0] = .{ .label = "prod_rows8", .spv = q2.spvs[last], .bindings = q2.bindings() };
+    for (study_forms, kernels.study_q2_down_spvs, 1..) |name, spv, i| {
+        blobs[i] = .{ .label = name, .spv = spv, .bindings = q2.bindings() };
+    }
+    blobs[1 + study_forms.len] = .{
+        .label = "prod_rows1",
+        .spv = q2.spvs[0],
+        .bindings = q2.bindings(),
+    };
+    blobs[2 + study_forms.len] = .{
+        .label = "iq4_nl_rows8",
+        .spv = iq4.spvs[last],
+        .bindings = iq4.bindings(),
+    };
+
+    const flags = kernels.pipeline_stats.captureFlags(ctxp, true);
+    for (blobs) |blob| {
+        const pipeline = try kernels.Pipeline.initFlags(
+            ctxp,
+            blob.spv,
+            blob.bindings,
+            group_push_bytes,
+            flags,
+        );
+        defer pipeline.deinit(ctxp);
+        const handle = pipeline.handle;
+        try gpu_selftest_roof.dumpKernel(ctx, ctxp, dir, dir_path, "q2down", blob.label, handle);
+    }
+    try w.print("q2down isa blobs={d} dir={s}\n", .{ blobs.len, dir_path });
+    try w.flush();
 }
 
 fn shapeOf(linear: Linear, rows: u32, sets: ?u32) kernels.LinearGroup.Shape {

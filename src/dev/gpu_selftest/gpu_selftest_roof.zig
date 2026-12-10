@@ -360,6 +360,50 @@ pub fn relativeError(got: f32, ref: Reference) f64 {
     return @abs(@as(f64, got) - ref.value) / ref.magnitude;
 }
 
+/// Write the dump file `<prefix>-<label>.txt` of one kernel into `dir`, and print where it went.
+pub fn dumpKernel(
+    ctx: context.Context,
+    ctxp: *const vulkan_ctx.Context,
+    dir: std.Io.Dir,
+    dir_path: []const u8,
+    prefix: []const u8,
+    label: []const u8,
+    handle: vk.Pipeline,
+) !void {
+    const w = &ctx.stdout.interface;
+    const io = ctx.io;
+    var text: std.Io.Writer.Allocating = .init(ctx.arena);
+    const tw = &text.writer;
+    try printPipeline(tw, ctxp, label, handle);
+
+    const reps = try kernels.pipeline_stats.representations(ctxp, handle, ctx.arena);
+    for (reps, 0..) |rep, i| {
+        try tw.print("\n== {s}: {s} ==\n", .{ rep.name, rep.description });
+        if (rep.is_text) {
+            try tw.print("{s}\n", .{rep.data});
+            continue;
+        }
+
+        const bin = try std.fmt.allocPrint(ctx.arena, "{s}-{s}-{d}.bin", .{ prefix, label, i });
+        try dir.writeFile(io, .{ .sub_path = bin, .data = rep.data });
+        try tw.print("binary, {d} bytes in {s}\n", .{ rep.data.len, bin });
+    }
+
+    if (reps.len == 0) {
+        try tw.print("\nrepresentations none\n", .{});
+    }
+
+    const name = try std.fmt.allocPrint(ctx.arena, "{s}-{s}.txt", .{ prefix, label });
+    try dir.writeFile(io, .{ .sub_path = name, .data = text.written() });
+    try w.print("isa kernel={s} file={s}/{s} representations={d}\n", .{
+        label,
+        dir_path,
+        name,
+        reps.len,
+    });
+    try w.flush();
+}
+
 // -- helpers ----------------------------------------------------------------
 
 fn hasExtension(exts: []const vk.ExtensionProperties, name: [*:0]const u8) bool {
@@ -388,51 +432,8 @@ fn dumpIsa(ctx: context.Context, ctxp: *const vulkan_ctx.Context, dir_path: []co
     matvec.* = try buildMatvec(ctxp, true);
     defer matvec.deinit();
 
-    try dumpKernel(ctx, ctxp, dir, dir_path, "read", roof.read.handle);
-    try dumpKernel(ctx, ctxp, dir, dir_path, matvec_label, matvec.pipeline.handle);
-}
-
-/// Write the dump file of one kernel, and print where it went.
-fn dumpKernel(
-    ctx: context.Context,
-    ctxp: *const vulkan_ctx.Context,
-    dir: std.Io.Dir,
-    dir_path: []const u8,
-    label: []const u8,
-    handle: vk.Pipeline,
-) !void {
-    const w = &ctx.stdout.interface;
-    const io = ctx.io;
-    var text: std.Io.Writer.Allocating = .init(ctx.arena);
-    const tw = &text.writer;
-    try printPipeline(tw, ctxp, label, handle);
-
-    const reps = try kernels.pipeline_stats.representations(ctxp, handle, ctx.arena);
-    for (reps, 0..) |rep, i| {
-        try tw.print("\n== {s}: {s} ==\n", .{ rep.name, rep.description });
-        if (rep.is_text) {
-            try tw.print("{s}\n", .{rep.data});
-            continue;
-        }
-
-        const bin = try std.fmt.allocPrint(ctx.arena, "roof-{s}-{d}.bin", .{ label, i });
-        try dir.writeFile(io, .{ .sub_path = bin, .data = rep.data });
-        try tw.print("binary, {d} bytes in {s}\n", .{ rep.data.len, bin });
-    }
-
-    if (reps.len == 0) {
-        try tw.print("\nrepresentations none\n", .{});
-    }
-
-    const name = try std.fmt.allocPrint(ctx.arena, "roof-{s}.txt", .{label});
-    try dir.writeFile(io, .{ .sub_path = name, .data = text.written() });
-    try w.print("isa kernel={s} file={s}/{s} representations={d}\n", .{
-        label,
-        dir_path,
-        name,
-        reps.len,
-    });
-    try w.flush();
+    try dumpKernel(ctx, ctxp, dir, dir_path, "roof", "read", roof.read.handle);
+    try dumpKernel(ctx, ctxp, dir, dir_path, "roof", matvec_label, matvec.pipeline.handle);
 }
 
 /// The decode matvec kernel. The statistics flags make the pipeline report them, and `internal`

@@ -41,6 +41,7 @@ const ordered_prefixes = [_][]const u8{
     "linear_iq2_xxs_group_rows",
     "linear_iq2_xxs_situ_rows",
     "linear_iq2_xxs_situ_frames_rows",
+    "study_q2_down_",
 };
 
 const spirv_magic: u32 = 0x07230203;
@@ -838,6 +839,39 @@ pub const attention_merge_rel_spv: [
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("attention_merge_rel.spv").*;
 
+pub const study_q2_down_rows_named_spv: [
+    @embedFile(
+        "study_q2_down_rows_named.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("study_q2_down_rows_named.spv").*;
+
+pub const study_q2_down_all_named_spv: [
+    @embedFile(
+        "study_q2_down_all_named.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("study_q2_down_all_named.spv").*;
+
+pub const study_q2_down_late_levels_spv: [
+    @embedFile(
+        "study_q2_down_late_levels.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("study_q2_down_late_levels.spv").*;
+
+pub const study_q2_down_outer_outputs_spv: [
+    @embedFile(
+        "study_q2_down_outer_outputs.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("study_q2_down_outer_outputs.spv").*;
+
+/// The study forms of the grouped Q2_0 down at 8 rows, in the order of their VARIANT. Only the
+/// developer selftest reads them.
+pub const study_q2_down_spvs = [_][]align(@alignOf(u32)) const u8{
+    &study_q2_down_rows_named_spv,
+    &study_q2_down_all_named_spv,
+    &study_q2_down_late_levels_spv,
+    &study_q2_down_outer_outputs_spv,
+};
+
 /// The blobs of the q8 input form, in a build with `-Dmatmul-input=q8` alone.
 pub const q8 = if (build_options.matmul_input == .q8) @import("spirv_q8.zig") else struct {
     pub const ordered_blobs = [_][]const u8{};
@@ -989,6 +1023,10 @@ const base_spv_names = [_]SpvName{
     .{ .code = &attention_split_rel_spv, .name = "attention_split_rel" },
     .{ .code = &attention_split_rel_f16_spv, .name = "attention_split_rel_f16" },
     .{ .code = &attention_merge_rel_spv, .name = "attention_merge_rel" },
+    .{ .code = &study_q2_down_rows_named_spv, .name = "study_q2_down_rows_named" },
+    .{ .code = &study_q2_down_all_named_spv, .name = "study_q2_down_all_named" },
+    .{ .code = &study_q2_down_late_levels_spv, .name = "study_q2_down_late_levels" },
+    .{ .code = &study_q2_down_outer_outputs_spv, .name = "study_q2_down_outer_outputs" },
 };
 
 // -- types ------------------------------------------------------------------

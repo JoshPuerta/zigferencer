@@ -1,0 +1,351 @@
+// study_q2_down: four forms of the grouped Q2_0 expert down, for a study of the native compiler.
+// Each form gives the bits of `linear_q2_0_group_rows8` and of a row alone.
+//
+// What
+//   The production decode of `linear_q2_0_span.comp` holds 80 decoded floats across a row loop.
+//   Each form moves the loops or the held values of one unit and keeps every term. VARIANT 1
+//   writes out the rows, 2 also the outputs and the slots, 3 decodes in each row step, and 4 runs
+//   the rows inside each output. The command `gpu-selftest moe --study q2down` runs them.
+//
+// Math
+//   The terms are those of `linear_q2_0_span.comp`. For row r, output j, and slot s of word w:
+//
+//     term(r, j, w, s) = d(j, w, s) * dot(r, j, w, s)
+//     partial(r, j, L) = the terms of the words of lane L, w ascending, and s ascending in each
+//                        word
+//
+//   Each form adds the terms of one partial in that order, with the helpers of the production
+//   kernel. A form changes only the order between different partials, and no partial reads
+//   another. So each output keeps the bits of the production blob and of a row alone.
+//
+// Schedule
+//   The grid, the workgroup, the lane map, and pass 2 are those of `span_body.glsl` under
+//   GROUPED. The loop nest of one unit of pass 1, for each VARIANT:
+//
+//     1  rows_named     decode each output, then rows 0 to ROWS - 1 written out, outputs looped
+//     2  all_named      the decode, the rows, the outputs, and the slots all written out
+//     3  late_levels    load the code words and scales, then rows looped, decode in each step
+//     4  outer_outputs  outputs looped: decode one output, then the rows with their input loads
+//
+// Memory
+//   LDS: the lines and the pairs of `span_body.glsl`, 16.5 KiB at OUTPUTS = 4 and ROWS = 8.
+//   The values that a lane holds across the rows of one unit:
+//
+//     1, 2  levels 4 x 16 floats and scales 4 x 4 floats: 80
+//     3     code words 4 and scales 4 x 4 floats: 20
+//     4     levels 16 floats and scales 4 floats of one output: 20
+//
+// Hardware
+//   Form 1 indexes `partial` with a constant row in pass 1, and form 2 indexes no private array
+//   with a run-time value there. So a compiler that keeps a loop has less cause to put `partial`
+//   in scratch memory. The zero fill and the store of `span_body.glsl` keep their loops in every
+//   form, and they index `partial` at run time. Forms 3 and 4 hold fewer registers
+//   across the rows. Form 4 loads each input vec4 once for each output, and the cache serves the
+//   loads after the first.
+//
+// Numerics
+//   Tolerance: `LinearGroup.Quant.q2_0` declares `.relative = 1e-5` against the CPU sum. Each
+//   form must give the bits of the production blob, and the selftest counts the outputs that
+//   differ. The helpers mark every multiply and add `precise`. No `fma` and no unroll hint: the
+//   macros write each loop out, because the unroll of `spirv-opt` drops NoContraction.
+//
+// Bindings
+//   0     readonly   vec4  input[pairs * k / 4]
+//   1     readonly   f16   scales[(k / 64) * n * experts]
+//   2     readonly   uint  codes[(k / 16) * n * experts], interleaved at load
+//   3     writeonly  f32   out[pairs * n]
+//   4     readonly   u32   offsets[experts + 1]
+//   5     readonly   u32   order[pairs]
+//   6     readonly   u32   used[1 + experts]
+//   push  uint k, uint n, uint segments, uint pair_div, uint sets
+//
+// Defines
+//   GRID_X, OUTPUTS, ROWS, INPUT_F32, GROUPED  as for `linear_q2_0_span.comp`, ROWS at most 8
+//   VARIANT    the form, 1 to 4, from the study rows of `build.zig`
+
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// -- configuration ----------------------------------------------------------
+#if !defined(VARIANT) || VARIANT < 1 || VARIANT > 4
+#error "VARIANT must come from the build: 1, 2, 3, or 4"
+#endif
+
+#if !defined(GROUPED) || defined(FRAMES)
+#error "the study forms are the resident grouped form alone"
+#endif
+
+#if ROWS > 8 || OUTPUTS > 4
+#error "the written-out rows and outputs cover ROWS <= 8 and OUTPUTS <= 4"
+#endif
+
+// The code words of one interleave group, as in `linear_q2_0_span.comp`.
+#define GROUP_WORDS 32u
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    vec4 data[];
+} input_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer ScalesBuf {
+    float16_t data[];
+} scales_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer QuantsBuf {
+    uint data[];
+} quants_buf;
+
+layout(std430, set = 0, binding = 3) writeonly buffer OutBuf {
+    float data[];
+} out_buf;
+
+layout(std430, set = 0, binding = 4) readonly buffer OffsetsBuf {
+    uint data[];
+} offsets_buf;
+
+layout(std430, set = 0, binding = 5) readonly buffer OrderBuf {
+    uint data[];
+} order_buf;
+
+layout(std430, set = 0, binding = 6) readonly buffer UsedBuf {
+    uint data[];
+} used_buf;
+
+layout(push_constant) uniform Params {
+    uint k;
+    uint n;
+    uint segments;
+    uint pair_div;
+    uint sets;
+} params;
+
+// -- helpers ----------------------------------------------------------------
+
+// The levels code - 1 of the 4 codes of slot s of an interleaved word, for shift = 2s.
+vec4 levels_at(uint word, int shift) {
+    precise vec4 levels = vec4(
+        bitfieldExtract(word, shift, 2),
+        bitfieldExtract(word, shift + 8, 2),
+        bitfieldExtract(word, shift + 16, 2),
+        bitfieldExtract(word, shift + 24, 2)) - vec4(1.0);
+    return levels;
+}
+
+// The sum of 4 levels times 4 inputs, in element order.
+float level_dot4(vec4 c, vec4 a) {
+    precise float sum = c.x * a.x;
+    sum += c.y * a.y;
+    sum += c.z * a.z;
+    sum += c.w * a.w;
+    return sum;
+}
+
+// The partial after the term of one slot: `scale` times its dot.
+float add_term(float partial, float scale, float dot) {
+    precise float sum = partial;
+    sum += scale * dot;
+    return sum;
+}
+
+// -- main -------------------------------------------------------------------
+// The weight row of output j, and the input row of chunk row r.
+#define WEIGHT_ROW(j) (SPAN_FRAME * params.n + (j))
+#define INPUT_ROW(r) (lds_pairs[r] / params.pair_div)
+
+#define SPAN_SETUP \
+    uint words = params.k / 16u; \
+    uint blocks = params.k / 64u;
+
+#define SPAN_UNITS words
+
+// The input vec4 of each slot of the unit, for one interleave group of m words.
+#define UNIT_SLOTS(word_at) \
+    uint group_word = word_at & ~(GROUP_WORDS - 1u); \
+    uint m = min(GROUP_WORDS, words - group_word); \
+    uint v0 = 4u * group_word + (word_at - group_word); \
+    uint v1 = v0 + m; \
+    uint v2 = v1 + m; \
+    uint v3 = v2 + m;
+
+// The weight row of output o of the group. An output past n reads the row of output n - 1.
+#define OUTPUT_ROW(o) WEIGHT_ROW(min(j0 + (o), params.n - 1u))
+
+#define OUTPUT_WORD(o, word_at, TIER) quants_##TIER.data[OUTPUT_ROW(o) * words + word_at]
+
+#define OUTPUT_SCALE(o, TIER) \
+    vec4( \
+        float(scales_##TIER.data[OUTPUT_ROW(o) * blocks + v0 / 16u]), \
+        float(scales_##TIER.data[OUTPUT_ROW(o) * blocks + v1 / 16u]), \
+        float(scales_##TIER.data[OUTPUT_ROW(o) * blocks + v2 / 16u]), \
+        float(scales_##TIER.data[OUTPUT_ROW(o) * blocks + v3 / 16u]))
+
+#define UNIT_INPUTS(r) \
+    uint base = INPUT_ROW(r) * (params.k / 4u); \
+    vec4 a0 = input_buf.data[base + v0]; \
+    vec4 a1 = input_buf.data[base + v1]; \
+    vec4 a2 = input_buf.data[base + v2]; \
+    vec4 a3 = input_buf.data[base + v3];
+
+// The 4 terms of row r and output o, in slot order. LV(o, s) gives the levels of slot s.
+#define OUTPUT_TERMS(r, o, LV, sc) \
+    { \
+        float sum = add_term(partial[r][o], sc.x, level_dot4(LV(o, 0), a0)); \
+        sum = add_term(sum, sc.y, level_dot4(LV(o, 1), a1)); \
+        sum = add_term(sum, sc.z, level_dot4(LV(o, 2), a2)); \
+        partial[r][o] = add_term(sum, sc.w, level_dot4(LV(o, 3), a3)); \
+    }
+
+// Each written-out row expands ROW_STEP of the form, and a row past ROWS expands to nothing.
+#define ROW_0 ROW_STEP(0)
+#if ROWS > 1
+#define ROW_1 ROW_STEP(1)
+#else
+#define ROW_1
+#endif
+#if ROWS > 2
+#define ROW_2 ROW_STEP(2)
+#else
+#define ROW_2
+#endif
+#if ROWS > 3
+#define ROW_3 ROW_STEP(3)
+#else
+#define ROW_3
+#endif
+#if ROWS > 4
+#define ROW_4 ROW_STEP(4)
+#else
+#define ROW_4
+#endif
+#if ROWS > 5
+#define ROW_5 ROW_STEP(5)
+#else
+#define ROW_5
+#endif
+#if ROWS > 6
+#define ROW_6 ROW_STEP(6)
+#else
+#define ROW_6
+#endif
+#if ROWS > 7
+#define ROW_7 ROW_STEP(7)
+#else
+#define ROW_7
+#endif
+#define ALL_ROWS ROW_0 ROW_1 ROW_2 ROW_3 ROW_4 ROW_5 ROW_6 ROW_7
+
+// Each written-out output expands STEP(o, x, T), and an output past OUTPUTS expands to nothing.
+#define OUT_0(STEP, x, T) STEP(0, x, T)
+#if OUTPUTS > 1
+#define OUT_1(STEP, x, T) STEP(1, x, T)
+#else
+#define OUT_1(STEP, x, T)
+#endif
+#if OUTPUTS > 2
+#define OUT_2(STEP, x, T) STEP(2, x, T)
+#else
+#define OUT_2(STEP, x, T)
+#endif
+#if OUTPUTS > 3
+#define OUT_3(STEP, x, T) STEP(3, x, T)
+#else
+#define OUT_3(STEP, x, T)
+#endif
+#define ALL_OUTPUTS(STEP, x, T) OUT_0(STEP, x, T) OUT_1(STEP, x, T) OUT_2(STEP, x, T) \
+    OUT_3(STEP, x, T)
+
+#define HELD_LEVELS(o, s) levels[o][s]
+
+#if VARIANT == 1
+#define ROW_STEP(r) \
+    { \
+        UNIT_INPUTS(r) \
+        for (uint o = 0u; o < OUTPUTS; ++o) { \
+            OUTPUT_TERMS(r, o, HELD_LEVELS, scale[o]) \
+        } \
+    }
+
+#define SPAN_UNIT(word_at, TIER) \
+    UNIT_SLOTS(word_at) \
+    vec4 levels[OUTPUTS][4]; \
+    vec4 scale[OUTPUTS]; \
+    for (uint o = 0u; o < OUTPUTS; ++o) { \
+        uint word = OUTPUT_WORD(o, word_at, TIER); \
+        scale[o] = OUTPUT_SCALE(o, TIER); \
+        for (int s = 0; s < 4; ++s) { \
+            levels[o][s] = levels_at(word, 2 * s); \
+        } \
+    } \
+    ALL_ROWS
+#elif VARIANT == 2
+// The decode of output o in the unit, and the terms of output o in row r.
+#define DECODE_STEP(o, word_at, TIER) \
+    { \
+        uint word = OUTPUT_WORD(o, word_at, TIER); \
+        scale[o] = OUTPUT_SCALE(o, TIER); \
+        levels[o][0] = levels_at(word, 0); \
+        levels[o][1] = levels_at(word, 2); \
+        levels[o][2] = levels_at(word, 4); \
+        levels[o][3] = levels_at(word, 6); \
+    }
+
+#define TERMS_STEP(o, r, T) OUTPUT_TERMS(r, o, HELD_LEVELS, scale[o])
+
+#define ROW_STEP(r) \
+    { \
+        UNIT_INPUTS(r) \
+        ALL_OUTPUTS(TERMS_STEP, r, buf) \
+    }
+
+#define SPAN_UNIT(word_at, TIER) \
+    UNIT_SLOTS(word_at) \
+    vec4 levels[OUTPUTS][4]; \
+    vec4 scale[OUTPUTS]; \
+    ALL_OUTPUTS(DECODE_STEP, word_at, TIER) \
+    ALL_ROWS
+#elif VARIANT == 3
+#define LATE_LEVELS(o, s) levels_at(code[o], 2 * s)
+
+#define SPAN_UNIT(word_at, TIER) \
+    UNIT_SLOTS(word_at) \
+    uint code[OUTPUTS]; \
+    vec4 scale[OUTPUTS]; \
+    for (uint o = 0u; o < OUTPUTS; ++o) { \
+        code[o] = OUTPUT_WORD(o, word_at, TIER); \
+        scale[o] = OUTPUT_SCALE(o, TIER); \
+    } \
+    for (uint r = 0u; r < ROWS; ++r) { \
+        UNIT_INPUTS(r) \
+        for (uint o = 0u; o < OUTPUTS; ++o) { \
+            OUTPUT_TERMS(r, o, LATE_LEVELS, scale[o]) \
+        } \
+    }
+#else
+#define OUTPUT_LEVELS(o, s) levels[s]
+
+#define SPAN_UNIT(word_at, TIER) \
+    UNIT_SLOTS(word_at) \
+    for (uint o = 0u; o < OUTPUTS; ++o) { \
+        uint word = OUTPUT_WORD(o, word_at, TIER); \
+        vec4 scale = OUTPUT_SCALE(o, TIER); \
+        vec4 levels[4]; \
+        for (int s = 0; s < 4; ++s) { \
+            levels[s] = levels_at(word, 2 * s); \
+        } \
+        for (uint r = 0u; r < ROWS; ++r) { \
+            UNIT_INPUTS(r) \
+            OUTPUT_TERMS(r, o, OUTPUT_LEVELS, scale) \
+        } \
+    }
+#endif
+
+#define SPAN_STORE(g, r, o) \
+    uint j = (wg * groups + g) * OUTPUTS + o; \
+    if (j < params.n && r < chunk_rows) { \
+        out_buf.data[lds_pairs[r] * params.n + j] = lds_partials[local * line_len]; \
+    }
+
+#include "span_body.glsl"

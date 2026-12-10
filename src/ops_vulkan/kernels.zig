@@ -53,6 +53,7 @@ pub const spv_names = spirv.spv_names;
 pub const SpvName = spirv.SpvName;
 pub const spirv_experts = spirv.experts;
 pub const spirv_gated = spirv.gated;
+pub const study_q2_down_spvs = spirv.study_q2_down_spvs;
 
 // The pipeline chain and the descriptor helpers.
 pub const Pipeline = pipeline.Pipeline;

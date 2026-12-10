@@ -245,7 +245,16 @@ const vulkan_shaders = [_]ShaderRow{
     spanFamily("linear_q2_0_frames", "linear_q2_0_span", &.{ "GROUPED", frames_define }) ++
     spanFamily("linear_iq4_nl_frames", "linear_iq4_nl_group", &.{frames_define}) ++
     spanFamily("linear_iq2_xxs_situ_frames", "linear_iq2_xxs_group", &.{ "SITU", frames_define }) ++
-    table_experts.rows ++ table_gated.rows;
+    table_experts.rows ++ table_gated.rows ++ study_shaders;
+
+/// The four forms of the grouped Q2_0 expert down at 8 rows that `gpu-selftest moe --study q2down`
+/// compares with the production blob. No runner binds them.
+const study_shaders = [_]ShaderRow{
+    studyQ2Down("study_q2_down_rows_named", "VARIANT=1"),
+    studyQ2Down("study_q2_down_all_named", "VARIANT=2"),
+    studyQ2Down("study_q2_down_late_levels", "VARIANT=3"),
+    studyQ2Down("study_q2_down_outer_outputs", "VARIANT=4"),
+};
 
 /// The quantize epilogue of the q8 input form. The mix and control blobs that write an expert
 /// input include it.
@@ -994,6 +1003,12 @@ fn wireVulkan(b: *std.Build, config: Config, modules: Modules) void {
             addShaderImport(b, exe_mod, shader);
         }
     }
+}
+
+/// One study form of `study_q2_down.comp`: the grouped span defines at 8 rows and its variant.
+fn studyQ2Down(comptime name: []const u8, comptime variant: []const u8) ShaderRow {
+    const defines = spanDefines(limits.span_rows_max) ++ [_][]const u8{ "GROUPED", variant };
+    return spanVariant(name, "study_q2_down", &defines);
 }
 
 fn addShaderImport(b: *std.Build, exe_mod: *Module, shader: ShaderRow) void {
