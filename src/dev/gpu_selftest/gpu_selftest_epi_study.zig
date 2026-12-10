@@ -1,9 +1,11 @@
-//! The study lines of `gpu-selftest gated --study e0`: the hold forms of the gated residual
+//! The study lines of `gpu-selftest gated --study e0`: the reload forms of the gated residual
 //! epilogues and the word form of the softmax top k, each against its production blob, at the
 //! Qwen4-35B-A3B shape (d 2048, 4 streams, 8 picks of 256 experts), at 1 row and at 128 rows.
 //!
-//! Epilogue lines. Each form runs the chain of `gpu_selftest_gated.zig`: N dispatches in one
-//! submit, a barrier after each. One more run from the first state gives the state and the norm.
+//! Epilogue lines. The production blobs take the hold path at this shape, and the reload blobs
+//! run the same order from memory. Each form runs the chain of `gpu_selftest_gated.zig`: N
+//! dispatches in one submit, a barrier after each. One more run from the first state gives the
+//! state and the norm.
 //! The lines of 1 row run on the data of two seeds.
 //! `bits_vs_prod` counts the words of both that differ from the production blob of the same
 //! family, and the CPU epilogue bounds the error.
@@ -102,7 +104,7 @@ const EpiForm = struct {
     ffn: bool,
     study: ?Study,
 
-    const Study = enum { hold, ffn_hold_a, ffn_hold_b };
+    const Study = enum { reload, ffn_reload };
 
     fn spv(self: EpiForm) []align(@alignOf(u32)) const u8 {
         const s = self.study orelse return if (self.ffn)
@@ -110,20 +112,23 @@ const EpiForm = struct {
         else
             &kernels.spirv_gated.gated_residual_epilogue_spv;
         return switch (s) {
-            .hold => kernels.study_e0.epi_hold,
-            .ffn_hold_a => kernels.study_e0.epi_ffn_hold_a,
-            .ffn_hold_b => kernels.study_e0.epi_ffn_hold_b,
+            .reload => &kernels.spirv_gated.gated_residual_epilogue_reload_spv,
+            .ffn_reload => &kernels.spirv_gated.gated_residual_epilogue_ffn_reload_spv,
         };
+    }
+
+    fn kind(self: EpiForm) Epilogue.Form {
+        if (self.study == null) return if (self.ffn) .ffn_sum else .plain;
+        return if (self.ffn) .ffn_sum_reload else .plain_reload;
     }
 };
 
 /// The forms in line order. The first form of each family is its production blob.
 const epi_forms = [_]EpiForm{
     .{ .label = "prod", .ffn = false, .study = null },
-    .{ .label = "hold", .ffn = false, .study = .hold },
+    .{ .label = "reload", .ffn = false, .study = .reload },
     .{ .label = "ffn_prod", .ffn = true, .study = null },
-    .{ .label = "ffn_hold_a", .ffn = true, .study = .ffn_hold_a },
-    .{ .label = "ffn_hold_b", .ffn = true, .study = .ffn_hold_b },
+    .{ .label = "ffn_reload", .ffn = true, .study = .ffn_reload },
 };
 
 /// The inputs of the epilogue lines on the host, `rows_max` rows. The draws equal those of
@@ -220,9 +225,10 @@ const EpiBuffers = struct {
         };
         comptime std.debug.assert(plain.len == Epilogue.bindings);
         comptime std.debug.assert(with_sum.len == Epilogue.bindings_ffn);
-        switch (k.form) {
-            .plain => kernels.updateStorageBindings(ctxp, set, &plain),
-            .ffn_sum => kernels.updateStorageBindings(ctxp, set, &with_sum),
+        if (k.form.sums()) {
+            kernels.updateStorageBindings(ctxp, set, &with_sum);
+        } else {
+            kernels.updateStorageBindings(ctxp, set, &plain);
         }
     }
 };
@@ -486,12 +492,11 @@ fn runEpilogues(
         k.deinit();
     };
     for (epi_forms, &forms) |form, *k| {
-        const kind: Epilogue.Form = if (form.ffn) .ffn_sum else .plain;
         const n: u32 = if (form.ffn) Epilogue.bindings_ffn else Epilogue.bindings;
         k.* = .{
             .core = try .init(ctxp, form.spv(), n, @sizeOf(Epilogue.Push)),
             .shape = shape,
-            .form = kind,
+            .form = form.kind(),
         };
         made += 1;
     }

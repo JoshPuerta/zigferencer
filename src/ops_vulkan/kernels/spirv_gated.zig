@@ -15,6 +15,8 @@ const SpvName = spirv.SpvName;
 const ordered_blobs = [_][]const u8{
     "gated_residual_epilogue",
     "gated_residual_epilogue_ffn",
+    "gated_residual_epilogue_reload",
+    "gated_residual_epilogue_ffn_reload",
     "gated_residual_rank",
     "gated_residual_mix",
     "engram_gate",
@@ -36,6 +38,18 @@ pub const gated_residual_epilogue_ffn_spv: [
         "gated_residual_epilogue_ffn.spv",
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("gated_residual_epilogue_ffn.spv").*;
+
+pub const gated_residual_epilogue_reload_spv: [
+    @embedFile(
+        "gated_residual_epilogue_reload.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("gated_residual_epilogue_reload.spv").*;
+
+pub const gated_residual_epilogue_ffn_reload_spv: [
+    @embedFile(
+        "gated_residual_epilogue_ffn_reload.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("gated_residual_epilogue_ffn_reload.spv").*;
 
 pub const gated_residual_rank_spv: [
     @embedFile(
@@ -65,6 +79,11 @@ pub const gdn_decode_fused_sigmoid_spv: [
 pub const spv_name_list = [_]SpvName{
     .{ .code = &gated_residual_epilogue_spv, .name = "gated_residual_epilogue" },
     .{ .code = &gated_residual_epilogue_ffn_spv, .name = "gated_residual_epilogue_ffn" },
+    .{ .code = &gated_residual_epilogue_reload_spv, .name = "gated_residual_epilogue_reload" },
+    .{
+        .code = &gated_residual_epilogue_ffn_reload_spv,
+        .name = "gated_residual_epilogue_ffn_reload",
+    },
     .{ .code = &gated_residual_rank_spv, .name = "gated_residual_rank" },
     .{ .code = &gated_residual_mix_spv, .name = "gated_residual_mix" },
     .{ .code = &engram_gate_spv, .name = "engram_gate" },

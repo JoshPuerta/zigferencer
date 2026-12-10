@@ -10,7 +10,11 @@
 //! Bounds. A kernel that reorders a sum or takes the device `exp` stays within the tolerance that
 //! its wrapper declares, normwise over each output: the largest error over the largest value.
 //!
-//! Rows. A row alone gets the bits of the same row in a dispatch of 3 rows. An engram run of 3
+//! Paths. The epilogue blobs hold the values of a lane up to 8 trips and 8 picks, and a wider
+//! push reads them from memory. The reload blobs take that path for every push, so they are the
+//! order reference: the two blobs of a family must agree on every word of the state and the norm.
+//!
+//! Rows. A row alone gets the bits of the same row in a dispatch of more rows. An engram run of 3
 //! rows of one slot gets the bits of 3 dispatches of one row each.
 //!
 //! Device. `vulkan_device.zig` opens the context, on the software device when the environment
@@ -56,8 +60,65 @@ fn exactInject(i: usize, s: usize) f32 {
     return if ((i + s) % 2 == 0) 0 else 400;
 }
 
+/// The widths of one epilogue case: the stream width, the picks of the FFN form, and the rows.
+const EpiDims = struct {
+    d: u32,
+    used: u32,
+    rows: u32,
+
+    fn state(self: EpiDims) u32 {
+        return streams * self.d;
+    }
+
+    /// Whether the production blob takes the hold path for this case.
+    fn holds(self: EpiDims) bool {
+        const trips = kernels.gated_residual.hold_trips_max;
+        if (self.d > trips * kernels.gated_residual.lanes) return false;
+        return self.used <= kernels.gated_residual.hold_picks_max;
+    }
+};
+
+/// The widest stream of the epilogue cases: one trip past the hold path.
+const d_max: u32 = (kernels.gated_residual.hold_trips_max + 1) * kernels.gated_residual.lanes;
+
+/// The cases of the plain blob. Each width starts at 1 row, so a fault of the hold path shows
+/// first at the shape of decode. The width 2304 takes the reload path.
+const plain_cases = [_]EpiDims{
+    .{ .d = d, .used = 0, .rows = 1 },
+    .{ .d = d, .used = 0, .rows = 2 },
+    .{ .d = d, .used = 0, .rows = 9 },
+    .{ .d = d, .used = 0, .rows = 128 },
+    .{ .d = 256, .used = 0, .rows = 1 },
+    .{ .d = 256, .used = 0, .rows = 9 },
+    .{ .d = d_max, .used = 0, .rows = 1 },
+    .{ .d = d_max, .used = 0, .rows = 3 },
+};
+
+/// The cases of the FFN blob. The width 2304 and 16 picks take the reload path.
+const ffn_cases = [_]EpiDims{
+    .{ .d = d, .used = used, .rows = 1 },
+    .{ .d = d, .used = used, .rows = 2 },
+    .{ .d = d, .used = used, .rows = 9 },
+    .{ .d = d, .used = used, .rows = 128 },
+    .{ .d = d, .used = 3, .rows = 1 },
+    .{ .d = d, .used = 3, .rows = 9 },
+    .{ .d = 256, .used = used, .rows = 1 },
+    .{ .d = 256, .used = 3, .rows = 9 },
+    .{ .d = d, .used = 2 * used, .rows = 1 },
+    .{ .d = d, .used = 2 * used, .rows = 3 },
+    .{ .d = d_max, .used = used, .rows = 1 },
+};
+
+comptime {
+    for (plain_cases ++ ffn_cases) |dims| {
+        std.debug.assert(dims.d <= d_max);
+        std.debug.assert(dims.used <= experts);
+    }
+}
+
 /// The inputs of the epilogue cases.
 const EpilogueData = struct {
+    dims: EpiDims,
     a: []f32,
     proj: []f32,
     norm_w: []f32,
@@ -68,17 +129,20 @@ const EpilogueData = struct {
     shared: []f32,
     router: []f32,
 
-    fn init(arena: std.mem.Allocator, r: std.Random, exact: bool) !EpilogueData {
+    fn init(arena: std.mem.Allocator, r: std.Random, dims: EpiDims, exact: bool) !EpilogueData {
+        const n = dims.rows;
+        const k = @max(dims.used, 1);
         const data: EpilogueData = .{
-            .a = try arena.alloc(f32, rows * 2 * d),
-            .proj = try arena.alloc(f32, rows * proj_width),
-            .norm_w = try arena.alloc(f32, state),
-            .h = try arena.alloc(f32, rows * state),
-            .hn = try arena.alloc(f32, rows * state),
-            .downs = try arena.alloc(f32, rows * used * d),
-            .route_w = try arena.alloc(f32, rows * used),
-            .shared = try arena.alloc(f32, rows * d),
-            .router = try arena.alloc(f32, rows * router_width),
+            .dims = dims,
+            .a = try arena.alloc(f32, n * 2 * dims.d),
+            .proj = try arena.alloc(f32, n * proj_width),
+            .norm_w = try arena.alloc(f32, dims.state()),
+            .h = try arena.alloc(f32, n * dims.state()),
+            .hn = try arena.alloc(f32, n * dims.state()),
+            .downs = try arena.alloc(f32, n * k * dims.d),
+            .route_w = try arena.alloc(f32, n * k),
+            .shared = try arena.alloc(f32, n * dims.d),
+            .router = try arena.alloc(f32, n * router_width),
         };
         fill(r, data.a, 3);
         fill(r, data.proj, 4);
@@ -93,15 +157,15 @@ const EpilogueData = struct {
 
         // The route weights of the CPU router on the logits of each row.
         var probs: [experts]f32 = undefined;
-        var ids: [used]u32 = undefined;
-        for (0..rows) |i| {
+        var ids: [experts]u32 = undefined;
+        for (0..n) |i| {
             const logits = data.router[i * router_width ..][0..experts];
-            moe.routeTopKSoftmax(logits, &probs, &ids);
-            moe.routeWeights(&probs, &ids, 1, data.route_w[i * used ..][0..used]);
+            moe.routeTopKSoftmax(logits, &probs, ids[0..k]);
+            moe.routeWeights(&probs, ids[0..k], 1, data.route_w[i * k ..][0..k]);
         }
 
         if (exact) {
-            for (0..rows) |i| {
+            for (0..n) |i| {
                 for (0..streams) |s| {
                     data.proj[i * proj_width + rank + s] = exactInject(i, s);
                 }
@@ -124,36 +188,39 @@ fn cpuEpilogue(
     h: []f32,
     hn: []f32,
 ) void {
-    var a: [d]f32 = undefined;
+    const n = data.dims.d;
+    const k = data.dims.used;
+    var a_buf: [d_max]f32 = undefined;
+    const a = a_buf[0..n];
     if (ffn) {
-        const downs = data.downs[i * used * d ..][0 .. used * d];
-        moe.sumExperts(downs, data.route_w[i * used ..][0..used], &a);
+        const downs = data.downs[i * k * n ..][0 .. k * n];
+        moe.sumExperts(downs, data.route_w[i * k ..][0..k], a);
         const logit = data.router[i * router_width + experts];
-        moe.addSharedExpert(logit, data.shared[i * d ..][0..d], &a);
+        moe.addSharedExpert(logit, data.shared[i * n ..][0..n], a);
     } else {
-        @memcpy(&a, data.a[i * a_rstride ..][0..d]);
+        @memcpy(a, data.a[i * a_rstride ..][0..n]);
     }
 
     switch (source) {
         .embed => for (0..streams) |s| {
-            @memcpy(h[s * d ..][0..d], &a);
+            @memcpy(h[s * n ..][0..n], a);
         },
         .unit => {
             var w: [streams]f32 = undefined;
             gated_residual.injectWeights(data.proj[i * proj_width + rank ..][0..streams], &w);
-            gated_residual.writeBack(&a, &w, h);
+            gated_residual.writeBack(a, &w, h);
         },
         .none => {},
     }
 
     for (0..streams) |s| {
-        naive.rmsnorm(h[s * d ..][0..d], data.norm_w[s * d ..][0..d], eps, hn[s * d ..][0..d]);
+        naive.rmsnorm(h[s * n ..][0..n], data.norm_w[s * n ..][0..n], eps, hn[s * n ..][0..n]);
     }
 }
 
-fn epiloguePush(source: Epilogue.Source, ffn: bool, a_rstride: u32) Epilogue.Push {
+fn epiloguePush(dims: EpiDims, source: Epilogue.Source, ffn: bool, a_rstride: u32) Epilogue.Push {
     return .{
-        .d = d,
+        .d = dims.d,
         .streams = streams,
         .rank = rank,
         .source = source,
@@ -161,7 +228,7 @@ fn epiloguePush(source: Epilogue.Source, ffn: bool, a_rstride: u32) Epilogue.Pus
         .a_off = 0,
         .a_rstride = a_rstride,
         .p_rstride = proj_width,
-        .used = if (ffn) used else 0,
+        .used = if (ffn) dims.used else 0,
         .router_rstride = if (ffn) router_width else 0,
         .router_col = if (ffn) experts else 0,
         .eps = eps,
@@ -178,98 +245,186 @@ fn runEpilogue(
     h: []f32,
     hn: []f32,
 ) !void {
+    const width = data.dims.d;
+    const k = @max(data.dims.used, 1);
     const proj = data.proj[lo * proj_width ..][0 .. n * proj_width];
-    switch (kernel.form) {
-        .plain => {
-            const a = data.a[lo * push.a_rstride ..][0 .. n * push.a_rstride];
-            const stages = [_]Stage{ in(a), in(proj), in(data.norm_w), out(h), out(hn) };
-            try kernel.run(&stages, push, n);
-        },
-        .ffn_sum => {
-            const stages = [_]Stage{
-                in(data.downs[lo * used * d ..][0 .. n * used * d]),
-                in(data.route_w[lo * used ..][0 .. n * used]),
-                in(data.shared[lo * d ..][0 .. n * d]),
-                in(data.router[lo * router_width ..][0 .. n * router_width]),
-                in(proj),
-                in(data.norm_w),
-                out(h),
-                out(hn),
-            };
-            try kernel.run(&stages, push, n);
-        },
+    if (kernel.form.sums()) {
+        const stages = [_]Stage{
+            in(data.downs[lo * k * width ..][0 .. n * k * width]),
+            in(data.route_w[lo * k ..][0 .. n * k]),
+            in(data.shared[lo * width ..][0 .. n * width]),
+            in(data.router[lo * router_width ..][0 .. n * router_width]),
+            in(proj),
+            in(data.norm_w),
+            out(h),
+            out(hn),
+        };
+        try kernel.run(&stages, push, n);
+    } else {
+        const a = data.a[lo * push.a_rstride ..][0 .. n * push.a_rstride];
+        const stages = [_]Stage{ in(a), in(proj), in(data.norm_w), out(h), out(hn) };
+        try kernel.run(&stages, push, n);
     }
 }
 
-/// One epilogue case: the device rows against the CPU rows, and row 1 alone against row 1. With
-/// `exact` the state must equal the CPU bit for bit.
+/// The production blob and the reload blob of one family.
+const EpiPair = struct {
+    hold: Epilogue,
+    reload: Epilogue,
+
+    fn init(ctx: *const zigferencer.vulkan_ctx.Context, dims: EpiDims, ffn: bool) !EpiPair {
+        const card: kernels.gated_residual.Shape = .{
+            .d = dims.d,
+            .streams = streams,
+            .rank = rank,
+        };
+        var hold = try Epilogue.init(ctx, card, if (ffn) .ffn_sum else .plain);
+        errdefer hold.deinit();
+        const reload = try Epilogue.init(ctx, card, if (ffn) .ffn_sum_reload else .plain_reload);
+        return .{ .hold = hold, .reload = reload };
+    }
+
+    fn deinit(self: *EpiPair) void {
+        self.reload.deinit();
+        self.hold.deinit();
+    }
+};
+
+/// One epilogue case. The production blob takes the path that `EpiDims.holds` names. Its rows
+/// equal the reload blob word for word, its state equals the CPU bits with `exact`, and its
+/// error stays in the bound. Row 1 alone gives the bits of row 1 of the step, and a dispatch
+/// with norm 0 leaves `hn` as it was.
 fn checkEpilogue(
     arena: std.mem.Allocator,
-    kernel: *Epilogue,
+    pair: *EpiPair,
     data: EpilogueData,
     source: Epilogue.Source,
     exact: bool,
 ) !void {
-    const ffn = kernel.form == .ffn_sum;
-    const a_rstride: u32 = if (source == .embed) 2 * d else d;
-    const push = epiloguePush(source, ffn, a_rstride);
+    const dims = data.dims;
+    const ffn = pair.hold.form.sums();
+    const a_rstride: u32 = if (source == .embed) 2 * dims.d else dims.d;
+    const push = epiloguePush(dims, source, ffn, a_rstride);
+    errdefer std.debug.print(
+        "epilogue case: ffn={} d={d} used={d} rows={d} source={t} exact={}\n",
+        .{ ffn, dims.d, dims.used, dims.rows, source, exact },
+    );
+    try testing.expectEqual(dims.holds(), pair.hold.holds(push));
+    try testing.expect(!pair.reload.holds(push));
 
     const h = try arena.dupe(f32, data.h);
     const hn = try arena.dupe(f32, data.hn);
-    try runEpilogue(kernel, data, push, 0, rows, h, hn);
+    try runEpilogue(&pair.hold, data, push, 0, dims.rows, h, hn);
 
     const want_h = try arena.dupe(f32, data.h);
-    const want_hn = try arena.alloc(f32, rows * state);
-    for (0..rows) |i| {
-        const at = i * state;
-        const row_h = want_h[at..][0..state];
-        cpuEpilogue(data, source, ffn, a_rstride, i, row_h, want_hn[at..][0..state]);
+    const want_hn = try arena.alloc(f32, dims.rows * dims.state());
+    for (0..dims.rows) |i| {
+        const at = i * dims.state();
+        const row_h = want_h[at..][0..dims.state()];
+        cpuEpilogue(data, source, ffn, a_rstride, i, row_h, want_hn[at..][0..dims.state()]);
     }
 
     if (exact) {
         try expectBits(want_h, h);
     }
 
-    // Row 1 alone gives the bits of row 1 of the step.
-    const h1 = try arena.dupe(f32, data.h[state..][0..state]);
-    const hn1 = try arena.dupe(f32, data.hn[state..][0..state]);
-    try runEpilogue(kernel, data, push, 1, 1, h1, hn1);
-    try expectBits(h[state..][0..state], h1);
-    try expectBits(hn[state..][0..state], hn1);
-
     const tolerance = Epilogue.requires.tolerance.relative;
-    const err_h = relErr(h, want_h);
-    const err_hn = relErr(hn, want_hn);
-    try testing.expect(err_h <= tolerance);
-    try testing.expect(err_hn <= tolerance);
+    try testing.expect(relErr(h, want_h) <= tolerance);
+    try testing.expect(relErr(hn, want_hn) <= tolerance);
+
+    const reload_h = try arena.dupe(f32, data.h);
+    const reload_hn = try arena.dupe(f32, data.hn);
+    try runEpilogue(&pair.reload, data, push, 0, dims.rows, reload_h, reload_hn);
+    try expectBits(reload_h, h);
+    try expectBits(reload_hn, hn);
+
+    if (dims.rows >= 2) {
+        const at = dims.state();
+        const h1 = try arena.dupe(f32, data.h[at..][0..dims.state()]);
+        const hn1 = try arena.dupe(f32, data.hn[at..][0..dims.state()]);
+        try runEpilogue(&pair.hold, data, push, 1, 1, h1, hn1);
+        try expectBits(h[at..][0..dims.state()], h1);
+        try expectBits(hn[at..][0..dims.state()], hn1);
+    }
+
+    var bare = push;
+    bare.norm = 0;
+    const h0 = try arena.dupe(f32, data.h);
+    const hn0 = try arena.dupe(f32, data.hn);
+    try runEpilogue(&pair.hold, data, bare, 0, dims.rows, h0, hn0);
+    try expectBits(h, h0);
+    try expectBits(data.hn, hn0);
+}
+
+/// The lane partial of the squares of `q`, in the order of `trips`.
+fn partialOf(q: []const f32, trips: []const usize) f32 {
+    var sum: f32 = 0;
+    for (trips) |t| {
+        sum += q[t];
+    }
+    return sum;
+}
+
+/// The norm factor of a stream whose 256 lanes all hold the partial `part`, in the order of the
+/// device: the tree of equal partials is exact.
+fn invOfPartial(part: f32, width: u32) f32 {
+    const ss = part * @as(f32, @floatFromInt(kernels.gated_residual.lanes));
+    const mean = ss / @as(f32, @floatFromInt(width)) + eps;
+    return 1 / @sqrt(mean);
 }
 
 // -- tests ------------------------------------------------------------------
 
-test "epilogue: the write back gives the CPU bits, and the norm stays in its bound" {
+test "epilogue: the hold path against the CPU and the reload blob at every step size" {
     const gpa = testing.allocator;
     var ctx = try vulkan_device.openContext(gpa);
     defer ctx.deinit();
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const arena = arena_state.allocator();
     var prng: std.Random.DefaultPrng = .init(0x6A7E_B001);
     const r = prng.random();
 
-    var kernel = try Epilogue.init(&ctx, shape, .plain);
-    defer kernel.deinit();
+    for (plain_cases) |dims| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        var pair = try EpiPair.init(&ctx, dims, false);
+        defer pair.deinit();
 
-    const exact = try EpilogueData.init(arena, r, true);
-    for ([_]Epilogue.Source{ .unit, .embed, .none }) |source| {
-        try checkEpilogue(arena, &kernel, exact, source, true);
+        const exact = try EpilogueData.init(arena, r, dims, true);
+        for ([_]Epilogue.Source{ .unit, .embed, .none }) |source| {
+            try checkEpilogue(arena, &pair, exact, source, true);
+        }
+
+        const any = try EpilogueData.init(arena, r, dims, false);
+        try checkEpilogue(arena, &pair, any, .unit, false);
     }
-
-    const any = try EpilogueData.init(arena, r, false);
-    try checkEpilogue(arena, &kernel, any, .unit, false);
 }
 
-test "epilogue ffn: the expert sum and the shared add give the CPU bits" {
+test "epilogue ffn: the expert sum and the shared add give the CPU bits at every pick count" {
+    const gpa = testing.allocator;
+    var ctx = try vulkan_device.openContext(gpa);
+    defer ctx.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var prng: std.Random.DefaultPrng = .init(0x6A7E_B002);
+    const r = prng.random();
+
+    for (ffn_cases) |dims| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        var pair = try EpiPair.init(&ctx, dims, true);
+        defer pair.deinit();
+
+        const exact = try EpilogueData.init(arena, r, dims, true);
+        try checkEpilogue(arena, &pair, exact, .unit, true);
+        const any = try EpilogueData.init(arena, r, dims, false);
+        try checkEpilogue(arena, &pair, any, .unit, false);
+    }
+}
+
+test "epilogue: the squares of a lane add in trip order on a row where the order shows" {
     const gpa = testing.allocator;
     var ctx = try vulkan_device.openContext(gpa);
     defer ctx.deinit();
@@ -277,16 +432,54 @@ test "epilogue ffn: the expert sum and the shared add give the CPU bits" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var prng: std.Random.DefaultPrng = .init(0x6A7E_B002);
+    var prng: std.Random.DefaultPrng = .init(0x6A7E_B007);
     const r = prng.random();
 
-    var kernel = try Epilogue.init(&ctx, shape, .ffn_sum);
-    defer kernel.deinit();
+    // A partial of 1, then half an ulp of 1, then 1.125 ulps. Trip order rounds the half ulp
+    // away first, and every other order keeps it. The scale of each stream moves the norm
+    // factor, so the rounding of its square root differs per stream.
+    const dims: EpiDims = .{ .d = d, .used = 0, .rows = 1 };
+    const pattern = [kernels.gated_residual.hold_trips_max]f32{
+        1, 0x1p-12, 0x1.8p-12, 0, 0, 0, 0, 0,
+    };
+    const scales = [streams]f32{ 1, 2, 16, 32 };
+    const ascending = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const others = [_][kernels.gated_residual.hold_trips_max]usize{
+        .{ 0, 2, 1, 3, 4, 5, 6, 7 },
+        .{ 7, 6, 5, 4, 3, 2, 1, 0 },
+    };
+    for (scales) |scale| {
+        var q: [pattern.len]f32 = undefined;
+        for (&q, pattern) |*sq, p| {
+            sq.* = (scale * p) * (scale * p);
+        }
+        const want = invOfPartial(partialOf(&q, &ascending), d);
+        for (others) |order| {
+            try testing.expect(invOfPartial(partialOf(&q, &order), d) != want);
+        }
+    }
 
-    const exact = try EpilogueData.init(arena, r, true);
-    try checkEpilogue(arena, &kernel, exact, .unit, true);
-    const any = try EpilogueData.init(arena, r, false);
-    try checkEpilogue(arena, &kernel, any, .unit, false);
+    const data = try EpilogueData.init(arena, r, dims, false);
+    const lanes = kernels.gated_residual.lanes;
+    for (0..streams) |s| {
+        for (0..d) |j| {
+            data.h[s * d + j] = scales[s] * pattern[j / lanes];
+        }
+    }
+    @memset(data.norm_w, 1);
+
+    var pair = try EpiPair.init(&ctx, dims, false);
+    defer pair.deinit();
+    const push = epiloguePush(dims, .none, false, d);
+    try testing.expect(pair.hold.holds(push));
+    const h = try arena.dupe(f32, data.h);
+    const hn = try arena.dupe(f32, data.hn);
+    try runEpilogue(&pair.hold, data, push, 0, 1, h, hn);
+    const reload_h = try arena.dupe(f32, data.h);
+    const reload_hn = try arena.dupe(f32, data.hn);
+    try runEpilogue(&pair.reload, data, push, 0, 1, reload_h, reload_hn);
+    try expectBits(data.h, h);
+    try expectBits(reload_hn, hn);
 }
 
 test "rank: mixRank on the device stays in its bound, and a row alone keeps its bits" {

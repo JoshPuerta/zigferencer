@@ -11,6 +11,11 @@ const ShaderRow = shader_rows.ShaderRow;
 pub const rows = [_]ShaderRow{
     .{ .name = "gated_residual_epilogue" },
     .variant("gated_residual_epilogue_ffn", "gated_residual_epilogue", &.{"FFN_SUM"}),
+    .variant("gated_residual_epilogue_reload", "gated_residual_epilogue", &.{"RELOAD"}),
+    .variant("gated_residual_epilogue_ffn_reload", "gated_residual_epilogue", &.{
+        "FFN_SUM",
+        "RELOAD",
+    }),
     .{ .name = "gated_residual_rank" },
     .{ .name = "gated_residual_mix" },
     .{ .name = "engram_gate" },

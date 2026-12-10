@@ -268,10 +268,7 @@ const study_shaders = [_]ShaderRow{
         "HEAD_LANES",
         "V_PER_K=2",
     }),
-    // The forms that `gpu-selftest gated --study e0` compares with the epilogues and the top k.
-    .{ .name = "study_epi_hold" },
-    .variant("study_epi_ffn_hold_a", "study_epi_hold", &.{"FFN_SUM"}),
-    .variant("study_epi_ffn_hold_b", "study_epi_hold", &.{ "FFN_SUM", "HOLD_PICK_LOOP" }),
+    // The form that `gpu-selftest gated --study e0` compares with the top k.
     .{ .name = "study_topk_word", .defines = &moe_topk_defines },
 };
 

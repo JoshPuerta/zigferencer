@@ -248,6 +248,11 @@ How the kernels use this:
   took 2869 us natively and 2853 us on Dozen, with the same bits and no scratch
   (`gpu-selftest moe --study q2down`, 128 rows). A unit test of `spirv.zig` holds the rule for
   every Q2_0 span blob.
+- The epilogue of a Qwen4 unit (`gated_residual_epilogue`) loads each value of a lane once,
+  before its first store: the state of 4 streams and 8 trips, the unit output or the downs of 8
+  picks, then the norm weights. Macros unroll each loop over them, so every index is a constant,
+  and pass 3 reads the held state. A width past 2048 or more than 8 picks reads the state from
+  memory in each pass.
 - The Hadamard rotation runs 10 butterfly passes on a block of 1024 values in 5
   register stages of 2 passes. In each stage, the 4 values of a lane are the 4 values
   that the 2 passes pair, so a stage needs no other lane. Between two stages the block

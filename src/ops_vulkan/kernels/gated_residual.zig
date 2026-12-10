@@ -39,6 +39,11 @@ pub const streams: u32 = 4;
 pub const rank: u32 = 256;
 /// The lanes of the epilogue and of the engram gate. The stream width must be a multiple of it.
 pub const lanes: u32 = 256;
+/// The trips of a lane that the hold path of the epilogue holds, `HOLD_TRIPS` of its source. The
+/// Qwen4 card has d = 2048, so 8 trips of 256 lanes.
+pub const hold_trips_max: u32 = 8;
+/// The picks that the hold path of the FFN epilogue holds, `HOLD_PICKS` of its source.
+pub const hold_picks_max: u32 = 8;
 
 /// The most bindings of one kernel here and in `engram.zig`.
 const bindings_max = 8;
@@ -88,8 +93,20 @@ pub const GatedResidualEpilogue = struct {
         .tolerance = .{ .relative = 1e-4 },
     };
 
-    /// The unit value of the blob: the `a` buffer, or the expert sum of `FFN_SUM`.
-    pub const Form = enum { plain, ffn_sum };
+    /// The unit value of the blob: the `a` buffer, or the expert sum of `FFN_SUM`. The two
+    /// reload forms take the reload path for every push. Only the tests run them, as the order
+    /// reference of the hold path.
+    pub const Form = enum {
+        plain,
+        ffn_sum,
+        plain_reload,
+        ffn_sum_reload,
+
+        /// Whether the blob forms the unit value from the picks and the shared expert.
+        pub fn sums(form: Form) bool {
+            return form == .ffn_sum or form == .ffn_sum_reload;
+        }
+    };
 
     /// What a dispatch writes into the state before the norm.
     pub const Source = enum(u32) {
@@ -130,11 +147,10 @@ pub const GatedResidualEpilogue = struct {
         const spv: []align(@alignOf(u32)) const u8 = switch (form) {
             .plain => &spirv.gated.gated_residual_epilogue_spv,
             .ffn_sum => &spirv.gated.gated_residual_epilogue_ffn_spv,
+            .plain_reload => &spirv.gated.gated_residual_epilogue_reload_spv,
+            .ffn_sum_reload => &spirv.gated.gated_residual_epilogue_ffn_reload_spv,
         };
-        const n: u32 = switch (form) {
-            .plain => bindings,
-            .ffn_sum => bindings_ffn,
-        };
+        const n: u32 = if (form.sums()) bindings_ffn else bindings;
         return .{ .core = try .init(ctx, spv, n, @sizeOf(Push)), .shape = shape, .form = form };
     }
 
@@ -180,6 +196,15 @@ pub const GatedResidualEpilogue = struct {
         try self.core.run(stages, std.mem.asBytes(&push), .{ rows, 1, 1 });
     }
 
+    /// Whether a dispatch of `push` takes the hold path of the blob, for the tests.
+    pub fn holds(self: *const GatedResidualEpilogue, push: Push) bool {
+        self.check(push, 1);
+        if (self.form == .plain_reload or self.form == .ffn_sum_reload) return false;
+        if (push.d > hold_trips_max * lanes) return false;
+        if (self.form.sums() and push.used > hold_picks_max) return false;
+        return true;
+    }
+
     fn check(self: *const GatedResidualEpilogue, push: Push, rows: u32) void {
         assert(rows >= 1);
         assert(rows <= max_workgroups_x);
@@ -190,15 +215,12 @@ pub const GatedResidualEpilogue = struct {
         assert(std.math.isFinite(push.eps));
         assert(push.eps >= 0);
         if (push.source == .unit) assert(push.p_rstride >= push.rank + push.streams);
-        switch (self.form) {
-            .plain => {
-                if (push.source != .none) assert(push.a_rstride >= push.d);
-            },
-            .ffn_sum => {
-                assert(push.source == .unit);
-                assert(push.used >= 1);
-                assert(push.router_col < push.router_rstride);
-            },
+        if (self.form.sums()) {
+            assert(push.source == .unit);
+            assert(push.used >= 1);
+            assert(push.router_col < push.router_rstride);
+        } else {
+            if (push.source != .none) assert(push.a_rstride >= push.d);
         }
     }
 };

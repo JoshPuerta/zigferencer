@@ -44,7 +44,6 @@ const ordered_prefixes = [_][]const u8{
     "study_q2_down_",
     "study_kq_",
     "study_gdn_precise_",
-    "study_epi_",
     "study_topk_",
 };
 
@@ -942,35 +941,14 @@ pub const study_gdn_spvs = [_][]align(@alignOf(u32)) const u8{
     &study_gdn_precise_lanes_spv,
 };
 
-pub const study_epi_hold_spv: [
-    @embedFile(
-        "study_epi_hold.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_epi_hold.spv").*;
-
-pub const study_epi_ffn_hold_a_spv: [
-    @embedFile(
-        "study_epi_ffn_hold_a.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_epi_ffn_hold_a.spv").*;
-
-pub const study_epi_ffn_hold_b_spv: [
-    @embedFile(
-        "study_epi_ffn_hold_b.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_epi_ffn_hold_b.spv").*;
-
 pub const study_topk_word_spv: [
     @embedFile(
         "study_topk_word.spv",
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("study_topk_word.spv").*;
 
-/// The forms of the epilogue study and of the top k study. Only the developer selftest reads them.
+/// The form of the top k study. Only the developer selftest reads it.
 pub const study_e0 = struct {
-    pub const epi_hold: []align(@alignOf(u32)) const u8 = &study_epi_hold_spv;
-    pub const epi_ffn_hold_a: []align(@alignOf(u32)) const u8 = &study_epi_ffn_hold_a_spv;
-    pub const epi_ffn_hold_b: []align(@alignOf(u32)) const u8 = &study_epi_ffn_hold_b_spv;
     pub const topk_word: []align(@alignOf(u32)) const u8 = &study_topk_word_spv;
 };
 
@@ -1137,9 +1115,6 @@ const base_spv_names = [_]SpvName{
     .{ .code = &study_gdn_open_hold_spv, .name = "study_gdn_open_hold" },
     .{ .code = &study_gdn_precise_hold_spv, .name = "study_gdn_precise_hold" },
     .{ .code = &study_gdn_precise_lanes_spv, .name = "study_gdn_precise_lanes" },
-    .{ .code = &study_epi_hold_spv, .name = "study_epi_hold" },
-    .{ .code = &study_epi_ffn_hold_a_spv, .name = "study_epi_ffn_hold_a" },
-    .{ .code = &study_epi_ffn_hold_b_spv, .name = "study_epi_ffn_hold_b" },
     .{ .code = &study_topk_word_spv, .name = "study_topk_word" },
 };
 
