@@ -1,0 +1,64 @@
+// linear_gemm_split_sum: the ordered sum of the k-segment planes of the split Q8_0 GEMM.
+//
+// What
+//   `linear_q8_0_gemm_split` writes one partial plane for each k segment of a matmul. This kernel
+//   adds the planes of each output in segment order and writes the sum to plane 0, the output of
+//   the matmul. It binds the set of the GEMM and reads binding 3 alone.
+//
+// Math
+//   With P[p] plane p of the 1 + SEGMENTS planes of B * n floats, for each i < B * n:
+//
+//     out[i] = (...((P[1][i] + P[2][i]) + P[3][i]) + ...) + P[SEGMENTS][i]
+//
+// Schedule
+//   grid       (ceil(B * n / 64), 1, 1)
+//   workgroup  64 lanes. Lane i owns output i, so no lane reads a word that another lane writes.
+//
+// Hardware
+//   64 lanes are 2 wave32 waves. A wave reads 32 adjacent words of each plane, so the loads
+//   coalesce. The kernel streams (1 + SEGMENTS) * B * n words once, with no reuse to tile.
+//
+// Numerics
+//   Bit-exact: every add is `precise`, and the left fold over the planes fixes the order. A CPU
+//   fold in the same order gives the same bits.
+//
+// Bindings
+//   3     readwrite  f32  data[(1 + SEGMENTS) * B * n]
+//   push  uint b, uint k, uint n
+//
+// Defines
+//   SEGMENTS  the k segments of the split GEMM, from `limits.gemm_split_segments`
+
+#version 450
+
+// -- configuration ----------------------------------------------------------
+#if !defined(SEGMENTS)
+#error "SEGMENTS must come from the build (the vulkan_shaders table)"
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 3) buffer DataBuf {
+    float data[];
+} data_buf;
+
+layout(push_constant) uniform Params {
+    uint b;
+    uint k;
+    uint n;
+} params;
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint count = params.b * params.n;
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+
+    precise float acc = data_buf.data[count + i];
+    for (uint s = 2u; s <= SEGMENTS; s++) {
+        acc = acc + data_buf.data[s * count + i];
+    }
+
+    data_buf.data[i] = acc;
+}

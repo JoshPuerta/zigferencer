@@ -125,6 +125,15 @@ pub const gemm_k_tile: u32 = 32;
 /// stride of 65 words, the staging stores of one wave go to 32 banks, not one.
 pub const gemm_lds_pad: u32 = 1;
 
+/// SEGMENTS of the split form of `linear_q8_0_gemm.comp`: the k segments of one output tile. A
+/// plain grid of 10 tiles then runs 160 workgroups, more than the 72 compute units of an RX 6800
+/// XT. The count is a constant, so each shape has one summation order on every device.
+pub const gemm_split_segments: u32 = 16;
+
+/// The largest plain GEMM grid that takes the split form. Such a grid leaves most compute units
+/// idle, and each workgroup walks the whole k range alone.
+pub const gemm_split_grid_max: u32 = 16;
+
 /// CSUB of `gdn_chunk_scan.comp`: the sub-chunk of tokens of one GDN prefill scan solve step. It
 /// aligns to the chunk start. A change of it changes the summation order of every output.
 pub const gdn_scan_sub: u32 = 16;

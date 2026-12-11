@@ -1,4 +1,5 @@
-//! The SPIR-V blobs of the gated residual kernels, the engram gate, and the Qwen4 GDN step.
+//! The SPIR-V blobs of the gated residual kernels, the engram gate, the Qwen4 GDN step, and the
+//! k-split mix down GEMM.
 //! `build.zig` compiles each row of `shaders/table_gated.zig`, and this file embeds each blob in
 //! the form that "SPIR-V embeds" of `spirv.zig` states. The two tests of `spirv.zig` run over the
 //! blobs of this file.
@@ -22,6 +23,8 @@ const ordered_blobs = [_][]const u8{
     "engram_gate",
     "gdn_decode_fused_sigmoid",
     "gdn_decode_fused_sigmoid_heads2",
+    "linear_q8_0_gemm_split",
+    "linear_gemm_split_sum",
 };
 
 /// The families of one blob per row count under the same rule, as `ordered_prefixes` of
@@ -83,6 +86,18 @@ pub const gdn_decode_fused_sigmoid_heads2_spv: [
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("gdn_decode_fused_sigmoid_heads2.spv").*;
 
+pub const linear_q8_0_gemm_split_spv: [
+    @embedFile(
+        "linear_q8_0_gemm_split.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_q8_0_gemm_split.spv").*;
+
+pub const linear_gemm_split_sum_spv: [
+    @embedFile(
+        "linear_gemm_split_sum.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("linear_gemm_split_sum.spv").*;
+
 /// The name of each blob of this file. `spirv.spv_names` holds them in a trace build.
 pub const spv_name_list = [_]SpvName{
     .{ .code = &gated_residual_epilogue_spv, .name = "gated_residual_epilogue" },
@@ -97,6 +112,8 @@ pub const spv_name_list = [_]SpvName{
     .{ .code = &engram_gate_spv, .name = "engram_gate" },
     .{ .code = &gdn_decode_fused_sigmoid_spv, .name = "gdn_decode_fused_sigmoid" },
     .{ .code = &gdn_decode_fused_sigmoid_heads2_spv, .name = "gdn_decode_fused_sigmoid_heads2" },
+    .{ .code = &linear_q8_0_gemm_split_spv, .name = "linear_q8_0_gemm_split" },
+    .{ .code = &linear_gemm_split_sum_spv, .name = "linear_gemm_split_sum" },
 };
 
 // -- tests ------------------------------------------------------------------

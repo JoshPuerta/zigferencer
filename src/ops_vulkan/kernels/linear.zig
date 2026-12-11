@@ -984,6 +984,142 @@ pub const LinearGemm = struct {
     }
 };
 
+/// The k-split form of the Q8_0 GEMM, for a plain grid of few tiles. Workgroup z of the GEMM sums
+/// k segment z of its tile into plane z + 1 of the output binding. The sum pass then adds the
+/// planes in segment order into plane 0. Both passes bind the one set of the `LinearGemm` layout.
+pub const LinearGemmSplit = struct {
+    pub const segments: u32 = limits.gemm_split_segments;
+    /// The planes of the output binding: the sum, then one partial plane for each segment.
+    pub const out_planes: u32 = 1 + segments;
+    /// The lanes of one sum workgroup, the `local_size_x` of `linear_gemm_split_sum.comp`.
+    const sum_lanes: u32 = 64;
+    const tile_m: u32 = limits.gemm_m_tile;
+    const tile_n: u32 = limits.gemm_n_tile;
+    const tile_k: u32 = limits.gemm_k_tile;
+
+    ctx: *const vulkan_ctx.Context,
+    pipeline: Pipeline,
+    sum: Pipeline,
+    quant: LinearGemm.Quant,
+
+    /// The split form keeps the bound of the plain Q8_0 GEMM against the CPU reference.
+    pub const q8_0: LinearGemm.Quant = .{
+        .dtype = .q8_0,
+        .spv = &spirv.gated.linear_q8_0_gemm_split_spv,
+        .tolerance = .{ .relative = 2e-4 },
+    };
+
+    const PushConsts = extern struct { b: u32, k: u32, n: u32 };
+    pub const InitError = LinearQ80.InitError;
+
+    pub fn init(ctx: *const vulkan_ctx.Context) InitError!LinearGemmSplit {
+        var pipeline = try Pipeline.init(ctx, q8_0.spv, 4, @sizeOf(PushConsts));
+        errdefer pipeline.deinit(ctx);
+        const sum_spv = &spirv.gated.linear_gemm_split_sum_spv;
+        const sum = try Pipeline.init(ctx, sum_spv, 4, @sizeOf(PushConsts));
+        return .{ .ctx = ctx, .pipeline = pipeline, .sum = sum, .quant = q8_0 };
+    }
+
+    pub fn deinit(self: *LinearGemmSplit) void {
+        self.sum.deinit(self.ctx);
+        self.pipeline.deinit(self.ctx);
+    }
+
+    /// Record the segments, a barrier, and the ordered sum. The caller binds a set of the
+    /// `LinearGemm` layout whose binding 3 holds `out_planes` planes of `b * n` floats.
+    pub fn recordInto(
+        self: *LinearGemmSplit,
+        cb: vk.CommandBuffer,
+        desc_set: vk.DescriptorSet,
+        b: u32,
+        k: u32,
+        n: u32,
+    ) void {
+        std.debug.assert(k % tile_k == 0);
+        std.debug.assert(b >= 1);
+        std.debug.assert(n >= 1);
+        assertRowIndexBelow(b * out_planes, k, n);
+        const wg_n: u32 = limits.gemmTileCount(n, tile_n);
+        const wg_m: u32 = limits.gemmTileCount(b, tile_m);
+        const wg_sum: u32 = limits.gemmTileCount(b * n, sum_lanes);
+        std.debug.assert(wg_n <= max_workgroups_x);
+        std.debug.assert(wg_m <= max_workgroups_x);
+        std.debug.assert(wg_sum <= max_workgroups_x);
+
+        const vkd = self.ctx.vkd;
+        const pc: PushConsts = .{ .b = b, .k = k, .n = n };
+        const desc_sets = [_]vk.DescriptorSet{desc_set};
+        const stages: vk.ShaderStageFlags = .{ .compute_bit = true };
+        for ([_]*const Pipeline{ &self.pipeline, &self.sum }, 0..) |pipe, pass| {
+            vkd.cmdBindPipeline(cb, .compute, pipe.handle);
+            vkd.cmdBindDescriptorSets(cb, .compute, pipe.pipeline_layout, 0, &desc_sets, null);
+            vkd.cmdPushConstants(cb, pipe.pipeline_layout, stages, 0, @sizeOf(PushConsts), &pc);
+            if (pass == 1) {
+                vkd.cmdDispatch(cb, wg_sum, 1, 1);
+                continue;
+            }
+
+            vkd.cmdDispatch(cb, wg_n, wg_m, segments);
+            // The sum reads the planes that every segment workgroup writes.
+            const mb = [_]vk.MemoryBarrier{.{
+                .src_access_mask = .{ .shader_write_bit = true },
+                .dst_access_mask = .{ .shader_read_bit = true },
+            }};
+            const stage: vk.PipelineStageFlags = .{ .compute_shader_bit = true };
+            vkd.cmdPipelineBarrier(cb, stage, stage, .{}, &mb, null, null);
+        }
+    }
+
+    /// One-shot split GEMM for the tests and the bench, through `matmulOneShot`. `out` holds
+    /// `out_planes` planes of `b * out_features`, and plane 0 holds the result.
+    pub fn runOneShot(
+        self: *LinearGemmSplit,
+        input: []const f32,
+        weight_bytes: []const u8,
+        b: usize,
+        in_features: usize,
+        out_features: usize,
+        out: []f32,
+    ) !void {
+        std.debug.assert(out.len == out_planes * b * out_features);
+        return matmulOneShot(self, input, weight_bytes, b, in_features, out_features, out);
+    }
+
+    /// Output (`row`, `col`) of the split form on the CPU, in the order of the two shaders. Each
+    /// segment sums its k-tiles from +0.0 as `acc + a * (scale * q)`, one rounding for each op.
+    /// Then the segments add in index order. `weight` is a Q8_0 image of rows of `k` values.
+    pub fn orderedOutput(input: []const f32, weight: []const u8, k: u32, row: u32, col: u32) f32 {
+        std.debug.assert(k % tile_k == 0);
+        std.debug.assert(input.len >= (@as(usize, row) + 1) * k);
+        const blocks: usize = k / tile_k;
+        const block_bytes: usize = q80_block_bytes;
+        const output = weight[col * blocks * block_bytes ..][0 .. blocks * block_bytes];
+        const a = input[@as(usize, row) * k ..][0..k];
+        const seg_tiles = (blocks + segments - 1) / segments;
+
+        var sum: f32 = 0;
+        for (0..segments) |s| {
+            const first = @min(s * seg_tiles, blocks);
+            const end = @min(first + seg_tiles, blocks);
+            var acc: f32 = 0;
+            for (first..end) |kt| {
+                const block = output[kt * block_bytes ..][0..block_bytes];
+                const scale_bits = std.mem.readInt(u16, block[0..2], .little);
+                const scale: f32 = @floatCast(@as(f16, @bitCast(scale_bits)));
+                for (0..tile_k) |kk| {
+                    const q: i8 = @bitCast(block[2 + kk]);
+                    const value = scale * @as(f32, @floatFromInt(q));
+                    acc = acc + a[kt * tile_k + kk] * value;
+                }
+            }
+
+            sum = if (s == 0) acc else sum + acc;
+        }
+
+        return sum;
+    }
+};
+
 // -- helpers ----------------------------------------------------------------
 
 /// The shader reads a 32-bit index as signed, so the last element of each of `rows` rows of the
@@ -1078,7 +1214,9 @@ fn matmulOneShot(
     out: []f32,
 ) !void {
     std.debug.assert(input.len == b * in_features);
-    std.debug.assert(out.len == b * out_features);
+    // The split GEMM writes its segment planes after the output plane.
+    std.debug.assert(out.len >= b * out_features);
+    std.debug.assert(out.len % (b * out_features) == 0);
 
     // Build the weight of this call.
     const ctx = kernel.ctx;

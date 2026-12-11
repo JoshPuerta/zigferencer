@@ -443,3 +443,113 @@ test "prefill kernels keep their minted digests: Q8_0 GEMM at two widths, batch 
 test "Q8_0 GEMM keeps the bits of each output in a cut edge tile and in a full tile" {
     try runGemmCutTile();
 }
+
+// -- split gemm -------------------------------------------------------------
+
+const Split = zigferencer.ops_vulkan.LinearGemmSplit;
+
+/// The split cases: the Qwen4 mix down at a full chunk, the output mix at a cut chunk, the mix
+/// down of the device-shaped test file at the GEMM floor, and 33 k-tiles over 16 segments, so the
+/// last segments are short or empty.
+const split_cases = [_]GemmCase{
+    .{ .b = 128, .k = 8192, .n = 260 },
+    .{ .b = 100, .k = 8192, .n = 256 },
+    .{ .b = 64, .k = 1024, .n = 260 },
+    .{ .b = 67, .k = 1056, .n = 117 },
+};
+
+/// The measured largest relative error of the split form against the plain GEMM over
+/// `split_cases` on the software device is 3.85e-6. The bound keeps a margin of 10 times.
+const split_vs_plain_bound: f64 = 3.85e-5;
+
+/// The split output of case `c`, plane 0, and the inputs. The caller frees the three slices.
+const SplitRun = struct { weight: []u8, input: []f32, planes: []f32 };
+
+fn runSplitCase(allocator: std.mem.Allocator, split: *Split, c: GemmCase) !SplitRun {
+    const weight = try allocator.alloc(u8, @as(usize, c.n) * (c.k / 32) * 34);
+    errdefer allocator.free(weight);
+    const input = try allocator.alloc(f32, @as(usize, c.b) * c.k);
+    errdefer allocator.free(input);
+    const planes = try allocator.alloc(f32, Split.out_planes * @as(usize, c.b) * c.n);
+    errdefer allocator.free(planes);
+
+    var prng = std.Random.DefaultPrng.init(0x5B117000 + @as(u64, c.b) * 100_003 + c.k + c.n);
+    const r = prng.random();
+    buildRandomQ80(r, weight, c.k, c.n);
+    fillN(r, input, 1.0);
+    try split.runOneShot(input, weight, c.b, c.k, c.n, planes);
+    try std.testing.expect(allFinite(planes[0 .. @as(usize, c.b) * c.n]));
+    return .{ .weight = weight, .input = input, .planes = planes };
+}
+
+fn freeSplitRun(allocator: std.mem.Allocator, run: SplitRun) void {
+    allocator.free(run.planes);
+    allocator.free(run.input);
+    allocator.free(run.weight);
+}
+
+test "Q8_0 split GEMM gives the bits of the CPU fold in segment order" {
+    const allocator = std.testing.allocator;
+    const runner = try openRunner(allocator);
+    defer runner.deinit();
+
+    var split = try Split.init(&runner.ctx);
+    defer split.deinit();
+
+    for (split_cases) |c| {
+        const run = try runSplitCase(allocator, &split, c);
+        defer freeSplitRun(allocator, run);
+
+        var differ: u32 = 0;
+        for (0..c.b) |row| {
+            for (0..c.n) |col| {
+                const r: u32 = @intCast(row);
+                const want = Split.orderedOutput(run.input, run.weight, c.k, r, @intCast(col));
+                const got = run.planes[row * c.n + col];
+                if (@as(u32, @bitCast(got)) != @as(u32, @bitCast(want))) {
+                    differ += 1;
+                }
+            }
+        }
+
+        if (differ != 0) {
+            const args = .{ c.b, c.k, c.n, differ };
+            std.debug.print("split b={d} k={d} n={d}: {d} outputs differ\n", args);
+        }
+        try std.testing.expectEqual(@as(u32, 0), differ);
+    }
+}
+
+test "Q8_0 split GEMM stays within the measured bound of the plain GEMM" {
+    const allocator = std.testing.allocator;
+    const runner = try openRunner(allocator);
+    defer runner.deinit();
+
+    var split = try Split.init(&runner.ctx);
+    defer split.deinit();
+    var gemm = try zigferencer.ops_vulkan.LinearGemm.init(&runner.ctx, .q8_0);
+    defer gemm.deinit();
+
+    var worst: f64 = 0;
+    for (split_cases) |c| {
+        const run = try runSplitCase(allocator, &split, c);
+        defer freeSplitRun(allocator, run);
+
+        const len = @as(usize, c.b) * c.n;
+        const plain = try allocator.alloc(f32, len);
+        defer allocator.free(plain);
+        try gemm.runOneShot(run.input, run.weight, c.b, c.k, c.n, plain);
+
+        var diff: f64 = 0;
+        var scale: f64 = 0;
+        for (run.planes[0..len], plain) |got, want| {
+            diff = @max(diff, @abs(@as(f64, got) - want));
+            scale = @max(scale, @abs(@as(f64, want)));
+        }
+        try std.testing.expect(scale > 0);
+        worst = @max(worst, diff / scale);
+    }
+
+    std.debug.print("split vs plain GEMM: largest relative error {e:.3}\n", .{worst});
+    try std.testing.expect(worst <= split_vs_plain_bound);
+}

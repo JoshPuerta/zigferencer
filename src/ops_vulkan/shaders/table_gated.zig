@@ -1,6 +1,6 @@
-//! The shader rows of the gated residual kernels, the engram gate, and the GDN step of the Qwen4
-//! family. `build.zig` compiles each row under `-Druntime=vulkan`, and `kernels/spirv_gated.zig`
-//! embeds each blob.
+//! The shader rows of the gated residual kernels, the engram gate, the GDN step, and the k-split
+//! mix down GEMM of the Qwen4 family. `build.zig` compiles each row under `-Druntime=vulkan`, and
+//! `kernels/spirv_gated.zig` embeds each blob.
 
 const std = @import("std");
 const limits = @import("../../core/limits.zig");
@@ -25,6 +25,22 @@ pub const rows = [_]ShaderRow{
     .{ .name = "engram_gate" },
     .variant("gdn_decode_fused_sigmoid", "gdn_decode", &.{ "FUSED_PROJ", "SIGMOID_GATE" }),
     gdnLanes("gdn_decode_fused_sigmoid_heads2", &.{ "FUSED_PROJ", "SIGMOID_GATE" }, 2),
+    .variant("linear_q8_0_gemm_split", "linear_q8_0_gemm", &(gemm_tile_defines ++ split_defines)),
+    .{ .name = "linear_gemm_split_sum", .defines = &split_defines },
+};
+
+/// The tile defines of `linear_q8_0_gemm.comp`, as the plain GEMM row of `build.zig` gives them.
+const gemm_tile_defines = [_][]const u8{
+    print("BM={d}u", .{limits.gemm_m_tile}),
+    print("BN={d}u", .{limits.gemm_n_tile}),
+    print("BK={d}u", .{limits.gemm_k_tile}),
+    print("LDS_PAD={d}u", .{limits.gemm_lds_pad}),
+};
+
+/// The k-split form of the Qwen4 mix down matmuls and the sum of its planes.
+const split_defines = [_][]const u8{
+    "K_SPLIT",
+    print("SEGMENTS={d}u", .{limits.gemm_split_segments}),
 };
 
 // -- api --------------------------------------------------------------------

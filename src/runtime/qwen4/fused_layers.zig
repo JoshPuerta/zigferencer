@@ -32,7 +32,8 @@
 //! Matmuls. A Q8_0 matmul takes the kernel of the shared matmul rule. A step of more than
 //! `row_matvec_max` rows takes the batch kernel or the GEMM, so such a step gives a row other
 //! bits than a step of that row alone. Every other op gives a row the bits of the row alone. The
-//! F32 linears take the F32 reduce: one dispatch for all rows.
+//! F32 linears take the F32 reduce: one dispatch for all rows. The mix down matmuls of a GEMM
+//! step with a small grid take the k-split GEMM, whose segment planes `proj` holds after its rows.
 //!
 //! Experts. Each routed expert lives in an expert frame, so the grouped expert linears run the
 //! frame form of the K-quant of their layer for every frame count.
@@ -245,7 +246,8 @@ pub fn bufElems(l: Layout, b: Buf) u64 {
         .input => r * l.stage_row,
         .entries => r * l.entries,
         .h, .hn, .engram_key => r * l.state,
-        .proj => r * l.proj,
+        // The split mix down writes its segment planes after the output plane.
+        .proj => r * l.proj * kernels.LinearGemmSplit.out_planes,
         .rank => r * l.rank,
         .u, .unit_out, .engram_value, .shared_down, .head_in => r * d,
         .qkv_gate => r * l.qkv_gate,
@@ -357,6 +359,9 @@ pub const Kernels = struct {
     reduce_f32: kernels.LinearReduce,
     /// The Q8_0 matmul kernels of the shared matmul rule.
     linear: std.EnumArray(WeightQuant, ?MatmulKernels),
+    /// The k-split GEMM of the mix down matmuls, and the forms that offer it.
+    split: kernels.LinearGemmSplit,
+    split_forms: matmul_kernel.Forms,
 
     pub fn init(
         self: *Kernels,
@@ -372,6 +377,9 @@ pub const Kernels = struct {
         errdefer self.deinitLinear();
         const forms = matmul_kernel.quantForms(.q8_0, row_matvec_max, true);
         self.linear.set(.q8_0, try MatmulKernels.init(ctx, .q8_0, forms));
+        self.split_forms = matmul_kernel.splitForms(row_matvec_max);
+        self.split = try .init(ctx);
+        errdefer self.split.deinit();
         self.reduce_f32 = try .init(ctx, .f32);
         errdefer self.reduce_f32.deinit();
 
@@ -445,6 +453,7 @@ pub const Kernels = struct {
         self.epilogue_ffn.deinit();
         self.epilogue.deinit();
         self.reduce_f32.deinit();
+        self.split.deinit();
         self.deinitLinear();
     }
 
@@ -1083,7 +1092,7 @@ pub const Program = struct {
             .attn => "hc_attn_down_inject",
             .ffn => "hc_ffn_down_inject",
         };
-        self.matmul(cb, sets.down.get(unit), name, n, l.state, l.proj);
+        self.mixDown(cb, sets.down.get(unit), name, n, l.proj);
         self.recordMix(cb, sets.mix.get(unit), l.proj, n);
     }
 
@@ -1483,7 +1492,7 @@ pub const Program = struct {
         assert(n - first <= l.head_rows);
 
         // The output mix holds no inject output, so its down rows hold the rank alone.
-        self.matmul(cb, self.shared.out_down, "output_hc_down", n, l.state, l.rank);
+        self.mixDown(cb, self.shared.out_down, "output_hc_down", n, l.rank);
         self.recordMix(cb, self.shared.out_mix, l.rank, n);
         barrierShaderToTransfer(vkd, cb);
 
@@ -1531,6 +1540,26 @@ pub const Program = struct {
         assert(set != .null_handle);
         const shape: fused_layer_kernels.MatmulShape = .{ .rows = rows, .k = k, .n = n };
         fused_layer_kernels.recordMatmul(cb, &self.kernels.linear, .q8_0, set, name, shape);
+    }
+
+    /// A mix down matmul into `proj`: the k-split GEMM where `gemmSegments` takes it, else the
+    /// shared rule. Only these matmuls bind a binding 3 that holds the segment planes.
+    fn mixDown(
+        self: *const Program,
+        cb: vk.CommandBuffer,
+        set: vk.DescriptorSet,
+        name: []const u8,
+        rows: u32,
+        n: u32,
+    ) void {
+        const k = self.layout.state;
+        const segments = matmul_kernel.gemmSegments(rows, k, n, self.kernels.split_forms);
+        assert(segments == 1 or segments == kernels.LinearGemmSplit.segments);
+        assert(n <= self.layout.proj);
+        if (segments == 1) return self.matmul(cb, set, name, rows, k, n);
+
+        assert(set != .null_handle);
+        self.kernels.split.recordInto(cb, set, rows, k, n);
     }
 };
 

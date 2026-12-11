@@ -1,6 +1,7 @@
 //! The gated residual lines of `gpu-selftest gated`: the plain epilogue blob and the FFN epilogue
 //! blob of `gated_residual_epilogue.comp` at the Qwen4-35B-A3B shape (d 2048, 4 streams, 8
-//! picks), at a decode row and at a prefill chunk of 128 rows.
+//! picks), at a decode row and at a prefill chunk of 128 rows. Two more lines time the mix down
+//! matmul of a 128-row chunk (k 8192, n 260): the plain GEMM and the k-split GEMM.
 //!
 //! Chain. Each line records N dispatches in one submit with a barrier after each, as a step
 //! records the epilogue of each layer, and `Rate.timeChain` divides the time by N. Each dispatch
@@ -170,6 +171,27 @@ const EpilogueChain = struct {
     }
 };
 
+/// A chain of one GEMM form of the mix down matmul, a barrier after each dispatch.
+const MixDownChain = struct {
+    plain: *kernels.LinearGemm,
+    /// Null: the chain records the plain GEMM.
+    split: ?*kernels.LinearGemmSplit,
+    set: vk.DescriptorSet,
+    rows: u32,
+    dispatches: u32,
+
+    pub fn recordChain(self: MixDownChain, cb: vk.CommandBuffer) void {
+        for (0..self.dispatches) |_| {
+            if (self.split) |split| {
+                split.recordInto(cb, self.set, self.rows, state, proj_width);
+            } else {
+                self.plain.recordInto(cb, self.set, self.rows, state, proj_width);
+            }
+            rate_mod.barrierShader(self.plain.ctx, cb);
+        }
+    }
+};
+
 // -- api --------------------------------------------------------------------
 
 /// Run the chain lines of the two epilogue blobs at each row count of `line_rows`.
@@ -248,6 +270,7 @@ pub fn gatedCheck(ctx: context.Context, opts: Options) !void {
             bad += @intFromBool(!try chainLine(ctx, rate, &b, data, chain, opts.repeat));
         }
     }
+    bad += try mixDownLines(ctx, rate, &b, data, opts);
 
     try w.print("gated RESULT: {s} (lines that fail the check: {d})\n", .{
         if (bad == 0) "PASS" else "FAIL",
@@ -258,6 +281,108 @@ pub fn gatedCheck(ctx: context.Context, opts: Options) !void {
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/// The time of the mix down matmul of one chunk in each GEMM form, and its bits against the CPU
+/// fold of the split order. The split form must give those bits, and the plain form must stay in
+/// its tolerance. Returns the count of lines that fail.
+fn mixDownLines(
+    ctx: context.Context,
+    rate: *rate_mod.Rate,
+    b: *const Buffers,
+    data: Data,
+    opts: Options,
+) !u32 {
+    const w = &ctx.stdout.interface;
+    const ctxp = rate.ctx;
+    const Split = kernels.LinearGemmSplit;
+    const rows = rows_max;
+    const count = @as(usize, rows) * proj_width;
+    // The epilogue lines wrote `hn`, so the matmul input starts again from the first values.
+    try rate.upload(&b.bufs[Buffers.hn_at], @ptrCast(data.hn));
+
+    var prng: std.Random.DefaultPrng = .init(opts.seed ^ 0x5B11);
+    const r = prng.random();
+    const blocks = state / 32;
+    const weight_bytes = try ctx.arena.alloc(u8, @as(usize, proj_width) * blocks * 34);
+    for (0..@as(usize, proj_width) * blocks) |blk| {
+        const block = weight_bytes[blk * 34 ..][0..34];
+        const scale: f16 = @floatCast(0.005 + 0.02 * r.float(f32));
+        std.mem.writeInt(u16, block[0..2], @bitCast(scale), .little);
+        for (block[2..]) |*q| {
+            q.* = @bitCast(@as(i8, @intFromFloat(@round((r.float(f32) - 0.5) * 250.0))));
+        }
+    }
+    var weight = try kernels.Q80Weight.init(ctxp, weight_bytes, state, proj_width);
+    defer weight.deinit();
+
+    var plain = try kernels.LinearGemm.init(ctxp, .q8_0);
+    defer plain.deinit();
+    var split = try Split.init(ctxp);
+    defer split.deinit();
+    var out: kernels.DeviceBuffer = .{ .ctx = ctxp };
+    defer out.deinit();
+    try out.ensure(@as(u64, Split.out_planes) * count * @sizeOf(f32));
+    const oneshot = try kernels.OneShot.init(ctxp, plain.pipeline.set_layout, 4);
+    defer oneshot.deinit(ctxp);
+    const infos = [_]vk.DescriptorBufferInfo{
+        b.view(Buffers.hn_at),
+        weight.scales,
+        weight.quants,
+        .{ .buffer = out.buffer, .offset = 0, .range = out.capacity },
+    };
+    kernels.updateStorageBindings(ctxp, oneshot.desc_set, &infos);
+
+    const want = try ctx.arena.alloc(f32, count);
+    for (want, 0..) |*v, i| {
+        const row: u32 = @intCast(i / proj_width);
+        const col: u32 = @intCast(i % proj_width);
+        v.* = Split.orderedOutput(data.hn, weight_bytes, state, row, col);
+    }
+
+    var bad: u32 = 0;
+    for ([_]bool{ false, true }) |is_split| {
+        const chain: MixDownChain = .{
+            .plain = &plain,
+            .split = if (is_split) &split else null,
+            .set = oneshot.desc_set,
+            .rows = rows,
+            .dispatches = opts.chain,
+        };
+        const spread = try rate.timeChain(chain, chain.dispatches, opts.repeat);
+        const got_words = try rate.checkChain(chain, &out, count);
+        const got: []const f32 = @ptrCast(got_words);
+        var bits: u32 = 0;
+        for (got, want) |g, x| {
+            bits += @intFromBool(@as(u32, @bitCast(g)) != @as(u32, @bitCast(x)));
+        }
+
+        const err = relErr(got, want);
+        const ok = if (is_split) bits == 0 else err <= Split.q8_0.tolerance.relative;
+        bad += @intFromBool(!ok);
+        try w.print(
+            "gated form={s} k={d} n={d} rows={d} segments={d} chain={d} chain_us_min={d:.2} " ++
+                "chain_us_med={d:.2} chain_us_max={d:.2} bits_vs_ordered={d} " ++
+                "rel_max_vs_cpu={e:.2} check={s}\n",
+            .{
+                if (is_split) "mix_down_split" else "mix_down_plain",
+                state,
+                proj_width,
+                rows,
+                if (is_split) Split.segments else 1,
+                chain.dispatches,
+                spread.min_ns / 1000.0,
+                spread.median_ns / 1000.0,
+                spread.max_ns / 1000.0,
+                bits,
+                err,
+                if (ok) "ok" else "BAD",
+            },
+        );
+        try w.flush();
+    }
+
+    return bad;
+}
 
 /// The push block of the write back of a unit: the unit value of each row from `a`, or from the
 /// expert sum and the shared expert in the FFN form.

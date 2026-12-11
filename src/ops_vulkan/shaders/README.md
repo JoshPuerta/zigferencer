@@ -27,6 +27,7 @@ that kernels include.
 | `linear_q8_0_subgroup.comp` | The reduce matvec with a subgroup sum. |
 | `linear_q8_0_batch.comp` | The Q8_0 batched matmul for prefill. |
 | `linear_q8_0_gemm.comp` | The tiled Q8_0 GEMM for prefill. |
+| `linear_gemm_split_sum.comp` | The ordered sum of the k-segment planes of the split Q8_0 GEMM, which compiles `linear_q8_0_gemm.comp` with `K_SPLIT`. |
 | `linear_q4_0_reduce.comp` | The Q4_0 matvec with one workgroup per output. |
 | `linear_q4_0_batch.comp` | The Q4_0 batched matmul. |
 | `linear_q2_0_span.comp` | The Q2_0 matvec of 1 to 8 rows in one dispatch: each wave owns 4 outputs over a span of code words. |
@@ -80,7 +81,7 @@ that a runner swaps by shape.
 | Grouped expert family | `linear_iq2_xxs_group.comp`, `linear_iq4_nl_group.comp`, `linear_q2_0_span.comp` with `GROUPED` | The expert linears over the pairs of a step, one group slot on the grid y axis | `build.zig` | `LinearGroup` |
 | MoE routing | `moe_topk.comp`, `moe_groups.comp` | The picks of each row, and the pairs sorted by expert | `build.zig` | `MoeTopK`, `MoeGroups` |
 | Inkling-2 row kernels | `inkling_*.comp`, `moe_sum_conv.comp` | The ops of a visit around the matmuls, over every row of a step | `build.zig` | `InklingMix`, `InklingGate`, `InklingControl`, `InklingPrep`, `InklingConvRes`, `MoeSumConv` |
-| Batch matmul family | `linear_q8_0_batch.comp`, `linear_q8_0_gemm.comp`, `linear_q4_0_batch.comp`, `linear_q2_0_batch.comp` | The same matmul with a row count `b` | `build.zig` | `LinearBatch`, `LinearGemm` |
+| Batch matmul family | `linear_q8_0_batch.comp`, `linear_q8_0_gemm.comp`, `linear_gemm_split_sum.comp`, `linear_q4_0_batch.comp`, `linear_q2_0_batch.comp` | The same matmul with a row count `b` | `build.zig`, `table_gated.zig` | `LinearBatch`, `LinearGemm`, `LinearGemmSplit` |
 | Attention family | `attention*.comp` | A resident pass, or a split pass and a merge | `build.zig` | `Attention`, `AttentionBatch`, `AttentionMultiStream`, `AttentionSplit`, `InklingAttention` |
 | GDN family | `gdn_*.comp` | The decode step, or the three chunked prefill passes | `build.zig` | `GdnDecode`, `GdnChunkParallel` |
 | Rotation | `hadamard_rotate.comp`, `hadamard_block.glsl` | One pass after the op that writes the input of a folded weight | `build.zig` | `HadamardRotate` |

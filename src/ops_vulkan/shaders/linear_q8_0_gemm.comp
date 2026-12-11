@@ -4,7 +4,8 @@
 //   This is the prefill matmul for a chunk of many rows. It has the storage bindings and the
 //   push constants of `linear_q8_0_batch.comp`, so the runner swaps one for the other at
 //   `recordInto`. The two kernels differ in their mapping. This one is built for occupancy.
-//   The variant `linear_q2_0_gemm` compiles this source with `W_Q2_0` and reads Q2_0 weights.
+//   Variants: `linear_q2_0_gemm` (`W_Q2_0`) reads Q2_0 weights. `linear_q8_0_gemm_split`
+//   (`K_SPLIT`) gives each workgroup one k segment of a tile, for a grid of few tiles.
 //
 // Math
 //   C[B, N] = A[B, K] @ dequant(W[N, K])^T, with A and C in f32:
@@ -22,7 +23,7 @@
 //   visits in a row read the same 8 words. A short last group (K % 512 != 0) keeps the order.
 //
 // Schedule
-//   grid       (ceil(N / BN), ceil(B / BM), 1)
+//   grid       (ceil(N / BN), ceil(B / BM), 1), and SEGMENTS on z under K_SPLIT
 //   workgroup  256 lanes, 16 x 16. One BM x BN output tile, BM = 64 rows by BN = 64 columns.
 //   lane       Lane (tx, ty) owns TM x TN = 4 x 4 outputs: the rows ty * 4 + m and the columns
 //              tx + 16 * nn, for m, nn < 4.
@@ -57,8 +58,7 @@
 //     Bs  [BK][BN + LDS_PAD] f32   8320 bytes   the dequantized W tile, one pad word per k
 //
 //   Each W tile loads once per workgroup, and every one of the BM rows reuses it. A b-token
-//   prefill streams the weights ceil(b / BM) times: 2 at b = 128, against 8 for the batch kernel
-//   at B_TILE = 16.
+//   prefill streams the weights ceil(b / BM) times: 2 at b = 128.
 //
 // Hardware
 //   Waves: 256 lanes are 8 wave32 waves.
@@ -70,26 +70,25 @@
 //   Pass 1: such a wave loads 32 adjacent words of one A row, so the loads coalesce.
 //   Pass 2: such a wave loads 8 adjacent quant words for each of 4 outputs, and 4 scales.
 //   Under W_Q2_0 it loads 8 adjacent code words of 8 outputs at the first of 4 visits.
-//   Banks: LDS has 32 banks of 4 bytes, so a word at index i sits in bank i % 32. The
-//   stride 65 puts the staging stores of one wave in 32 banks. At stride 64 the stores of pass 1
-//   all hit one bank.
+//   Banks: LDS has 32 banks of 4 bytes, so a word at index i sits in bank i % 32. The stride 65
+//   puts the staging stores of one wave in 32 banks. At stride 64 they all hit one bank.
 //   Pass 3: the 16 lanes tx of one wave read 16 adjacent Bs words, so they hit 16 banks.
 //   Pass 4: one store of the 16 lanes tx writes 16 adjacent words of one output row.
 //   Tails: every lane reaches each barrier, because a row or column past the tail zero-fills.
 //
 // Numerics
-//   Tolerance: `LinearGemm.Quant.q8_0` declares `.relative = 2e-4`, and `LinearGemm.Quant.q2_0`
-//   declares `.relative = 2e-4`. The micro-tile accumulation reorders the reduction, and no
-//   `precise` marks it, so the device compiler can fuse a multiply and an add into an FMA.
+//   Tolerance: `LinearGemm.Quant.q8_0` declares `.relative = 2e-4`, and so does the Q2_0 quant.
+//   No `precise` marks the plain form, so a compiler can fuse a multiply and an add into an FMA.
 //   Order: each output has one accumulator, k ascends, and each term adds as `acc + a * b`. The
-//   LDS layout and the lane map move values between words and lanes, and change no term.
-//   Under W_Q2_0 the k-tiles add in the visit order, and k ascends inside a k-tile.
+//   LDS layout and the lane map change no term. Under W_Q2_0 the k-tiles add in the visit order.
+//   K_SPLIT: every float op is precise. Workgroup z sums the k-tiles z * T to z * T + T - 1 in the
+//   order above, T = ceil(K / (BK * SEGMENTS)), and `linear_gemm_split_sum` adds the z planes.
 //
 // Bindings
 //   0     readonly   f32   input[B * k]
 //   1     readonly   f16   scales[(k / 32) * n], under W_Q2_0 scales[(k / 64) * n]
 //   2     readonly   uint  quants_packed[(k / 4) * n], under W_Q2_0 codes[(k / 16) * n]
-//   3     writeonly  f32   out[B * n]
+//   3     writeonly  f32   out[B * n], under K_SPLIT plane z + 1 of out[(1 + SEGMENTS) * B * n]
 //   push  uint b, uint k, uint n
 //
 // Defines
@@ -98,6 +97,7 @@
 //   BK       k values of one k-tile, one Q8_0 block, from `limits.gemm_k_tile`
 //   LDS_PAD  pad words after each k of As and Bs, from `limits.gemm_lds_pad`
 //   W_Q2_0   the Q2_0 weight form, set by the variant `linear_q2_0_gemm` alone
+//   K_SPLIT  the k-split form with SEGMENTS from `limits.gemm_split_segments`
 
 #version 450
 #extension GL_EXT_shader_16bit_storage : require
@@ -107,6 +107,9 @@
 // The host grid arithmetic and LDS check read the same values from the shader table.
 #if !defined(BM) || !defined(BN) || !defined(BK) || !defined(LDS_PAD)
 #error "BM, BN, BK, and LDS_PAD must come from the build (the vulkan_shaders table)"
+#endif
+#if defined(K_SPLIT) && (defined(W_Q2_0) || !defined(SEGMENTS))
+#error "K_SPLIT needs SEGMENTS and the Q8_0 weight form"
 #endif
 #define TM 4u
 #define TN 4u
@@ -180,7 +183,11 @@ void main() {
     uint blocks_per_output = K / BK;  // scales: blocks per output
     uint words_per_output = K / 4u;   // quants: u32 words per output, 4 i8 each
 
+#ifdef K_SPLIT
+    precise float acc[TM][TN];
+#else
     float acc[TM][TN];
+#endif
     for (uint m = 0u; m < TM; m++) {
         for (uint nn = 0u; nn < TN; nn++) {
             acc[m][nn] = 0.0;
@@ -194,7 +201,18 @@ void main() {
     // The 2 code words of this lane for the current c of a full group.
     uint held[2] = uint[2](0u, 0u);
 #endif
-    for (uint kt = 0u; kt < num_k_tiles; kt++) {
+#ifdef K_SPLIT
+    // Workgroup z walks one segment of the k-tiles. A segment past the last k-tile is empty.
+    uint seg_tiles = (num_k_tiles + SEGMENTS - 1u) / SEGMENTS;
+    uint kt_first = min(gl_WorkGroupID.z * seg_tiles, num_k_tiles);
+    uint kt_end = min(kt_first + seg_tiles, num_k_tiles);
+#define KT_FIRST kt_first
+#define KT_END kt_end
+#else
+#define KT_FIRST 0u
+#define KT_END num_k_tiles
+#endif
+    for (uint kt = KT_FIRST; kt < KT_END; kt++) {
 #ifdef W_Q2_0
         uint k_base = tile_at(kt, full) * BK;
 #else
@@ -271,7 +289,12 @@ void main() {
 
             for (uint e = 0u; e < 4u; e++) {
                 int qi = bitfieldExtract(int(word), int(e * 8u), 8);
+#ifdef K_SPLIT
+                precise float value = scale * float(qi);
+                Bs[wq * 4u + e][c] = value;
+#else
                 Bs[wq * 4u + e][c] = scale * float(qi);
+#endif
             }
         }
 #endif
@@ -307,7 +330,11 @@ void main() {
             uint col = bn_base + (tx + nn * LANES_X);
             if (col >= N) continue;
 
+#ifdef K_SPLIT
+            out_buf.data[(1u + gl_WorkGroupID.z) * B * N + row * N + col] = acc[m][nn];
+#else
             out_buf.data[row * N + col] = acc[m][nn];
+#endif
         }
     }
 }

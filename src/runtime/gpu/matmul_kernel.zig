@@ -60,6 +60,8 @@ pub const Forms = struct {
     span: bool,
     /// The quant holds a GEMM kernel.
     gemm: bool,
+    /// The matmul offers the k-split GEMM. Only `splitForms` sets it.
+    split: bool = false,
 };
 
 // -- api --------------------------------------------------------------------
@@ -129,6 +131,34 @@ pub fn matmulKernel(rows: u32, forms: Forms) MatmulKernel {
     if (choice == .reduce) assert(!forms.span);
     if (choice == .gemm) assert(forms.gemm);
     return choice;
+}
+
+/// The Q8_0 forms of a matmul that offers the k-split GEMM. The Qwen4 runner takes them for its
+/// mix down matmuls alone, so no other matmul changes its bits.
+pub fn splitForms(row_matvec_max: u32) Forms {
+    var forms = quantForms(.q8_0, row_matvec_max, true);
+    assert(forms.gemm);
+    assert(!forms.split);
+    forms.split = true;
+    return forms;
+}
+
+/// The k segments of a matmul of `rows` x `k` x `n`: `limits.gemm_split_segments` for a split
+/// GEMM of at most `gemm_split_grid_max` tiles and two k-tiles for each segment, else 1. The count
+/// reads the shape alone, so a shape has one summation order on every device.
+pub fn gemmSegments(rows: u32, k: u32, n: u32, forms: Forms) u32 {
+    assert(k >= 1);
+    assert(n >= 1);
+    if (!forms.split) return 1;
+    if (matmulKernel(rows, forms) != .gemm) return 1;
+
+    const grid = limits.gemmTileCount(n, limits.gemm_n_tile) *
+        limits.gemmTileCount(rows, limits.gemm_m_tile);
+    const k_tiles = k / limits.gemm_k_tile;
+    assert(grid >= 1);
+    if (grid > limits.gemm_split_grid_max) return 1;
+    if (k_tiles < 2 * limits.gemm_split_segments) return 1;
+    return limits.gemm_split_segments;
 }
 
 // -- tests ------------------------------------------------------------------
@@ -345,5 +375,54 @@ test "verify run: every trunk matmul of Qwen takes a matvec for each row, on eve
         try testing.expectEqual(@as(?WeightQuant, .q4_0), block);
         const llama_block = weightQuant(llama_layer.fused_block_quants, role, .q4_0);
         try testing.expectEqual(@as(?WeightQuant, null), llama_block);
+    }
+}
+
+test "gemmSegments: only the split forms take the split, at the Qwen4 mix down shapes" {
+    // The Q8_0 and Q2_0 matrices of the registered model files with k >= 1024 and n <= 1024, as
+    // { k, n }. Each fits the shape rule at some GEMM row count, so the forms alone keep the bits.
+    const small_n = [_][2]u32{
+        .{ 2048, 16 },  .{ 2048, 64 },   .{ 2048, 512 }, .{ 2304, 24 },   .{ 2304, 32 },
+        .{ 2304, 384 }, .{ 2304, 1024 }, .{ 4096, 32 },  .{ 4096, 1024 }, .{ 4608, 64 },
+        .{ 1536, 576 }, .{ 5120, 1024 }, .{ 8192, 256 }, .{ 8192, 260 },
+    };
+    // The mix down matmuls of Qwen4 and of its device-shaped test file, as { k, n }.
+    const mix_down = [_][2]u32{ .{ 8192, 260 }, .{ 8192, 256 }, .{ 1024, 260 }, .{ 1024, 256 } };
+    const segments = limits.gemm_split_segments;
+    for (limits.row_matvec_max_by_driver.values) |row_max| {
+        for (std.enums.values(WeightQuant)) |quant| {
+            for ([_]bool{ false, true }) |gemm| {
+                const forms = quantForms(quant, row_max, gemm);
+                for (small_n) |s| {
+                    var rows: u32 = 1;
+                    while (rows <= attn_split.max_plan_rows) : (rows += 1) {
+                        try testing.expectEqual(1, gemmSegments(rows, s[0], s[1], forms));
+                    }
+                }
+            }
+        }
+
+        const split = splitForms(row_max);
+        var rows: u32 = 1;
+        while (rows <= attn_split.max_plan_rows) : (rows += 1) {
+            const on_gemm = matmulKernel(rows, split) == .gemm;
+            const tiles_m = limits.gemmTileCount(rows, limits.gemm_m_tile);
+            for (mix_down) |s| {
+                const tiles = limits.gemmTileCount(s[1], limits.gemm_n_tile) * tiles_m;
+                const want = if (on_gemm and tiles <= limits.gemm_split_grid_max) segments else 1;
+                try testing.expectEqual(want, gemmSegments(rows, s[0], s[1], split));
+            }
+
+            // A walk of fewer than two k-tiles for each segment keeps the plain grid.
+            const short_k = (2 * segments - 1) * limits.gemm_k_tile;
+            try testing.expectEqual(1, gemmSegments(rows, short_k, 260, split));
+        }
+
+        // A chunk of the Qwen4 runner, 64 to 128 rows, splits each mix down matmul.
+        for ([_]u32{ 64, 100, 128 }) |chunk| {
+            for (mix_down) |s| {
+                try testing.expectEqual(segments, gemmSegments(chunk, s[0], s[1], split));
+            }
+        }
     }
 }

@@ -139,6 +139,7 @@ pub const LinearSpan = linear.LinearSpan;
 pub const LinearQ80Subgroup = linear.LinearQ80Subgroup;
 pub const LinearBatch = linear.LinearBatch;
 pub const LinearGemm = linear.LinearGemm;
+pub const LinearGemmSplit = linear.LinearGemmSplit;
 
 // The MoE kernels: the router top k, the expert groups, and the grouped expert linears over
 // their plane weights.
