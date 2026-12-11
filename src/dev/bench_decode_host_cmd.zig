@@ -191,7 +191,7 @@ fn runFused(ctx: context.Context, pub_name: ?[]const u8, opt: Opt) !void {
     defer loaded.close();
     try family.checkGpuRunner(loaded.card.arch);
 
-    const ceiling = limits.contextCeiling(loaded.card.context_length, model.context_limit);
+    const ceiling = limits.contextCeiling(loaded.card.context_length, model.window.fused.ceiling);
     const window = windowFor(opt.pos, opt.reps);
     if (window > ceiling) {
         return args.fail(

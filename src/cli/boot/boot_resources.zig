@@ -201,7 +201,7 @@ pub fn entryOf(model: *const registry.Model) resolve_mod.Entry {
         .pub_name = model.pub_name,
         .chat_template_kind = model.chat_template_kind,
         .kv_dtype_default = model.kv_dtype_default,
-        .context_limit = model.context_limit,
+        .window = model.window,
     };
 }
 
@@ -260,7 +260,7 @@ pub fn fusedDraftRows(
     });
 }
 
-/// Log the RAM plan of the all-host placement, or refuse.
+/// Log the RAM plan and the sparse attention lines of the all-host placement, or refuse.
 pub fn hostRamPlan(
     io: Io,
     device_input: *const PendingDeviceResolve,
@@ -282,7 +282,10 @@ pub fn hostRamPlan(
         resources,
     );
     switch (result) {
-        .ok => |host| boot_lines.logRamPlan(host.ram_plan, false),
+        .ok => |host| {
+            boot_lines.logRamPlan(host.ram_plan, false);
+            boot_lines.logSparseHost(device_input.card, kv_dtype, host.plan);
+        },
         .refused => |r| return boot_lines.refuse(io, device_input.entry.pub_name, r),
     }
 }
@@ -519,7 +522,7 @@ fn measureFused(
     for (std.enums.values(dtype.KvDtype)) |d| {
         m.scratch.set(d, Family.Fused.scratchVramBytes(card, d));
         const runner_caps = try figure(Family.Fused.kvCaps(loaded, ceiling, 0, .other, 1, d));
-        const resolve_caps = resolve_mod.caps(card, m.*, 0, .other, ceiling, 1, d);
+        const resolve_caps = resolve_mod.caps(card, m.*, 0, .other, ceiling, null, 1, d);
         std.debug.assert(std.meta.eql(resolve_caps, runner_caps));
     }
 }

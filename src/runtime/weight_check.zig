@@ -311,7 +311,6 @@ fn stageBound(
         .pub_name = "test",
         .chat_template_kind = chat_kind,
         .kv_dtype_default = .f32,
-        .context_limit = null,
     };
     // A zero GPU layer count keeps the boot on the host in a fused build too.
     const input: resolve.Input = .{ .engine = .{ .max_seq = 16, .gpu_layers = .{ .count = 0 } } };

@@ -455,7 +455,7 @@ Boot resolution (`src/resolve/` + `src/core/kv_budget.zig` and its files under `
 
 Two rules govern window sizing:
 
-- **Default windows adapt:** When `--max-seq` is omitted, the planner derives a window from `limits.run_session_kv_bytes` (2 GiB) or `limits.serve_session_kv_bytes` (128 MiB). If a GPU buffer limit is tighter than the default, the planner shrinks the default window automatically to the widest multiple of 256 that fits. On the whole-model fused placement, a tighter VRAM budget also shrinks it to the widest window that fits.
+- **Default windows adapt:** When `--max-seq` is omitted, the planner derives a window from `limits.run_session_kv_bytes` (2 GiB) or `limits.serve_session_kv_bytes` (128 MiB). A registry entry can name the default window of a placement in its place: Qwen4 takes 16384 positions on the CPU runner. If a GPU buffer limit is tighter than the default, the planner shrinks the default window automatically to the widest multiple of 256 that fits. On the whole-model fused placement, a tighter VRAM budget also shrinks it to the widest window that fits.
 - **Explicit `--max-seq` is a request:** If the user names `--max-seq`, the engine either honors it or refuses at boot and prints the largest window that would fit. Silently clamping a requested window would break clients sizing prompts against it. (When `--vram-slots` is also set, `--max-seq` acts as a cap on the VRAM-derived window, logging a warning if VRAM holds less.)
 
 VRAM preflight reserves headroom for driver overhead, fragmentation, and staging buffers using `limits.vram_shares`: **7/8** of free VRAM (`VK_EXT_memory_budget`) on every driver but one, and **3/4**, a heuristic from one measured setup, on the WSL2 Vulkan-on-D3D12 (Mesa Dozen) translation layer. Host RAM preflight (`kv_budget.planRam`) checks against **7/8** of available host RAM.
@@ -884,7 +884,7 @@ the time of the draft steps.
 | **KV cache** | Stored key and value vectors from earlier positions so attention layers avoid recomputing them during decode. |
 | **Layer kernel set** | The 10-method interface (`norm`, `project`, `qkNorm`, `rope`, `kvCommit`, `attention`, `gate`, `residual`, `swiglu`, `gdn`) called by `llama_layer` and `qwen_layer`. |
 | **Logits** | Raw unnormalized vocabulary scores emitted by `lm_head` before sampling. |
-| **Model ceiling** | Maximum sequence length allowed for a model: its GGUF context length capped by `limits.max_model_ctx` (262,144) and any registry `context_limit`. |
+| **Model ceiling** | Maximum sequence length allowed for a model: its GGUF context length capped by `limits.max_model_ctx` (262,144) and the ceiling that the registry window rule names for the placement: the CPU runner, or the fused GPU runner. |
 | **Next-token block** | A full-attention layer after the trunk of a Qwen3.5 file that predicts a next token from a token and the hidden row of the trunk at the position before it. The CPU runner and the fused GPU runner run it to propose the drafts of a draft round. |
 | **Placement** | Where a model's layers execute: `cpu`, `fused` (all GPU), or `hybrid` (CPU prefix + GPU suffix). |
 | **Prefill** | Initial prompt-processing phase, executed in chunks of tokens (compute/throughput bound). |

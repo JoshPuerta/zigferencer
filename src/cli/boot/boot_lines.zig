@@ -2,7 +2,13 @@
 //! message of each `resolve` refusal. Every line keeps the `serve` log scope.
 //!
 //! Window source. A named window comes from the flag. A default at the model ceiling comes from
-//! the ceiling. A default below it comes from the session byte budget.
+//! the ceiling. A default below it comes from the registry entry when the entry names one, and
+//! else from the session byte budget.
+//!
+//! Sparse attention. A window past the dense bound of a model with an indexer gets two lines: the
+//! selection of a row, and the memory that the window costs beside the memory at the bound. On a
+//! device the second line also names the expert frames at both windows, because each position of
+//! the KV takes VRAM from the frames.
 //!
 //! Precision line. The engine holds no graph IR a reader can inspect, so `logPrecision` is where
 //! the per-site precisions become visible.
@@ -21,6 +27,7 @@ const rotation_plan = @import("../../runtime/gpu/rotation_plan.zig");
 const tensor_lookup = @import("../../runtime/tensor_lookup.zig");
 const kv_cost = @import("../../runtime/kv_cost.zig");
 const expert_frames = @import("../../core/expert_frames.zig");
+const gated_attention = @import("../../ops/gated_attention.zig");
 // The frame store resolves to `void` on a CPU build, where no runner has expert frames.
 const frame_store = if (build_options.use_vulkan_fused_ops)
     @import("../../runtime/gpu/frame_store.zig")
@@ -39,6 +46,7 @@ const ram_share = std.fmt.comptimePrint("{d}/{d}", .{
     limits.ram_usable_den,
 });
 const gib: f64 = 1024 * 1024 * 1024;
+const gb: f64 = 1e9;
 
 /// The longest line of an expert frames refusal or plan, past the model name.
 pub const frames_line_max = 512;
@@ -55,6 +63,9 @@ pub const cpu_slots_past_batch_fmt = "the CPU runner holds at most {d} slots, on
 
 /// The refusal of a `--max-seq` value out of range. It takes the model ceiling.
 pub const window_out_of_range_fmt = "--max-seq must be in 1..{d} for this model";
+
+/// The longest line of the sparse attention, past the log scope.
+pub const sparse_line_max = 256;
 
 // -- types ------------------------------------------------------------------
 
@@ -84,6 +95,35 @@ pub const DraftChoice = enum {
     plain_prompt_cache,
     /// The draft state does not fit the VRAM beside the plan, so the fused runner decodes plain.
     plain_vram,
+};
+
+/// The dense bound and the selection of a model with an indexer.
+pub const Sparse = struct {
+    /// The largest position count that the dense attention equals the definition at.
+    bound: u32,
+    /// The most positions of the selected groups.
+    budget: u32,
+    /// The positions of one group.
+    group: u32,
+};
+
+/// The memory of a window past the dense bound, and the same figures at the bound.
+pub const Trade = struct {
+    n_slots: u32,
+    window: u32,
+    bound: u32,
+    memory: union(enum) {
+        /// The KV bytes of every slot in host memory, at the window and at the bound.
+        host: struct { bytes: u64, bound_bytes: u64 },
+        /// The KV bytes of every slot in device memory at the window, and the expert frames.
+        device: struct {
+            bytes: u64,
+            frames: u32,
+            bound_frames: u32,
+            host_visible: u64,
+            bound_host_visible: u64,
+        },
+    },
 };
 
 /// The flags of the prefix cache that a serve boot names.
@@ -132,6 +172,10 @@ pub fn refuse(io: Io, name: []const u8, r: resolve_mod.Refusal) anyerror {
             window_out_of_range_fmt,
             .{ceiling},
         ),
+        .window_past_gpu => |p| {
+            var buf: [frames_line_max]u8 = undefined;
+            return args.fail(io, "{s}", .{windowPastGpuLine(&buf, p)});
+        },
         .draft_max_out_of_range => |n| return args.fail(
             io,
             "--draft-max {d} is past the bound. Use 0 to {d}",
@@ -270,6 +314,25 @@ pub fn refuse(io: Io, name: []const u8, r: resolve_mod.Refusal) anyerror {
             return error.VramBudgetExceeded;
         },
     }
+}
+
+/// The refusal line of a `--max-seq` value past the GPU ceiling and inside the CPU ceiling. It
+/// names the CPU placement, which holds the longer window.
+pub fn windowPastGpuLine(
+    buf: *[frames_line_max]u8,
+    p: @FieldType(resolve_mod.Refusal, "window_past_gpu"),
+) []const u8 {
+    assert(p.window > p.ceiling);
+    assert(p.window <= p.cpu_ceiling);
+    // A bench refuses a zero count, so only a CPU build measures the CPU placement.
+    const remedy = if (p.kind == .bench) "Use a CPU build" else "Add --gpu-layers 0";
+    return std.fmt.bufPrint(
+        buf,
+        "--max-seq {d} is past the {d} positions that the GPU runner of this model holds. The " ++
+            "CPU runner holds up to {d} positions. {s} to run on the CPU, or lower --max-seq " ++
+            "to {d}",
+        .{ p.window, p.ceiling, p.cpu_ceiling, remedy, p.ceiling },
+    ) catch unreachable;
 }
 
 /// The refusal line of a model whose experts do not all fit the plan line. It names the flag
@@ -505,6 +568,87 @@ pub fn logClamp(c: device_placement.Clamp) void {
     });
 }
 
+/// The sparse attention of `card`, or null for a card with no indexer.
+pub fn sparseOf(card: loader.ModelCard) ?Sparse {
+    const q = card.qwen4 orelse return null;
+    const ix = q.indexer;
+    const out: Sparse = .{
+        .bound = gated_attention.denseMaxPositions(ix.budget, ix.group),
+        .budget = ix.budget,
+        .group = ix.group,
+    };
+    assert(out.bound >= out.budget);
+    assert(out.budget % out.group == 0);
+    return out;
+}
+
+/// The line of the selection of a row past the dense bound.
+pub fn sparseLine(buf: *[sparse_line_max]u8, s: Sparse) []const u8 {
+    assert(s.group >= 1);
+    assert(s.budget % s.group == 0);
+    return std.fmt.bufPrint(
+        buf,
+        "attention: sparse past {d} positions. A row reads the {d} best groups of {d} " ++
+            "positions and the open group",
+        .{ s.bound, s.budget / s.group, s.group },
+    ) catch unreachable;
+}
+
+/// The line of the memory that a window past the dense bound costs. The device form names the
+/// expert frames, because they are what a longer window takes from the step time.
+pub fn tradeLine(buf: *[frames_line_max]u8, t: Trade) []const u8 {
+    assert(t.n_slots >= 1);
+    assert(t.window > t.bound);
+    const plural = if (t.n_slots == 1) "" else "s";
+    return switch (t.memory) {
+        .host => |h| std.fmt.bufPrint(
+            buf,
+            "window trade: {d} slot{s} x {d} positions = {d} MiB of host memory, {d} MiB at " ++
+                "{d} positions",
+            .{ t.n_slots, plural, t.window, h.bytes / mib, h.bound_bytes / mib, t.bound },
+        ),
+        .device => |d| std.fmt.bufPrint(
+            buf,
+            "window trade: {d} slot{s} x {d} positions = {d} MiB of device memory. Device " ++
+                "frames of each layer: {d} at this window, {d} at {d} positions. Host-visible " ++
+                "memory: {d:.2} GB at this window, {d:.2} GB at {d} positions",
+            .{
+                t.n_slots,
+                plural,
+                t.window,
+                d.bytes / mib,
+                d.frames,
+                d.bound_frames,
+                t.bound,
+                @as(f64, @floatFromInt(d.host_visible)) / gb,
+                @as(f64, @floatFromInt(d.bound_host_visible)) / gb,
+                t.bound,
+            },
+        ),
+    } catch unreachable;
+}
+
+/// The two sparse attention lines of a host placement, when its window passes the dense bound.
+pub fn logSparseHost(card: loader.ModelCard, kv_dtype: dtype.KvDtype, plan: kv_budget.KvPlan) void {
+    const s = sparseOf(card) orelse return;
+    if (plan.window <= s.bound) return;
+
+    const total = kv_cost.costVector(card, kv_dtype).total();
+    const n: u64 = plan.n_slots;
+    var sparse_buf: [sparse_line_max]u8 = undefined;
+    var trade_buf: [frames_line_max]u8 = undefined;
+    log.info("{s}", .{sparseLine(&sparse_buf, s)});
+    log.info("{s}", .{tradeLine(&trade_buf, .{
+        .n_slots = plan.n_slots,
+        .window = plan.window,
+        .bound = s.bound,
+        .memory = .{ .host = .{
+            .bytes = n * kv_budget.perSlotBytes(total, plan.window),
+            .bound_bytes = n * kv_budget.perSlotBytes(total, s.bound),
+        } },
+    })});
+}
+
 /// The resolved count of `--gpu-layers auto`, so a log names the split that the budget chose.
 pub fn logAutoSplit(split: u32, n_layers: u32) void {
     std.debug.assert(n_layers >= 1);
@@ -537,6 +681,16 @@ pub fn logPrecision(loaded: *const loader.Loaded, kv_dtype: dtype.KvDtype) void 
 /// here, because the clamp line logged it.
 pub fn logSessionWindow(w: SessionWindow) void {
     if (w.device_clamped) return;
+
+    if (w.flag == null and w.base < w.ceiling) {
+        if (w.model_default) |d| {
+            assert(d == w.base);
+            log.info("kv window: {d} positions, the default of the model (model ceiling {d})", .{
+                w.base, w.ceiling,
+            });
+            return;
+        }
+    }
 
     switch (windowSource(w.base, w.ceiling, w.flag)) {
         .flag => log.info("kv window: {d} positions, set by --max-seq (model ceiling {d})", .{
@@ -859,6 +1013,7 @@ fn weightQuantName(loaded: *const loader.Loaded) []const u8 {
 // -- tests ------------------------------------------------------------------
 
 const test_fakes = @import("../../runtime/testing/test_fakes.zig");
+const test_gguf = @import("../../runtime/testing/test_gguf.zig");
 
 test "windowSource: a flag names its window, a default names the ceiling or the budget" {
     const ceiling: u32 = 8192;
@@ -1046,4 +1201,78 @@ test "hostFramesShortLine: the line names the need, the budget, the bound, and t
     const cap_line = hostFramesShortLine(&buf, .{ .need = heap, .budget = by_cap.bytes }, by_cap);
     try std.testing.expect(std.mem.indexOf(u8, cap_line, "cap of the driver entry") != null);
     try std.testing.expect(std.mem.indexOf(u8, cap_line, "Free ") == null);
+}
+
+test "sparseLine: the dense bound, the groups of the budget, and the open group" {
+    var buf: [sparse_line_max]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "attention: sparse past 2051 positions. A row reads the 512 best groups of 4 positions " ++
+            "and the open group",
+        sparseLine(&buf, .{ .bound = 2051, .budget = 2048, .group = 4 }),
+    );
+}
+
+test "sparseOf: the bound of the indexer of the card, and null with no indexer" {
+    var card = test_gguf.qwen4Card();
+    try std.testing.expectEqual(
+        Sparse{ .bound = 11, .budget = 8, .group = 4 },
+        sparseOf(card).?,
+    );
+    card.qwen4 = null;
+    try std.testing.expect(sparseOf(card) == null);
+}
+
+test "tradeLine: the memory at this window and at the bound, and the frames on a device" {
+    var buf: [frames_line_max]u8 = undefined;
+    // The figures of one slot of the real Qwen4 file at window 16384 on a 16 GB device.
+    const device: Trade = .{
+        .n_slots = 1,
+        .window = 16_384,
+        .bound = 2051,
+        .memory = .{ .device = .{
+            .bytes = 722 * mib,
+            .frames = 126,
+            .bound_frames = 134,
+            .host_visible = 10_860_000_000,
+            .bound_host_visible = 10_190_000_000,
+        } },
+    };
+    try std.testing.expectEqualStrings(
+        "window trade: 1 slot x 16384 positions = 722 MiB of device memory. Device frames of " ++
+            "each layer: 126 at this window, 134 at 2051 positions. Host-visible memory: " ++
+            "10.86 GB at this window, 10.19 GB at 2051 positions",
+        tradeLine(&buf, device),
+    );
+
+    const host: Trade = .{
+        .n_slots = 2,
+        .window = 16_384,
+        .bound = 2051,
+        .memory = .{ .host = .{ .bytes = 1320 * mib, .bound_bytes = 160 * mib } },
+    };
+    try std.testing.expectEqualStrings(
+        "window trade: 2 slots x 16384 positions = 1320 MiB of host memory, 160 MiB at 2051 " ++
+            "positions",
+        tradeLine(&buf, host),
+    );
+}
+
+test "windowPastGpuLine: the line names the CPU ceiling and the flag that takes it" {
+    var buf: [frames_line_max]u8 = undefined;
+    const p: @FieldType(resolve_mod.Refusal, "window_past_gpu") = .{
+        .kind = .run,
+        .window = 16_384,
+        .ceiling = 2051,
+        .cpu_ceiling = 262_144,
+    };
+    try std.testing.expectEqualStrings(
+        "--max-seq 16384 is past the 2051 positions that the GPU runner of this model holds. " ++
+            "The CPU runner holds up to 262144 positions. Add --gpu-layers 0 to run on the CPU, " ++
+            "or lower --max-seq to 2051",
+        windowPastGpuLine(&buf, p),
+    );
+    var bench = p;
+    bench.kind = .bench;
+    try std.testing.expect(std.mem.indexOf(u8, windowPastGpuLine(&buf, bench), "Use a CPU build") !=
+        null);
 }

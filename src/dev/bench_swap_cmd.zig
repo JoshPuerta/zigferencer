@@ -190,7 +190,7 @@ fn runFused(ctx: context.Context, opt_in: Opt) !void {
         .ctx = ctx,
         .ctxp = ctxp,
         .loaded = &loaded,
-        .ceiling = limits.contextCeiling(loaded.card.context_length, model.context_limit),
+        .ceiling = limits.contextCeiling(loaded.card.context_length, model.window.fused.ceiling),
         .model_name = model.pub_name,
         .opt = opt,
         .w = &ctx.stdout.interface,

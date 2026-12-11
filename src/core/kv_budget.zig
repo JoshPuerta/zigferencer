@@ -41,6 +41,7 @@ pub const KvCostVector = slot_cost.KvCostVector;
 pub const KvStructure = slot_cost.KvStructure;
 pub const costModel = slot_cost.costModel;
 pub const slotSpanBytes = slot_cost.slotSpanBytes;
+pub const perSlotBytes = slot_cost.perSlotBytes;
 
 // The slot plan, its caps, its request, and its windows.
 pub const Caps = kv_plan.Caps;
@@ -52,6 +53,7 @@ pub const planFits = kv_plan.planFits;
 pub const slotSize = kv_plan.slotSize;
 pub const defaultWindow = kv_plan.defaultWindow;
 pub const defaultWindows = kv_plan.defaultWindows;
+pub const defaultWindowsOf = kv_plan.defaultWindowsOf;
 pub const fitWindow = kv_plan.fitWindow;
 pub const largestFittingWindow = kv_plan.largestFittingWindow;
 pub const windowCeil = kv_plan.windowCeil;

@@ -462,9 +462,10 @@ fn serveFused(
     const ram_plan = try boot_lines.logFused(ctx.io, name, f, false, b.kvRamNamed(), kv_dtype);
 
     const plan = f.plan;
-    const ceiling = b.plan.window.ceiling;
+    const window = b.plan.window;
     const cost = kv_budget.costModel(b.loaded.card.kvShape(), kv_dtype);
-    std.debug.assert(f.caps.serve_default == kv_budget.defaultWindows(cost, ceiling).serve);
+    const defaults = kv_budget.defaultWindowsOf(cost, window.ceiling, window.model_default);
+    std.debug.assert(f.caps.serve_default == defaults.serve);
 
     // A runner with frame needs takes the frame plan of the placement. Serve decodes plain.
     const frames = try boot_resources.framesOption(
@@ -525,6 +526,7 @@ fn serveCpu(
         b.prefixFlags(),
         kv_dtype,
     );
+    boot_lines.logSparseHost(b.loaded.card, kv_dtype, placement.plan);
     const t_init = Io.Clock.Timestamp.now(ctx.io, .awake);
     const plan = placement.plan;
 

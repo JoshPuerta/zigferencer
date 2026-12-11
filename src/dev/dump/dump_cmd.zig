@@ -853,7 +853,6 @@ fn modelPath(ctx: context.Context, name: ?[]const u8) !ModelPath {
                 .pub_name = n,
                 .chat_template_kind = .llama3,
                 .kv_dtype_default = .f32,
-                .context_limit = null,
             };
             return .{ .path = n, .prefault = true, .entry = entry };
         }
@@ -2007,7 +2006,6 @@ test "gpuPlace: a GPU dump of a Qwen4 file boots through the placement at each f
         .pub_name = "qwen4-device",
         .chat_template_kind = .llama3,
         .kv_dtype_default = .f32,
-        .context_limit = null,
     };
 
     // The file fits the software device, so the default and `auto` keep every expert there.

@@ -300,6 +300,19 @@ pub fn defaultWindows(cost: KvCostModel, ceiling: u32) DefaultWindows {
     return windows;
 }
 
+/// Both default windows of one model under its ceiling, when `fixed` is the default window that
+/// the registry entry names for the placement. A fixed default names both windows. Null keeps the
+/// session byte budgets.
+pub fn defaultWindowsOf(cost: KvCostModel, ceiling: u32, fixed: ?u32) DefaultWindows {
+    std.debug.assert(ceiling >= 1);
+    std.debug.assert(ceiling <= limits.max_model_ctx);
+
+    const window = fixed orelse return defaultWindows(cost, ceiling);
+    std.debug.assert(window >= 1);
+    std.debug.assert(window <= ceiling);
+    return .{ .run = window, .serve = window };
+}
+
 /// The widest window, at most `window`, that the derived budget holds for `n_slots` slots. The
 /// result floors at `min_window`, so a budget below the floor still gets it, and the preflight
 /// then refuses it.

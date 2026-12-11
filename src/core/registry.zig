@@ -2,10 +2,10 @@
 //! models the engine is verified against.
 //!
 //! Entries. Each entry carries the on-disk path, the HF resolve URL, the chat-template family the
-//! model expects, the KV dtype it is verified at, and a lower context ceiling where the file cannot
-//! support its declared context. `fetch <pub_name>` and the run, inspect, and bench commands
-//! resolve a short name through it. An ad-hoc download uses `fetch <org>/<repo>/<file>` (see
-//! `cli/fetch_cmd.zig`) and does not appear here.
+//! model expects, the KV dtype it is verified at, and the window rule of each placement where the
+//! file or a runner cannot support its declared context. `fetch <pub_name>` and the run, inspect,
+//! and bench commands resolve a short name through it. An ad-hoc download uses
+//! `fetch <org>/<repo>/<file>` (see `cli/fetch_cmd.zig`) and does not appear here.
 //!
 //! Models store. `ZIGFERENCER_MODELS_DIR` names a secondary store on another disk, such as
 //! `/data/big/models`. The per-model subdirectory (`<org>_<repo>/`) goes underneath it. Reads
@@ -62,7 +62,7 @@ const models = [_]Model{
         .chat_template_kind = .llama3,
         // The file declares 131072 positions but carries no llama3 RoPE factors, so positions
         // past the original 8192 context are outside its training.
-        .context_limit = 8192,
+        .window = .both(.{ .ceiling = 8192 }),
     },
     // Qwen3.5 hybrid models. The 2B is the correctness target, the 9B the measurement target.
     // Only k-quants and Q8_0 ship, with no Q4_0.
@@ -193,8 +193,9 @@ const models = [_]Model{
     // A mixture of experts with residual streams, sparse attention, and an n-gram table, in two
     // shard files. The second shard holds the n-gram table alone. The URL pins one repo commit.
     // A step reads 8 of 256 experts and 16 table entries a layer, and the file is larger than the
-    // RAM of a common host, so the load reads no page in advance. The dense attention of the CPU
-    // runner equals the definition up to 2051 positions, the window ceiling.
+    // RAM of a common host, so the load reads no page in advance. Only the CPU runner passes the
+    // dense bound of 2051 positions. A position costs KV memory, and on the device it takes
+    // expert frames, so the default windows stay low.
     .{
         .pub_name = "Qwen4-35B-A3B-UD-Q4_K_XL",
         .local_path = "unsloth_Qwen4-35B-A3B-GGUF",
@@ -202,10 +203,24 @@ const models = [_]Model{
         .shard_count = 2,
         .download_url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
         .chat_template_kind = .{ .chatml_qwen4 = .on },
-        .context_limit = 2051,
+        .window = .{
+            .cpu = .{ .ceiling = 262_144, .default = 16_384 },
+            .fused = .{ .ceiling = 2051, .default = 2051 },
+        },
         .prefault = false,
     },
 };
+
+// A default past its ceiling makes every no-flag boot refuse, so the build refuses it.
+comptime {
+    for (models) |m| {
+        for ([_]PlacementWindow{ m.window.cpu, m.window.fused }) |w| {
+            const default = w.default orelse continue;
+            std.debug.assert(default >= 1);
+            std.debug.assert(default <= w.ceiling orelse limits.max_model_ctx);
+        }
+    }
+}
 
 // The card values cross the wire in every `hello_ack`, and the client
 // decoder applies the wire guards to them. A card outside the guards makes
@@ -263,6 +278,37 @@ pub const Candidates = struct {
     }
 };
 
+/// The placement that a window rule applies to. `fused` is every boot that opens a device.
+pub const Placement = enum { cpu, fused };
+
+/// The window bounds of one placement. A null field keeps the rule that every model takes.
+pub const PlacementWindow = struct {
+    /// A lower window ceiling than the declared context. `limits.contextCeiling` applies it.
+    ceiling: ?u32 = null,
+    /// The window of a boot with no `--max-seq`, at most the ceiling. Null takes the window that
+    /// the session byte budget holds.
+    default: ?u32 = null,
+};
+
+/// The window rule of a model for each placement. A runner that cannot reach the context of the
+/// file on one placement states its own bounds here, and no boot code names the model.
+pub const WindowRule = struct {
+    cpu: PlacementWindow = .{},
+    fused: PlacementWindow = .{},
+
+    /// One rule for both placements.
+    pub fn both(w: PlacementWindow) WindowRule {
+        return .{ .cpu = w, .fused = w };
+    }
+
+    pub fn of(self: WindowRule, placement: Placement) PlacementWindow {
+        return switch (placement) {
+            .cpu => self.cpu,
+            .fused => self.fused,
+        };
+    }
+};
+
 /// Static descriptor for a model the engine knows how to fetch and run.
 /// All fields are string slices into the binary's read-only data.
 pub const Model = struct {
@@ -282,9 +328,8 @@ pub const Model = struct {
     /// The KV dtype this model is verified at when no flag names one. A change re-anchors that
     /// model's no-flag token hashes.
     kv_dtype_default: dtype.KvDtype = .f32,
-    /// A lower window ceiling than the declared context. Null keeps it. `limits.contextCeiling`
-    /// applies it.
-    context_limit: ?u32 = null,
+    /// The window ceiling and the default window of each placement.
+    window: WindowRule = .{},
     /// The sampling the model card recommends. Null keeps a client greedy.
     sampling: ?SamplingCard = null,
     /// The load reads every page of the file before the first step, so a step takes no page
@@ -419,10 +464,16 @@ test "the KV and context defaults match each entry's verification record" {
         "Qwen3.5-2B-Q8_0",
         "Qwen3.5-9B-Q8_0",
     };
-    // Every entry the list omits keeps the context its file declares.
-    const limited = [_]struct { name: []const u8, limit: u32 }{
-        .{ .name = "Meta-Llama-3.1-8B-Instruct-Q4_0", .limit = 8192 },
-        .{ .name = "Qwen4-35B-A3B-UD-Q4_K_XL", .limit = 2051 },
+    // Every entry the list omits keeps the context its file declares and the budget default.
+    const limited = [_]struct { name: []const u8, rule: WindowRule }{
+        .{ .name = "Meta-Llama-3.1-8B-Instruct-Q4_0", .rule = .both(.{ .ceiling = 8192 }) },
+        .{
+            .name = "Qwen4-35B-A3B-UD-Q4_K_XL",
+            .rule = .{
+                .cpu = .{ .ceiling = 262_144, .default = 16_384 },
+                .fused = .{ .ceiling = 2051, .default = 2051 },
+            },
+        },
     };
     for (all()) |m| {
         var want: dtype.KvDtype = .f32;
@@ -433,14 +484,14 @@ test "the KV and context defaults match each entry's verification record" {
         }
 
         try std.testing.expectEqual(want, m.kv_dtype_default);
-        var want_limit: ?u32 = null;
+        var want_rule: WindowRule = .{};
         for (limited) |entry| {
             if (std.mem.eql(u8, m.pub_name, entry.name)) {
-                want_limit = entry.limit;
+                want_rule = entry.rule;
             }
         }
 
-        try std.testing.expectEqual(want_limit, m.context_limit);
+        try std.testing.expectEqual(want_rule, m.window);
     }
 }
 

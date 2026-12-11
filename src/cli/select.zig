@@ -16,7 +16,7 @@ const registry = @import("../core/registry.zig");
 const prompt = @import("prompt.zig");
 const loader = @import("../io/gguf/loader.zig");
 const limits = @import("../core/limits.zig");
-const kv_budget = @import("../core/kv_budget.zig");
+const resolve_mod = @import("../resolve/resolve.zig");
 
 // -- constants --------------------------------------------------------------
 
@@ -193,7 +193,7 @@ fn printMenu(
     try w.print(
         "{s}select a model{s}  {s}(in positions: " ++
             "ctx = model ceiling, run and serve = default windows from {d} " ++
-            "and {d} MiB of KV per session){s}\n",
+            "and {d} MiB of KV per session, or the default of the model){s}\n",
         .{
             p.bold,
             p.reset,
@@ -240,10 +240,15 @@ fn readWindows(ctx: context.Context, path: []const u8, m: *const registry.Model)
     ) catch return null;
     defer loaded.close();
 
-    const cost = kv_budget.costModel(loaded.card.kvShape(), m.kv_dtype_default);
-    const ceiling = limits.contextCeiling(loaded.card.context_length, m.context_limit);
-    const windows = kv_budget.defaultWindows(cost, ceiling);
-    return .{ .ceiling = ceiling, .run = windows.run, .serve = windows.serve };
+    // The picker shows the windows of a boot with no flag, on the placement of this build. A boot
+    // with no flag never refuses its window.
+    const card = loaded.card;
+    const placement = resolve_mod.placementOf(.run, .{});
+    const dt = m.kv_dtype_default;
+    const run = resolve_mod.windowOf(.run, null, m.window, placement, card, dt).ok;
+    const serve = resolve_mod.windowOf(.serve, null, m.window, placement, card, dt).ok;
+    std.debug.assert(run.ceiling == serve.ceiling);
+    return .{ .ceiling = run.ceiling, .run = run.base, .serve = serve.base };
 }
 
 /// `n` spaces for column alignment.

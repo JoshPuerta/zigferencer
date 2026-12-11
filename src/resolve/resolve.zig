@@ -28,8 +28,11 @@
 //! where the placement starts, after the boot lines that come before it. A device placement that
 //! falls back to the host calls `hostPlacement` itself.
 //!
-//! Window. A named window must lie in `1..ceiling`. Only a default window shrinks to fit the VRAM
-//! or the device buffer limits.
+//! Window. The registry entry states a window rule for each placement: the CPU placement, and the
+//! fused placement of every boot that opens a device. A named window must lie in `1..ceiling` of
+//! the rule of its placement. A fused boot past its ceiling, inside the CPU ceiling, refuses with
+//! a line that names the CPU placement. Only a default window shrinks to fit the VRAM or the
+//! device buffer limits.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -37,6 +40,7 @@ const build_options = @import("build_options");
 const limits = @import("../core/limits.zig");
 const dtype = @import("../core/dtype.zig");
 const chat = @import("../core/chat.zig");
+const registry = @import("../core/registry.zig");
 const kv_budget = @import("../core/kv_budget.zig");
 const kv_index = @import("../core/kv_index.zig");
 const expert_frames = @import("../core/expert_frames.zig");
@@ -62,7 +66,7 @@ pub const Entry = struct {
     pub_name: []const u8,
     chat_template_kind: chat.Kind,
     kv_dtype_default: dtype.KvDtype,
-    context_limit: ?u32,
+    window: registry.WindowRule = .{},
 };
 
 /// The serve shape the flags checks already fixed. Run and bench hold one
@@ -135,6 +139,9 @@ pub const Window = struct {
     flag: ?u32,
     /// The byte budget the default window reads.
     session_bytes: u64,
+    /// The default window that the registry entry names for the placement, under the ceiling.
+    /// Null when the session byte budget sets the default.
+    model_default: ?u32 = null,
     /// True when a device clamp cut the default to the buffer limits and logged the window line.
     device_clamped: bool = false,
 };
@@ -199,6 +206,9 @@ pub const Refusal = union(enum) {
     thinking_unsupported,
     thinking_budget_unsupported,
     window_out_of_range: u32,
+    /// A `--max-seq` past the ceiling of the fused placement and inside the ceiling of the CPU
+    /// placement.
+    window_past_gpu: struct { kind: Kind, window: u32, ceiling: u32, cpu_ceiling: u32 },
     /// A `--draft-max` value past `limits.max_draft_rows`.
     draft_max_out_of_range: u32,
     /// A positive `--draft-max` on a file with no next-token block that a runner reads.
@@ -305,35 +315,20 @@ pub fn resolve(
         .refused => |r| return .{ .refused = r },
     };
 
-    // Size the base window. The KV slab of one layer bounds it below the context.
-    const kv_shape = card.kvShape();
-    const ceiling = @min(
-        limits.contextCeiling(card.context_length, entry.context_limit),
-        limits.kvSlabWindowMax(kv_shape.kv_row_elems),
-    );
     const drafts = draftsOf(kind, input, card) catch return .{ .refused = .{
         .draft_no_block = .{ .n = input.draft_max.?, .file_layers = card.nextn_layers },
     } };
-
-    const cost = kv_budget.costModel(kv_shape, e.kv_dtype);
-    const session_bytes = if (kind == .serve)
-        limits.serve_session_kv_bytes
-    else
-        limits.run_session_kv_bytes;
-
-    const default_window = kv_budget.defaultWindow(cost, ceiling, session_bytes);
-    const base = baseWindow(input.engine.max_seq, ceiling, default_window) catch
-        return .{ .refused = .{ .window_out_of_range = ceiling } };
-    const device_window: Window = .{
-        .base = base,
-        .ceiling = ceiling,
-        .flag = input.engine.max_seq,
-        .session_bytes = session_bytes,
+    // Size the base window under the rule of the placement.
+    const placement = placementOf(kind, input.engine);
+    const sized = windowOf(kind, input.engine.max_seq, entry.window, placement, card, e.kv_dtype);
+    const device_window = switch (sized) {
+        .ok => |w| w,
+        .refused => |r| return .{ .refused = r },
     };
     // The host plan of a device boot holds no block KV: the fused runner holds its draft state
     // on the device, beside the plan. A device boot of `run` that falls back to the host takes
     // `hostWindow` at its placement.
-    const window = if (needsDevice(kind, input.engine))
+    const window = if (placement == .fused)
         device_window
     else
         hostWindow(kind, input, card, e.kv_dtype, device_window);
@@ -341,7 +336,7 @@ pub fn resolve(
 
     // Pick the host placement or the device placement.
     var out: BootPlan = .{ .early = e, .window = window, .drafts = drafts, .cpu = null };
-    if (!needsDevice(kind, input.engine)) {
+    if (placement == .cpu) {
         out.cpu = hostPlacement(kind, input, card, e.kv_dtype, window, resources);
     } else if (resources.device != null) {
         out.device = device_placement.choosePlacement(
@@ -502,7 +497,7 @@ pub fn runHost(
     std.debug.assert(w.base <= w.ceiling);
 
     const m = model orelse return .{ .plan = kv_budget.pinned(1, w.base), .report = null };
-    const c = device_placement.caps(card, m, 0, .other, w.ceiling, 1, kv_dtype);
+    const c = device_placement.caps(card, m, 0, .other, w.ceiling, w.model_default, 1, kv_dtype);
     const plan = if (comptime build_options.use_vulkan_fused_ops)
         kv_budget.kvPlan(
             c,
@@ -528,7 +523,9 @@ pub fn hostWindow(
 ) Window {
     std.debug.assert(w.base >= 1);
     std.debug.assert(w.base <= w.ceiling);
+    // A named window and a default of the registry entry both stand.
     if (w.flag != null) return w;
+    if (w.model_default != null) return w;
 
     // A boot that `resolve` accepted names a valid draft count.
     const drafts = draftsOf(kind, input, card) catch unreachable;
@@ -563,6 +560,61 @@ pub fn draftsOf(kind: Kind, input: Input, card: loader.ModelCard) error{NoBlock}
     return out;
 }
 
+/// The placement whose window rule a boot takes: the fused placement when the boot opens a
+/// device, and else the CPU placement.
+pub fn placementOf(kind: Kind, flags: EngineFlags) registry.Placement {
+    return if (needsDevice(kind, flags)) .fused else .cpu;
+}
+
+/// The window of a boot of `kind` on `placement` before any device fit, under the window rule of
+/// the registry entry. The KV slab of one layer bounds the ceiling below the context.
+pub fn windowOf(
+    kind: Kind,
+    flag: ?u32,
+    rule: registry.WindowRule,
+    placement: registry.Placement,
+    card: loader.ModelCard,
+    kv_dtype: dtype.KvDtype,
+) Result(Window) {
+    const ceiling = placementCeiling(card, rule.of(placement));
+    const model_default = if (rule.of(placement).default) |d| @min(d, ceiling) else null;
+    const session_bytes = if (kind == .serve)
+        limits.serve_session_kv_bytes
+    else
+        limits.run_session_kv_bytes;
+
+    const cost = kv_budget.costModel(card.kvShape(), kv_dtype);
+    const windows = kv_budget.defaultWindowsOf(cost, ceiling, model_default);
+    const default_window = if (kind == .serve) windows.serve else windows.run;
+    const base = baseWindow(flag, ceiling, default_window) catch {
+        const cpu_ceiling = placementCeiling(card, rule.cpu);
+        const w = flag.?;
+        if (placement == .fused and w > ceiling and w <= cpu_ceiling) {
+            return .{ .refused = .{ .window_past_gpu = .{
+                .kind = kind,
+                .window = w,
+                .ceiling = ceiling,
+                .cpu_ceiling = cpu_ceiling,
+            } } };
+        }
+        return .{ .refused = .{ .window_out_of_range = ceiling } };
+    };
+
+    const out: Window = .{
+        .base = base,
+        .ceiling = ceiling,
+        .flag = flag,
+        .session_bytes = session_bytes,
+        .model_default = model_default,
+    };
+    std.debug.assert(out.base >= 1);
+    std.debug.assert(out.base <= out.ceiling);
+    if (flag == null) {
+        if (model_default) |d| std.debug.assert(out.base == d);
+    }
+    return .{ .ok = out };
+}
+
 /// The window before any device fit: the `--max-seq` value, or else the default window.
 pub fn baseWindow(flag: ?u32, ceiling: u32, default_window: u32) error{WindowOutOfRange}!u32 {
     std.debug.assert(ceiling >= 1);
@@ -579,6 +631,18 @@ pub fn baseWindow(flag: ?u32, ceiling: u32, default_window: u32) error{WindowOut
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/// The ceiling of one placement: the context of the file under the rule, and under the KV slab of
+/// one layer.
+fn placementCeiling(card: loader.ModelCard, w: registry.PlacementWindow) u32 {
+    const ceiling = @min(
+        limits.contextCeiling(card.context_length, w.ceiling),
+        limits.kvSlabWindowMax(card.kvShape().kv_row_elems),
+    );
+    std.debug.assert(ceiling >= 1);
+    std.debug.assert(ceiling <= limits.max_model_ctx);
+    return ceiling;
+}
 
 /// Whether the `serve` boot of `input` holds every session in a slot, inside the device limits. A
 /// host figure without a device reads the host placement.
@@ -698,13 +762,11 @@ const smollm2_entry: Entry = .{
     .pub_name = "SmolLM2-135M-Instruct-Q8_0",
     .chat_template_kind = .chatml_smollm2,
     .kv_dtype_default = .f32,
-    .context_limit = null,
 };
 const qwen_entry: Entry = .{
     .pub_name = "Qwen3.5-2B-Q8_0",
     .chat_template_kind = .{ .chatml_qwen = .off },
     .kv_dtype_default = .f16,
-    .context_limit = null,
 };
 
 /// One case of the CPU boot-log oracle: the command and its flags, and the
@@ -1109,7 +1171,7 @@ fn genCase(_: void, r: std.Random, size: u32) Case {
 
 fn checkCase(_: void, c: Case) anyerror!void {
     var entry = if (c.qwen) qwen_entry else smollm2_entry;
-    entry.context_limit = c.context_limit;
+    entry.window = .both(.{ .ceiling = c.context_limit });
     const card = if (c.qwen) qwenCard() else smollm2Card();
     const got = resolve(c.kind, c.input, entry, card, .{ .ram_free = c.ram_free });
     const r = switch (got) {
@@ -1962,7 +2024,6 @@ const inkling_entry: Entry = .{
     .pub_name = "Inkling-2",
     .chat_template_kind = .chatml_smollm2,
     .kv_dtype_default = .f32,
-    .context_limit = null,
 };
 
 /// The device placement of a serve boot of the Inkling-2 test card, whose runners cannot evict.
@@ -2047,4 +2108,101 @@ test "resolve: a --draft-max refusal counts the next-token layers that no runner
     const unread = resolve(.run, input, inkling_entry, ink, .{ .ram_free = null }).refused;
     try std.testing.expectEqual(@as(u32, 2), unread.draft_no_block.n);
     try std.testing.expectEqual(@as(u32, 1), unread.draft_no_block.file_layers);
+}
+
+const test_gguf = @import("../runtime/testing/test_gguf.zig");
+const gated_attention = @import("../ops/gated_attention.zig");
+
+const qwen4_name = "Qwen4-35B-A3B-UD-Q4_K_XL";
+
+/// The Qwen4 test card with the context and the indexer of the real file.
+fn qwen4FileCard() loader.ModelCard {
+    var card = test_gguf.qwen4Card();
+    card.context_length = 1 << 20;
+    card.qwen4.?.indexer = .{ .heads = 4, .key_width = 128, .budget = 2048, .group = 4 };
+    return card;
+}
+
+fn qwen4Entry() Entry {
+    const m = registry.lookup(qwen4_name).?;
+    return .{
+        .pub_name = m.pub_name,
+        .chat_template_kind = m.chat_template_kind,
+        .kv_dtype_default = m.kv_dtype_default,
+        .window = m.window,
+    };
+}
+
+test "windowOf: each placement of Qwen4 takes its own ceiling and default" {
+    const Want = union(enum) { window: u32, out_of_range: u32, past_gpu: u32 };
+    const WindowCase = struct { placement: registry.Placement, kind: Kind, flag: ?u32, want: Want };
+    const cases = [_]WindowCase{
+        .{ .placement = .cpu, .kind = .run, .flag = null, .want = .{ .window = 16_384 } },
+        .{ .placement = .cpu, .kind = .serve, .flag = null, .want = .{ .window = 16_384 } },
+        .{ .placement = .cpu, .kind = .bench, .flag = null, .want = .{ .window = 16_384 } },
+        .{ .placement = .cpu, .kind = .run, .flag = 2052, .want = .{ .window = 2052 } },
+        .{ .placement = .cpu, .kind = .run, .flag = 262_144, .want = .{ .window = 262_144 } },
+        .{ .placement = .cpu, .kind = .run, .flag = 262_145, .want = .{ .out_of_range = 262_144 } },
+        .{ .placement = .cpu, .kind = .serve, .flag = 0, .want = .{ .out_of_range = 262_144 } },
+        .{ .placement = .fused, .kind = .run, .flag = null, .want = .{ .window = 2051 } },
+        .{ .placement = .fused, .kind = .serve, .flag = null, .want = .{ .window = 2051 } },
+        .{ .placement = .fused, .kind = .run, .flag = 2051, .want = .{ .window = 2051 } },
+        .{ .placement = .fused, .kind = .run, .flag = 2052, .want = .{ .past_gpu = 2052 } },
+        .{ .placement = .fused, .kind = .serve, .flag = 262_144, .want = .{ .past_gpu = 262_144 } },
+        .{ .placement = .fused, .kind = .bench, .flag = 16_384, .want = .{ .past_gpu = 16_384 } },
+        .{ .placement = .fused, .kind = .run, .flag = 262_145, .want = .{ .out_of_range = 2051 } },
+        .{ .placement = .fused, .kind = .run, .flag = 0, .want = .{ .out_of_range = 2051 } },
+    };
+    const card = qwen4FileCard();
+    const ix = card.qwen4.?.indexer;
+    const bound = gated_attention.denseMaxPositions(ix.budget, ix.group);
+    const rule = qwen4Entry().window;
+    for (cases) |c| {
+        const got = windowOf(c.kind, c.flag, rule, c.placement, card, .f32);
+        switch (c.want) {
+            .window => |want| {
+                const w = got.ok;
+                try std.testing.expectEqual(want, w.base);
+                try std.testing.expectEqual(c.flag, w.flag);
+                const ceiling: u32 = if (c.placement == .cpu) 262_144 else 2051;
+                try std.testing.expectEqual(ceiling, w.ceiling);
+                try std.testing.expectEqual(rule.of(c.placement).default, w.model_default);
+                // The fused runner refuses a window past the dense bound, so its default holds.
+                if (c.placement == .fused) {
+                    try std.testing.expect(w.base <= bound);
+                }
+            },
+            .out_of_range => |ceiling| {
+                try std.testing.expectEqual(ceiling, got.refused.window_out_of_range);
+            },
+            .past_gpu => |window| {
+                const p = got.refused.window_past_gpu;
+                try std.testing.expectEqual(c.kind, p.kind);
+                try std.testing.expectEqual(window, p.window);
+                try std.testing.expectEqual(@as(u32, 2051), p.ceiling);
+                try std.testing.expectEqual(@as(u32, 262_144), p.cpu_ceiling);
+            },
+        }
+    }
+}
+
+test "resolve: a Qwen4 boot with no flag takes the default of its placement" {
+    const card = qwen4FileCard();
+    const entry = qwen4Entry();
+    const want: u32 = switch (placementOf(.run, .{})) {
+        .cpu => 16_384,
+        .fused => 2051,
+    };
+    const run = resolve(.run, .{}, entry, card, .{ .ram_free = null }).ok;
+    try std.testing.expectEqual(want, run.window.base);
+
+    // A zero GPU layer count takes the CPU placement in every build.
+    const host_in: Input = .{ .engine = .{ .gpu_layers = .{ .count = 0 } } };
+    const host = resolve(.run, host_in, entry, card, .{ .ram_free = null }).ok;
+    try std.testing.expectEqual(@as(u32, 16_384), host.window.base);
+    try std.testing.expectEqual(@as(u32, 16_384), host.cpu.?.ok.plan.window);
+
+    const serve_in = serveIn(.{}, .{ .engine = host_in.engine });
+    const served = resolve(.serve, serve_in, entry, card, .{ .ram_free = null }).ok;
+    try std.testing.expectEqual(@as(u32, 16_384), served.cpu.?.ok.plan.window);
 }

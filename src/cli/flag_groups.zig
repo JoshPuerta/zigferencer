@@ -224,7 +224,8 @@ const serve_expert_frames_doc: Doc = blk: {
 /// The default text of `--max-seq` for a session budget of `bytes`.
 fn windowDefault(comptime bytes: u64) []const u8 {
     return std.fmt.comptimePrint(
-        "the {d} MiB session budget, capped by the model ceiling.\n" ++
+        "the {d} MiB session budget, capped by the model ceiling,\n" ++
+            "or the default of the registry entry.\n" ++
             "On the fused-GPU build, a default shrinks to fit the device\n" ++
             "buffer limits and the free VRAM",
         .{bytes >> 20},

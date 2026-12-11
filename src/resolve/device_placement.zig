@@ -340,15 +340,17 @@ pub fn caps(
     vram: u64,
     driver: limits.Driver,
     ceiling: u32,
+    model_default: ?u32,
     logit_rows: u32,
     kv_dtype: dtype.KvDtype,
 ) kv_budget.Caps {
     std.debug.assert(ceiling >= 1);
     std.debug.assert(ceiling <= card.context_length);
 
-    const windows = kv_budget.defaultWindows(
+    const windows = kv_budget.defaultWindowsOf(
         kv_budget.costModel(card.kvShape(), kv_dtype),
         ceiling,
+        model_default,
     );
     return .{
         .vram_free = vram,
@@ -624,7 +626,16 @@ fn servePlacement(
     // Plan the slots and the window the split sizes.
     const slots = hybridSlots(shape.structural_slots, shape.slots_req != null) catch
         return .{ .placement = .{ .refused = .{ .hybrid_slots = shape.structural_slots } } };
-    const c = caps(card, m, d.vram, d.driver, window.ceiling, slots, kv_dtype);
+    const c = caps(
+        card,
+        m,
+        d.vram,
+        d.driver,
+        window.ceiling,
+        window.model_default,
+        slots,
+        kv_dtype,
+    );
     const kv_shape = card.kvShape();
     const cost = kv_budget.costModel(kv_shape, kv_dtype);
     const clamped = clampDefault(
@@ -745,7 +756,7 @@ fn serveFused(
         // pins the count, and the VRAM left after the other reservations sets the window. Under
         // `auto` frames the base window caps that budget, and the device frames take the rest.
         const req_batch: u32 = @max(min_slots, @as(u32, shape.batch));
-        const c = fusedCaps(card, m, d, window.ceiling, req_batch + 1, kv_dtype, frames_flag);
+        const c = fusedCaps(card, m, d, window, req_batch + 1, kv_dtype, frames_flag);
         const slots: ?u32 = if (shape.slots_req) |s| @max(min_slots, @as(u32, s)) else null;
 
         const budgeted = switch (planBudgetOnDevice(c, cost, .{
@@ -773,7 +784,7 @@ fn serveFused(
         // Plan one slot per session at the base window.
         const n_slots: u32 = @max(min_slots, @as(u32, shape.structural_slots));
 
-        const c = fusedCaps(card, m, d, window.ceiling, n_slots, kv_dtype, frames_flag);
+        const c = fusedCaps(card, m, d, window, n_slots, kv_dtype, frames_flag);
         const clamped = clampDefault(
             n_slots,
             kv_row_elems,
@@ -871,7 +882,16 @@ fn sessionPlacement(
     }
 
     // Size the split at the window the device limits leave.
-    const c = caps(card, m, d.vram, d.driver, window.ceiling, 1, kv_dtype);
+    const c = caps(
+        card,
+        m,
+        d.vram,
+        d.driver,
+        window.ceiling,
+        window.model_default,
+        1,
+        kv_dtype,
+    );
     const clamped = clampSession(window, card, kv_dtype, d.buffer_limits);
     const kv: kv_budget.KvStructure = .{
         .n_slots = 1,
@@ -986,7 +1006,7 @@ fn sessionFused(
 ) Result(Fused) {
     const m = resources.model.?;
     const d = resources.device.?;
-    const c = fusedCaps(card, m, d, window.ceiling, 1, kv_dtype, input.expert_frames);
+    const c = fusedCaps(card, m, d, window, 1, kv_dtype, input.expert_frames);
     const cost = kv_budget.costModel(card.kvShape(), kv_dtype);
     const clamped = clampSession(window, card, kv_dtype, d.buffer_limits);
     std.debug.assert(kv_budget.windowCeil(c) == window.ceiling);
@@ -1048,12 +1068,21 @@ fn fusedCaps(
     card: loader.ModelCard,
     m: ModelNeeds,
     d: DeviceCapacity,
-    ceiling: u32,
+    window: Window,
     logit_rows: u32,
     kv_dtype: dtype.KvDtype,
     flag: ?resolve.FramesFlag,
 ) kv_budget.Caps {
-    var c = caps(card, m, d.vram, d.driver, ceiling, logit_rows, kv_dtype);
+    var c = caps(
+        card,
+        m,
+        d.vram,
+        d.driver,
+        window.ceiling,
+        window.model_default,
+        logit_rows,
+        kv_dtype,
+    );
     if (m.experts) |x| {
         c.weights = framesWeights(m, x, flag, d.buffer_limits.offset_alignment);
     }
