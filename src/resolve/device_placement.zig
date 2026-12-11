@@ -42,7 +42,8 @@
 //!   flag   device budget            host budget          refusal
 //!   none   spare + experts * row    0                    expert_frames_needed
 //!   all    the same as none
-//!   auto   usable - fixed - row     `hostFramesBudget`   expert_frames_short
+//!   auto   usable - fixed - row     `hostFramesBudget`   expert_frames_short (host),
+//!                                                        expert_frames_kv (device)
 //!   N      spare + N * row          (experts - N) * row  expert_frames_past_experts
 //!
 //! `fixed` holds the resident weights, the tables, the KV, the logits, and the scratch. The need
@@ -50,7 +51,17 @@
 //! every frame count. The KV plan reserves the frames that the flag fixes, so `auto` alone sizes
 //! its device frames from the VRAM that the KV plan leaves. The runner checks its bytes against a
 //! second reading of the live budget, so `auto` keeps one frame row of the plan line free for a
-//! budget that falls between the two readings. `serve` takes no flag.
+//! budget that falls between the two readings.
+//!
+//! Serve frames. `serve` takes the same flag, and no flag is `auto` there. A server boot has no
+//! user to pass the flag, and `auto` gives every expert a device frame when they fit beside one
+//! free frame row. The KV of every slot comes first, so each slot takes device frames. With
+//! `--vram-slots` and no `--kv-vram`, the KV budget holds the slots at the base window, the
+//! default when `--max-seq` is absent. The window then does not grow to the ceiling and take
+//! the VRAM of the frames.
+//!
+//! Short device frames. Under `auto` the device frames take what the KV plan leaves, so a short
+//! device budget refuses with `expert_frames_kv`, which names the KV and the flags that shrink it.
 //!
 //! Per-kind rules.
 //!
@@ -62,6 +73,7 @@
 //!   residency sized in RAM        no                yes                       no
 //!   whole-model split             falls through     the placement it selects  refuses
 //!                                 to the placement
+//!   no --expert-frames            all               auto                      all
 
 const std = @import("std");
 
@@ -726,16 +738,19 @@ fn serveFused(
     std.debug.assert(shape.structural_slots >= 1);
     if (shape.slots_req) |s| std.debug.assert(s >= 1);
     const kv_row_elems = kv_shape.kv_row_elems;
+    const frames_flag = serveFramesFlag(input.expert_frames, m);
     var out: Fused = undefined;
     if (shape.slots_req != null or shape.kv_vram_bytes != null or shape.kv_vram_rest) {
         // Plan a VRAM budget. `--kv-vram` states X, and X sets the slot count. `--vram-slots`
-        // pins the count, and the VRAM left after the other reservations sets the window.
+        // pins the count, and the VRAM left after the other reservations sets the window. Under
+        // `auto` frames the base window caps that budget, and the device frames take the rest.
         const req_batch: u32 = @max(min_slots, @as(u32, shape.batch));
-        const c = fusedCaps(card, m, d, window.ceiling, req_batch + 1, kv_dtype, null);
+        const c = fusedCaps(card, m, d, window.ceiling, req_batch + 1, kv_dtype, frames_flag);
         const slots: ?u32 = if (shape.slots_req) |s| @max(min_slots, @as(u32, s)) else null;
 
         const budgeted = switch (planBudgetOnDevice(c, cost, .{
-            .x_bytes = shape.kv_vram_bytes orelse kv_budget.derivedX(c),
+            .x_bytes = shape.kv_vram_bytes orelse
+                derivedServeX(c, cost, slots, shape.kv_vram_rest, frames_flag, window),
             .y_bytes = shape.kv_ram_bytes,
             .window = input.engine.max_seq,
             .slots = slots,
@@ -758,7 +773,7 @@ fn serveFused(
         // Plan one slot per session at the base window.
         const n_slots: u32 = @max(min_slots, @as(u32, shape.structural_slots));
 
-        const c = fusedCaps(card, m, d, window.ceiling, n_slots, kv_dtype, null);
+        const c = fusedCaps(card, m, d, window.ceiling, n_slots, kv_dtype, frames_flag);
         const clamped = clampDefault(
             n_slots,
             kv_row_elems,
@@ -813,10 +828,10 @@ fn serveFused(
         shape.kv_ram_bytes != null,
         resources.ram_free,
     );
-    // Serve takes no `--expert-frames`, so a model with frame needs keeps every expert on the
-    // device or refuses.
     if (m.experts != null) {
-        if (withFrames(&out, .serve, null, m, d, resources.ram_free)) |r| return .{ .refused = r };
+        if (withFrames(&out, .serve, frames_flag, m, d, resources.ram_free)) |r| {
+            return .{ .refused = r };
+        }
     }
     return .{ .ok = out };
 }
@@ -1073,13 +1088,65 @@ fn withFrames(
         .host = hostFramesBudget(d.driver, ram_free, ram_plan, d.host_heap),
     })) {
         .ok => |f| f,
-        .refused => |r| return r,
+        .refused => |r| return kvShortRefusal(kind, r, out.plan) orelse r,
     };
 
     out.frames = frames;
     out.plan.vram.weights = m.resident + tables + frames.plan.device_bytes;
     out.caps.weights = out.plan.vram.weights;
     return null;
+}
+
+/// The `--expert-frames` value of a serve boot: `auto` when the flag is absent and the runner
+/// states frame needs.
+fn serveFramesFlag(flag: ?resolve.FramesFlag, m: ModelNeeds) ?resolve.FramesFlag {
+    if (m.experts == null) return flag;
+    return flag orelse .auto;
+}
+
+/// The KV budget of a serve boot with no `--kv-vram` byte count. Under `auto` the device frames
+/// take what the KV leaves, so pinned slots take the bytes of the base window and not the ceiling.
+fn derivedServeX(
+    c: kv_budget.Caps,
+    cost: kv_budget.KvCostModel,
+    slots: ?u32,
+    kv_vram_rest: bool,
+    flag: ?resolve.FramesFlag,
+    window: Window,
+) u64 {
+    std.debug.assert(window.base >= 1);
+    std.debug.assert(window.base <= window.ceiling);
+    const rest = kv_budget.derivedX(c);
+    const n = slots orelse return rest;
+    const frames = flag orelse return rest;
+    if (frames != .auto or kv_vram_rest) return rest;
+
+    std.debug.assert(n >= 1);
+    const per_slot = @as(u64, window.base) * cost.kv_bytes_per_token +
+        cost.fixed_state_bytes_per_slot;
+    return @min(rest, @as(u64, n) * per_slot);
+}
+
+/// The form of a short device budget that names its bound: the KV of the slots took the VRAM
+/// that the spare frames need. Only `auto` sizes the device frames from the VRAM, so only it
+/// reaches here. Null keeps the refusal as it is.
+fn kvShortRefusal(kind: Kind, r: Refusal, plan: kv_budget.KvPlan) ?Refusal {
+    const budget = switch (r) {
+        .expert_frames_short => |b| b.budget,
+        else => return null,
+    };
+    const short = switch (budget) {
+        .device_short => |s| s,
+        .plan, .host_short => return null,
+    };
+    std.debug.assert(short.need > short.budget);
+    return .{ .expert_frames_kv = .{
+        .kind = kind,
+        .n_slots = plan.n_slots,
+        .window = plan.window,
+        .kv = plan.vram.kv,
+        .short = short,
+    } };
 }
 
 /// The weights that the KV plan of a runner with frame needs reserves: the resident weights, the
@@ -1967,4 +2034,122 @@ test "framesPreflight: a count of the real Qwen4 file takes the bound of the hos
     try std.testing.expectEqual(@as(u32, 128), fits.dev);
     try std.testing.expectEqual(@as(u64, 10_695_475_200), fits.host_bytes);
     try std.testing.expectEqual(@as(u64, 128) * row, fits.host_bytes);
+}
+
+/// The device bytes of one serve slot of the real file at 2051 positions with f32 KV: the KV rows
+/// of its 10 attention layers and the slabs of its 30 GDN layers.
+const qwen4_slot: u64 = 2051 * 40_960 + 30 * 2_195_456;
+
+/// The device bytes of a serve plan of the real file outside its frames: the resident weights,
+/// the tables, the KV of each slot, one logits row a slot, and the step and engram scratch.
+fn qwen4ServeFixed(n_slots: u32) u64 {
+    return 2_452_982_272 + 41_600 + n_slots * (qwen4_slot + 248_320 * 4) + 47_104_000 + 294_912;
+}
+
+fn qwen4Serve(flag: ?resolve.FramesFlag, n_slots: u32, vram_mib: u64, host: u64) Result(Frames) {
+    return framesPreflight(.{
+        .kind = .serve,
+        .needs = qwen4FrameNeeds(256),
+        .flag = flag,
+        .fixed = qwen4ServeFixed(n_slots),
+        .usable = limits.vramUsable(.other, vram_mib << 20),
+        .host = testHostBudget(host),
+    });
+}
+
+/// A serve plan of `n_slots` slots at 2051 positions: the figures that `kvShortRefusal` reads.
+fn qwen4ServePlan(n_slots: u32) kv_budget.KvPlan {
+    return .{
+        .vram = .{ .weights = 0, .kv = n_slots * qwen4_slot, .logits = 0, .scratch = 0 },
+        .ram = .{ .blobs = 0, .prefix = 0 },
+        .n_slots = n_slots,
+        .n_streams = n_slots,
+        .window = 2051,
+    };
+}
+
+test "framesPreflight: a serve plan of the real Qwen4 file gives the KV of each slot first" {
+    // A native boot logs 142 MiB of KV for one slot. A run plan reserves one more logits row.
+    const row = qwen4FrameNeeds(256).rowBytes();
+    try std.testing.expectEqual(@as(u64, 142), qwen4_slot >> 20);
+    try std.testing.expectEqual(qwen4_fixed, qwen4ServeFixed(1) + 248_320 * 4);
+
+    // No flag is `auto` on serve for a runner with frame needs, and stays null for the others.
+    var m: ModelNeeds = .{ .n_layers = 40, .layer_weights = @splat(0), .head_weights = 0 };
+    try std.testing.expectEqual(@as(?resolve.FramesFlag, null), serveFramesFlag(null, m));
+    m.experts = qwen4FrameNeeds(256);
+    try std.testing.expectEqual(@as(?resolve.FramesFlag, .auto), serveFramesFlag(null, m));
+    const count: resolve.FramesFlag = .{ .count = 8 };
+    try std.testing.expectEqual(@as(?resolve.FramesFlag, count), serveFramesFlag(count, m));
+
+    // The plans of 1, 2, 4, and 8 slots at the two plan lines of the run tests. A slot costs 1.8
+    // frame rows, so the device frames fall as the slots grow.
+    const host: u64 = 28 << 30;
+    const Case = struct { mib: u64, dev: [4]u32 };
+    const cases = [_]Case{
+        .{ .mib = 15_568, .dev = .{ 137, 135, 132, 124 } },
+        .{ .mib = 16_112, .dev = .{ 143, 141, 138, 130 } },
+    };
+    for (cases) |case| {
+        const usable = limits.vramUsable(.other, case.mib << 20);
+        for ([_]u32{ 1, 2, 4, 8 }, case.dev) |n, dev| {
+            const plan = qwen4Serve(.auto, n, case.mib, host).ok.plan;
+            try std.testing.expectEqual(dev, plan.dev);
+            try std.testing.expectEqual(256 - dev, plan.host);
+            try std.testing.expectEqual(@as(u64, 256 - dev) * row, plan.host_bytes);
+            // The plan keeps one frame row free and no second one.
+            const used = qwen4ServeFixed(n) + plan.device_bytes;
+            try std.testing.expect(used + row <= usable);
+            try std.testing.expect(used + 2 * row > usable);
+        }
+    }
+}
+
+test "framesPreflight: each serve refusal names its bound" {
+    const x = qwen4FrameNeeds(256);
+    const row = x.rowBytes();
+    const host: u64 = 28 << 30;
+
+    // `all` on serve: every expert on the device is past the plan line.
+    const needed = qwen4Serve(.all, 4, 16_112, host).refused.expert_frames_needed;
+    try std.testing.expectEqual(Kind.serve, needed.kind);
+    try std.testing.expectEqual(qwen4ServeFixed(4) + x.spareBytes() + 256 * row, needed.need_all);
+
+    // A count past the experts.
+    const past = qwen4Serve(.{ .count = 300 }, 4, 16_112, host).refused;
+    try std.testing.expectEqual(@as(u32, 300), past.expert_frames_past_experts.n);
+
+    // The host frames past the host budget keep the host refusal on serve.
+    const host_refusal = qwen4Serve(.auto, 4, 16_112, 7 << 30).refused;
+    const host_short = host_refusal.expert_frames_short.budget.host_short;
+    try std.testing.expectEqual(@as(u64, 118) * row, host_short.need);
+    try std.testing.expect(kvShortRefusal(.serve, host_refusal, qwen4ServePlan(4)) == null);
+
+    // A KV that leaves the spare frames one byte short: the refusal names the KV and the kind.
+    var in: FramesInput = .{
+        .kind = .serve,
+        .needs = x,
+        .flag = .auto,
+        .fixed = qwen4ServeFixed(8),
+        .usable = qwen4ServeFixed(8) + row + x.spareBytes() - 1,
+        .host = testHostBudget(host),
+    };
+    const short = framesPreflight(in).refused;
+    const device_short = short.expert_frames_short.budget.device_short;
+    try std.testing.expectEqual(x.spareBytes(), device_short.need);
+    const named = kvShortRefusal(.serve, short, qwen4ServePlan(8)).?.expert_frames_kv;
+    try std.testing.expectEqual(Kind.serve, named.kind);
+    try std.testing.expectEqual(@as(u32, 8), named.n_slots);
+    try std.testing.expectEqual(@as(u32, 2051), named.window);
+    try std.testing.expectEqual(8 * qwen4_slot, named.kv);
+    try std.testing.expectEqual(device_short, named.short);
+    const run = kvShortRefusal(.run, short, qwen4ServePlan(1)).?.expert_frames_kv;
+    try std.testing.expectEqual(Kind.run, run.kind);
+    try std.testing.expectEqual(qwen4_slot, run.kv);
+
+    // One byte more holds the spare frames and no device frame: every expert reads a host frame.
+    in.usable += 1;
+    const bare = framesPreflight(in).ok.plan;
+    try std.testing.expectEqual(@as(u32, 0), bare.dev);
+    try std.testing.expectEqual(@as(u32, 256), bare.host);
 }

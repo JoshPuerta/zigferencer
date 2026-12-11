@@ -249,11 +249,8 @@ pub fn refuse(io: Io, name: []const u8, r: resolve_mod.Refusal) anyerror {
                 var buf: [frames_line_max]u8 = undefined;
                 switch (short.budget) {
                     .plan => unreachable,
-                    .device_short => {
-                        const line = frame_store.refusalLine(&buf, short.budget).?;
-                        log.err("{s}: {s}", .{ name, line });
-                        return error.VramBudgetExceeded;
-                    },
+                    // The placement gives a short device budget as `expert_frames_kv`.
+                    .device_short => unreachable,
                     .host_short => |s| {
                         log.err("{s}: {s}", .{ name, hostFramesShortLine(&buf, s, short.host) });
                         return error.HostRamBudgetTooSmall;
@@ -267,11 +264,16 @@ pub fn refuse(io: Io, name: []const u8, r: resolve_mod.Refusal) anyerror {
                 "all, or auto",
             .{ p.n, p.experts, name, p.experts },
         ),
+        .expert_frames_kv => |k| {
+            var buf: [frames_line_max]u8 = undefined;
+            log.err("{s}: {s}", .{ name, kvShortLine(&buf, k) });
+            return error.VramBudgetExceeded;
+        },
     }
 }
 
-/// The refusal line of a model whose experts do not all fit the plan line. `run` and
-/// `bench-model` name the flag value that plans the frames. `serve` takes no such flag.
+/// The refusal line of a model whose experts do not all fit the plan line. It names the flag
+/// value that plans the frames. Only `--expert-frames all` reaches it on `serve`.
 pub fn framesNeededLine(
     buf: *[frames_line_max]u8,
     n: @FieldType(resolve_mod.Refusal, "expert_frames_needed"),
@@ -279,8 +281,8 @@ pub fn framesNeededLine(
     assert(n.need_all > n.usable);
     const advice = switch (n.kind) {
         .run, .bench => "Pass --expert-frames auto to keep a part of the experts in host memory",
-        .serve => "serve keeps every expert on the device. Use run with --expert-frames auto " ++
-            "to keep a part of the experts in host memory",
+        .serve => "Drop --expert-frames all, so the serve default auto keeps a part of the " ++
+            "experts in host memory",
     };
     return std.fmt.bufPrint(
         buf,
@@ -348,6 +350,67 @@ pub fn framesPlanLine(buf: *[frames_line_max]u8, f: device_placement.Frames) []c
     ) catch unreachable;
 }
 
+/// The refusal of an `auto` plan whose KV leaves less than the spare frames. No frame count
+/// needs less device memory than the spare frames, so the line names the flags that shrink the
+/// KV, and else a device with more VRAM.
+pub fn kvShortLine(
+    buf: *[frames_line_max]u8,
+    k: @FieldType(resolve_mod.Refusal, "expert_frames_kv"),
+) []const u8 {
+    assert(k.short.need > k.short.budget);
+    assert(k.n_slots >= 1);
+    const remedy = switch (k.kind) {
+        .serve => "Lower --max-sessions, --vram-slots, --kv-vram, or --max-seq to leave the " ++
+            "frames more VRAM, or use a device with more VRAM",
+        .run, .bench => "Lower --max-seq to leave the frames more VRAM, or use a device with " ++
+            "more VRAM",
+    };
+    return std.fmt.bufPrint(
+        buf,
+        "expert frames: the KV of {d} slots x {d} positions takes {d} MiB of VRAM, and the " ++
+            "device frames then hold {d} bytes of the {d} that their spare frames need. {s}",
+        .{ k.n_slots, k.window, k.kv / mib, k.short.budget, k.short.need, remedy },
+    ) catch unreachable;
+}
+
+/// The serve plan line of the expert frames: the frames of each tier beside the KV of every
+/// slot, and the device frames that one slot costs. Each slot takes device frames, and each
+/// device frame cuts the host reads, so the line names the flags that move the split.
+pub fn serveFramesLine(
+    buf: *[frames_line_max]u8,
+    f: device_placement.Frames,
+    plan: kv_budget.KvPlan,
+) []const u8 {
+    assert(f.row_bytes > 0);
+    assert(plan.n_slots >= 1);
+    assert(f.plan.host_bytes == @as(u64, f.plan.host) * f.row_bytes);
+    const slot = plan.vram.kv / plan.n_slots;
+    const slot_frames = @as(f64, @floatFromInt(slot)) / @as(f64, @floatFromInt(f.row_bytes));
+    const advice = if (f.plan.host == 0)
+        "Every expert is on the device"
+    else
+        "Fewer slots (--max-sessions) or a shorter window (--max-seq) give more device frames " ++
+            "and fewer host reads";
+    return std.fmt.bufPrint(
+        buf,
+        "expert frames: device_frames={d} host_frames={d} device={d:.2} GiB host={d:.2} GiB. " ++
+            "The KV of {d} slots x {d} positions takes {d} MiB, {d} MiB a slot, the bytes of " ++
+            "{d:.1} device frames. {s}",
+        .{
+            f.plan.dev,
+            f.plan.host,
+            gibOf(f.plan.dev * f.row_bytes),
+            gibOf(f.plan.host_bytes),
+            plan.n_slots,
+            plan.window,
+            plan.vram.kv / mib,
+            slot / mib,
+            slot_frames,
+            advice,
+        },
+    ) catch unreachable;
+}
+
 /// The boot fill line of the expert frames: the bytes that the runner copied from the file into
 /// every frame, and the seconds of the fill.
 pub fn logFramesFill(bytes: u64, seconds: f64) void {
@@ -405,11 +468,17 @@ pub fn logFused(
         logPrefixDefault();
     }
 
-    // Log the plan, the frames, then the RAM plan.
+    // Log the plan, the frames, then the RAM plan. A serve line states the trade-off of the
+    // slots against the device frames.
     logPlan(f.plan, kv_dtype);
     if (f.frames) |frames| {
         var buf: [frames_line_max]u8 = undefined;
-        log.info("{s}", .{framesPlanLine(&buf, frames)});
+        const line = if (session) framesPlanLine(&buf, frames) else serveFramesLine(
+            &buf,
+            frames,
+            f.plan,
+        );
+        log.info("{s}", .{line});
     }
 
     return switch (f.ram_plan) {
@@ -862,7 +931,73 @@ test "framesNeededLine: the line holds the need, the plan line, and the flag val
         "the device, and the plan line is 13.3 GiB. Pass --expert-frames auto to keep a part " ++
         "of the experts in host memory", line);
     const served = framesNeededLine(&buf, .{ .kind = .serve, .need_all = 2, .usable = 1 });
-    try std.testing.expect(std.mem.indexOf(u8, served, "run with --expert-frames auto") != null);
+    try std.testing.expect(std.mem.indexOf(u8, served, "the serve default auto") != null);
+}
+
+test "serveFramesLine: the frames beside the KV of the slots, and the flags that move them" {
+    var buf: [frames_line_max]u8 = undefined;
+    const row: u64 = 83_558_400;
+    const slot: u64 = 2051 * 40_960 + 30 * 2_195_456;
+    const plan: kv_budget.KvPlan = .{
+        .vram = .{ .weights = 0, .kv = 4 * slot, .logits = 0, .scratch = 0 },
+        .ram = .{ .blobs = 0, .prefix = 0 },
+        .n_slots = 4,
+        .n_streams = 4,
+        .window = 2051,
+    };
+    const frames: device_placement.Frames = .{
+        .plan = .{
+            .dev = 132,
+            .host = 124,
+            .unframed = 0,
+            .device_bytes = 49_938_432 + 132 * row,
+            .host_bytes = 124 * row,
+        },
+        .row_bytes = row,
+    };
+    try std.testing.expectEqualStrings("expert frames: device_frames=132 host_frames=124 " ++
+        "device=10.27 GiB host=9.65 GiB. The KV of 4 slots x 2051 positions takes 571 MiB, " ++
+        "142 MiB a slot, the bytes of 1.8 device frames. Fewer slots (--max-sessions) or a " ++
+        "shorter window (--max-seq) give more device frames and fewer host reads", serveFramesLine(
+        &buf,
+        frames,
+        plan,
+    ));
+
+    // A plan with every expert on the device names no trade-off.
+    var all = frames;
+    all.plan.dev = 256;
+    all.plan.host = 0;
+    all.plan.host_bytes = 0;
+    const line = serveFramesLine(&buf, all, plan);
+    try std.testing.expect(std.mem.endsWith(u8, line, ". Every expert is on the device"));
+}
+
+test "kvShortLine: the line names the KV, the shortfall, and the flags that shrink the KV" {
+    var buf: [frames_line_max]u8 = undefined;
+    const line = kvShortLine(&buf, .{
+        .kind = .serve,
+        .n_slots = 8,
+        .window = 2051,
+        .kv = 8 * (2051 * 40_960 + 30 * 2_195_456),
+        .short = .{ .need = 49_938_432, .budget = 49_938_431 },
+    });
+    try std.testing.expectEqualStrings("expert frames: the KV of 8 slots x 2051 positions takes " ++
+        "1143 MiB of VRAM, and the device frames then hold 49938431 bytes of the 49938432 that " ++
+        "their spare frames need. Lower --max-sessions, --vram-slots, --kv-vram, or --max-seq " ++
+        "to leave the frames more VRAM, or use a device with more VRAM", line);
+
+    // A run holds one slot, so its line names the window alone.
+    const run = kvShortLine(&buf, .{
+        .kind = .run,
+        .n_slots = 1,
+        .window = 2051,
+        .kv = 2051 * 40_960 + 30 * 2_195_456,
+        .short = .{ .need = 49_938_432, .budget = 0 },
+    });
+    try std.testing.expect(std.mem.endsWith(u8, run, ". Lower --max-seq to leave the frames " ++
+        "more VRAM, or use a device with more VRAM"));
+    try std.testing.expect(std.mem.indexOf(u8, run, "--max-sessions") == null);
 }
 
 test "framesPlanLine: the frames of each tier and their bytes" {

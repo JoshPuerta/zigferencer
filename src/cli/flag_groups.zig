@@ -12,6 +12,7 @@ const chat = @import("../core/chat.zig");
 const kv_budget = @import("../core/kv_budget.zig");
 const thread_policy = @import("../runtime/thread_policy.zig");
 const engine_flags = @import("../resolve/flags.zig");
+const boot_resources = @import("boot/boot_resources.zig");
 
 const Doc = args.Doc;
 
@@ -108,6 +109,8 @@ pub const ServeFlags = struct {
     kv_ram: ?u32 = null,
     prefix_disk: ?u32 = null,
     preload: args.Repeated([]const u8, limits.serve_preload_max) = .{},
+    /// Null is `auto` on a runner with frame needs.
+    expert_frames: ?[]const u8 = null,
 
     pub const docs_from = EngineDocs;
     pub const docs = .{
@@ -204,7 +207,16 @@ pub const ServeFlags = struct {
                 .{limits.serve_preload_max},
             ),
         },
+        .expert_frames = serve_expert_frames_doc,
     };
+};
+
+/// The help of `--expert-frames` on `serve` and `serve-openai`: the text of `run`, and the serve
+/// default. The Inkling-2 runner plans its own frames, so it keeps every expert on the device.
+const serve_expert_frames_doc: Doc = blk: {
+    var doc = boot_resources.expert_frames_doc;
+    doc.default = "auto (all on inkling2)";
+    break :blk doc;
 };
 
 // -- helpers ----------------------------------------------------------------

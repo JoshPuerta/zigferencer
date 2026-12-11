@@ -805,17 +805,6 @@ pub fn planOrRefuse(in: expert_frames.FrameBudgetInput) PlanError!expert_frames.
     }
 }
 
-/// The refusal line of a budget into `buf`, or null for a plan. `planOrRefuse` logs this line.
-pub fn refusalLine(buf: []u8, budget: expert_frames.FrameBudget) ?[]const u8 {
-    return switch (budget) {
-        .plan => null,
-        .device_short => |s| std.fmt.bufPrint(buf, device_short_fmt, .{ s.need, s.budget }) catch
-            unreachable,
-        .host_short => |s| std.fmt.bufPrint(buf, host_short_fmt, .{ s.need, s.budget }) catch
-            unreachable,
-    };
-}
-
 /// The next free byte of a part of `stride` bytes after a fill of `len` bytes at `offset`, with
 /// `covered` bytes filled before. The fills of a part go in ascending order: one that starts
 /// before `covered` overlaps a fill, and one that starts after it leaves a gap.
@@ -1048,8 +1037,7 @@ test "fillRange: every split of a part into ascending ranges covers each byte on
     }
 }
 
-test "refusalLine: a short budget names the need and the budget" {
-    var buf: [256]u8 = undefined;
+test "planOrRefuse: a short budget gives the error of the short side" {
     const frame_bytes = [_]u64{ 1000, 1000, 3000 };
     const in: expert_frames.FrameBudgetInput = .{
         .frame_bytes = &frame_bytes,
@@ -1060,17 +1048,10 @@ test "refusalLine: a short budget names the need and the budget" {
         .protocol = .read_through,
         .row_picks = 2,
     };
-    const host_short = expert_frames.planFrames(in);
-    const line = refusalLine(&buf, host_short).?;
-    try std.testing.expect(std.mem.indexOf(u8, line, "need 25000 bytes") != null);
-    try std.testing.expect(std.mem.indexOf(u8, line, "holds 24999") != null);
     try std.testing.expectError(error.HostFramesShort, planOrRefuse(in));
 
     var short = in;
     short.device_bytes = 4 * 4000 - 1;
-    const device_line = refusalLine(&buf, expert_frames.planFrames(short)).?;
-    try std.testing.expect(std.mem.indexOf(u8, device_line, "need 16000 bytes") != null);
-    try std.testing.expect(std.mem.indexOf(u8, device_line, "holds 15999") != null);
     try std.testing.expectError(error.DeviceFramesShort, planOrRefuse(short));
 
     var fits = in;
@@ -1078,5 +1059,4 @@ test "refusalLine: a short budget names the need and the budget" {
     const plan = try planOrRefuse(fits);
     try std.testing.expectEqual(@as(u32, 3), plan.dev);
     try std.testing.expectEqual(@as(u32, 5), plan.host);
-    try std.testing.expect(refusalLine(&buf, .{ .plan = plan }) == null);
 }

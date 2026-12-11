@@ -342,7 +342,8 @@ pub fn hasFrameNeeds(comptime Runner: type) bool {
     return needs;
 }
 
-/// The help entry of `--expert-frames`, which `run`, `bench-model`, and `dump` share.
+/// The help entry of `--expert-frames`, which `run`, `bench-model`, and `dump` share. `serve`
+/// takes it with the default `auto`.
 pub const expert_frames_doc: args.Doc = .{
     .group = "expert frames (fused GPU runners with experts)",
     .text = "the device frames of each layer. auto plans them from the free VRAM and\n" ++

@@ -90,8 +90,8 @@ pub const Input = struct {
     prompt_cache: bool = false,
     /// `--draft-max`, the drafts of each draft round. Null takes the default of the file.
     draft_max: ?u32 = null,
-    /// `--expert-frames` of `run` and `bench-model`. Null is the default, every expert on the
-    /// device. A runner without frame needs ignores it here.
+    /// `--expert-frames`. Null keeps every expert on the device for `run` and `bench-model`, and
+    /// is `auto` for `serve`. A runner without frame needs ignores it here.
     expert_frames: ?FramesFlag = null,
 };
 
@@ -243,6 +243,16 @@ pub const Refusal = union(enum) {
     },
     /// A `--expert-frames` count past the experts of a layer.
     expert_frames_past_experts: struct { n: u32, experts: u32 },
+    /// An `--expert-frames auto` plan whose KV leaves the device frames less than their spare
+    /// frames need. The KV is the one figure that a flag of the command shrinks.
+    expert_frames_kv: struct {
+        kind: Kind,
+        n_slots: u32,
+        window: u32,
+        /// The device bytes of the KV of every slot.
+        kv: u64,
+        short: expert_frames.Shortfall,
+    },
 };
 
 pub fn Result(comptime T: type) type {
@@ -1791,6 +1801,7 @@ test "choosePlacement: a model with frame needs plans its frames beside the KV p
         .{ .kind = .run, .flag = null },
         .{ .kind = .run, .flag = .all },
         .{ .kind = .serve, .flag = null },
+        .{ .kind = .serve, .flag = .all },
         .{ .kind = .bench, .flag = .auto },
         .{ .kind = .run, .flag = .{ .count = 16 } },
     };
@@ -1805,7 +1816,8 @@ test "choosePlacement: a model with frame needs plans its frames beside the KV p
             boot.window,
             resources,
         );
-        const flag = case.flag orelse .all;
+        // No flag is `auto` on serve.
+        const flag: FramesFlag = case.flag orelse if (case.kind == .serve) .auto else .all;
         if (flag == .all) {
             const refusal = dev.placement.refused.expert_frames_needed;
             try std.testing.expectEqual(case.kind, refusal.kind);
@@ -1834,6 +1846,114 @@ test "choosePlacement: a model with frame needs plans its frames beside the KV p
             try std.testing.expect(used + 2 * x.rowBytes() > usable);
         }
     }
+}
+
+/// The model of the test above on a 16 GiB device: 24 GiB of experts beside 2 GiB of the rest.
+fn framesResources() Resources {
+    var m = qwenModel();
+    var x: expert_frames.FrameNeeds = .{
+        .n_layers = 24,
+        .frame_bytes = @splat(0),
+        .experts = 256,
+        .row_picks = 8,
+        .spare_frames = 8,
+    };
+    @memset(x.frame_bytes[0..24], 4 * mib);
+    m.resident = m.weights;
+    m.weights += 256 * x.rowBytes();
+    m.experts = x;
+    var device = capture_device;
+    device.vram = 16 << 30;
+    return .{ .ram_free = 32 << 30, .model = m, .device = device };
+}
+
+test "choosePlacement: the serve plan of a model with frame needs gives the KV of each slot first" {
+    const resources = framesResources();
+    const x = resources.model.?.experts.?;
+    const card = qwenCard();
+
+    // One and four sessions with no flag: the KV of each slot comes before the frames.
+    var dev: [2]u32 = undefined;
+    var device_bytes: [2]u64 = undefined;
+    for ([_]u16{ 1, 4 }, &dev, &device_bytes) |n, *frames_out, *bytes_out| {
+        const input: Input = .{
+            .serve = .{ .max_sessions = n, .structural_slots = n, .batch = n },
+        };
+        const boot = resolve(.serve, input, qwen_entry, card, .{ .ram_free = 32 << 30 }).ok;
+        const placed = device_placement.choosePlacement(
+            .serve,
+            input,
+            card,
+            boot.early.kv_dtype,
+            boot.window,
+            resources,
+        );
+        const f = placed.placement.ok.fused;
+        try std.testing.expectEqual(@as(u32, n), f.plan.n_slots);
+        try std.testing.expect(kv_budget.planFits(f.caps, f.plan));
+        frames_out.* = f.frames.?.plan.dev;
+        bytes_out.* = f.plan.vram.kv + f.plan.vram.logits;
+    }
+
+    // The device frames that four slots lose hold the bytes of the three slots they add.
+    const row = x.rowBytes();
+    const lost = dev[0] - dev[1];
+    const added = device_bytes[1] - device_bytes[0];
+    try std.testing.expect(lost >= 1);
+    try std.testing.expect(@as(u64, lost - 1) * row < added);
+    try std.testing.expect(added <= @as(u64, lost + 1) * row);
+}
+
+test "choosePlacement: pinned serve slots with auto frames take the base window, not the ceiling" {
+    const resources = framesResources();
+    const card = qwenCard();
+    const pinned = serveIn(.{ .max_sessions = 2, .structural_slots = 2, .batch = 2 }, .{
+        .slots_req = 2,
+    });
+    const boot = resolve(.serve, pinned, qwen_entry, card, .{ .ram_free = 32 << 30 }).ok;
+    // The case holds only for a model whose ceiling is past its default window.
+    try std.testing.expect(boot.window.base < boot.window.ceiling);
+
+    const placed = device_placement.choosePlacement(
+        .serve,
+        pinned,
+        card,
+        boot.early.kv_dtype,
+        boot.window,
+        resources,
+    ).placement.ok.fused;
+    try std.testing.expectEqual(@as(u32, 2), placed.plan.n_slots);
+    try std.testing.expectEqual(boot.window.base, placed.plan.window);
+
+    // The frames get the VRAM that a slot for each session at the base window leaves.
+    const structural = serveIn(.{ .max_sessions = 2, .structural_slots = 2, .batch = 2 }, .{});
+    const plain = device_placement.choosePlacement(
+        .serve,
+        structural,
+        card,
+        boot.early.kv_dtype,
+        boot.window,
+        resources,
+    ).placement.ok.fused;
+    try std.testing.expectEqual(plain.plan.window, placed.plan.window);
+    try std.testing.expectEqual(plain.plan.vram.kv, placed.plan.vram.kv);
+    const dev = placed.frames.?.plan.dev;
+    try std.testing.expect(dev + 1 >= plain.frames.?.plan.dev);
+
+    // A named window stands in for the default.
+    var named = pinned;
+    named.engine.max_seq = boot.window.base * 2;
+    const named_boot = resolve(.serve, named, qwen_entry, card, .{ .ram_free = 32 << 30 }).ok;
+    const wide = device_placement.choosePlacement(
+        .serve,
+        named,
+        card,
+        named_boot.early.kv_dtype,
+        named_boot.window,
+        resources,
+    ).placement.ok.fused;
+    try std.testing.expectEqual(boot.window.base * 2, wide.plan.window);
+    try std.testing.expect(wide.frames.?.plan.dev < dev);
 }
 
 const test_fakes = @import("../runtime/testing/test_fakes.zig");

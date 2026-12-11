@@ -153,7 +153,11 @@ pub fn buildAndServe(
     // Check the flags.
     const checked = try serve_checks.checkFlags(ctx, serve, wire);
 
-    const input: resolve_mod.Input = .{ .engine = serve.engine, .serve = checked.shape };
+    const input: resolve_mod.Input = .{
+        .engine = serve.engine,
+        .serve = checked.shape,
+        .expert_frames = checked.expert_frames,
+    };
     var opened = try boot_resources.openModel(ctx, pub_name, .serve, input);
     defer opened.loaded.close();
 
@@ -462,7 +466,26 @@ fn serveFused(
     const cost = kv_budget.costModel(b.loaded.card.kvShape(), kv_dtype);
     std.debug.assert(f.caps.serve_default == kv_budget.defaultWindows(cost, ceiling).serve);
 
-    const fused = try Family.Fused.init(ctx.gpa, open.ctxp, b.loaded, plan, kv_dtype);
+    // A runner with frame needs takes the frame plan of the placement. Serve decodes plain.
+    const frames = try boot_resources.framesOption(
+        Family.Fused,
+        ctx.io,
+        f.frames,
+        b.checked.expert_frames,
+    );
+    const fused = if (frames == null)
+        try Family.Fused.init(ctx.gpa, open.ctxp, b.loaded, plan, kv_dtype)
+    else
+        try boot_resources.initFused(
+            Family.Fused,
+            ctx.gpa,
+            open.ctxp,
+            b.loaded,
+            plan,
+            kv_dtype,
+            0,
+            frames,
+        );
     defer fused.deinit();
 
     log.info("{s} gpu engine ready in {d:.0} ms: logical={d} vram={d} batch={d} max_seq={d}", .{

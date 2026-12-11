@@ -183,8 +183,8 @@ frames from byte figures alone, with no device. The flag `--expert-frames` picks
 
 | Value | Result |
 | --- | --- |
-| none, or `all` | Every expert stays on the device. A model that does not fit refuses with one line. |
-| `auto` | The device frames take the VRAM that the rest of the plan leaves, less one frame row. The other experts get host frames. |
+| `all`, or none on `run` | Every expert stays on the device. A model that does not fit refuses with one line. |
+| `auto`, or none on `serve` | The device frames take the VRAM that the rest of the plan leaves, less one frame row. The other experts get host frames. |
 | `N` | Each layer gets exactly `N` device frames. |
 
 The host frames must fit a host budget. On the `other` driver entry the budget is the lower of

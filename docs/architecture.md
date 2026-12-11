@@ -518,11 +518,11 @@ A fused runner that declares the two static functions `residentVramBytes` and `f
 
 | `--expert-frames` | Device budget of the frames | Host budget | Refusal |
 | --- | --- | --- | --- |
-| none or `all` | every expert, plus the spare frames | none | `expert_frames_needed` when the need is past the plan line |
-| `auto` | the plan line less the KV, the logits, the scratch, the resident weights, the tables, and one frame row | the host budget below | `expert_frames_short`, with the line of `frame_store.refusalLine` |
+| `all`, or none on `run`, `bench-model`, and `dump` | every expert, plus the spare frames | none | `expert_frames_needed` when the need is past the plan line |
+| `auto`, or none on `serve` | the plan line less the KV, the logits, the scratch, the resident weights, the tables, and one frame row | the host budget below | `expert_frames_short` for a short host budget, with a line that names the bound of the host budget. `expert_frames_kv` for a short device budget, with a line that names the KV of the slots and the flags that shrink it |
 | `N` | `N` device frames per layer, plus the spare frames | a host frame for each other expert | `expert_frames_past_experts` for `N` past the experts |
 
-`auto` keeps one frame row of the plan line free, because the runner checks its bytes against a second reading of the live budget. The refusal of a model that does not fit is one line before any allocation. It names the need with every expert on the device, the plan line, and `--expert-frames auto`. A plan prints the line `expert frames: device_frames= host_frames= device= host=`. `run`, `bench-model`, and `dump` take `--expert-frames`. `bench-model` and `dump` also take the developer byte budgets `--expert-device-mib` and `--expert-host-mib`. `serve` does not take it, so `serve` keeps every expert on the device or refuses.
+`auto` keeps one frame row of the plan line free, because the runner checks its bytes against a second reading of the live budget. The refusal of a model that does not fit is one line before any allocation. It names the need with every expert on the device, the plan line, and `--expert-frames auto`. A plan prints the line `expert frames: device_frames= host_frames= device= host=`. `run`, `bench-model`, `dump`, `serve`, and `serve-openai` take `--expert-frames`. `bench-model` and `dump` also take the developer byte budgets `--expert-device-mib` and `--expert-host-mib`. On `serve` and `serve-openai` no flag is `auto`. The KV of every slot comes before the frames, so each slot takes device frames, and the plan line of a server also names the KV of its slots and the frames of one slot.
 
 The host budget of the frames depends on the driver entry (`limits.host_frames_max`):
 

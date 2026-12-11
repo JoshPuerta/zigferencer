@@ -25,6 +25,7 @@ const log = std.log.scoped(.serve);
 const fused_build = build_options.use_vulkan_fused_ops;
 
 const boot_lines = @import("boot_lines.zig");
+const boot_resources = @import("boot_resources.zig");
 
 // -- constants --------------------------------------------------------------
 
@@ -51,6 +52,8 @@ pub const CheckedFlags = struct {
     cpu_prefill: prefill_chunk.Rule,
     /// The row cap of one step: at most `batch` decode rows and a prefill chunk.
     max_step_rows: u32,
+    /// `--expert-frames`. Null takes the serve default of the placement.
+    expert_frames: ?resolve_mod.FramesFlag,
 };
 
 const ByteBudgets = struct {
@@ -83,6 +86,7 @@ pub fn checkFlags(
     const preload = try readPreload(ctx, serve);
     const slots = try checkSlots(io, serve, budgets);
     const batch = try checkBatch(io, serve, slots.structural);
+    const expert_frames = try checkFrames(io, serve);
 
     // Check the ranges that stand alone.
     if (!prefill_chunk.flagInRange(serve.prefill_chunk)) {
@@ -109,10 +113,26 @@ pub fn checkFlags(
         .preload = preload,
         .cpu_prefill = cpu_prefill,
         .max_step_rows = prefill_chunk.stepRows(cpu_prefill, slots.structural, batch),
+        .expert_frames = expert_frames,
     };
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/// Check `--expert-frames` with the rules of `run`. `all` is the plan with no frames, so it
+/// passes on every build and placement.
+fn checkFrames(io: Io, serve: *const flags_mod.ServeFlags) !?resolve_mod.FramesFlag {
+    const flag = try boot_resources.framesFlag(io, serve.expert_frames) orelse return null;
+    if (flag == .all) return flag;
+
+    if (!fused_build) {
+        return args.fail(io, "--expert-frames requires -Dops-backend=vulkan_fused", .{});
+    }
+    if (serve.engine.gpu_layers != null) {
+        return args.fail(io, "--expert-frames does not combine with --gpu-layers", .{});
+    }
+    return flag;
+}
 
 /// Check the session counts, and return the sessions per connection.
 fn checkSessions(io: Io, serve: *const flags_mod.ServeFlags, wire: Wire) !u16 {
