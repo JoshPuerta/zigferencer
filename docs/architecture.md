@@ -265,7 +265,7 @@ The GGUF header identifies the model architecture at load time, so one binary ha
 4. **Qwen4 gated residual family (`runtime/qwen4/`)**: Runs Qwen4-35B-A3B (`qwen4exp`) on the CPU backends `naive`, `simd`, and `simd_pf` (`Qwen4Runner`), and on the fused GPU runner (`Qwen4FusedRunner`). A layer holds two units: the token mixer (a GDN layer or a full-attention layer) and a mixture of experts.
    - **Gated residual:** a row carries `streams` residual streams of the model width. Each unit reads a mix of the normed streams (the prologue: a down-inject linear, the rank mix, and an up linear with the stream mix) and writes its output back into each stream with its own inject weight (the epilogue). No plain residual add exists (`ops/gated_residual.zig`).
    - **Engram:** one layer adds a gated n-gram value to every stream before its first prologue. The host hashes the last tokens of a slot into the rows of a table (`ops/engram.zig`).
-   - **Attention:** the dense form of the gated attention. It equals the sparse form of the model up to `gated_attention.denseMaxPositions` positions, and each runner refuses a window past that bound.
+   - **Attention:** the gated attention. Up to `gated_attention.denseMaxPositions` positions the dense form equals the sparse form of the model. Past that bound the CPU runner selects the positions of each row with the indexer (`ops/indexer.zig`) and runs the dense kernels over the selected rows. The fused GPU runner refuses a window past the bound.
    - **Mixture of experts:** a softmax router picks the top `experts_used` experts (`ops/moe.zig`, `routeTopKSoftmax`). Each expert runs K-quant gate, up, and down matrices, and a gated shared expert adds to the expert sum.
 
 ### The Layer Kernel Set Abstraction

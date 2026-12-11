@@ -28,10 +28,29 @@
 //! and from a host blob. The blob walks the layers in model order: the K rows, then the V rows of
 //! an attention layer, the recurrent state, then the conv ring of a GDN layer, and the engram conv
 //! state after the slabs of the engram layer. The engram history comes last. So a restore rolls
-//! back every state of the slot together.
+//! back every state of the slot together. With the indexer on, the group keys below `n_rows / G`
+//! and the open group follow the V rows of each attention layer.
 //!
-//! Context. The dense attention of this runner equals the sparse attention of the definition up
-//! to `gated_attention.denseMaxPositions` positions. Init refuses a window past that bound.
+//! Context. The dense attention equals the sparse attention of the definition up to
+//! `gated_attention.denseMaxPositions` positions. A window past that bound turns the indexer on.
+//! A slot then keeps, for each attention layer, the key of each complete group (`group_keys`)
+//! and the index keys of its open group (`open_groups`). The count of the slot, `next_pos`, gives
+//! the closed groups `c / G` and the open entries `c % G`, so the stores carry no count. A step
+//! of an attention layer runs in this order:
+//!
+//!   1. The projections, with the index key of every row and the index query of each sparse row.
+//!   2. The appends: in row order, each index key joins the open group of its slot. An entry
+//!      that fills the group writes the group key through `indexer.groupKey` and empties it.
+//!   3. The KV commit.
+//!   4. The attention. A row at count c at or under the bound runs the dense kernels over
+//!      `[0, c)`. A sparse row scores the complete groups, selects its list, gathers its K and V
+//!      rows in list order, and runs the same dense kernels over `selLen` rows.
+//!
+//! So every append of a step runs before any score of the step, and a row reads only the group
+//! keys of the groups that its count closed. A group key is written once, when its group closes.
+//! The kernel geometry is a function of `t_len` alone, so a sparse row keeps its bits at every
+//! batch, chunk, slot, and thread count. With the indexer off the stores exist, so the plan stays
+//! linear in the window, but no step writes or reads them.
 //!
 //! MoE. The selected (row, rank) pairs of a step sort by expert (`moe.ExpertGroups`). Each used
 //! expert runs its three matrices once over the gathered rows, and the down rows scatter back by
@@ -71,6 +90,7 @@ const engram = @import("../../ops/engram.zig");
 const gated_attention = @import("../../ops/gated_attention.zig");
 const gated_residual = @import("../../ops/gated_residual.zig");
 const gdn = @import("../../ops/gdn.zig");
+const indexer = @import("../../ops/indexer.zig");
 const moe = @import("../../ops/moe.zig");
 const card_qwen4 = @import("../../io/gguf/card/qwen4.zig");
 const weights_mod = @import("weights.zig");
@@ -291,6 +311,73 @@ const Scratch = struct {
     }
 };
 
+/// The scratch of the indexer for a step. Row i of a step owns the i-th stripe of `keys`, and
+/// sparse row j owns the j-th stripe of `inputs`, `raw`, and `queries`. A gather lane owns one
+/// stripe of each lane buffer, and a lane selects and gathers one sparse row at a time. A runner
+/// with the indexer off holds empty slices.
+const IndexScratch = struct {
+    /// The index key of each row of the step.
+    keys: []f32,
+    /// The layer input, the `indexer.q_proj` output, and the index query of each sparse row.
+    inputs: []f32,
+    raw: []f32,
+    queries: []f32,
+    /// The G index keys of a group that closes.
+    closing: []f32,
+    /// The lane buffers: the score words, the radix bins, the selection list, and the gathered
+    /// K and V rows. The gathered rows hold f32 room, and an f16 KV takes the first half.
+    words: []u32,
+    hist: [][indexer.digit_bins]u32,
+    list: []u32,
+    gather_k: []f32,
+    gather_v: []f32,
+    lanes: u32,
+
+    const empty: IndexScratch = .{
+        .keys = &.{},
+        .inputs = &.{},
+        .raw = &.{},
+        .queries = &.{},
+        .closing = &.{},
+        .words = &.{},
+        .hist = &.{},
+        .list = &.{},
+        .gather_k = &.{},
+        .gather_v = &.{},
+        .lanes = 0,
+    };
+
+    fn init(
+        arena: Allocator,
+        shape: indexer.Shape,
+        d: u32,
+        kv: u32,
+        window: u32,
+        rows: u32,
+        lanes: u32,
+    ) !IndexScratch {
+        assert(lanes >= 1);
+        assert(lanes <= rows);
+        const n: usize = rows;
+        const m: usize = lanes;
+        const query = shape.queryLen();
+        const gathered = m * shape.denseMax() * kv;
+        return .{
+            .keys = try arena.alloc(f32, n * shape.key_width),
+            .inputs = try arena.alloc(f32, n * d),
+            .raw = try arena.alloc(f32, n * query),
+            .queries = try arena.alloc(f32, n * query),
+            .closing = try arena.alloc(f32, @as(usize, shape.group) * shape.key_width),
+            .words = try arena.alloc(u32, m * shape.candidates(window)),
+            .hist = try arena.alloc([indexer.digit_bins]u32, m),
+            .list = try arena.alloc(u32, m * shape.listMax()),
+            .gather_k = try arena.alloc(f32, gathered),
+            .gather_v = try arena.alloc(f32, gathered),
+            .lanes = lanes,
+        };
+    }
+};
+
 /// The forward-pass state of a Qwen4 file over `n_slots` slots.
 pub const Qwen4Runner = struct {
     const Self = @This();
@@ -332,8 +419,21 @@ pub const Qwen4Runner = struct {
     engram_history: []u32,
     /// The position that the next step of each slot must start at.
     next_pos: []u32,
+    /// The indexer sizes of the card. The indexer is on when the window passes the dense bound.
+    index_shape: indexer.Shape,
+    index_on: bool,
+    /// The group keys of each slot and attention layer, at `(slot * n_attn + index) * len`. A
+    /// region holds `groupKeysLen` values, and group g starts at `g * key_width`.
+    group_keys: []f32,
+    /// The open group of each slot and attention layer: `G - 1` index keys.
+    open_groups: []f32,
+    n_attn: u32,
+    /// True: every row takes the sparse path, so a test can compare the gather of a full list
+    /// with the dense kernels.
+    force_sparse: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
 
     scratch: Scratch,
+    index_scratch: IndexScratch,
     /// The table entries of the rows of a step, `rows * heads` ranges.
     prefault: RowPrefault,
     /// The compact logits rows, one for each slot.
@@ -374,20 +474,28 @@ pub const Qwen4Runner = struct {
         assert(options.pool.threads() == @max(options.policy.n_threads, 1));
         assert(options.draft_rows_max == 0);
 
-        // Widen the half tensors on a copy of the table, then bind the weights.
         const c = loaded.card;
         try weights_mod.requireCard(&c);
-        const refs = try arena.dupe(loader.TensorRef, loaded.tensors);
-        try widenOutsideEngramTable(arena, refs);
-        const weights = try weights_mod.bind(arena, &c, refs);
         const q = c.qwen4.?;
 
-        // Refuse a window past the dense bound.
+        // A window past the dense bound needs the indexer, so its sizes must fit the limits.
+        const index_shape: indexer.Shape = .{
+            .heads = q.indexer.heads,
+            .key_width = q.indexer.key_width,
+            .budget = q.indexer.budget,
+            .group = q.indexer.group,
+        };
         const bound = gated_attention.denseMaxPositions(q.indexer.budget, q.indexer.group);
-        if (kv_plan.window > bound) {
+        const index_on = kv_plan.window > bound;
+        if (index_on and !indexerFits(index_shape)) {
             refuseContext(q.indexer, bound, kv_plan.window);
             return error.ContextPastDenseBound;
         }
+
+        // Widen the half tensors on a copy of the table, then bind the weights.
+        const refs = try arena.dupe(loader.TensorRef, loaded.tensors);
+        try widenOutsideEngramTable(arena, refs);
+        const weights = try weights_mod.bind(arena, &c, refs);
 
         const g = c.gdn.?;
         const gd: gdn.Dims = .{
@@ -434,6 +542,20 @@ pub const Qwen4Runner = struct {
 
         const thetas = try arena.alloc(f32, c.rope_dim_count / 2);
         naive.fillRopeThetas(thetas, c.rope_freq_base);
+
+        // A gather lane holds the rows of one sparse row, so the lanes follow the threads.
+        const keys_len = groupKeysLen(index_shape, max_seq);
+        const open_len = openGroupLen(index_shape);
+        const slot_layers = @as(usize, n_slots) * n_attn;
+        const index_scratch: IndexScratch = if (index_on) try .init(
+            arena,
+            index_shape,
+            c.embedding_length,
+            widths.kv,
+            max_seq,
+            rows_cap,
+            @min(rows_cap, options.pool.threads()),
+        ) else .empty;
         const runner: Self = .{
             .card = c,
             .params = q,
@@ -460,7 +582,15 @@ pub const Qwen4Runner = struct {
             .engram_conv = try zeroed(arena, n_slots * engramConvLen(widths, engram_layer)),
             .engram_history = try arena.alloc(u32, @as(usize, n_slots) * (widths.ngram - 1)),
             .next_pos = try arena.alloc(u32, n_slots),
+            .index_shape = index_shape,
+            .index_on = index_on,
+            // A row reads only the group keys that its count closed, so the store needs no
+            // zero fill. The open groups take one so that a blob holds no stale bytes.
+            .group_keys = try arena.alloc(f32, slot_layers * keys_len),
+            .open_groups = try zeroed(arena, slot_layers * open_len),
+            .n_attn = n_attn,
             .scratch = try .init(arena, widths, c.n_heads, c.head_dim, rows_cap),
+            .index_scratch = index_scratch,
             .prefault = try .init(arena, @as(usize, rows_cap) * widths.heads),
             .logits = try arena.alloc(f32, @as(usize, n_slots) * c.vocab_size),
         };
@@ -471,10 +601,11 @@ pub const Qwen4Runner = struct {
         const cost = kv_cost.costVector(c, options.kv_dtype).total();
         const per_slot = cost.kv_bytes_per_token * max_seq + cost.fixed_state_bytes_per_slot;
         assert(runner.kvBytes() == per_slot * n_slots);
+        const sparse = if (index_on) "on" else "off";
         log.info(
             "qwen4 runner: {d} layers ({d} attention, {d} GDN), {d} streams, {d} slots, " ++
-                "{d} rows, window {d}",
-            .{ c.n_layers, n_attn, n_gdn, q.streams, n_slots, rows_cap, max_seq },
+                "{d} rows, window {d}, sparse attention {s}",
+            .{ c.n_layers, n_attn, n_gdn, q.streams, n_slots, rows_cap, max_seq, sparse },
         );
         return runner;
     }
@@ -489,8 +620,9 @@ pub const Qwen4Runner = struct {
         return self.n_slots;
     }
 
-    /// The bytes of the slot state of every slot: the KV regions, the GDN slabs, and the engram
-    /// states. The KV plan counts the slabs and the engram states as fixed bytes of a slot.
+    /// The bytes of the slot state of every slot: the KV regions, the GDN slabs, the engram
+    /// states, and the indexer stores. The KV plan counts the slabs, the engram states, and the
+    /// open groups as fixed bytes of a slot.
     pub fn kvBytes(self: *const Self) u64 {
         var total: u64 = std.mem.sliceAsBytes(self.gdn_state).len +
             std.mem.sliceAsBytes(self.gdn_conv).len +
@@ -500,6 +632,8 @@ pub const Qwen4Runner = struct {
             total += cache.sizeBytes();
         }
 
+        total += std.mem.sliceAsBytes(self.group_keys).len;
+        total += std.mem.sliceAsBytes(self.open_groups).len;
         return total;
     }
 
@@ -576,8 +710,8 @@ pub const Qwen4Runner = struct {
     // -- slot state ---------------------------------------------------------
 
     /// Zero the recurrent and engram states of a slot, and refill its history with the eos id,
-    /// for a fresh conversation. The KV needs no scrub, because a row reads only positions that
-    /// its sequence wrote.
+    /// for a fresh conversation. The KV and the indexer stores need no scrub, because a row reads
+    /// only positions and groups that its sequence wrote.
     pub fn resetSlotState(self: *Self, slot: u32) error{}!void {
         assert(slot < self.n_slots);
 
@@ -588,9 +722,9 @@ pub const Qwen4Runner = struct {
         self.next_pos[slot] = 0;
     }
 
-    /// Copy the state of a slot for a session fork: the KV rows of positions `0..pos` and every
-    /// whole state. A clone at a position other than the next one of the source returns
-    /// `error.PositionNotNext`.
+    /// Copy the state of a slot for a session fork: the KV rows and the group keys below `pos`, the
+    /// open group, and every whole state. A clone at a position other than the next one of the
+    /// source returns `error.PositionNotNext`.
     pub fn cloneSlotState(
         self: *Self,
         source: u32,
@@ -609,6 +743,16 @@ pub const Qwen4Runner = struct {
             self.kv[target].copyFrom(&self.kv[source], pos);
         }
 
+        if (self.index_on) {
+            const keys_len = self.index_shape.candidates(pos) * self.index_shape.key_width;
+            for (0..self.n_attn) |index| {
+                const at: u32 = @intCast(index);
+                const src_keys = self.groupKeys(source, at)[0..keys_len];
+                @memcpy(self.groupKeys(target, at)[0..keys_len], src_keys);
+                @memcpy(self.openGroup(target, at), self.openGroup(source, at));
+            }
+        }
+
         @memcpy(self.slotGdn(self.gdn_state, target), self.slotGdn(self.gdn_state, source));
         @memcpy(self.slotGdn(self.gdn_conv, target), self.slotGdn(self.gdn_conv, source));
         @memcpy(self.slotEngramConv(target), self.slotEngramConv(source));
@@ -622,6 +766,12 @@ pub const Qwen4Runner = struct {
         var total: u64 = 0;
         for (self.kv_index) |index| {
             total += if (index != null) 2 * @as(u64, n_rows) * row_bytes else slab_bytes;
+        }
+
+        if (self.index_on) {
+            const keys: u64 = self.index_shape.candidates(n_rows) * self.index_shape.key_width;
+            const open: u64 = openGroupLen(self.index_shape);
+            total += self.n_attn * (keys + open) * @sizeOf(f32);
         }
 
         total += engramConvLen(self.widths, self.engram_layer) * @sizeOf(f32);
@@ -665,8 +815,9 @@ pub const Qwen4Runner = struct {
         self.next_pos[slot] = n_rows;
     }
 
-    /// The most regions of one blob: two per layer, the engram conv state, and the history.
-    const region_max = 2 * limits.max_layers + 2;
+    /// The most regions of one blob: two per layer, two more per attention layer for the
+    /// indexer, the engram conv state, and the history.
+    const region_max = 4 * limits.max_layers + 2;
 
     /// The regions of the blob of `slot`, in the walk order of the header.
     fn slotRegions(self: *Self, out: *[region_max][]u8, slot: u32, n_rows: u32) []const []u8 {
@@ -676,6 +827,12 @@ pub const Qwen4Runner = struct {
                 const cache = &self.kv[slot];
                 out[n] = cache.kRowsBytesMut(index, n_rows);
                 out[n + 1] = cache.vRowsBytesMut(index, n_rows);
+                if (self.index_on) {
+                    const len = self.index_shape.candidates(n_rows) * self.index_shape.key_width;
+                    out[n + 2] = std.mem.sliceAsBytes(self.groupKeys(slot, index)[0..len]);
+                    out[n + 3] = std.mem.sliceAsBytes(self.openGroup(slot, index));
+                    n += 2;
+                }
             } else {
                 out[n] = std.mem.sliceAsBytes(self.gdnSlab(self.gdn_state, slot, gi.?));
                 out[n + 1] = std.mem.sliceAsBytes(self.gdnSlab(self.gdn_conv, slot, gi.?));
@@ -933,8 +1090,9 @@ pub const Qwen4Runner = struct {
         sp_out.end();
     }
 
-    /// The dense gated attention of the rows: the projections, the prologue of each row, the KV
-    /// commit of every row, the attention, the output gate, and the output projection.
+    /// The gated attention of the rows: the projections, the prologue of each row, the appends of
+    /// the index keys, the KV commit of every row, the attention, the output gate, and the output
+    /// projection. The header states the order.
     fn attentionUnit(self: *Self, comptime E: type, rows: []const StepRow, layer: u32) void {
         const s = &self.scratch;
         const w = self.widths;
@@ -948,6 +1106,12 @@ pub const Qwen4Runner = struct {
         self.linear(wt.matrix(layer, .attn_k), u, s.k, n);
         self.linear(wt.matrix(layer, .attn_v), u, s.v, n);
         sp_proj.end();
+
+        var sparse_buf: [limits.step_rows_max]u32 = undefined;
+        const sparse = self.sparseRows(rows, &sparse_buf);
+        if (self.index_on) {
+            self.indexProjections(rows, sparse, layer);
+        }
 
         const q_norm = wt.vector(layer, .attn_q_norm);
         const k_norm = wt.vector(layer, .attn_k_norm);
@@ -966,6 +1130,11 @@ pub const Qwen4Runner = struct {
             );
         }
 
+        // Every append of the step runs before any score of the step.
+        if (self.index_on) {
+            self.appendIndexKeys(rows, layer, index);
+        }
+
         // Every row writes its K and V rows before any row attends.
         const sp_kv = span.begin(.ofOps(.initOne(.kv_commit)));
         for (rows, 0..) |r, i| {
@@ -977,28 +1146,28 @@ pub const Qwen4Runner = struct {
 
         const sp = span.begin(.ofOps(.initOne(.attention)));
         var rows_buf: [limits.step_rows_max]parallel.AttentionRow(E) = undefined;
-        for (rows, rows_buf[0..n], 0..) |r, *dst, i| {
+        var n_dense: usize = 0;
+        for (rows, 0..) |r, i| {
+            if (self.isSparse(r.pos + 1)) continue;
+
             const cache = &self.kv[r.slot];
-            dst.* = .{
+            rows_buf[n_dense] = .{
                 .q = s.q[i * w.q ..][0..w.q],
                 .k_cache = cache.kSliceAs(E, index, r.pos),
                 .v_cache = cache.vSliceAs(E, index, r.pos),
                 .t_len = r.pos + 1,
                 .out = s.o[i * w.q ..][0..w.q],
             };
+            n_dense += 1;
         }
 
-        parallel.attentionRowsTyped(
-            E,
-            ops,
-            self.pool,
-            self.policy,
-            rows_buf[0..n],
-            ad.n_heads,
-            ad.head_dim,
-            ad.n_kv_heads,
-            s.attn_parts,
-        );
+        assert(n_dense + sparse.len == n);
+        if (n_dense > 0) {
+            self.attendRows(E, rows_buf[0..n_dense]);
+        }
+        if (sparse.len > 0) {
+            self.attendSparse(E, rows, sparse, layer, index);
+        }
         sp.end();
 
         const sp_gate = span.begin(.ofOps(.initOne(.attn_gate)));
@@ -1010,6 +1179,226 @@ pub const Qwen4Runner = struct {
         const sp_out = span.begin(.ofOps(.initOne(.o_proj)));
         self.linear(wt.matrix(layer, .attn_output), s.o[0 .. n * w.q], s.unit_out, n);
         sp_out.end();
+    }
+
+    /// The dense attention kernels over `rows`. A row gets the bits of its `t_len` alone.
+    fn attendRows(self: *Self, comptime E: type, rows: []const parallel.AttentionRow(E)) void {
+        const ad = self.attn_dims;
+        parallel.attentionRowsTyped(
+            E,
+            ops,
+            self.pool,
+            self.policy,
+            rows,
+            ad.n_heads,
+            ad.head_dim,
+            ad.n_kv_heads,
+            self.scratch.attn_parts,
+        );
+    }
+
+    /// True when a row at count c takes the sparse path.
+    fn isSparse(self: *const Self, c: u32) bool {
+        assert(c >= 1);
+        assert(c <= self.max_seq);
+        if (!self.index_on) return false;
+        if (builtin.is_test) {
+            if (self.force_sparse) return true;
+        }
+
+        return !self.index_shape.isDense(c);
+    }
+
+    /// The step indexes of the sparse rows, in row order.
+    fn sparseRows(self: *const Self, rows: []const StepRow, out: []u32) []const u32 {
+        assert(out.len >= rows.len);
+        var n: usize = 0;
+        for (rows, 0..) |r, i| {
+            if (self.isSparse(r.pos + 1)) {
+                out[n] = @intCast(i);
+                n += 1;
+            }
+        }
+
+        if (!self.index_on) assert(n == 0);
+        return out[0..n];
+    }
+
+    /// The index key of every row, and the `indexer.q_proj` output of each sparse row over its
+    /// copied input row.
+    fn indexProjections(
+        self: *Self,
+        rows: []const StepRow,
+        sparse: []const u32,
+        layer: u32,
+    ) void {
+        assert(self.index_on);
+        assert(sparse.len <= rows.len);
+        const ix = &self.index_scratch;
+        const d = self.widths.d;
+        const n = rows.len;
+        const u = self.scratch.u[0 .. n * d];
+        self.linear(self.weights.matrix(layer, .indexer_k_proj), u, ix.keys, n);
+        if (sparse.len == 0) return;
+
+        for (sparse, 0..) |i, j| {
+            @memcpy(ix.inputs[j * d ..][0..d], u[i * d ..][0..d]);
+        }
+        const inputs = ix.inputs[0 .. sparse.len * d];
+        self.linear(self.weights.matrix(layer, .indexer_q_proj), inputs, ix.raw, sparse.len);
+    }
+
+    /// The appends of the step in row order. The rows of one slot are adjacent and ascend, so a
+    /// slot takes its index keys in position order.
+    fn appendIndexKeys(self: *Self, rows: []const StepRow, layer: u32, index: u32) void {
+        assert(self.index_on);
+        const ix = &self.index_scratch;
+        const shape = self.index_shape;
+        const kw = shape.key_width;
+        const group = shape.group;
+        const k_norm = self.weights.vector(layer, .indexer_k_norm);
+        for (rows, 0..) |r, i| {
+            const key = ix.keys[i * kw ..][0..kw];
+            const open = self.openGroup(r.slot, index);
+            const at = r.pos % group;
+            if (at + 1 < group) {
+                @memcpy(open[at * kw ..][0..kw], key);
+                continue;
+            }
+
+            // The key fills its group, so the group closes and its key is written one time.
+            const g = r.pos / group;
+            assert(open.len + kw == ix.closing.len);
+            @memcpy(ix.closing[0..open.len], open);
+            @memcpy(ix.closing[open.len..], key);
+            const out = self.groupKeys(r.slot, index)[g * kw ..][0..kw];
+            const eps = self.card.rms_norm_eps;
+            indexer.groupKey(shape, ix.closing, k_norm, eps, self.thetas, g, out);
+        }
+    }
+
+    /// The sparse rows in batches of the gather lanes. The pool selects and gathers each row of a
+    /// batch, then the dense kernels run over the gathered rows.
+    fn attendSparse(
+        self: *Self,
+        comptime E: type,
+        rows: []const StepRow,
+        sparse: []const u32,
+        layer: u32,
+        index: u32,
+    ) void {
+        assert(self.index_on);
+        assert(sparse.len >= 1);
+        const ix = &self.index_scratch;
+        const shape = self.index_shape;
+        const s = &self.scratch;
+        const w = self.widths;
+        const Ctx = SelectRows(E);
+        var rows_buf: [limits.step_rows_max]parallel.AttentionRow(E) = undefined;
+        var first: usize = 0;
+        while (first < sparse.len) : (first += ix.lanes) {
+            const batch: u32 = @intCast(@min(ix.lanes, sparse.len - first));
+            var flops: u64 = 0;
+            for (sparse[first..][0..batch]) |i| {
+                flops += 2 * @as(u64, shape.candidates(rows[i].pos + 1)) * shape.queryLen();
+            }
+
+            const ctx: Ctx = .{
+                .runner = self,
+                .rows = rows,
+                .sparse = sparse,
+                .first = first,
+                .layer = layer,
+                .index = index,
+            };
+            const parts = self.policy.parts(self.pool.threads(), batch, flops);
+            self.pool.run(Ctx, &ctx, Ctx.unit, batch, parts);
+
+            const len = gatherLen(shape, w.kv);
+            for (rows_buf[0..batch], 0..) |*dst, lane| {
+                const i = sparse[first + lane];
+                const t_len = shape.selLen(rows[i].pos + 1);
+                dst.* = .{
+                    .q = s.q[i * w.q ..][0..w.q],
+                    .k_cache = laneRows(E, ix.gather_k, lane, len)[0 .. t_len * w.kv],
+                    .v_cache = laneRows(E, ix.gather_v, lane, len)[0 .. t_len * w.kv],
+                    .t_len = t_len,
+                    .out = s.o[i * w.q ..][0..w.q],
+                };
+            }
+
+            self.attendRows(E, rows_buf[0..batch]);
+        }
+    }
+
+    /// Sparse row `j` of the step on gather lane `lane`: the index query, the selection list, and
+    /// the K and V rows of the list, in list order.
+    fn selectAndGather(
+        self: *const Self,
+        comptime E: type,
+        rows: []const StepRow,
+        sparse: []const u32,
+        j: usize,
+        lane: u32,
+        layer: u32,
+        index: u32,
+    ) void {
+        const ix = &self.index_scratch;
+        const shape = self.index_shape;
+        const kw = shape.key_width;
+        const query_len = shape.queryLen();
+        const r = rows[sparse[j]];
+        const c = r.pos + 1;
+        assert(lane < ix.lanes);
+        assert(c <= self.max_seq);
+
+        const query = ix.queries[j * query_len ..][0..query_len];
+        indexer.indexQuery(
+            shape,
+            ix.raw[j * query_len ..][0..query_len],
+            self.weights.vector(layer, .indexer_q_norm),
+            self.card.rms_norm_eps,
+            self.thetas,
+            r.pos,
+            query,
+        );
+
+        // The appends of the step closed every group below c / G, so every candidate has a key.
+        const n_words = shape.candidates(c);
+        const words = ix.words[lane * shape.candidates(self.max_seq) ..][0..n_words];
+        const list = ix.list[lane * shape.listMax() ..][0..shape.listMax()];
+        const keys = self.groupKeys(r.slot, index)[0 .. n_words * kw];
+        const len = indexer.selectRow(shape, c, query, keys, words, &ix.hist[lane], list);
+
+        const kv = self.widths.kv;
+        const t_len = shape.selLen(c);
+        const cache = &self.kv[r.slot];
+        const k_all = cache.kSliceAs(E, index, r.pos);
+        const v_all = cache.vSliceAs(E, index, r.pos);
+        const k_out = laneRows(E, ix.gather_k, lane, gatherLen(shape, kv));
+        const v_out = laneRows(E, ix.gather_v, lane, gatherLen(shape, kv));
+        for (0..t_len) |t| {
+            const p = indexer.position(shape, list[0..len], @intCast(t));
+            assert(p < c);
+            @memcpy(k_out[t * kv ..][0..kv], k_all[p * kv ..][0..kv]);
+            @memcpy(v_out[t * kv ..][0..kv], v_all[p * kv ..][0..kv]);
+        }
+    }
+
+    /// The group key store of one slot and attention layer.
+    fn groupKeys(self: *const Self, slot: u32, index: u32) []f32 {
+        assert(slot < self.n_slots);
+        assert(index < self.n_attn);
+        const len = groupKeysLen(self.index_shape, self.max_seq);
+        return self.group_keys[(@as(usize, slot) * self.n_attn + index) * len ..][0..len];
+    }
+
+    /// The open group of one slot and attention layer.
+    fn openGroup(self: *const Self, slot: u32, index: u32) []f32 {
+        assert(slot < self.n_slots);
+        assert(index < self.n_attn);
+        const len = openGroupLen(self.index_shape);
+        return self.open_groups[(@as(usize, slot) * self.n_attn + index) * len ..][0..len];
     }
 
     /// The MoE of the rows into `unit_out`: the router, the softmax top-k, the route weights, the
@@ -1252,12 +1641,75 @@ fn refuseHash(value: u64) error{EngramHashInvalid} {
     return error.EngramHashInvalid;
 }
 
-/// The refusal of a window past the dense bound, with the reason of the definition.
+/// The pool unit of `attendSparse`: unit `lane` selects and gathers sparse row `first + lane`.
+fn SelectRows(comptime E: type) type {
+    return struct {
+        runner: *const Qwen4Runner,
+        rows: []const StepRow,
+        sparse: []const u32,
+        first: usize,
+        layer: u32,
+        index: u32,
+
+        const Ctx = @This();
+
+        fn unit(ctx: *const Ctx, lane: u32) void {
+            assert(ctx.first + lane < ctx.sparse.len);
+            const j = ctx.first + lane;
+            ctx.runner.selectAndGather(E, ctx.rows, ctx.sparse, j, lane, ctx.layer, ctx.index);
+        }
+    };
+}
+
+/// The values of the group key store of one slot and layer at `window` positions. The cost of
+/// `kv_cost` counts the same bytes a position, and they hold the `window / G` keys.
+fn groupKeysLen(shape: indexer.Shape, window: u32) usize {
+    const per_token = kv_cost.groupKeyBytesPerToken(shape.key_width, shape.group);
+    assert(per_token % @sizeOf(f32) == 0);
+    const len = @as(usize, window) * (per_token / @sizeOf(f32));
+    assert(len >= @as(usize, window / shape.group) * shape.key_width);
+    return len;
+}
+
+/// The values of the open group of one slot and layer: `G - 1` index keys.
+fn openGroupLen(shape: indexer.Shape) usize {
+    const len = kv_cost.openGroupBytes(shape.key_width, shape.group) / @sizeOf(f32);
+    assert(len == @as(usize, shape.group - 1) * shape.key_width);
+    return len;
+}
+
+/// The values of the gathered K rows of one lane: the most selected positions of a row.
+fn gatherLen(shape: indexer.Shape, kv: u32) usize {
+    return @as(usize, shape.denseMax()) * kv;
+}
+
+/// The rows of lane `lane` of a gather buffer, viewed at the KV element type.
+fn laneRows(comptime E: type, buf: []f32, lane: usize, len: usize) []E {
+    const all = std.mem.bytesAsSlice(E, std.mem.sliceAsBytes(buf));
+    return all[lane * len ..][0..len];
+}
+
+/// True when the indexer sizes fit the limits of `indexer.Shape`, so the sparse path can run.
+fn indexerFits(shape: indexer.Shape) bool {
+    if (shape.heads < 1 or shape.heads > limits.indexer_heads_max) return false;
+    if (shape.key_width < indexer.dot_lanes) return false;
+    if (shape.key_width > limits.indexer_key_width_max) return false;
+    if (shape.key_width % indexer.dot_lanes != 0) return false;
+    if (shape.group < 1 or shape.budget < shape.group) return false;
+    if (shape.budget % shape.group != 0) return false;
+    return shape.budget <= limits.max_model_ctx;
+}
+
+/// The refusal of a window past the dense bound for an indexer past the limits.
 fn refuseContext(ix: card_qwen4.Indexer, bound: u32, window: u32) void {
-    const text = "Qwen4 attention selects {d} positions plus an open group of at most {d} from " ++
-        "the indexer. This build runs the dense form, which equals the definition up to {d} " ++
-        "positions. The request needs {d} positions.";
-    const args = .{ ix.budget, ix.tail(), bound, window };
+    const text = "the Qwen4 indexer holds {d} heads of width {d}. The sparse attention takes " ++
+        "at most {d} heads of a width up to {d} in steps of {d}. The dense form equals the " ++
+        "definition up to {d} positions, and the request needs {d} positions.";
+    const args = .{
+        ix.heads,                     ix.key_width,      limits.indexer_heads_max,
+        limits.indexer_key_width_max, indexer.dot_lanes, bound,
+        window,
+    };
     switch (refusal_level) {
         .err => log.err(text, args),
         else => log.debug(text, args),

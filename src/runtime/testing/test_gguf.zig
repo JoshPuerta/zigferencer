@@ -291,6 +291,9 @@ pub const Qwen4Options = struct {
     repeat_name: bool = false,
     /// The dtype of the engram table. The BF16 and the f32 table hold the same values.
     table_dtype: TableDtype = .iq4_nl,
+    /// True: every `indexer.k_proj` value is zero, so every group key is zero and every score
+    /// ties at zero. The tie rule then decides each selection.
+    index_keys_zero: bool = false,
 };
 
 /// The dtypes of the engram table of the Qwen4 file.
@@ -310,6 +313,8 @@ const Qwen4Spec = struct {
     negative: bool = false,
     /// An f32 tensor holds the values of the BF16 form of the tensor, so both forms are equal.
     bf16_values: bool = false,
+    /// Every value is zero.
+    zero: bool = false,
 };
 
 /// The split keys of one Qwen4 shard, and whether it is the first shard, which holds the card.
@@ -846,7 +851,7 @@ fn buildQwen4Of(arena: Allocator, shape: Qwen4Shape, options: Qwen4Options) ![]B
         .device => qwen4DeviceCard(),
     };
     var specs: std.ArrayList(Qwen4Spec) = .empty;
-    try qwen4Specs(arena, &c, shape, options.table_dtype, &specs);
+    try qwen4Specs(arena, &c, shape, options, &specs);
 
     // The engram table is the last spec. With two shards it moves to the second file.
     const n_first = if (options.shards == 2) specs.items.len - 1 else specs.items.len;
@@ -883,7 +888,7 @@ fn qwen4Specs(
     arena: Allocator,
     c: *const loader.ModelCard,
     shape: Qwen4Shape,
-    table_dtype: TableDtype,
+    options: Qwen4Options,
     specs: *std.ArrayList(Qwen4Spec),
 ) !void {
     const q = c.qwen4.?;
@@ -904,6 +909,7 @@ fn qwen4Specs(
                 .fill = qwen4Fill(role),
                 // The file holds `-exp(A_log)`, so every decay is below 1.
                 .negative = role == .ssm_a,
+                .zero = options.index_keys_zero and role == .indexer_k_proj,
             });
         }
     }
@@ -945,7 +951,7 @@ fn qwen4Specs(
         .{
             .name = qwen4_weights.engram_table_tensor,
             .dims = .{ q.engram.entry_width, qwen4_table_rows, 0 },
-            .dtype = switch (table_dtype) {
+            .dtype = switch (options.table_dtype) {
                 .iq4_nl => .iq4_nl,
                 .bf16 => .bf16,
                 .f32 => .f32,
@@ -1141,6 +1147,11 @@ fn qwen4SpecBytes(sp: Qwen4Spec) u64 {
 /// widen reads the half values.
 fn writeQwen4Data(w: Writer, sp: Qwen4Spec, seed: usize) !void {
     const n_bytes = qwen4SpecBytes(sp);
+    if (sp.zero) {
+        try w.out.appendNTimes(w.arena, 0, @intCast(n_bytes));
+        return;
+    }
+
     switch (sp.dtype) {
         .f32 => for (0..n_bytes / 4) |i| {
             if (sp.bf16_values) {

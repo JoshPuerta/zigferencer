@@ -1,7 +1,10 @@
 //! Role. The definition check of `Qwen4Runner`: an independent f64 forward pass of the tiny Qwen4
-//! file over two tokens, written from the equations of the model (the gated residual, the GDN
-//! variant, the dense gated attention, the MoE with its shared expert, the engram, and the output
-//! mix), against the residual state of every layer and the logits of the runner.
+//! file, written from the equations of the model (the gated residual, the GDN variant, the gated
+//! attention with its indexer, the MoE with its shared expert, the engram, and the output mix),
+//! against the residual state of every layer and the logits of the runner. One check runs two
+//! tokens in a dense window. Two checks run past the dense bound, where the indexer selects the
+//! positions: one with the scores of the file, and one with zero index keys, where every score
+//! ties and the tie rule decides.
 //!
 //! Independence. This file calls no op of the runner. It reads the weights of the file and
 //! decodes the quant formats with the format decoders of `ops/naive.zig` and
@@ -10,7 +13,9 @@
 //! Tolerance. The runner adds in f32. A relative error of 1e-4 of the largest value of each
 //! compared vector holds for four layers of sums over at most 64 terms with f32 rounding of about
 //! 6e-8 a step. The top-k picks must agree, so the check also requires a margin between the last
-//! pick and the next expert of each route.
+//! pick and the next expert of each route, and between the last picked group and the next group
+//! of each selection. An exact tie at score zero needs no margin, because the ReLU gives the
+//! exact zero in both forms.
 
 const std = @import("std");
 const kv_budget = @import("../../core/kv_budget.zig");
@@ -32,13 +37,20 @@ const assert = std.debug.assert;
 
 // -- constants --------------------------------------------------------------
 
-/// The two tokens of the check. Token 4 is not the engram eos id, so the n-grams hold real ids.
+/// The two tokens of the dense check. Token 4 is not the engram eos id, so the n-grams hold real
+/// ids.
 const tokens = [_]u32{ 3, 4 };
+
+/// The positions of the checks past the dense bound of 11 positions.
+const long_len = 28;
 
 const tolerance = 1e-4;
 
 /// The smallest gap between the K-th and the next probability of a route.
 const pick_margin = 1e-5;
+
+/// The smallest relative gap between the score of the last picked group and the next score.
+const group_margin = 1e-4;
 
 // -- types ------------------------------------------------------------------
 
@@ -87,17 +99,29 @@ const Model = struct {
     gdn_state: [][]f64,
     /// The conv inputs of each GDN layer, oldest first: 3 rows of the conv channels.
     gdn_hist: [][]f64,
+    /// The positions of the check, and whether the window passes the dense bound.
+    len: usize,
+    index_on: bool,
     /// The K and V rows of each attention layer, one per position.
     keys: [][]f64,
     values: [][]f64,
+    /// The index key of each position and the key of each complete group, by attention layer.
+    index_keys: [][]f64,
+    group_keys: [][]f64,
     /// The engram history (oldest first) and the normed engram inputs of every position.
     history: [2]u32,
     engram_inputs: [][]f64,
 
-    fn init(arena: Allocator, card: loader.ModelCard, refs: []const loader.TensorRef) !Model {
+    fn init(
+        arena: Allocator,
+        card: loader.ModelCard,
+        refs: []const loader.TensorRef,
+        len: usize,
+    ) !Model {
         const g = card.gdn.?;
         const q = card.qwen4.?;
         const n = card.n_layers;
+        const bound = q.indexer.budget + q.indexer.group - 1;
         const conv_dim = 2 * g.group_count * g.state_size + g.inner_size;
         const m: Model = .{
             .arena = arena,
@@ -109,10 +133,14 @@ const Model = struct {
             .eps = card.rms_norm_eps,
             .gdn_state = try arena.alloc([]f64, n),
             .gdn_hist = try arena.alloc([]f64, n),
-            .keys = try arena.alloc([]f64, n * tokens.len),
-            .values = try arena.alloc([]f64, n * tokens.len),
+            .len = len,
+            .index_on = len > bound,
+            .keys = try arena.alloc([]f64, n * len),
+            .values = try arena.alloc([]f64, n * len),
+            .index_keys = try arena.alloc([]f64, n * len),
+            .group_keys = try arena.alloc([]f64, n * len),
             .history = .{ q.engram.eos_id, q.engram.eos_id },
-            .engram_inputs = try arena.alloc([]f64, tokens.len),
+            .engram_inputs = try arena.alloc([]f64, len),
         };
         for (m.gdn_state, m.gdn_hist) |*s, *h| {
             s.* = try zeros(arena, g.time_step_rank * g.state_size * g.state_size);
@@ -356,17 +384,18 @@ const Model = struct {
             rope(kn[g * hd ..][0..hd], rd, c.rope_freq_base, pos);
         }
 
-        self.keys[layer * tokens.len + pos] = kn;
-        self.values[layer * tokens.len + pos] = v;
+        self.keys[layer * self.len + pos] = kn;
+        self.values[layer * self.len + pos] = v;
+        const positions = try self.selection(u, pos, layer);
 
         const o = try self.arena.alloc(f64, n_h * hd);
-        const scores = try self.arena.alloc(f64, pos + 1);
+        const scores = try self.arena.alloc(f64, positions.len);
         for (0..n_h) |h| {
             const g = h / (n_h / n_kv);
             const q_h = q[h * hd ..][0..hd];
             var max: f64 = -std.math.inf(f64);
-            for (scores, 0..) |*s, tau| {
-                const k_t = self.keys[layer * tokens.len + tau][g * hd ..][0..hd];
+            for (scores, positions) |*s, tau| {
+                const k_t = self.keys[layer * self.len + tau][g * hd ..][0..hd];
                 var sum: f64 = 0;
                 for (q_h, k_t) |a, b| {
                     sum += a * b;
@@ -383,8 +412,8 @@ const Model = struct {
 
             const o_h = o[h * hd ..][0..hd];
             @memset(o_h, 0);
-            for (scores, 0..) |s, tau| {
-                const v_t = self.values[layer * tokens.len + tau][g * hd ..][0..hd];
+            for (scores, positions) |s, tau| {
+                const v_t = self.values[layer * self.len + tau][g * hd ..][0..hd];
                 for (o_h, v_t) |*out, x| {
                     out.* += s / total * x;
                 }
@@ -397,6 +426,96 @@ const Model = struct {
         }
 
         return matVec(self.arena, try self.layerTensor(.attn_output, layer), o, self.d);
+    }
+
+    /// The index key of the row, the key of a group that it closes, and the positions that the
+    /// row attends to: every position up to the dense bound, else the picked groups in ascending
+    /// order and the open group. The picks follow the score, then the lower group on a tie.
+    fn selection(self: *Model, u: []const f64, pos: usize, layer: u32) ![]usize {
+        const c = self.card;
+        const ix = c.qwen4.?.indexer;
+        const group = ix.group;
+        const kw = ix.key_width;
+        const count = pos + 1;
+        if (self.index_on) {
+            const k_proj = try self.layerTensor(.indexer_k_proj, layer);
+            self.index_keys[layer * self.len + pos] = try matVec(self.arena, k_proj, u, kw);
+            if (count % group == 0) {
+                const g = pos / group;
+                const mean = try zeros(self.arena, kw);
+                for (0..group) |i| {
+                    for (mean, self.index_keys[layer * self.len + group * g + i]) |*m, x| {
+                        m.* += x / @as(f64, @floatFromInt(group));
+                    }
+                }
+
+                const key = try self.arena.alloc(f64, kw);
+                rms(mean, try self.layerTensor(.indexer_k_norm, layer), self.eps, key);
+                rope(key, c.rope_dim_count, c.rope_freq_base, group * g);
+                self.group_keys[layer * self.len + g] = key;
+            }
+        }
+
+        const out = try self.arena.alloc(usize, count);
+        if (count <= ix.budget + group - 1) {
+            for (out, 0..) |*p, i| {
+                p.* = i;
+            }
+            return out;
+        }
+
+        // The index query: the norm and the RoPE of each head.
+        assert(self.index_on);
+        const heads = ix.heads;
+        const q_proj = try self.layerTensor(.indexer_q_proj, layer);
+        const raw = try matVec(self.arena, q_proj, u, heads * kw);
+        const q_norm = try self.layerTensor(.indexer_q_norm, layer);
+        const iq = try self.arena.alloc(f64, heads * kw);
+        for (0..heads) |h| {
+            rms(raw[h * kw ..][0..kw], q_norm, self.eps, iq[h * kw ..][0..kw]);
+            rope(iq[h * kw ..][0..kw], c.rope_dim_count, c.rope_freq_base, pos);
+        }
+
+        // The score of each complete group, and the rank order.
+        const n = count / group;
+        const scores = try self.arena.alloc(f64, n);
+        const order = try self.arena.alloc(usize, n);
+        for (scores, order, 0..) |*sc, *o, g| {
+            o.* = g;
+            sc.* = 0;
+            const key = self.group_keys[layer * self.len + g];
+            for (0..heads) |h| {
+                var dot: f64 = 0;
+                for (iq[h * kw ..][0..kw], key) |a, b| {
+                    dot += a * b;
+                }
+                sc.* += @max(dot, 0);
+            }
+        }
+
+        std.sort.pdq(usize, order, scores, rankBefore);
+        const picked = @min(n, ix.budget / group);
+        if (picked < n) {
+            const last = scores[order[picked - 1]];
+            const next = scores[order[picked]];
+            const tie_at_zero = last == 0 and next == 0;
+            try testing.expect(tie_at_zero or last - next > group_margin * last);
+        }
+
+        std.sort.pdq(usize, order[0..picked], {}, std.sort.asc(usize));
+        var len: usize = 0;
+        for (order[0..picked]) |g| {
+            for (0..group) |i| {
+                out[len] = group * g + i;
+                len += 1;
+            }
+        }
+        for (group * n..count) |p| {
+            out[len] = p;
+            len += 1;
+        }
+
+        return out[0..len];
     }
 
     /// The MoE: softmax routing, top-k by probability with the lower id first on a tie, the
@@ -588,6 +707,12 @@ fn writeBack(h: []f64, a: []const f64, w: []const f64) void {
     }
 }
 
+/// Group a comes before group b at a higher score, or at an equal score and a lower group.
+fn rankBefore(scores: []const f64, a: usize, b: usize) bool {
+    if (scores[a] != scores[b]) return scores[a] > scores[b];
+    return a < b;
+}
+
 /// `y[o] = sum_i W[o * in + i] x[i]`: the file lists the input dim first.
 fn matVec(arena: Allocator, w: []const f64, x: []const f64, outs: usize) ![]f64 {
     assert(w.len == outs * x.len);
@@ -705,12 +830,14 @@ fn expectClose(want: []const f64, got: []const f32) !void {
 
 // -- tests ------------------------------------------------------------------
 
-test "Qwen4Runner: every layer and the logits of two tokens match the f64 definition" {
+/// The runner and the definition over `sequence` in a window of its length, one step a token:
+/// the residual state of every layer and the logits of every position.
+fn expectDefinition(options: test_gguf.Qwen4Options, sequence: []const u32) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const built = try test_gguf.buildQwen4(arena, .{ .shards = 1 });
+    const built = try test_gguf.buildQwen4(arena, options);
     const parsed = try parser.parse(arena, built[0].bytes);
     const card = try loader.cardFromParsed(parsed, "qwen4.gguf", .debug);
     const refs = try loader.bindTensors(arena, parsed, built[0].bytes, "qwen4.gguf", .debug);
@@ -721,27 +848,29 @@ test "Qwen4Runner: every layer and the logits of two tokens match the f64 defini
         .tensors = refs,
     };
 
-    // The runner over the two tokens, one step each, with a probe that keeps the values.
+    // The runner over the tokens, one step each, with a probe that keeps the values.
     var pool: Pool = undefined;
     try pool.init(testing.io, 1, 0);
     defer pool.deinit();
+    const len: u32 = @intCast(sequence.len);
     var runner: Qwen4Runner = try .init(arena, &loaded, .{
-        .plan = kv_budget.pinned(1, tokens.len),
+        .plan = kv_budget.pinned(1, len),
         .max_rows = 1,
         .pool = &pool,
         .policy = .{},
         .kv_dtype = .f32,
     });
     var captured: Captured = .{ .arena = arena, .map = .init(arena) };
-    for (tokens, 0..) |token, pos| {
+    for (sequence, 0..) |token, pos| {
         const at: u32 = @intCast(pos);
         const row: StepRow = .{ .slot = 0, .token = token, .pos = at, .want_logits = true };
         try runner.stepBatchProbed(&.{row}, CaptureProbe{ .into = &captured });
     }
 
     // The definition over the same tokens.
-    var model: Model = try .init(arena, card, refs);
-    for (tokens, 0..) |token, pos| {
+    var model: Model = try .init(arena, card, refs, sequence.len);
+    try testing.expectEqual(runner.index_on, model.index_on);
+    for (sequence, 0..) |token, pos| {
         const states = try arena.alloc([]f64, card.n_layers);
         const logits = try model.forward(token, pos, states);
         const p: u32 = @intCast(pos);
@@ -753,4 +882,28 @@ test "Qwen4Runner: every layer and the logits of two tokens match the f64 defini
 
         try expectClose(logits, captured.map.get(.{ .pos = p, .layer = 999, .cp = .logits }).?);
     }
+}
+
+/// The tokens of the checks past the dense bound.
+fn longSequence() [long_len]u32 {
+    var out: [long_len]u32 = undefined;
+    for (&out, 0..) |*token, i| {
+        token.* = @intCast((i * 3 + 1 + i / 5) % test_gguf.tokens.len);
+    }
+
+    return out;
+}
+
+test "Qwen4Runner: every layer and the logits of two tokens match the f64 definition" {
+    try expectDefinition(.{ .shards = 1 }, &tokens);
+}
+
+test "Qwen4Runner: past the dense bound, every layer and the logits match the f64 definition" {
+    const sequence = longSequence();
+    try expectDefinition(.{ .shards = 1 }, &sequence);
+}
+
+test "Qwen4Runner: past the dense bound with tied scores, the lower groups win as defined" {
+    const sequence = longSequence();
+    try expectDefinition(.{ .shards = 1, .index_keys_zero = true }, &sequence);
 }

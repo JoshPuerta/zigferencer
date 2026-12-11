@@ -90,12 +90,26 @@ pub fn inklingCostVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_bud
     return vector;
 }
 
-/// The Qwen4 vector: the Qwen3.5 vector of its attention and GDN layers, plus the engram state of
-/// a slot on the engram layer: the conv inputs of every stream and the token history.
+/// The Qwen4 vector: the Qwen3.5 vector, the engram state of a slot on the engram layer, and the
+/// indexer stores of each attention layer at every window, so the plan stays linear in the
+/// window: the group keys a position and the open group of a slot.
 pub fn qwen4CostVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_budget.KvCostVector {
     const q = card.qwen4.?;
     const e = q.engram;
+    const ix = q.indexer;
     var vector = qwenCostVector(card, kv_dtype);
+    var at: u32 = 0;
+    while (at < card.n_layers) : (at += 1) {
+        if (!q.isAttention(at)) continue;
+
+        const entry = vector.layers()[at];
+        vector.set(
+            at,
+            entry.kv_bytes_per_token + groupKeyBytesPerToken(ix.key_width, ix.group),
+            entry.fixed_bytes_per_slot + openGroupBytes(ix.key_width, ix.group),
+        );
+    }
+
     const state: u64 = @as(u64, q.streams) * card.embedding_length;
     const conv: u64 = @as(u64, e.conv_kernel - 1) * e.convDilation() * state * @sizeOf(f32);
     const history: u64 = @as(u64, e.ngram_size - 1) * @sizeOf(u32);
@@ -107,6 +121,22 @@ pub fn qwen4CostVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_budge
     }
 
     return vector;
+}
+
+/// The group key bytes of one Qwen4 attention layer a position: one f32 key of `key_width`
+/// values for each group of `group` positions, rounded up to whole f32 values a position.
+pub fn groupKeyBytesPerToken(key_width: u32, group: u32) u64 {
+    std.debug.assert(key_width >= 1);
+    std.debug.assert(group >= 1);
+    const values: u64 = std.math.divCeil(u32, key_width, group) catch unreachable;
+    std.debug.assert(values * group >= key_width);
+    return values * @sizeOf(f32);
+}
+
+/// The open group bytes of one Qwen4 attention layer and slot: `group - 1` f32 index keys.
+pub fn openGroupBytes(key_width: u32, group: u32) u64 {
+    std.debug.assert(group >= 1);
+    return @as(u64, group - 1) * key_width * @sizeOf(f32);
 }
 
 /// True when the card holds a next-token block that the CPU runner of its family runs.
@@ -258,6 +288,15 @@ test "costVector: an Inkling-2 window past the ring grows the global visits alon
     try std.testing.expectEqual((32_768 - 512) * 8 * @as(u64, 4_096), long - short);
     // The global KV at 32768 positions is 1024 MiB.
     try std.testing.expectEqual(@as(u64, 1 << 30), long - fixed);
+}
+
+test "costVector: a Qwen4 attention layer holds 128 group key bytes a position at key width 128" {
+    // Qwen4 keeps one key of 128 f32 values for each group of 4 positions.
+    try std.testing.expectEqual(@as(u64, 128), groupKeyBytesPerToken(128, 4));
+    try std.testing.expectEqual(@as(u64, 3 * 128 * 4), openGroupBytes(128, 4));
+    // A width that the group does not divide rounds up to whole f32 values a position.
+    try std.testing.expectEqual(@as(u64, 8), groupKeyBytesPerToken(5, 4));
+    try std.testing.expectEqual(@as(u64, 0), openGroupBytes(128, 1));
 }
 
 test "draftCost: drafting off holds nothing, and a block adds its KV and its rows" {

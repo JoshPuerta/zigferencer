@@ -1,12 +1,14 @@
 //! Role. The invariants of `Qwen4Runner` on the tiny Qwen4 file: a batch row and a prefill chunk
 //! give the bits of single steps, the thread count moves no bit, a clone continues as its source,
 //! a reset slot runs as a fresh one, a blob restore rolls back every state of a slot, the probe
-//! changes no value, a slot steps only at its next position, and the window stops at the dense
-//! bound. On the device-shaped file, a BF16 engram table gives the bits of an f32 table of the
-//! same values.
+//! changes no value, and a slot steps only at its next position. Past the dense bound the same
+//! invariants hold for the sparse path, a row at or under the bound keeps its dense bits, and a
+//! row reads its picked groups and no other group. On the device-shaped file, a BF16 engram table
+//! gives the bits of an f32 table of the same values.
 //!
 //! Window. The tiny card selects 8 positions in groups of 4, so its dense bound is 11 positions.
-//! Every sequence here fills that window, past the 9 inputs of the engram conv.
+//! The dense sequences fill that window, past the 9 inputs of the engram conv. The long sequences
+//! fill 40 positions, so a row picks 2 of up to 10 groups.
 //!
 //! Backend. Each invariant holds on every CPU backend, so every CPU build runs these tests.
 
@@ -14,6 +16,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const dtype = @import("../../core/dtype.zig");
 const kv_budget = @import("../../core/kv_budget.zig");
+const limits = @import("../../core/limits.zig");
 const loader = @import("../../io/gguf/loader.zig");
 const parser = @import("../../io/gguf/parser.zig");
 const Pool = @import("../pool.zig").Pool;
@@ -55,6 +58,20 @@ const discarded = [_]u32{ 2, 2, 5, 0 };
 const chunks = [_]u32{ 3, 1, 4, 3 };
 
 const test_rows: u32 = 4;
+
+/// A window past the dense bound: 10 complete groups, so a row picks 2 of up to 10 groups.
+const long_window: u32 = 40;
+
+const long_sequence = longTokens(0);
+
+/// The fork past the bound. 25 is not a multiple of the group, so the open group holds a key.
+const long_fork: u32 = 25;
+
+/// `long_sequence` up to `long_fork`, then another tail.
+const long_forked = long_sequence[0..long_fork].* ++ longTokens(1)[long_fork..].*;
+
+/// The chunk sizes of a chunked prefill of `long_sequence`. A chunk crosses the bound.
+const long_chunks = [_]u32{ 3, 1, 4, 3, 4, 4, 4, 2, 3, 4, 4, 4 };
 
 // -- types ------------------------------------------------------------------
 
@@ -203,6 +220,60 @@ fn freshDecode(
     try t.init(arena, loaded, setup);
     defer t.deinit();
     try decodeAll(&t.runner, tokens, out);
+}
+
+/// The tokens of a sequence past the dense bound. The seed changes the order.
+fn longTokens(comptime seed: u32) [long_window]u32 {
+    var out: [long_window]u32 = undefined;
+    for (&out, 0..) |*token, i| {
+        token.* = @intCast((i * 5 + seed * 3 + i / 7) % test_vocab);
+    }
+
+    return out;
+}
+
+/// The logits of each position of `tokens`, one step per token on `slot`. A step of one row
+/// writes the first compact logits row.
+fn decodeSlot(r: *Qwen4Runner, slot: u32, tokens: []const u32, out: []f32) !void {
+    assert(out.len == tokens.len * test_vocab);
+    for (tokens, 0..) |token, pos| {
+        const at: u32 = @intCast(pos);
+        const row: StepRow = .{ .slot = slot, .token = token, .pos = at, .want_logits = true };
+        try r.stepBatch(&.{row});
+        @memcpy(out[pos * test_vocab ..][0..test_vocab], r.logits[0..test_vocab]);
+    }
+}
+
+/// The decode of `tokens` on slot 0 of a fresh runner of `setup`.
+fn freshDecodeSlice(
+    arena: Allocator,
+    loaded: *const loader.Loaded,
+    setup: Setup,
+    tokens: []const u32,
+    out: []f32,
+) !void {
+    var t: TestRunner = undefined;
+    try t.init(arena, loaded, setup);
+    defer t.deinit();
+    try decodeSlot(&t.runner, 0, tokens, out);
+}
+
+/// The group keys of `slot` and the first attention layer below `count / G`.
+fn groupKeysOf(r: *const Qwen4Runner, slot: u32, count: u32) []const f32 {
+    const shape = r.index_shape;
+    const len = r.group_keys.len / (@as(usize, r.n_slots) * r.n_attn);
+    const keys = r.group_keys[@as(usize, slot) * r.n_attn * len ..][0..len];
+    return keys[0 .. shape.candidates(count) * shape.key_width];
+}
+
+/// The parsed tiny file with zero index keys, so every score ties.
+fn loadTiedFile(arena: Allocator) !loader.Loaded {
+    const built = try test_gguf.buildQwen4(arena, .{ .shards = 1, .index_keys_zero = true });
+    const name = "qwen4-tied.gguf";
+    const parsed = try parser.parse(arena, built[0].bytes);
+    const card = try loader.cardFromParsed(parsed, name, .debug);
+    const refs = try loader.bindTensors(arena, parsed, built[0].bytes, name, .debug);
+    return .{ .shards = &.{}, .parsed = parsed, .card = card, .tensors = refs };
 }
 
 // -- tests ------------------------------------------------------------------
@@ -486,18 +557,25 @@ test "Qwen4Runner: a slot steps only at its next position, and a refused step ch
     try testing.expectError(error.PositionOutOfRange, r.step(sequence[0], window));
 }
 
-test "Qwen4Runner: init takes a window at the dense bound and refuses one past it" {
+test "Qwen4Runner: a window past the dense bound runs, and an indexer past the limits refuses" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
 
     const arena = arena_state.allocator();
-    const loaded = try loadFile(arena);
+    var loaded = try loadFile(arena);
     const q = loaded.card.qwen4.?;
     try testing.expectEqual(window, q.indexer.budget + q.indexer.group - 1);
 
     var t: TestRunner = undefined;
     try t.init(arena, &loaded, .{ .window = window });
+    try testing.expect(!t.runner.index_on);
     t.deinit();
+    try t.init(arena, &loaded, .{ .window = window + 1 });
+    try testing.expect(t.runner.index_on);
+    t.deinit();
+
+    // The dense form needs no indexer, so only a window past the bound refuses the heads.
+    loaded.card.qwen4.?.indexer.heads = limits.indexer_heads_max + 1;
     try testing.expectError(error.ContextPastDenseBound, t.init(arena, &loaded, .{
         .window = window + 1,
     }));
@@ -619,5 +697,211 @@ test "RowPrefault: a range outside every map counts one refusal and empties the 
         prefault.issue();
         try testing.expectEqual(@as(u64, n + 1), prefault.refused);
         try testing.expectEqual(0, prefault.count);
+    }
+}
+
+test "Qwen4Runner: past the bound, a row at or under the bound keeps the bits of a dense window" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const loaded = try loadFile(arena);
+    const dense_len = window * test_vocab;
+    var dense: [dense_len]f32 = undefined;
+    try freshDecodeSlice(arena, &loaded, .{}, long_sequence[0..window], &dense);
+
+    // The indexer is on, but every row at or under the bound takes the dense kernels.
+    var long: [long_window * test_vocab]f32 = undefined;
+    try freshDecodeSlice(arena, &loaded, .{ .window = long_window }, &long_sequence, &long);
+    try expectSameBits(&dense, long[0..dense_len]);
+
+    // The gather of a full list reads the dense positions in the dense order.
+    var forced: [dense_len]f32 = undefined;
+    {
+        var t: TestRunner = undefined;
+        try t.init(arena, &loaded, .{ .window = long_window });
+        defer t.deinit();
+        t.runner.force_sparse = true;
+        try decodeSlot(&t.runner, 0, long_sequence[0..window], &forced);
+    }
+    try expectSameBits(&dense, &forced);
+}
+
+test "Qwen4Runner: past the bound, a chunked prefill gives the bits of the decode of each token" {
+    for ([_]dtype.KvDtype{ .f32, .f16 }) |kv_dtype| {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+
+        const arena = arena_state.allocator();
+        const loaded = try loadFile(arena);
+        const setup: Setup = .{ .kv_dtype = kv_dtype, .window = long_window };
+        var decoded: [long_window * test_vocab]f32 = undefined;
+        try freshDecodeSlice(arena, &loaded, setup, &long_sequence, &decoded);
+
+        var t: TestRunner = undefined;
+        try t.init(arena, &loaded, setup);
+        defer t.deinit();
+        var pos: u32 = 0;
+        for (long_chunks) |len| {
+            const logits = try t.runner.prefillBatch(long_sequence[pos..][0..len], pos);
+            const at = (pos + len - 1) * test_vocab;
+            try expectSameBits(decoded[at..][0..test_vocab], logits);
+            pos += len;
+        }
+
+        try testing.expectEqual(long_window, pos);
+    }
+}
+
+test "Qwen4Runner: past the bound, two slots and 8 threads keep the bits of one slot alone" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const loaded = try loadFile(arena);
+    const len = long_window * test_vocab;
+    var solo: [2][len]f32 = undefined;
+    try freshDecodeSlice(arena, &loaded, .{ .window = long_window }, &long_sequence, &solo[0]);
+    try freshDecodeSlice(arena, &loaded, .{ .window = long_window }, &long_forked, &solo[1]);
+
+    for ([_]u32{ 1, 8 }) |threads| {
+        var t: TestRunner = undefined;
+        try t.init(arena, &loaded, .{ .n_slots = 2, .threads = threads, .window = long_window });
+        defer t.deinit();
+        const r = &t.runner;
+        var pos: u32 = 0;
+        while (pos < long_window) : (pos += 1) {
+            const pair = [_]StepRow{
+                .{ .slot = 0, .token = long_sequence[pos], .pos = pos, .want_logits = true },
+                .{ .slot = 1, .token = long_forked[pos], .pos = pos, .want_logits = true },
+            };
+            try r.stepBatch(&pair);
+            const at = pos * test_vocab;
+            try expectSameBits(solo[0][at..][0..test_vocab], r.logits[0..test_vocab]);
+            try expectSameBits(solo[1][at..][0..test_vocab], r.logits[test_vocab..][0..test_vocab]);
+        }
+    }
+}
+
+test "Qwen4Runner: past the bound, a clone continues as its source with its open group" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const loaded = try loadFile(arena);
+    var t: TestRunner = undefined;
+    try t.init(arena, &loaded, .{ .n_slots = 2, .window = long_window });
+    defer t.deinit();
+    const r = &t.runner;
+
+    // Slot 1 holds other keys first, so the clone must replace its stores.
+    const other = longTokens(2);
+    for (other[0..long_fork], 0..) |token, pos| {
+        const at: u32 = @intCast(pos);
+        try r.stepBatch(&.{.{ .slot = 1, .token = token, .pos = at, .want_logits = false }});
+    }
+    for (long_sequence[0..long_fork], 0..) |token, pos| {
+        const at: u32 = @intCast(pos);
+        try r.stepBatch(&.{.{ .slot = 0, .token = token, .pos = at, .want_logits = false }});
+    }
+
+    try testing.expect(long_fork % loaded.card.qwen4.?.indexer.group != 0);
+    try r.cloneSlotState(0, 1, long_fork);
+    var pos: u32 = long_fork;
+    while (pos < long_window) : (pos += 1) {
+        const pair = [_]StepRow{
+            .{ .slot = 0, .token = long_sequence[pos], .pos = pos, .want_logits = true },
+            .{ .slot = 1, .token = long_sequence[pos], .pos = pos, .want_logits = true },
+        };
+        try r.stepBatch(&pair);
+        try expectSameBits(r.logits[0..test_vocab], r.logits[test_vocab..][0..test_vocab]);
+    }
+
+    // The group that the fork left open closes after the clone with the same key.
+    const keys = groupKeysOf(r, 0, long_window);
+    try testing.expectEqualSlices(f32, keys, groupKeysOf(r, 1, long_window));
+}
+
+test "Qwen4Runner: past the bound, a blob restore into another slot rolls back the indexer" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const loaded = try loadFile(arena);
+    const setup: Setup = .{ .window = long_window };
+    var want: [long_window * test_vocab]f32 = undefined;
+    var fresh: TestRunner = undefined;
+    try fresh.init(arena, &loaded, setup);
+    defer fresh.deinit();
+    try decodeSlot(&fresh.runner, 0, &long_forked, &want);
+
+    var t: TestRunner = undefined;
+    try t.init(arena, &loaded, .{ .n_slots = 2, .window = long_window });
+    defer t.deinit();
+    const r = &t.runner;
+    const other = longTokens(2);
+    for (0..long_fork) |p| {
+        const at: u32 = @intCast(p);
+        const pair = [_]StepRow{
+            .{ .slot = 0, .token = long_sequence[p], .pos = at, .want_logits = false },
+            .{ .slot = 1, .token = other[p], .pos = at, .want_logits = false },
+        };
+        try r.stepBatch(&pair);
+    }
+
+    // The blob of slot 0 replaces every state of slot 1, its group keys and open group included.
+    const blob = try arena.alloc(u8, r.evictSlotBytesFor(long_fork));
+    try r.evictSlot(0, long_fork, blob);
+    try r.restoreSlot(1, long_fork, blob);
+    var pos: u32 = long_fork;
+    while (pos < long_window) : (pos += 1) {
+        const token = long_forked[pos];
+        const row: StepRow = .{ .slot = 1, .token = token, .pos = pos, .want_logits = true };
+        try r.stepBatch(&.{row});
+        try expectSameBits(want[pos * test_vocab ..][0..test_vocab], r.logits[0..test_vocab]);
+    }
+
+    const keys = groupKeysOf(&fresh.runner, 0, long_window);
+    try testing.expectEqualSlices(f32, keys, groupKeysOf(r, 1, long_window));
+}
+
+test "Qwen4Runner: past the bound, a row reads its picked groups and no other group" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    // Every score ties at zero, so a row picks the lowest groups: the needle positions 0 to 7.
+    const arena = arena_state.allocator();
+    const loaded = try loadTiedFile(arena);
+    var t: TestRunner = undefined;
+    try t.init(arena, &loaded, .{ .window = long_window });
+    defer t.deinit();
+    const r = &t.runner;
+    const last = long_window - 2;
+    for (long_sequence[0..last], 0..) |token, pos| {
+        _ = try r.step(token, @intCast(pos));
+    }
+
+    const blob = try arena.alloc(u8, r.evictSlotBytesFor(last));
+    try r.evictSlot(0, last, blob);
+    var want: [test_vocab]f32 = undefined;
+    @memcpy(&want, try r.step(long_sequence[last], last));
+
+    // A V row of an unpicked group moves no bit. A V row of a picked group or of the open group
+    // moves the logits. The restore takes the V rows back.
+    const cases = [_]struct { pos: u32, read: bool }{
+        .{ .pos = 20, .read = false },
+        .{ .pos = 9, .read = false },
+        .{ .pos = 2, .read = true },
+        .{ .pos = 7, .read = true },
+        .{ .pos = last - 1, .read = true },
+    };
+    for (cases) |case| {
+        try r.restoreSlot(0, last, blob);
+        for (r.kv[0].vDstAs(f32, 0, case.pos)) |*x| {
+            x.* = 100;
+        }
+
+        const got = try r.step(long_sequence[last], last);
+        try testing.expectEqual(!case.read, std.mem.eql(f32, &want, got));
     }
 }
