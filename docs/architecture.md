@@ -583,7 +583,7 @@ Model geometry: 24 layers = 6 full-attention layers (2 KV heads x 256 dim) + 18 
 
 By contrast, **Llama-3.1-8B** with `f32` KV has 32 full-attention layers (32 x 8 KV heads x 128 dim x 2 x 4 B = **262,144 B/token**, 21x more than Qwen3.5-2B `f16`), so the exact same budgets yield a `run` window of 8,192 and a `serve` window of 512.
 
-When serving more conversations than fit in VRAM (`--max-sessions` > `--vram-slots`, or sized via `--kv-vram`), inactive sessions evict their written KV rows and GDN state to host RAM blobs via chunked staging buffers (`limits.swap_stage_chunk_bytes`). Host RAM is bounded by `--kv-ram`, and because an evicted blob is the sole copy of its conversation, the server never silently discards one. (See `docs/gpu-rdna2.md` for native Windows vs. WSL2 Dozen driver limits.)
+When serving more conversations than fit in VRAM (`--max-sessions` > `--vram-slots`, or sized via `--kv-vram`), inactive sessions evict their written KV rows and GDN state to host RAM blobs via chunked staging buffers (`limits.swap_stage_chunk_bytes`). Host RAM is bounded by `--kv-ram`, and because an evicted blob is the sole copy of its conversation, the server never silently discards one. The Inkling-2 and Qwen4 GPU runners cannot evict a session, so `serve` refuses fewer slots than sessions on them at boot. (See `docs/gpu-rdna2.md` for native Windows vs. WSL2 Dozen driver limits.)
 
 ---
 
@@ -645,7 +645,7 @@ If a tick has no runnable rows, the engine thread sleeps on the request queue un
 
 ### State That Outlives a Turn
 
-- **Prefix Cache (`serve/prefix_manager.zig` + `runtime/prompt_cache.zig`):** Turns starting at position 0 look up the longest cached token prefix. A hit restores KV and GDN state (and stored logits on an exact match, skipping prefill completely). Cold prefills at position 0 insert into an LRU RAM tier when prefill took more than 2x the restore time; `--prefix-disk` adds persistent disk backing (`$ZIGFERENCER_CACHE_DIR`), and `--preload FILE` warms the cache at boot.
+- **Prefix Cache (`serve/prefix_manager.zig` + `runtime/prompt_cache.zig`):** Turns starting at position 0 look up the longest cached token prefix. A hit restores KV and GDN state (and stored logits on an exact match, skipping prefill completely). Cold prefills at position 0 insert into an LRU RAM tier when prefill took more than 2x the restore time; `--prefix-disk` adds persistent disk backing (`$ZIGFERENCER_CACHE_DIR`), and `--preload FILE` warms the cache at boot. A runner that cannot copy a session out of its slot (the Inkling-2 runners and the Qwen4 GPU runner) keeps no prefix cache. The boot says so in one line, books no prefix bytes, and warns when `--kv-ram`, `--prefix-disk`, or `--preload` is set.
 - **KV Tiers (`serve/residency.zig`):** Decouples logical sessions (up to `limits.max_logical_sessions = 128`) from physical VRAM slots (up to `limits.max_vram_slots = 128`) by swapping whole-slot blobs to and from host RAM.
 - **Session Leases:** With `--resume-ttl > 0` (up to 1 hour), a binary client can attach a bearer lease (`session_keep`) so a session survives connection drops and can be reclaimed with `session_resume` (rotating the token). Under pressure, a new `open` with no free entry reclaims the detached lease with the earliest deadline.
 

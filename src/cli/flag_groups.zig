@@ -168,7 +168,8 @@ pub const ServeFlags = struct {
             .group = "gpu (fused-GPU build only)",
             .text = std.fmt.comptimePrint(
                 "physical VRAM KV slots, 1..{d}, sized weights-aware. Below\n" ++
-                    "--max-sessions it swaps idle KV to RAM",
+                    "--max-sessions it swaps idle KV to RAM. A GPU runner that\n" ++
+                    "cannot swap (Inkling-2, Qwen4) refuses a count below it",
                 .{limits.max_vram_slots},
             ),
             .default = "--max-sessions",

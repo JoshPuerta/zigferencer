@@ -91,6 +91,8 @@ const EntryValues = struct {
     prompt_cache: bool,
     /// `run` logs a placement line where each placement starts.
     run_logs_every_placement: bool,
+    /// The fused runner can copy a session out of its slot: the swap and the prefix cache need it.
+    fused_evicts: bool,
 };
 
 /// The reservations the fused runners make for one model. The CLI measures each field with the
@@ -177,8 +179,7 @@ pub const Fused = struct {
     cut: ?Cut = null,
     stranded: ?Stranded = null,
     device_slots: ?DeviceSlots = null,
-    /// True when no `--kv-ram` named a Y, so the prefix took the serve default.
-    prefix_default: bool = false,
+    prefix: resolve.PrefixCache = .sized,
     plan: kv_budget.KvPlan,
     ram_plan: Result(kv_budget.RamPlan),
     /// The all-device split that `run` states for a llama model.
@@ -206,8 +207,48 @@ pub const FramesInput = struct {
     fixed: u64,
     /// The usable share of the VRAM figure: the plan line.
     usable: u64,
-    /// The host-visible bytes that the host frames can take (`hostFramesBudget`).
-    host: u64,
+    /// The host-visible bytes that the host frames can take, and the bound that holds them.
+    host: HostFramesBudget,
+};
+
+/// The bound that holds the host frame budget. The refusal of a short budget names it, because
+/// each bound has its own remedy.
+pub const HostFramesBound = enum {
+    /// The usable share of the free RAM, less the RAM plan of the boot.
+    ram,
+    /// The usable share of the heap of the host frame memory type.
+    heap,
+    /// The cap of the driver entry.
+    driver_cap,
+    /// No bound is known: the RAM check is off, no heap is stated, and the driver has no cap.
+    none,
+};
+
+/// The host frame budget of a boot (`hostFramesBudget`), with the figures of its bounds.
+pub const HostFramesBudget = struct {
+    bytes: u64,
+    bound: HostFramesBound,
+    /// The free RAM that the boot measured. Null when the RAM check is off.
+    ram_free: ?u64,
+    /// The host bytes of the RAM plan of the boot.
+    ram_plan: u64,
+    /// The lowest of the heap bound and the cap of the driver: the most budget that free RAM gives.
+    other_bounds: u64,
+
+    /// The bytes of RAM to free so that the host frames fit, or null when RAM does not hold the
+    /// budget or the other bounds stay short of `need`.
+    pub fn ramToFree(self: *const HostFramesBudget, need: u64) ?u64 {
+        std.debug.assert(need > self.bytes);
+        if (self.bound != .ram) return null;
+        if (self.other_bounds < need) return null;
+
+        // The smallest free RAM whose usable share holds the need beside the RAM plan.
+        const target = need +| self.ram_plan;
+        const groups = std.math.divCeil(u64, target, limits.ram_usable_num) catch unreachable;
+        const free_need = groups *| limits.ram_usable_den;
+        std.debug.assert(limits.ramUsable(free_need) >= target);
+        return free_need -| self.ram_free.?;
+    }
 };
 
 /// The hybrid placement: a split with layers on both tiers.
@@ -431,7 +472,9 @@ pub fn framesPreflight(in: FramesInput) Result(Frames) {
             }
             break :blk expert_frames.planFrames(x.budgetInput(spare + x.experts * row, 0));
         },
-        .auto => expert_frames.planFrames(x.budgetInput(in.usable -| in.fixed -| row, in.host)),
+        .auto => expert_frames.planFrames(
+            x.budgetInput(in.usable -| in.fixed -| row, in.host.bytes),
+        ),
         .count => |n| blk: {
             if (n > x.experts) {
                 return .{ .refused = .{
@@ -442,13 +485,15 @@ pub fn framesPreflight(in: FramesInput) Result(Frames) {
             // the host budget, because a failed host-visible allocation can remove the device.
             const host_need = (x.experts - n) * row;
             break :blk expert_frames.planFrames(
-                x.budgetInput(spare + n * row, @min(host_need, in.host)),
+                x.budgetInput(spare + n * row, @min(host_need, in.host.bytes)),
             );
         },
     };
     const plan = switch (budget) {
         .plan => |p| p,
-        .device_short, .host_short => return .{ .refused = .{ .expert_frames_short = budget } },
+        .device_short, .host_short => return .{
+            .refused = .{ .expert_frames_short = .{ .budget = budget, .host = in.host } },
+        },
     };
 
     std.debug.assert(plan.unframed == 0);
@@ -469,16 +514,34 @@ pub fn hostFramesBudget(
     ram_free: ?u64,
     ram_plan_bytes: u64,
     host_heap: ?u64,
-) u64 {
+) HostFramesBudget {
     // The heap bound holds before any allocation, so no path learns the heap from a failure.
     const unknown = std.math.maxInt(u64);
     const ram = if (ram_free) |free| limits.ramUsable(free) -| ram_plan_bytes else unknown;
     // The host frame heap is host memory, so it takes the share rule of the free RAM.
     const heap = if (host_heap) |bytes| limits.ramUsable(bytes) else unknown;
-    const budget = @min(ram, limits.host_frames_max.get(driver), heap);
-    std.debug.assert(budget <= limits.host_frames_max.get(driver));
+    const cap = limits.host_frames_max.get(driver);
+    const budget = @min(ram, cap, heap);
+
+    // A tie names a bound that free RAM cannot raise, so the advice of the RAM bound stays true.
+    const bound: HostFramesBound = if (budget == unknown)
+        .none
+    else if (budget == cap)
+        .driver_cap
+    else if (budget == heap)
+        .heap
+    else
+        .ram;
+    std.debug.assert(budget <= cap);
     if (host_heap) |bytes| std.debug.assert(budget <= bytes);
-    return budget;
+    if (bound == .ram) std.debug.assert(ram_free != null);
+    return .{
+        .bytes = budget,
+        .bound = bound,
+        .ram_free = ram_free,
+        .ram_plan = ram_plan_bytes,
+        .other_bounds = @min(cap, heap),
+    };
 }
 
 /// The slots a hybrid placement can hold.
@@ -654,7 +717,8 @@ fn serveFused(
     const shape = input.serve;
     const m = resources.model.?;
     const d = resources.device.?;
-    const min_slots = entryValues(&card).fused_min_slots;
+    const entry = entryValues(&card);
+    const min_slots = entry.fused_min_slots;
     const kv_shape = card.kvShape();
     const cost = kv_budget.costModel(kv_shape, kv_dtype);
     // The flag checks fixed every count at one or more, so a floor of one keeps each count.
@@ -720,8 +784,22 @@ fn serveFused(
         };
     }
 
+    // A runner that cannot evict holds every session in a slot, and it keeps no prefix cache.
+    if (!entry.fused_evicts) {
+        if (out.plan.n_slots < shape.max_sessions) {
+            return .{ .refused = .{ .slots_no_swap = .{
+                .slots = out.plan.n_slots,
+                .sessions = shape.max_sessions,
+                .kv_vram = shape.slots_req == null,
+            } } };
+        }
+        out.plan.ram.prefix = 0;
+        out.prefix = .off;
+    } else {
+        out.prefix = prefixOf(&out.plan, shape.kv_ram_bytes);
+    }
+
     // Plan the RAM that the VRAM plan needs.
-    out.prefix_default = withPrefixDefault(&out.plan, shape.kv_ram_bytes);
     const kv: kv_budget.KvStructure = .{
         .n_slots = out.plan.n_slots,
         .window = out.plan.window,
@@ -1060,6 +1138,10 @@ fn withPrefixDefault(plan: *kv_budget.KvPlan, kv_ram_bytes: ?u64) bool {
     return true;
 }
 
+fn prefixOf(plan: *kv_budget.KvPlan, kv_ram_bytes: ?u64) resolve.PrefixCache {
+    return if (withPrefixDefault(plan, kv_ram_bytes)) .default else .sized;
+}
+
 /// Turn a KV VRAM byte budget into `n_slots x window`, or a refusal with the numbers.
 fn planBudget(
     caps_in: kv_budget.Caps,
@@ -1303,6 +1385,7 @@ fn entryValues(card: *const loader.ModelCard) EntryValues {
             .fused_min_slots = family.Of(arch).fused_min_slots,
             .prompt_cache = family.Of(arch).prompt_cache,
             .run_logs_every_placement = family.Of(arch).run_logs_every_placement,
+            .fused_evicts = family.Of(arch).fused_evicts,
         },
     };
 }
@@ -1657,6 +1740,17 @@ fn qwen4FrameNeeds(experts: u32) expert_frames.FrameNeeds {
 const qwen4_fixed: u64 = 2_452_982_272 + 41_600 + 84_008_960 + 1_986_560 +
     66_158_592 + 47_104_000;
 
+/// A host frame budget of `bytes` that the heap holds, for a case that reads the bytes alone.
+fn testHostBudget(bytes: u64) HostFramesBudget {
+    return .{
+        .bytes = bytes,
+        .bound = .heap,
+        .ram_free = null,
+        .ram_plan = 0,
+        .other_bounds = bytes,
+    };
+}
+
 fn qwen4Frames(
     flag: ?resolve.FramesFlag,
     experts: u32,
@@ -1707,8 +1801,9 @@ test "framesPreflight: the real Qwen4 file on 16 GB refuses with no flag and pla
     const short = qwen4Frames(.auto, 256, .vulkan_on_d3d12, 15_568).refused.expert_frames_short;
     try std.testing.expectEqual(
         expert_frames.Shortfall{ .need = 143 * row, .budget = 7 << 30 },
-        short.host_short,
+        short.budget.host_short,
     );
+    try std.testing.expectEqual(HostFramesBound.driver_cap, short.host.bound);
 
     // A count gives exactly that count, and a count past the experts refuses.
     for ([_]u32{ 0, 8, 138, 256 }) |n| {
@@ -1724,7 +1819,7 @@ test "framesPreflight: the real Qwen4 file on 16 GB refuses with no flag and pla
     const low = qwen4Frames(.{ .count = 8 }, 256, .vulkan_on_d3d12, 15_568).refused;
     try std.testing.expectEqual(
         expert_frames.Shortfall{ .need = 248 * row, .budget = 7 << 30 },
-        low.expert_frames_short.host_short,
+        low.expert_frames_short.budget.host_short,
     );
     const high = qwen4Frames(.{ .count = 200 }, 256, .vulkan_on_d3d12, 15_568).ok;
     try std.testing.expectEqual(@as(u32, 200), high.plan.dev);
@@ -1747,7 +1842,7 @@ test "framesPreflight: a file that fits keeps every expert on the device, spare 
         .flag = null,
         .fixed = qwen4_fixed,
         .usable = need_all,
-        .host = 0,
+        .host = testHostBudget(0),
     };
     try std.testing.expectEqual(@as(u32, 64), framesPreflight(in).ok.plan.dev);
     in.usable = need_all - 1;
@@ -1766,42 +1861,84 @@ test "framesPreflight: a file that fits keeps every expert on the device, spare 
     in.flag = null;
     try std.testing.expectEqual(@as(u32, 64), framesPreflight(in).ok.plan.dev);
     in.flag = .auto;
-    in.host = x.rowBytes();
+    in.host = testHostBudget(x.rowBytes());
     const moved = framesPreflight(in).ok.plan;
     try std.testing.expectEqual(@as(u32, 63), moved.dev);
     try std.testing.expectEqual(@as(u32, 1), moved.host);
-    in.host = x.rowBytes() - 1;
-    const host_short = framesPreflight(in).refused.expert_frames_short.host_short;
+    in.host = testHostBudget(x.rowBytes() - 1);
+    const host_short = framesPreflight(in).refused.expert_frames_short.budget.host_short;
     try std.testing.expectEqual(x.rowBytes(), host_short.need);
 }
 
 test "hostFramesBudget: the lowest of the usable RAM, the cap of the driver, and the heap" {
     const free: u64 = 16 << 30;
-    try std.testing.expectEqual(@as(u64, 14 << 30), hostFramesBudget(.other, free, 0, null));
-    const planned = hostFramesBudget(.other, free, 1 << 30, null);
+    try std.testing.expectEqual(@as(u64, 14 << 30), hostFramesBudget(.other, free, 0, null).bytes);
+    const planned = hostFramesBudget(.other, free, 1 << 30, null).bytes;
     try std.testing.expectEqual(@as(u64, 13 << 30), planned);
-    const capped = hostFramesBudget(.vulkan_on_d3d12, free, 0, null);
+    const capped = hostFramesBudget(.vulkan_on_d3d12, free, 0, null).bytes;
     try std.testing.expectEqual(@as(u64, 7 << 30), capped);
-    const tight = hostFramesBudget(.vulkan_on_d3d12, 8 << 30, 1 << 30, null);
+    const tight = hostFramesBudget(.vulkan_on_d3d12, 8 << 30, 1 << 30, null).bytes;
     try std.testing.expectEqual(@as(u64, 6 << 30), tight);
-    try std.testing.expectEqual(@as(u64, 0), hostFramesBudget(.other, free, 15 << 30, null));
-    const unknown = hostFramesBudget(.other, null, 0, null);
+    try std.testing.expectEqual(@as(u64, 0), hostFramesBudget(.other, free, 15 << 30, null).bytes);
+    const unknown = hostFramesBudget(.other, null, 0, null).bytes;
     try std.testing.expectEqual(std.math.maxInt(u64), unknown);
 
     // Each bound is the lowest once: the RAM, the cap of the driver, and the heap.
     const heap: u64 = 16_356 << 20;
-    const by_ram = hostFramesBudget(.other, 8 << 30, 0, heap);
+    const by_ram = hostFramesBudget(.other, 8 << 30, 0, heap).bytes;
     try std.testing.expectEqual(limits.ramUsable(8 << 30), by_ram);
-    const by_cap = hostFramesBudget(.vulkan_on_d3d12, 28 << 30, 0, heap);
+    const by_cap = hostFramesBudget(.vulkan_on_d3d12, 28 << 30, 0, heap).bytes;
     try std.testing.expectEqual(limits.host_frames_max_vulkan_on_d3d12, by_cap);
-    const by_heap = hostFramesBudget(.other, 28 << 30, 0, heap);
+    const by_heap = hostFramesBudget(.other, 28 << 30, 0, heap).bytes;
     try std.testing.expectEqual(limits.ramUsable(heap), by_heap);
     try std.testing.expectEqual(@as(u64, 15_006_695_424), by_heap);
 
     // An unknown free RAM leaves the heap bound, and an unknown heap leaves the RAM bound.
-    try std.testing.expectEqual(limits.ramUsable(heap), hostFramesBudget(.other, null, 0, heap));
-    const no_heap = hostFramesBudget(.other, 28 << 30, 0, null);
+    const no_ram = hostFramesBudget(.other, null, 0, heap).bytes;
+    try std.testing.expectEqual(limits.ramUsable(heap), no_ram);
+    const no_heap = hostFramesBudget(.other, 28 << 30, 0, null).bytes;
     try std.testing.expectEqual(limits.ramUsable(28 << 30), no_heap);
+}
+
+test "hostFramesBudget: the RAM bound names the RAM to free" {
+    // 9 GiB of free RAM and a 1 GiB RAM plan under the 16356 MiB host heap: the RAM binds.
+    const host = hostFramesBudget(.other, 9 << 30, 1 << 30, 16_356 << 20);
+    try std.testing.expectEqual(HostFramesBound.ram, host.bound);
+    try std.testing.expectEqual(limits.ramUsable(9 << 30) - (1 << 30), host.bytes);
+
+    // The RAM to free is the least that holds the need: one byte less stays short.
+    const need = host.bytes + (2 << 30);
+    const to_free = host.ramToFree(need).?;
+    try std.testing.expect(limits.ramUsable((9 << 30) + to_free) - (1 << 30) >= need);
+    try std.testing.expect(limits.ramUsable((9 << 30) + to_free - 1) - (1 << 30) < need);
+
+    // A need past the heap bound gets no RAM figure, because free RAM cannot hold it.
+    try std.testing.expectEqual(@as(?u64, null), host.ramToFree(host.other_bounds + 1));
+}
+
+test "hostFramesBudget: the heap bound holds a budget that free RAM cannot raise" {
+    const host = hostFramesBudget(.other, 28 << 30, 0, 16_356 << 20);
+    try std.testing.expectEqual(HostFramesBound.heap, host.bound);
+    try std.testing.expectEqual(@as(u64, 15_006_695_424), host.bytes);
+    try std.testing.expectEqual(@as(?u64, null), host.ramToFree(host.bytes + 1));
+}
+
+test "hostFramesBudget: the driver cap holds, and a tie with the RAM names the cap" {
+    const host = hostFramesBudget(.vulkan_on_d3d12, 28 << 30, 0, 16_356 << 20);
+    try std.testing.expectEqual(HostFramesBound.driver_cap, host.bound);
+    try std.testing.expectEqual(limits.host_frames_max_vulkan_on_d3d12, host.bytes);
+    try std.testing.expectEqual(@as(?u64, null), host.ramToFree(host.bytes + 1));
+
+    // The usable share of 8 GiB of free RAM equals the 7 GiB cap.
+    const tie = hostFramesBudget(.vulkan_on_d3d12, 8 << 30, 0, null);
+    try std.testing.expectEqual(@as(u64, 7 << 30), tie.bytes);
+    try std.testing.expectEqual(HostFramesBound.driver_cap, tie.bound);
+}
+
+test "hostFramesBudget: no known bound gives no budget limit" {
+    const host = hostFramesBudget(.other, null, 0, null);
+    try std.testing.expectEqual(HostFramesBound.none, host.bound);
+    try std.testing.expectEqual(std.math.maxInt(u64), host.bytes);
 }
 
 test "framesPreflight: a count of the real Qwen4 file takes the bound of the host frame heap" {
@@ -1818,9 +1955,11 @@ test "framesPreflight: a count of the real Qwen4 file takes the bound of the hos
     };
 
     // 248 host frames need 19.30 GiB, over the 13.98 GiB share of the heap.
-    const short = framesPreflight(in).refused.expert_frames_short.host_short;
+    const refusal = framesPreflight(in).refused.expert_frames_short;
+    const short = refusal.budget.host_short;
     try std.testing.expectEqual(@as(u64, 20_722_483_200), short.need);
-    try std.testing.expectEqual(host, short.budget);
+    try std.testing.expectEqual(host.bytes, short.budget);
+    try std.testing.expectEqual(HostFramesBound.heap, refusal.host.bound);
 
     // 128 host frames need 9.96 GiB, and they fit.
     in.flag = .{ .count = 128 };

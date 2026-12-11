@@ -90,6 +90,21 @@ pub fn hasHybridRunner(comptime Family: type) bool {
     return Family.Hybrid != void;
 }
 
+/// Whether `Runner` can copy a session out of its slot. The swap and the prefix cache of `serve`
+/// need it, and the session pool reads the same declaration. A `void` runner has none.
+pub fn evicts(comptime Runner: type) bool {
+    if (Runner == void) return false;
+    return @hasDecl(Runner, "evictSlot");
+}
+
+/// Fail the build when the `fused_evicts` value of an entry disagrees with its fused runner. A CPU
+/// build reads the value alone, because it holds no fused runner.
+fn requireFusedEvicts(comptime Fused: type, comptime declared: bool) void {
+    if (evicts(Fused) != declared) {
+        @compileError(@typeName(Fused) ++ " disagrees with the fused_evicts of its entry");
+    }
+}
+
 /// The `--gpu-layers` value of a device boot of `arch`. A family without a hybrid runner keeps
 /// zero, maps `auto` and every layer to null (the whole model), and refuses a count between.
 pub fn wholeModelLayers(
@@ -210,8 +225,12 @@ const Llama = struct {
             runner_surface.requireSurface(Hybrid, kv_budget.LayerSplit);
             runner_surface.requireNoRecurrentState(Fused);
             runner_surface.requireNoRecurrentState(Hybrid);
+            requireFusedEvicts(Fused, fused_evicts);
         }
     }
+
+    /// The fused runner can evict a session.
+    pub const fused_evicts = true;
 
     /// The fused bench warms up before its timed runs.
     pub const fused_warmup = true;
@@ -277,8 +296,11 @@ const Qwen = struct {
             runner_surface.requireSurface(Hybrid, kv_budget.LayerSplit);
             runner_surface.requireRecurrentState(Fused);
             runner_surface.requireRecurrentState(Hybrid);
+            requireFusedEvicts(Fused, fused_evicts);
         }
     }
+
+    pub const fused_evicts = true;
 
     pub const fused_warmup = false;
 
@@ -332,8 +354,12 @@ const Inkling = struct {
         if (fused_build) {
             runner_surface.requireSurface(Fused, kv_budget.KvPlan);
             runner_surface.requireRecurrentState(Fused);
+            requireFusedEvicts(Fused, fused_evicts);
         }
     }
+
+    /// The fused runner cannot evict a session, so `serve` holds every session in a slot.
+    pub const fused_evicts = false;
 
     /// The fused bench runs the profile flags in place of a warmup.
     pub const fused_warmup = false;
@@ -369,8 +395,12 @@ const Qwen4 = struct {
         if (fused_build) {
             runner_surface.requireSurface(Fused, kv_budget.KvPlan);
             runner_surface.requireRecurrentState(Fused);
+            requireFusedEvicts(Fused, fused_evicts);
         }
     }
+
+    /// The fused runner cannot evict a session, so `serve` holds every session in a slot.
+    pub const fused_evicts = false;
 
     pub const fused_warmup = false;
 

@@ -109,6 +109,14 @@ const ServeBoot = struct {
         return self.checked.shape.kv_ram_bytes != null;
     }
 
+    fn prefixFlags(self: *const ServeBoot) boot_lines.PrefixFlags {
+        return .{
+            .kv_ram = self.kvRamNamed(),
+            .prefix_disk = self.checked.prefix_disk_bytes > 0,
+            .preload = self.checked.preload.len > 0,
+        };
+    }
+
     /// The fingerprint of the runner that `tag` names.
     fn fingerprint(self: *const ServeBoot, tag: []const u8) u64 {
         return familyFp(self.model, self.loaded, tag);
@@ -443,6 +451,10 @@ fn serveFused(
     const kv_dtype = b.kvDtype();
     const name = b.model.pub_name;
 
+    if (f.prefix == .off) {
+        boot_lines.logPrefixOff(true, b.prefixFlags());
+    }
+
     const ram_plan = try boot_lines.logFused(ctx.io, name, f, false, b.kvRamNamed(), kv_dtype);
 
     const plan = f.plan;
@@ -487,7 +499,7 @@ fn serveCpu(
         ctx.io,
         b.model.pub_name,
         placement_result,
-        b.kvRamNamed(),
+        b.prefixFlags(),
         kv_dtype,
     );
     const t_init = Io.Clock.Timestamp.now(ctx.io, .awake);
@@ -532,7 +544,7 @@ fn logHostPlacement(
     io: Io,
     name: []const u8,
     result: resolve_mod.Result(resolve_mod.HostPlacement),
-    kv_ram_named: bool,
+    prefix_flags: boot_lines.PrefixFlags,
     kv_dtype: dtype.KvDtype,
 ) !resolve_mod.HostPlacement {
     const placement = switch (result) {
@@ -540,12 +552,14 @@ fn logHostPlacement(
         .refused => |r| return boot_lines.refuse(io, name, r),
     };
 
-    if (placement.prefix_default) {
-        boot_lines.logPrefixDefault();
+    switch (placement.prefix) {
+        .sized => {},
+        .default => boot_lines.logPrefixDefault(),
+        .off => boot_lines.logPrefixOff(false, prefix_flags),
     }
 
     boot_lines.logPlan(placement.plan, kv_dtype);
-    boot_lines.logRamPlan(placement.ram_plan, kv_ram_named);
+    boot_lines.logRamPlan(placement.ram_plan, prefix_flags.kv_ram);
     return placement;
 }
 

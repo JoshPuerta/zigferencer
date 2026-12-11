@@ -44,6 +44,7 @@ const loader = @import("../io/gguf/loader.zig");
 const kv_cost = @import("../runtime/kv_cost.zig");
 const parallel = @import("../runtime/parallel.zig");
 const flags_mod = @import("flags.zig");
+const family = @import("family.zig");
 pub const device_placement = @import("device_placement.zig");
 
 pub const EngineFlags = flags_mod.EngineFlags;
@@ -158,12 +159,21 @@ pub const Drafts = struct {
     explicit: bool = false,
 };
 
+/// The prefix cache budget of a placement.
+pub const PrefixCache = enum {
+    /// The plan holds the prefix bytes that `--kv-ram` gives, or none for `run` and `bench-model`.
+    sized,
+    /// No `--kv-ram` named a Y, so the prefix took the serve default.
+    default,
+    /// The runner cannot copy a session out of its slot, so the plan books no prefix byte.
+    off,
+};
+
 /// The all-host placement: the plan, and the RAM plan of the split that keeps
 /// every layer on the host.
 pub const HostPlacement = struct {
     plan: kv_budget.KvPlan,
-    /// True when no `--kv-ram` named a Y, so the prefix took the serve default.
-    prefix_default: bool,
+    prefix: PrefixCache,
     ram_plan: kv_budget.RamPlan,
 };
 
@@ -191,9 +201,15 @@ pub const Refusal = union(enum) {
     window_out_of_range: u32,
     /// A `--draft-max` value past `limits.max_draft_rows`.
     draft_max_out_of_range: u32,
-    /// A positive `--draft-max` on a file with no next-token block.
-    draft_no_block: u32,
+    /// A positive `--draft-max` on a file with no next-token block that a runner reads.
+    /// `file_layers` counts the next-token layers of the file.
+    draft_no_block: struct { n: u32, file_layers: u32 },
     cpu_slots: struct { slots: u16, sessions: u16 },
+    /// A slot count past the `limits.max_batch` slots of a CPU runner.
+    cpu_slots_past_batch: u16,
+    /// A fused runner that cannot evict, with fewer slots than sessions. `kv_vram` is true when
+    /// `--kv-vram` set the count, and false when `--vram-slots` set it.
+    slots_no_swap: struct { slots: u32, sessions: u16, kv_vram: bool },
     host_ram: kv_budget.RamRefusal,
     blob_ram: kv_budget.BlobRefusal,
     gpu_layers_past_model: struct { n: u32, n_layers: u32 },
@@ -219,8 +235,12 @@ pub const Refusal = union(enum) {
     /// A model with expert frames whose experts do not all fit the plan line, and no
     /// `--expert-frames` value that keeps a part of them in host memory.
     expert_frames_needed: struct { kind: Kind, need_all: u64, usable: u64 },
-    /// The `--expert-frames auto` plan that a budget cannot hold. Never the `plan` tag.
-    expert_frames_short: expert_frames.FrameBudget,
+    /// The `--expert-frames auto` plan that a budget cannot hold. `budget` is never the `plan`
+    /// tag, and `host` names the bound of the host frame budget.
+    expert_frames_short: struct {
+        budget: expert_frames.FrameBudget,
+        host: device_placement.HostFramesBudget,
+    },
     /// A `--expert-frames` count past the experts of a layer.
     expert_frames_past_experts: struct { n: u32, experts: u32 },
 };
@@ -281,8 +301,9 @@ pub fn resolve(
         limits.contextCeiling(card.context_length, entry.context_limit),
         limits.kvSlabWindowMax(kv_shape.kv_row_elems),
     );
-    const drafts = draftsOf(kind, input, card) catch
-        return .{ .refused = .{ .draft_no_block = input.draft_max.? } };
+    const drafts = draftsOf(kind, input, card) catch return .{ .refused = .{
+        .draft_no_block = .{ .n = input.draft_max.?, .file_layers = card.nextn_layers },
+    } };
 
     const cost = kv_budget.costModel(kv_shape, e.kv_dtype);
     const session_bytes = if (kind == .serve)
@@ -381,7 +402,7 @@ pub fn hostPlacement(
     // Plan the slots of the kind.
     const shape = input.serve;
     var plan: kv_budget.KvPlan = undefined;
-    var prefix_default = false;
+    var prefix: PrefixCache = .sized;
     var n_logical: u32 = 1;
     const residency = kind == .serve;
     if (kind == .serve) {
@@ -395,10 +416,19 @@ pub fn hostPlacement(
                 },
             };
         }
+        if (shape.structural_slots > limits.max_batch) {
+            return .{ .refused = .{ .cpu_slots_past_batch = shape.structural_slots } };
+        }
 
+        // A runner that cannot copy a session out of its slot keeps no prefix cache.
         plan = kv_budget.pinned(shape.structural_slots, window);
-        plan.ram.prefix = shape.kv_ram_bytes orelse limits.serve_prefix_ram_default;
-        prefix_default = shape.kv_ram_bytes == null;
+        if (cpuEvicts(card.arch)) {
+            plan.ram.prefix = shape.kv_ram_bytes orelse limits.serve_prefix_ram_default;
+            prefix = if (shape.kv_ram_bytes == null) .default else .sized;
+        } else {
+            plan.ram.prefix = 0;
+            prefix = .off;
+        }
         n_logical = shape.max_sessions;
     } else if (kind == .run and card.gdn == null) {
         plan = runHost(card, resources.model, kv_dtype, w).plan;
@@ -446,7 +476,8 @@ pub fn hostPlacement(
         },
     };
     std.debug.assert(plan.window == window);
-    return .{ .ok = .{ .plan = plan, .prefix_default = prefix_default, .ram_plan = ram_plan } };
+    if (prefix == .off) std.debug.assert(ram_plan.ram.prefix == 0);
+    return .{ .ok = .{ .plan = plan, .prefix = prefix, .ram_plan = ram_plan } };
 }
 
 /// The host placement of a llama `run`. A fused build plans against the fused runner reservations
@@ -588,6 +619,13 @@ fn eachSessionHasSlot(
         device.buffer_limits,
     );
     return f.plan.n_slots <= slots_max;
+}
+
+/// Whether the CPU runner of `arch` can copy a session out of its slot.
+fn cpuEvicts(arch: loader.Arch) bool {
+    return switch (arch) {
+        inline else => |a| family.evicts(family.Of(a).Cpu),
+    };
 }
 
 // -- tests ------------------------------------------------------------------
@@ -937,7 +975,7 @@ test "resolve: the draft count follows the flag and the file, and the RAM plan c
         const card = if (c.block) block_card else plain_card;
         const got = resolve(c.kind, c.input, qwen_entry, card, resources);
         const want = c.want orelse {
-            try std.testing.expectEqual(c.input.draft_max.?, got.refused.draft_no_block);
+            try std.testing.expectEqual(c.input.draft_max.?, got.refused.draft_no_block.n);
             continue;
         };
 
@@ -1796,4 +1834,97 @@ test "choosePlacement: a model with frame needs plans its frames beside the KV p
             try std.testing.expect(used + 2 * x.rowBytes() > usable);
         }
     }
+}
+
+const test_fakes = @import("../runtime/testing/test_fakes.zig");
+
+const inkling_entry: Entry = .{
+    .pub_name = "Inkling-2",
+    .chat_template_kind = .chatml_smollm2,
+    .kv_dtype_default = .f32,
+    .context_limit = null,
+};
+
+/// The device placement of a serve boot of the Inkling-2 test card, whose runners cannot evict.
+fn placeInkling(input: Input) device_placement.DevicePlacement {
+    const card = test_fakes.testCard(.inkling2_loop);
+    var m: ModelNeeds = .{
+        .n_layers = card.n_layers,
+        .layer_weights = @splat(0),
+        .head_weights = 0,
+    };
+    for (m.layer_weights[0..card.n_layers]) |*w| {
+        w.* = 16 * mib;
+    }
+    m.weights = card.n_layers * 16 * mib;
+    m.scratch = .initFill(64 * mib);
+    m.logits_row = card.vocab_size * 4;
+    const resources: Resources = .{ .ram_free = 64 << 30, .model = m, .device = capture_device };
+    const pre = early(.serve, input, inkling_entry).ok;
+    const base = resolve(.serve, input, inkling_entry, card, .{ .ram_free = 64 << 30 }).ok.window;
+    return device_placement.choosePlacement(.serve, input, card, pre.kv_dtype, base, resources);
+}
+
+test "serve: a fused runner that cannot evict refuses fewer slots than sessions" {
+    // `--vram-slots 2` for four sessions names the flag that set the count.
+    const pinned = placeInkling(vram_slots2).placement.refused.slots_no_swap;
+    try std.testing.expectEqual(@as(u32, 2), pinned.slots);
+    try std.testing.expectEqual(@as(u16, 4), pinned.sessions);
+    try std.testing.expect(!pinned.kv_vram);
+
+    // A `--kv-vram` budget that holds fewer slots than sessions names the budget.
+    const by_budget = placeInkling(gpu4(.{
+        .engine = seq1024,
+        .max_sessions = 16,
+        .kv_vram_bytes = 2 << 30,
+    }));
+    const budgeted = by_budget.placement.refused.slots_no_swap;
+    try std.testing.expect(budgeted.slots < 16);
+    try std.testing.expect(budgeted.kv_vram);
+
+    // A slot for each session resolves, with no prefix cache and no prefix byte in the RAM plan.
+    const resident = placeInkling(gpu4(.{})).placement.ok.fused;
+    try std.testing.expectEqual(@as(u32, 4), resident.plan.n_slots);
+    try std.testing.expectEqual(PrefixCache.off, resident.prefix);
+    try std.testing.expectEqual(@as(u64, 0), resident.ram_plan.ok.ram.prefix);
+    const named = placeInkling(gpu4(.{ .kv_ram_bytes = 64 * mib })).placement.ok.fused;
+    try std.testing.expectEqual(PrefixCache.off, named.prefix);
+    try std.testing.expectEqual(@as(u64, 0), named.ram_plan.ok.ram.prefix);
+}
+
+test "serve: a CPU runner refuses slots past max_batch, and one that cannot evict keeps no cache" {
+    const card = test_fakes.testCard(.inkling2_loop);
+    const window: Window = .{ .base = 1024, .ceiling = 1024, .flag = 1024, .session_bytes = 0 };
+    const cap: u16 = @intCast(limits.max_batch);
+    const resources: Resources = .{ .ram_free = null };
+
+    // The CPU runner holds at most `limits.max_batch` slots, in every family.
+    const past = serveIn(.{ .max_sessions = cap + 1, .structural_slots = cap + 1 }, .{});
+    const inkling = hostPlacement(.serve, past, card, .f32, window, resources).refused;
+    try std.testing.expectEqual(cap + 1, inkling.cpu_slots_past_batch);
+    const llama = hostPlacement(.serve, past, smollm2Card(), .f32, window, resources).refused;
+    try std.testing.expectEqual(cap + 1, llama.cpu_slots_past_batch);
+
+    // The Inkling-2 CPU runner cannot evict: no prefix cache, no prefix byte in the RAM plan.
+    const fits = hostPlacement(.serve, serve4(.{}), card, .f32, window, resources).ok;
+    try std.testing.expectEqual(PrefixCache.off, fits.prefix);
+    try std.testing.expectEqual(@as(u64, 0), fits.ram_plan.ram.prefix);
+    const small = hostPlacement(.serve, serve4(.{}), smollm2Card(), .f32, window, resources).ok;
+    try std.testing.expectEqual(PrefixCache.default, small.prefix);
+    try std.testing.expectEqual(limits.serve_prefix_ram_default, small.ram_plan.ram.prefix);
+}
+
+test "resolve: a --draft-max refusal counts the next-token layers that no runner reads" {
+    var card = qwenCard();
+    card.nextn_layers = 0;
+    const input: Input = .{ .draft_max = 2 };
+    const none = resolve(.run, input, qwen_entry, card, .{ .ram_free = null }).refused;
+    try std.testing.expectEqual(@as(u32, 0), none.draft_no_block.file_layers);
+    // No Inkling-2 runner reads a next-token layer, so a card with one stands for a file whose
+    // layers no runner reads.
+    var ink = test_fakes.testCard(.inkling2_loop);
+    ink.nextn_layers = 1;
+    const unread = resolve(.run, input, inkling_entry, ink, .{ .ram_free = null }).refused;
+    try std.testing.expectEqual(@as(u32, 2), unread.draft_no_block.n);
+    try std.testing.expectEqual(@as(u32, 1), unread.draft_no_block.file_layers);
 }

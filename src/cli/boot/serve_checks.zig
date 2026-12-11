@@ -2,7 +2,9 @@
 //!
 //! Slots. `--max-sessions` is the logical conversation count. Only the fused-GPU build can evict
 //! idle sessions to RAM, so only it can over-subscribe the physical slots. With no flag, every
-//! session is resident, unless a `--kv-vram` budget lets the planner derive the count.
+//! session is resident, unless a `--kv-vram` budget lets the planner derive the count. A fused
+//! runner that cannot evict refuses fewer slots than sessions in `resolve`, after the load names
+//! the family.
 //!
 //! Exclusions. `--kv-vram` states a budget, and `--vram-slots` states the count that the budget
 //! derives. The pair can disagree, so it is a mistake. The same holds for `--gpu-layers` with
@@ -61,6 +63,9 @@ const SlotCounts = struct {
     requested: ?u16,
     structural: u16,
 };
+
+/// The verdict of the slot count of a CPU placement.
+const CpuSlots = enum { fit, below_sessions, past_batch };
 
 // -- api --------------------------------------------------------------------
 
@@ -298,8 +303,36 @@ fn checkBatch(io: Io, serve: *const flags_mod.ServeFlags, structural_slots: u16)
 }
 
 /// The CPU placement holds every session resident and keeps no blob. Fewer slots than sessions park
-/// a turn with no eviction to free a slot.
+/// a turn with no eviction to free a slot. A CPU runner holds at most `limits.max_batch` slots.
 fn refuseCpuSlots(io: Io, n_slots: u16, max_sessions: u16) error{UsageError}!void {
-    if (n_slots >= max_sessions) return;
-    return args.fail(io, boot_lines.cpu_slots_fmt, .{ n_slots, max_sessions });
+    return switch (cpuSlots(n_slots, max_sessions)) {
+        .fit => {},
+        .below_sessions => args.fail(io, boot_lines.cpu_slots_fmt, .{ n_slots, max_sessions }),
+        .past_batch => args.fail(
+            io,
+            boot_lines.cpu_slots_past_batch_fmt,
+            .{ limits.max_batch, n_slots, limits.max_batch },
+        ),
+    };
+}
+
+fn cpuSlots(n_slots: u16, max_sessions: u16) CpuSlots {
+    std.debug.assert(n_slots >= 1);
+    std.debug.assert(max_sessions >= 1);
+
+    if (n_slots < max_sessions) return .below_sessions;
+    if (n_slots > limits.max_batch) return .past_batch;
+    return .fit;
+}
+
+// -- tests ------------------------------------------------------------------
+
+test "cpuSlots: a CPU runner holds one slot per session, and at most max_batch slots" {
+    const cap: u16 = @intCast(limits.max_batch);
+    try std.testing.expectEqual(CpuSlots.fit, cpuSlots(1, 1));
+    try std.testing.expectEqual(CpuSlots.fit, cpuSlots(cap, cap));
+    try std.testing.expectEqual(CpuSlots.below_sessions, cpuSlots(2, 4));
+    try std.testing.expectEqual(CpuSlots.past_batch, cpuSlots(cap + 1, cap + 1));
+    try std.testing.expectEqual(CpuSlots.past_batch, cpuSlots(2 * cap, 2 * cap));
+    try std.testing.expectEqual(CpuSlots.below_sessions, cpuSlots(cap + 1, cap + 2));
 }

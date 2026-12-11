@@ -20,6 +20,7 @@ const loader = @import("../../io/gguf/loader.zig");
 const rotation_plan = @import("../../runtime/gpu/rotation_plan.zig");
 const tensor_lookup = @import("../../runtime/tensor_lookup.zig");
 const kv_cost = @import("../../runtime/kv_cost.zig");
+const expert_frames = @import("../../core/expert_frames.zig");
 // The frame store resolves to `void` on a CPU build, where no runner has expert frames.
 const frame_store = if (build_options.use_vulkan_fused_ops)
     @import("../../runtime/gpu/frame_store.zig")
@@ -33,6 +34,10 @@ const device_placement = resolve_mod.device_placement;
 // -- constants --------------------------------------------------------------
 
 const mib = 1024 * 1024;
+const ram_share = std.fmt.comptimePrint("{d}/{d}", .{
+    limits.ram_usable_num,
+    limits.ram_usable_den,
+});
 const gib: f64 = 1024 * 1024 * 1024;
 
 /// The longest line of an expert frames refusal or plan, past the model name.
@@ -42,6 +47,11 @@ pub const frames_line_max = 512;
 pub const cpu_slots_fmt = "the CPU runner holds one slot per session, " ++
     "so --vram-slots {d} cannot serve --max-sessions {d}. " ++
     "Drop --vram-slots, or set it to the --max-sessions value";
+
+/// The refusal of a slot count past the slots of a CPU runner. It takes the slot cap twice and
+/// the slot count.
+pub const cpu_slots_past_batch_fmt = "the CPU runner holds at most {d} slots, one per session, " ++
+    "and this boot asks for {d}. Set --max-sessions to {d} or less, and drop --vram-slots";
 
 /// The refusal of a `--max-seq` value out of range. It takes the model ceiling.
 pub const window_out_of_range_fmt = "--max-seq must be in 1..{d} for this model";
@@ -74,6 +84,17 @@ pub const DraftChoice = enum {
     plain_prompt_cache,
     /// The draft state does not fit the VRAM beside the plan, so the fused runner decodes plain.
     plain_vram,
+};
+
+/// The flags of the prefix cache that a serve boot names.
+pub const PrefixFlags = struct {
+    kv_ram: bool = false,
+    prefix_disk: bool = false,
+    preload: bool = false,
+
+    pub fn any(self: PrefixFlags) bool {
+        return self.kv_ram or self.prefix_disk or self.preload;
+    }
 };
 
 /// What the fused runner of a boot states about its draft state.
@@ -116,13 +137,47 @@ pub fn refuse(io: Io, name: []const u8, r: resolve_mod.Refusal) anyerror {
             "--draft-max {d} is past the bound. Use 0 to {d}",
             .{ n, limits.max_draft_rows },
         ),
-        .draft_no_block => |n| return args.fail(
-            io,
-            "--draft-max {d} needs a model file with a next-token block, and {s} has none. " ++
-                "Use --draft-max 0",
-            .{ n, name },
-        ),
+        .draft_no_block => |d| {
+            // A file can hold next-token layers that no runner of its architecture reads.
+            if (d.file_layers > 0) {
+                return args.fail(
+                    io,
+                    "--draft-max {d}: the file of {s} holds {d} next-token layers, and no " ++
+                        "runner of its architecture reads them. Use --draft-max 0",
+                    .{ d.n, name, d.file_layers },
+                );
+            }
+            return args.fail(
+                io,
+                "--draft-max {d} needs a model file with a next-token block, and {s} has none. " ++
+                    "Use --draft-max 0",
+                .{ d.n, name },
+            );
+        },
         .cpu_slots => |c| return args.fail(io, cpu_slots_fmt, .{ c.slots, c.sessions }),
+        .cpu_slots_past_batch => |n| return args.fail(
+            io,
+            cpu_slots_past_batch_fmt,
+            .{ limits.max_batch, n, limits.max_batch },
+        ),
+        .slots_no_swap => |q| {
+            const head = "the GPU runner of this model cannot swap a session to RAM, so each " ++
+                "of the --max-sessions {d} sessions needs a slot. ";
+            if (q.kv_vram) {
+                return args.fail(
+                    io,
+                    head ++ "--kv-vram gives {d} slots. Raise --kv-vram, or lower " ++
+                        "--max-sessions to {d}",
+                    .{ q.sessions, q.slots, q.slots },
+                );
+            }
+            return args.fail(
+                io,
+                head ++ "--vram-slots gives {d} slots. Set --vram-slots to {d}, or lower " ++
+                    "--max-sessions to {d}",
+                .{ q.sessions, q.slots, q.sessions, q.slots },
+            );
+        },
 
         // Log the RAM refusals.
         .host_ram => |q| {
@@ -186,18 +241,24 @@ pub fn refuse(io: Io, name: []const u8, r: resolve_mod.Refusal) anyerror {
             log.err("{s}: {s}", .{ name, framesNeededLine(&buf, n) });
             return error.VramBudgetExceeded;
         },
-        .expert_frames_short => |budget| {
+        .expert_frames_short => |short| {
             // Only a fused build plans expert frames.
             if (comptime frame_store == void) {
                 unreachable;
             } else {
                 var buf: [frames_line_max]u8 = undefined;
-                log.err("{s}: {s}", .{ name, frame_store.refusalLine(&buf, budget).? });
-                return switch (budget) {
+                switch (short.budget) {
                     .plan => unreachable,
-                    .device_short => error.VramBudgetExceeded,
-                    .host_short => error.HostRamBudgetTooSmall,
-                };
+                    .device_short => {
+                        const line = frame_store.refusalLine(&buf, short.budget).?;
+                        log.err("{s}: {s}", .{ name, line });
+                        return error.VramBudgetExceeded;
+                    },
+                    .host_short => |s| {
+                        log.err("{s}: {s}", .{ name, hostFramesShortLine(&buf, s, short.host) });
+                        return error.HostRamBudgetTooSmall;
+                    },
+                }
             }
         },
         .expert_frames_past_experts => |p| return args.fail(
@@ -226,6 +287,52 @@ pub fn framesNeededLine(
         "the model needs {d:.1} GiB of VRAM with every expert on the device, and the plan " ++
             "line is {d:.1} GiB. {s}",
         .{ gibOf(n.need_all), gibOf(n.usable), advice },
+    ) catch unreachable;
+}
+
+/// The refusal line of a host frame budget below the need of the host frames. It names the bound
+/// that holds the budget, because each bound has its own remedy.
+pub fn hostFramesShortLine(
+    buf: *[frames_line_max]u8,
+    short: expert_frames.Shortfall,
+    host: device_placement.HostFramesBudget,
+) []const u8 {
+    assert(short.need > short.budget);
+    assert(short.budget <= host.bytes);
+
+    var bound_buf: [frames_line_max / 2]u8 = undefined;
+    const bound = switch (host.bound) {
+        .ram => if (host.ramToFree(short.need)) |bytes| std.fmt.bufPrint(
+            &bound_buf,
+            "The bound is " ++ ram_share ++ " of the {d} bytes of free RAM, less the {d} bytes " ++
+                "of the RAM plan. Free {d} bytes of RAM, then boot again",
+            .{ host.ram_free.?, host.ram_plan, bytes },
+        ) else std.fmt.bufPrint(
+            &bound_buf,
+            "The bound is " ++ ram_share ++ " of the {d} bytes of free RAM, less the {d} bytes " ++
+                "of the RAM plan. The heap and the driver cap hold {d} bytes, so free RAM " ++
+                "cannot hold the need. Use a device with more VRAM",
+            .{ host.ram_free.?, host.ram_plan, host.other_bounds },
+        ),
+        .heap => std.fmt.bufPrint(
+            &bound_buf,
+            "The bound is " ++ ram_share ++ " of the free host-visible heap of the device. " ++
+                "No flag raises it. Use a device with more VRAM",
+            .{},
+        ),
+        .driver_cap => std.fmt.bufPrint(
+            &bound_buf,
+            "The bound is the cap of the driver entry, because a failed host-visible " ++
+                "allocation can remove the device. No flag raises it. Use a device with more VRAM",
+            .{},
+        ),
+        .none => std.fmt.bufPrint(&bound_buf, "No bound is known", .{}),
+    } catch unreachable;
+    return std.fmt.bufPrint(
+        buf,
+        "expert frames: the host frames need {d} bytes of host-visible memory, and the host " ++
+            "frame budget holds {d}. {s}",
+        .{ short.need, short.budget, bound },
     ) catch unreachable;
 }
 
@@ -294,7 +401,7 @@ pub fn logFused(
         });
     }
 
-    if (f.prefix_default) {
+    if (f.prefix == .default) {
         logPrefixDefault();
     }
 
@@ -580,6 +687,25 @@ pub fn logAllHost() void {
         "layer runs on the CPU", .{});
 }
 
+/// The line of a serve runner that cannot copy a session out of its slot, so it keeps no prefix
+/// cache. A boot that names a flag of the cache warns, so a scripted flag does not look honored.
+pub fn logPrefixOff(device: bool, flags: PrefixFlags) void {
+    const runner = if (device) "GPU" else "CPU";
+    const text = "prefix cache: off. The {s} runner of this model cannot copy a session out of " ++
+        "its slot, so serve keeps no prefix cache";
+    if (!flags.any()) {
+        log.info(text, .{runner});
+        return;
+    }
+
+    log.warn(text ++ ". It ignores{s}{s}{s}", .{
+        runner,
+        if (flags.kv_ram) " --kv-ram" else "",
+        if (flags.prefix_disk) " --prefix-disk" else "",
+        if (flags.preload) " --preload" else "",
+    });
+}
+
 /// The line of the prefix cache default that zero-config serve keeps without `--kv-ram`.
 pub fn logPrefixDefault() void {
     log.info("prefix cache: {d} MiB default budget (set --kv-ram to size both ram tiers)", .{
@@ -756,4 +882,33 @@ test "framesPlanLine: the frames of each tier and their bytes" {
         "expert frames: device_frames=137 host_frames=119 device=10.66 GiB host=9.26 GiB",
         line,
     );
+}
+
+test "hostFramesShortLine: the line names the need, the budget, the bound, and the remedy" {
+    var buf: [frames_line_max]u8 = undefined;
+    const heap: u64 = 16_356 << 20;
+
+    // The RAM bound of native run B: the line names the bytes of RAM to free.
+    const by_ram = device_placement.hostFramesBudget(.other, 9_400_000_000, 0, heap);
+    const need: u64 = 10_194_124_800;
+    const ram_line = hostFramesShortLine(&buf, .{ .need = need, .budget = by_ram.bytes }, by_ram);
+    try std.testing.expectEqualStrings("expert frames: the host frames need 10194124800 " ++
+        "bytes of host-visible memory, and the host frame budget holds 8225000000. The " ++
+        "bound is 7/8 of the 9400000000 bytes of free RAM, less the 0 bytes of the RAM plan. " ++
+        "Free 2250428344 bytes of RAM, then boot again", ram_line);
+
+    // A need past the heap gets no RAM figure.
+    const far = hostFramesShortLine(&buf, .{ .need = heap, .budget = by_ram.bytes }, by_ram);
+    try std.testing.expect(std.mem.indexOf(u8, far, "free RAM cannot hold the need") != null);
+
+    // The heap, the driver cap, and no bound each name the bound and no RAM figure.
+    const by_heap = device_placement.hostFramesBudget(.other, 28 << 30, 0, heap);
+    const heap_short: expert_frames.Shortfall = .{ .need = heap, .budget = by_heap.bytes };
+    const heap_line = hostFramesShortLine(&buf, heap_short, by_heap);
+    try std.testing.expect(std.mem.indexOf(u8, heap_line, "host-visible heap") != null);
+    try std.testing.expect(std.mem.indexOf(u8, heap_line, "Free ") == null);
+    const by_cap = device_placement.hostFramesBudget(.vulkan_on_d3d12, 28 << 30, 0, heap);
+    const cap_line = hostFramesShortLine(&buf, .{ .need = heap, .budget = by_cap.bytes }, by_cap);
+    try std.testing.expect(std.mem.indexOf(u8, cap_line, "cap of the driver entry") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap_line, "Free ") == null);
 }
