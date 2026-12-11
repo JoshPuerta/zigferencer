@@ -12,6 +12,7 @@
 const std = @import("std");
 const chat = @import("chat.zig");
 const limits = @import("limits.zig");
+const tool_form = @import("tool_form.zig");
 
 // -- constants --------------------------------------------------------------
 
@@ -178,7 +179,7 @@ pub const TagAction = enum {
 pub const TagText = struct { text: []const u8, action: TagAction };
 
 /// The call syntax of a family.
-pub const ToolForm = enum { none, qwen35_xml, bonsai_xml, qwen4_xml, llama_json, inkling_json };
+pub const ToolForm = tool_form.ToolForm;
 
 /// Who opens a think block. `prompt`: the render opens it. `model`: the model opens it with its
 /// `think_open` id.

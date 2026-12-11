@@ -3,7 +3,7 @@
 //! body, and `std.json.Stringify` serializes the rest back.
 //!
 //! Parse. Every optional field has a default, so a minimal request parses. The parse drops
-//! unknown fields (`ParseOptions.ignore_unknown_fields`), so a full OpenAI client with tools still
+//! unknown fields (`ParseOptions.ignore_unknown_fields`), so a full OpenAI client still
 //! round-trips. The map layer logs each of the first `UnknownFields.table_cap` unknown field names
 //! once per process. A field that takes more than one JSON form (`content`, `stop`) parses as a
 //! `std.json.Value`, and the map layer checks the form.
@@ -17,6 +17,9 @@
 //! follows it.
 //!
 //! Reasoning. Clients read the reasoning text under two names, so a reply carries it under both.
+//!
+//! Tools. A reply call carries its arguments as the JSON text of an object, the OpenAI form. A
+//! stream sends each call whole in one `tool_calls` delta, after the model closes the call.
 
 const std = @import("std");
 
@@ -31,6 +34,19 @@ pub const ChatMessage = struct {
     reasoning_content: ?[]const u8 = null,
     /// The past reasoning under its other name. `reasoning_content` wins when both are set.
     reasoning: ?[]const u8 = null,
+    /// The past calls of an assistant message.
+    tool_calls: ?[]const ReqToolCall = null,
+    /// The call that a tool message answers.
+    tool_call_id: ?[]const u8 = null,
+    /// The tool of a tool message.
+    name: ?[]const u8 = null,
+};
+
+/// One past call of an assistant message. `arguments` is the JSON text of an object.
+pub const ReqToolCall = struct {
+    id: ?[]const u8 = null,
+    type: ?[]const u8 = null,
+    function: struct { name: []const u8, arguments: []const u8 },
 };
 
 pub const ChatRequest = struct {
@@ -61,6 +77,12 @@ pub const ChatRequest = struct {
     /// A string or an array of strings. Null and an absent field set no stop string.
     stop: std.json.Value = .null,
     chat_template_kwargs: ?ChatTemplateKwargs = null,
+    /// An array of tool values. The render keeps each value as the client sent it.
+    tools: std.json.Value = .null,
+    /// `auto` or `none` as a string. Another value gets a 400.
+    tool_choice: std.json.Value = .null,
+    /// False lets a reply hold at most one call.
+    parallel_tool_calls: ?bool = null,
 };
 
 /// The template switches of the vLLM and llama.cpp servers. Only `enable_thinking` and
@@ -98,11 +120,33 @@ pub const CompletionDetails = struct {
     reasoning_tokens: u32,
 };
 
+/// The function of a reply call. `arguments` is the JSON text of an object.
+pub const ToolFunction = struct {
+    name: []const u8,
+    arguments: []const u8,
+};
+
+pub const RespToolCall = struct {
+    id: []const u8,
+    type: []const u8 = "function",
+    function: ToolFunction,
+};
+
+/// A streamed call. A stream sends each call whole in one delta.
+pub const DeltaToolCall = struct {
+    index: u32,
+    id: []const u8,
+    type: []const u8 = "function",
+    function: ToolFunction,
+};
+
 pub const RespMessage = struct {
     role: []const u8 = "assistant",
     content: []const u8,
     reasoning_content: ?[]const u8 = null,
     reasoning: ?[]const u8 = null,
+    /// Null when the reply holds no parsed call.
+    tool_calls: ?[]const RespToolCall = null,
 };
 
 pub const Choice = struct {
@@ -126,6 +170,7 @@ pub const Delta = struct {
     content: ?[]const u8 = null,
     reasoning_content: ?[]const u8 = null,
     reasoning: ?[]const u8 = null,
+    tool_calls: ?[]const DeltaToolCall = null,
 };
 
 pub const ChunkChoice = struct {

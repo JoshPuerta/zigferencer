@@ -48,7 +48,7 @@ persists across turns. One forward pass per tick advances a batch of sessions. `
 | `openai/http_server.zig` | The OpenAI HTTP adapter. |
 | `openai/body.zig` | The HTTP body: the framing rules of a head and the strict chunked decoder. |
 | `openai/map.zig` | The HTTP trust boundary: parse, validate, and map a body to a value. |
-| `openai/reply_fold.zig` | `ReplyFold`: folds the channel of each token event of a turn into the reply fields. |
+| `openai/reply_fold.zig` | `ReplyFold`: folds the channel of each token event of a turn into the reply fields and the parsed calls. |
 | `openai/stop_matcher.zig` | `StopMatcher`: cuts the reply text before the first stop string. |
 | `openai/unknown_field_set.zig` | `UnknownFields`: the bounded set of unknown request field names that the server logs once. |
 | `openai/types.zig` | The OpenAI request and response structs. |
@@ -547,7 +547,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 
 | Field | Rule |
 | --- | --- |
-| `messages` | honored, at most 64 messages. A `content` is a string, an array of `text` parts, or null on an assistant message. The texts of the parts join in order with no separator. A part of another type, for example `image_url`, gets a 400 that names the type, because the model takes text only. A message holds at most 64 parts. Role `developer` is `system`. An assistant message carries its past reasoning in `reasoning_content` or `reasoning`, and the render puts it where the template of the model keeps it |
+| `messages` | honored, at most 64 messages. A `content` is a string, an array of `text` parts, or null on an assistant message. The texts of the parts join in order with no separator. A part of another type, for example `image_url`, gets a 400 that names the type, because the model takes text only. A message holds at most 64 parts. Role `developer` is `system`. Role `tool` carries the result of a past call, with `tool_call_id` and an optional `name`. Another role gets a 400. An assistant message carries its past reasoning in `reasoning_content` or `reasoning`, and its past calls in `tool_calls` (at most 16, each `arguments` the JSON text of an object). The render puts each one where the template of the model keeps it |
 | `model`, `stream`, `max_tokens`, `max_completion_tokens`, `n` | honored. `n` above 1 gets a 400. A `model` that is not the served id gets a 404 |
 | `stop` | honored, a string or an array of at most 4 strings of 1 to 64 bytes. The reply ends at the first token after which the reply text holds a complete stop string. Of the stop strings complete at that token, the one that starts first sets the cut, and the reply ends just before it. So when stop strings overlap, the token boundaries can decide the cut. `finish_reason` is `stop`. A stop string in the reasoning text does nothing. A stream holds back at most 63 bytes that can still start a stop string. `usage.completion_tokens` also counts the tokens that the model made after the match and before the cancel landed |
 | `temperature` | honored, finite and 0 or more. 0 is greedy |
@@ -564,7 +564,10 @@ curl -N http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 | `reasoning_effort`, `reasoning.effort`, `chat_template_kwargs.reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. The template field also takes `off`, the same as `none`. The model renders the effort line of its template for the word, for example Qwen4 renders `medium` as `high` |
 | `reasoning.exclude`, `include_reasoning` | `exclude: true` or `include_reasoning: false` runs the think block and omits the reasoning text from the reply |
 | `stream_options.include_usage` | true ends a stream with a chunk that holds no choice and the `usage` of the turn, after the finish chunk and before `[DONE]` |
-| any other field | ignored. The server logs each of the first 32 unknown names (`UnknownFields.table_cap`) once. Examples: `tools`, `tool_choice`, `logprobs`, `response_format`, `logit_bias`, and `user` |
+| `tools` | honored, at most 64 values of the form `{"type": "function", "function": {"name": ...}}`. A name has 1 to 64 letters, digits, `_`, or `-`. The render writes the tool section of the template of the model. A model with no tool syntax gives a 400 unless `tool_choice` is `none`. A parsed call of the reply goes into `message.tool_calls`, or whole into one `delta.tool_calls` entry of a stream, with an id, the type `function`, the name, and the arguments as the JSON text of an object. `finish_reason` is `tool_calls` when the turn ends at the end of sequence with a parsed call. A call body that does not parse goes to `content` with its tag texts |
+| `tool_choice` | `auto` (the default) or `none`. `none` renders no tool and opens no call. `required` and a named function get a 400, because they need constrained decoding |
+| `parallel_tool_calls` | false lets a reply hold at most one call. The default is the cap of the template, 1 for Llama-3.1 and 16 for the others |
+| any other field | ignored. The server logs each of the first 32 unknown names (`UnknownFields.table_cap`) once. Examples: `logprobs`, `response_format`, `logit_bias`, and `user` |
 
 A field refusal is a 400 of type `invalid_request_error`, and its message names
 the field. A range refusal also names the range. A `model` mismatch gets 404 of
@@ -639,7 +642,7 @@ has think tokens.
 
 A control token adds no text to `content` or the reasoning, and a stream sends no chunk for it.
 `usage.completion_tokens` still counts it. Outside a think block, a tag of the chat format, such
-as a stray `<think>` or a `<tool_call>`, adds no text to the reply either, also when the model
+as a stray `<think>` or a `<tool_call>` of a turn with no tools, adds no text to the reply either, also when the model
 file holds it as a user-defined token. Another user-defined token keeps its text in the reply.
 
 ## Policy points

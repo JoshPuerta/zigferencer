@@ -200,7 +200,7 @@ pub fn buildAndServe(
         .device_input = opened.boot.device_input,
         .pool = &pool,
         .policy = opened.policy,
-        .parts = codec_parts.codecParts(&v, pieces, kind, &think),
+        .parts = codec_parts.codecParts(&v, pieces, kind),
     };
 
     const sched_cfg = schedulerConfig(&boot, wire, think);

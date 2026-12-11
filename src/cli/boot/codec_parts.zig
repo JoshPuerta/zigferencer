@@ -27,8 +27,6 @@ pub const CodecParts = struct {
     /// The registry kind with the `--thinking` flag applied.
     kind: chat.Kind,
     eos_id: u32,
-    /// The think open and the think close as ids, for a kind whose format has a think block.
-    think_ids: ?chat.ThinkIds = null,
 };
 
 // -- api --------------------------------------------------------------------
@@ -107,24 +105,16 @@ pub fn replyTagsOf(
     return tags;
 }
 
-/// The think open and close ids of a scan config, for the reasoning split of the OpenAI frontend.
-pub fn thinkIdsOf(tags: *const reply_scan.ReplyTags) ?chat.ThinkIds {
-    if (!tags.hasThink()) return null;
-    return .{ .open = tags.idOf(.think_open).?, .close = tags.closeId().? };
-}
-
 pub fn codecParts(
     v: *const vocab_mod.Vocab,
     pieces: []const []const u8,
     kind: chat.Kind,
-    tags: *const reply_scan.ReplyTags,
 ) CodecParts {
     return .{
         .vocab = v,
         .pieces = pieces,
         .kind = kind,
         .eos_id = v.eos_id,
-        .think_ids = thinkIdsOf(tags),
     };
 }
 
@@ -144,6 +134,8 @@ fn replyTagsFrom(
     var tags: reply_scan.ReplyTags = .{
         .think_opens = format.think_opens,
         .outside = format.outside,
+        .calls_max = format.calls_max,
+        .call_ends_at_eos = format.call_ends_at_eos,
     };
     for (format.tags, encoded) |t, ids| {
         if (ids.len != 1) return error.ReplyTagsUnusable;
@@ -186,6 +178,8 @@ test "replyTagsFrom: one id per tag, the close first, and no end-of-sequence id"
     try std.testing.expectEqual(@as(?u32, 248069), tags.closeId());
     try std.testing.expectEqual(@as(?chat_format.TagAction, .call_open), tags.actionOf(248058));
     try std.testing.expectEqualSlices(u32, &.{ 248069, sep }, tags.force[0..tags.force_len]);
+    try std.testing.expect(tags.hasCalls());
+    try std.testing.expectEqual(qwen.calls_max, tags.calls_max);
 
     // Each refusal below breaks one rule.
     const bad = error.ReplyTagsUnusable;
@@ -213,6 +207,15 @@ test "replyTagsFrom: one id per tag, the close first, and no end-of-sequence id"
     const ink_tags = try replyTagsFrom(&chat_format.inkling, &ink, &ink_force, 200006);
     try std.testing.expectEqual(@as(?u32, 200010), ink_tags.closeId());
     try std.testing.expectEqual(chat_format.ThinkOpens.model, ink_tags.think_opens);
+    try std.testing.expect(ink_tags.hasCalls());
+
+    // The Llama ids: the call tags, a cap of one call, and end-of-sequence closes a call.
+    const llama = [_][]const u32{ &.{128010}, &.{128008} };
+    const llama_tags = try replyTagsFrom(chat_format.formatOf(.llama3), &llama, &.{}, 128009);
+    try std.testing.expect(llama_tags.hasCalls());
+    try std.testing.expect(!llama_tags.hasThink());
+    try std.testing.expectEqual(@as(u8, 1), llama_tags.calls_max);
+    try std.testing.expect(llama_tags.call_ends_at_eos);
 }
 
 test "buildPieces: a control token has the empty piece, and every other token has its text" {

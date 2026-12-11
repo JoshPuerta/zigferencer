@@ -7,7 +7,7 @@
 //!
 //! Parse. `parseChatRequest` rejects the input the server cannot answer correctly, such as
 //! `n > 1`, a sampling field out of its range, or a frequency penalty. It ignores the other
-//! fields it does not support (tools, logprobs), so a generic OpenAI client works. It logs each of
+//! fields it does not support (logprobs), so a generic OpenAI client works. It logs each of
 //! the first `UnknownFields.table_cap` ignored names once per process. The `model` string passes
 //! through for the shell to check. A known field with a value of the wrong type is
 //! `error.BadField`, and `diag` names it. Each sampling guard reads as the range it accepts, so a
@@ -29,7 +29,15 @@
 //! JSON string must be valid UTF-8, so the shell emits the prefix that `completeUtf8Len` returns
 //! and carries the remainder of at most three bytes into the next chunk.
 //!
-//! Roles. `developer` is `system`, as the templates render it. Any other unknown role is `user`.
+//! Roles. `developer` is `system`, as the templates render it. A `tool` message carries the
+//! result of a past call. Any other role gets a 400.
+//!
+//! Tools. Each tool is a `function` value with a valid name, and the render keeps the value as
+//! the client sent it. `tool_choice` takes `auto` and `none`. `none` renders no tool and turns
+//! the calls of the turn off. A forced choice needs constrained decoding, which the server does
+//! not have, so it gets a 400. `parallel_tool_calls: false` caps a reply at one call. A model
+//! with no tool syntax refuses tools unless the choice is `none`. A past call carries its
+//! arguments as the JSON text of an object.
 //!
 //! Errors. A turn that the scheduler refuses as `forbidden` is a request the model cannot serve, so
 //! it is a 400 with the detail of the scheduler.
@@ -47,6 +55,8 @@ const types = @import("types.zig");
 const protocol = @import("../protocol.zig");
 const prop = @import("../../core/utils/prop.zig");
 const reply_fold = @import("reply_fold.zig");
+const reply_scan = @import("../reply_scan.zig");
+const tool_form = @import("../../core/tool_form.zig");
 const stop_matcher = @import("stop_matcher.zig");
 const unknown_field_set = @import("unknown_field_set.zig");
 
@@ -76,6 +86,19 @@ const effort_unsupported_message = "a reasoning effort other than none does not 
     "model, because its chat template has no thinking mode";
 const bad_effort_message = "a reasoning effort must be none, minimal, low, medium, high, " ++
     "xhigh, or max. chat_template_kwargs.reasoning_effort also takes off";
+const bad_tools_message = std.fmt.comptimePrint(
+    "tools must be an array of at most {d} values of the form " ++
+        "{{\"type\": \"function\", \"function\": {{\"name\": ...}}}}, and each name " ++
+        "must have 1 to {d} letters, digits, _, or -",
+    .{ limits.openai_max_tools, limits.openai_max_tool_name_bytes },
+);
+const bad_tool_call_message = std.fmt.comptimePrint(
+    "a tool call of an assistant message must name a function with 1 to {d} letters, digits, " ++
+        "_, or -, and its arguments must be the JSON text of an object",
+    .{limits.openai_max_tool_name_bytes},
+);
+const tools_unsupported_message = "tools do not apply to this model, because its chat " ++
+    "template has no tool syntax. Send no tools, or tool_choice none";
 
 // -- types ------------------------------------------------------------------
 
@@ -110,6 +133,20 @@ pub const ReqError = error{
     TooManyParts,
     /// A content part is not text. `Diag.detail` names its type.
     ContentPartUnsupported,
+    /// A role other than system, developer, user, assistant, and tool.
+    BadRole,
+    /// `tools` is not an array of function values with valid names.
+    BadTools,
+    TooManyTools,
+    /// `tool_choice` is not `auto`, `none`, `required`, or a named function.
+    BadToolChoice,
+    /// `tool_choice` is `required` or a named function.
+    ToolChoiceUnsupported,
+    /// A past call has a bad name or arguments, or a message other than an assistant has calls.
+    BadToolCall,
+    TooManyToolCalls,
+    /// Tools on a model with no tool syntax, with a choice other than `none`.
+    ToolsUnsupported,
     OutOfMemory,
 };
 
@@ -203,6 +240,16 @@ pub const ThinkRequest = struct {
     exclude: bool = false,
 };
 
+/// The `tool_choice` values that the server serves.
+pub const ToolChoice = enum { auto, none };
+
+/// The tools of one turn, resolved against the model.
+pub const ToolsMode = struct {
+    /// The tool values that the render writes. Empty under `tool_choice: none`.
+    render: []const std.json.Value,
+    turn: reply_scan.ToolsTurn,
+};
+
 /// The thinking of one turn, resolved against the model.
 pub const TurnMode = struct {
     kind: chat.Kind,
@@ -223,6 +270,11 @@ pub const Request = struct {
     stop: []const []const u8,
     /// `stream_options.include_usage`: a stream ends with a usage chunk.
     include_usage: bool,
+    /// At most `limits.openai_max_tools` function values, each with a valid name.
+    tools: []const std.json.Value,
+    tool_choice: ToolChoice,
+    /// `parallel_tool_calls`: false caps a reply at one call.
+    parallel_calls: bool,
 };
 
 pub const HttpError = struct {
@@ -343,6 +395,17 @@ pub fn reqErrorToHttp(e: ReqError, diag: Diag) HttpError {
             .{limits.openai_max_content_parts},
         ),
         error.ContentPartUnsupported => diag.detail.?,
+        error.BadRole => "a message role must be system, developer, user, assistant, or tool",
+        error.BadTools, error.TooManyTools => bad_tools_message,
+        error.BadToolChoice => "tool_choice must be auto, none, required, or a named function",
+        error.ToolChoiceUnsupported => "tool_choice required and a named function need " ++
+            "constrained decoding, which this server does not have. Send auto or none",
+        error.BadToolCall => bad_tool_call_message,
+        error.TooManyToolCalls => std.fmt.comptimePrint(
+            "an assistant message holds more than {d} tool calls",
+            .{limits.openai_max_tool_calls},
+        ),
+        error.ToolsUnsupported => tools_unsupported_message,
         error.OutOfMemory => return .{
             .status = 500,
             .type = "server_error",
@@ -375,6 +438,56 @@ pub fn turnRefusal(code: protocol.ErrorCode, detail: []const u8) HttpError {
     };
     std.debug.assert(out.message.len > 0);
     std.debug.assert(out.overflow == null);
+    return out;
+}
+
+/// Map a refusal of the render to its OpenAI HTTP error. Each one but an allocation failure is a
+/// conversation that the template of the model cannot render.
+pub fn renderErrorToHttp(e: chat.RenderError) HttpError {
+    const message: []const u8 = switch (e) {
+        error.OutOfMemory => return .{
+            .status = 500,
+            .type = "server_error",
+            .message = "out of memory",
+        },
+        error.ToolsUnsupported => "a past tool call does not apply to this model, because its " ++
+            "chat template has no tool syntax",
+        error.NoFirstMessage => "this chat template writes the tools into the first user " ++
+            "message, so a request with tools needs a message after the system message",
+        error.CallNameMismatch => "a past tool call names another function than its message",
+        error.BadName => bad_tool_call_message,
+        error.BadKey => "a key of the arguments of a past tool call is not a valid name",
+        error.BadTool => bad_tools_message,
+        error.TooManyTools => bad_tools_message,
+        error.TooManyArgs => std.fmt.comptimePrint(
+            "a past tool call holds more than {d} arguments",
+            .{limits.openai_max_tool_args},
+        ),
+        error.TooManyCalls => "an assistant message holds more tool calls than this chat " ++
+            "template renders",
+        error.TooDeep => std.fmt.comptimePrint(
+            "a tool value nests deeper than {d} levels",
+            .{limits.tool_json_depth_max},
+        ),
+    };
+    std.debug.assert(message.len > 0);
+    return .{ .status = 400, .type = "invalid_request_error", .message = message };
+}
+
+/// Resolve the tools of a turn against the model. A request with tools on a model with no tool
+/// syntax gets a refusal, unless its choice is `none`.
+pub fn resolveTools(server_kind: chat.Kind, req: Request) error{ToolsUnsupported}!ToolsMode {
+    std.debug.assert(req.tools.len <= limits.openai_max_tools);
+
+    if (req.tool_choice == .none or req.tools.len == 0) return .{ .render = &.{}, .turn = .{} };
+    if (chat_format.formatOf(server_kind).tools == .none) return error.ToolsUnsupported;
+
+    const out: ToolsMode = .{
+        .render = req.tools,
+        .turn = .{ .on = true, .calls_max = if (req.parallel_calls) null else 1 },
+    };
+    std.debug.assert(out.turn.on);
+    std.debug.assert(out.render.len > 0);
     return out;
 }
 
@@ -526,6 +639,8 @@ fn parseChatRequestWith(
 
     const msgs = try messagesOf(arena, req.messages, diag);
     const stop = try parseStop(arena, req.stop);
+    const tools = try parseTools(req.tools);
+    const tool_choice = try parseToolChoice(req.tool_choice);
 
     // Resolve the sampling, the budgets, and the thinking fields.
     const sampling = try parseSampling(req);
@@ -545,6 +660,9 @@ fn parseChatRequestWith(
         .think = think,
         .stop = stop,
         .include_usage = stream_options.include_usage orelse false,
+        .tools = tools,
+        .tool_choice = tool_choice,
+        .parallel_calls = req.parallel_tool_calls orelse true,
     };
 }
 
@@ -605,17 +723,91 @@ fn messagesOf(
 
     const msgs = try arena.alloc(chat.Message, sent.len);
     for (sent, msgs) |src, *dst| {
-        const role = parseRole(src.role);
-        // Only an assistant message renders a past reasoning.
+        const role = try parseRole(src.role);
+        // Only an assistant message renders a past reasoning and past calls.
         const reasoning = src.reasoning_content orelse src.reasoning;
+        const calls = src.tool_calls orelse &.{};
+        if (calls.len > 0 and role != .assistant) return error.BadToolCall;
         dst.* = .{
             .role = role,
             .content = try messageText(arena, role, src.content, diag),
             .reasoning = if (role == .assistant) reasoning else null,
+            .tool_calls = try pastCalls(arena, calls),
+            .tool_call_id = if (role == .tool) src.tool_call_id else null,
+            .name = if (role == .tool) src.name else null,
         };
     }
 
     return msgs;
+}
+
+/// The past calls of an assistant message, each with its arguments parsed to an object.
+fn pastCalls(arena: Allocator, sent: []const types.ReqToolCall) ReqError![]const chat.PastCall {
+    if (sent.len > limits.openai_max_tool_calls) return error.TooManyToolCalls;
+
+    const calls = try arena.alloc(chat.PastCall, sent.len);
+    for (sent, calls) |src, *dst| {
+        if (src.type) |kind| {
+            if (!std.mem.eql(u8, kind, "function")) return error.BadToolCall;
+        }
+        if (!tool_form.nameValid(src.function.name)) return error.BadToolCall;
+
+        const arguments = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            src.function.arguments,
+            .{},
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.BadToolCall,
+        };
+        if (arguments != .object) return error.BadToolCall;
+        dst.* = .{
+            .id = src.id,
+            .call = .{ .name = src.function.name, .arguments = arguments.object },
+        };
+    }
+
+    return calls;
+}
+
+/// The tool values of `value`: none for null, else an array of function values with valid names.
+fn parseTools(value: std.json.Value) ReqError![]const std.json.Value {
+    const tools = switch (value) {
+        .null => return &.{},
+        .array => |a| a.items,
+        else => return error.BadTools,
+    };
+    if (tools.len > limits.openai_max_tools) return error.TooManyTools;
+
+    for (tools) |tool| {
+        if (!toolValid(tool)) return error.BadTools;
+    }
+    return tools;
+}
+
+/// True for a tool of the OpenAI form: a `function` value whose `function` names a valid tool.
+fn toolValid(tool: std.json.Value) bool {
+    if (tool != .object) return false;
+    const kind = tool.object.get("type") orelse return false;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "function")) return false;
+
+    const function = tool.object.get("function") orelse return false;
+    if (function != .object) return false;
+    const name = function.object.get("name") orelse return false;
+    return name == .string and tool_form.nameValid(name.string);
+}
+
+fn parseToolChoice(value: std.json.Value) ReqError!ToolChoice {
+    const word = switch (value) {
+        .null => return .auto,
+        .string => |s| s,
+        // A named function is an object.
+        .object => return error.ToolChoiceUnsupported,
+        else => return error.BadToolChoice,
+    };
+    if (std.mem.eql(u8, word, "required")) return error.ToolChoiceUnsupported;
+    return std.meta.stringToEnum(ToolChoice, word) orelse error.BadToolChoice;
 }
 
 const json_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
@@ -867,11 +1059,9 @@ fn parseStop(arena: Allocator, value: std.json.Value) ReqError![]const []const u
     return stops;
 }
 
-fn parseRole(s: []const u8) chat.Role {
-    if (std.mem.eql(u8, s, "system")) return .system;
+fn parseRole(s: []const u8) ReqError!chat.Role {
     if (std.mem.eql(u8, s, "developer")) return .system;
-    if (std.mem.eql(u8, s, "assistant")) return .assistant;
-    return .user; // "user" and any other or unknown role (for example "tool")
+    return std.meta.stringToEnum(chat.Role, s) orelse error.BadRole;
 }
 
 // -- tests ------------------------------------------------------------------
@@ -1017,7 +1207,7 @@ test "parseChatRequest: unknown fields parse and each name is recorded once" {
     defer arena_state.deinit();
 
     var seen: UnknownFields = .{};
-    const body = withExtra(",\"logprobs\":true,\"tools\":[]");
+    const body = withExtra(",\"logprobs\":true,\"logit_bias\":{}");
     for (0..2) |_| {
         var diag: Diag = .{};
         const req = try parseChatRequestWith(&seen, arena_state.allocator(), body, 64, 512, &diag);
@@ -1026,7 +1216,7 @@ test "parseChatRequest: unknown fields parse and each name is recorded once" {
 
     try std.testing.expectEqual(@as(u32, 2), seen.count);
     try std.testing.expectEqual(UnknownFields.Verdict.seen, seen.note("logprobs"));
-    try std.testing.expectEqual(UnknownFields.Verdict.seen, seen.note("tools"));
+    try std.testing.expectEqual(UnknownFields.Verdict.seen, seen.note("logit_bias"));
     try std.testing.expectEqual(@as(u32, 2), seen.count);
 }
 
@@ -1521,6 +1711,118 @@ test "parseChatRequest: developer is system, and an assistant message keeps its 
     try std.testing.expectEqual(@as(?[]const u8, null), r.messages[4].reasoning);
 }
 
+test "parseChatRequest: past calls, tool results, and the tool fields map to their values" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const body =
+        \\{"messages":[{"role":"user","content":"u"},
+        \\{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function",
+        \\"function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+        \\{"role":"tool","tool_call_id":"c1","name":"get_weather","content":"sunny"}],
+        \\"tools":[{"type":"function","function":{"name":"get_weather"}}],
+        \\"tool_choice":"none","parallel_tool_calls":false}
+    ;
+    var diag: Diag = .{};
+    const r = try parseChatRequest(arena, body, 8, 64, &diag);
+    const call = r.messages[1].tool_calls[0];
+    try std.testing.expectEqualStrings("c1", call.id.?);
+    try std.testing.expectEqualStrings("get_weather", call.call.name);
+    try std.testing.expectEqualStrings("Paris", call.call.arguments.get("city").?.string);
+    // A tool message renders as a tool result, never as a user message.
+    try std.testing.expectEqual(chat.Role.tool, r.messages[2].role);
+    try std.testing.expectEqualStrings("c1", r.messages[2].tool_call_id.?);
+    try std.testing.expectEqualStrings("sunny", r.messages[2].content);
+    try std.testing.expectEqual(@as(usize, 1), r.tools.len);
+    try std.testing.expectEqual(ToolChoice.none, r.tool_choice);
+    try std.testing.expect(!r.parallel_calls);
+
+    // Each refusal breaks one tool rule.
+    const user = "{\"messages\":[{\"role\":\"user\",\"content\":\"u\"}]";
+    const call_head = "{\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{\"function\":";
+    const cases = [_]ParseCase{
+        .{ .body = "{\"messages\":[{\"role\":\"function\",\"content\":\"u\"}]}", .want = .{
+            .err = error.BadRole,
+        } },
+        .{ .body = user ++ ",\"tools\":{}}", .want = .{ .err = error.BadTools } },
+        .{ .body = user ++ ",\"tools\":[{\"function\":{\"name\":\"f\"}}]}", .want = .{
+            .err = error.BadTools,
+        } },
+        .{
+            .body = user ++ ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"a b\"}}]}",
+            .want = .{ .err = error.BadTools },
+        },
+        .{ .body = user ++ ",\"tool_choice\":\"required\"}", .want = .{
+            .err = error.ToolChoiceUnsupported,
+        } },
+        .{ .body = user ++ ",\"tool_choice\":{\"type\":\"function\"}}", .want = .{
+            .err = error.ToolChoiceUnsupported,
+        } },
+        .{ .body = user ++ ",\"tool_choice\":\"any\"}", .want = .{ .err = error.BadToolChoice } },
+        .{ .body = call_head ++ "{\"name\":\"f\",\"arguments\":\"[1]\"}}]}]}", .want = .{
+            .err = error.BadToolCall,
+        } },
+        .{ .body = call_head ++ "{\"name\":\"f\",\"arguments\":\"{\"}}]}]}", .want = .{
+            .err = error.BadToolCall,
+        } },
+        .{ .body = call_head ++ "{\"name\":\"\",\"arguments\":\"{}\"}}]}]}", .want = .{
+            .err = error.BadToolCall,
+        } },
+        .{
+            .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"u\",\"tool_calls\":" ++
+                "[{\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}]}",
+            .want = .{ .err = error.BadToolCall },
+        },
+    };
+    for (cases) |c| {
+        try checkParse(c);
+    }
+}
+
+test "resolveTools: none turns the calls off, false caps them at one, a toolless model refuses" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const base = "{\"messages\":[{\"role\":\"user\",\"content\":\"u\"}]," ++
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]";
+    var diag: Diag = .{};
+    const auto = try parseChatRequest(arena, base ++ "}", 8, 64, &diag);
+    const none = try parseChatRequest(arena, base ++ ",\"tool_choice\":\"none\"}", 8, 64, &diag);
+    const one_body = base ++ ",\"parallel_tool_calls\":false}";
+    const one = try parseChatRequest(arena, one_body, 8, 64, &diag);
+    const qwen: chat.Kind = .{ .chatml_qwen = .high };
+
+    const on = try resolveTools(qwen, auto);
+    try std.testing.expect(on.turn.on);
+    try std.testing.expectEqual(@as(?u8, null), on.turn.calls_max);
+    try std.testing.expectEqual(@as(usize, 1), on.render.len);
+
+    // The choice none renders no tool and opens no call, on every family.
+    for ([_]chat.Kind{ qwen, .chatml_smollm2, .llama3 }) |kind| {
+        const off = try resolveTools(kind, none);
+        try std.testing.expect(!off.turn.on);
+        try std.testing.expectEqual(@as(usize, 0), off.render.len);
+    }
+
+    const capped = try resolveTools(.llama3, one);
+    try std.testing.expectEqual(@as(?u8, 1), capped.turn.calls_max);
+
+    try std.testing.expectError(error.ToolsUnsupported, resolveTools(.chatml_smollm2, auto));
+    const refusal = reqErrorToHttp(error.ToolsUnsupported, .{});
+    try std.testing.expectEqual(@as(u16, 400), refusal.status);
+    try std.testing.expectEqualStrings(tools_unsupported_message, refusal.message);
+
+    // Each refusal of the render is a 400, and only an allocation failure is a 500.
+    const render_errors = @typeInfo(chat.RenderError).error_set.?;
+    inline for (render_errors) |e| {
+        const http = renderErrorToHttp(@field(chat.RenderError, e.name));
+        const oom = comptime std.mem.eql(u8, e.name, "OutOfMemory");
+        try std.testing.expectEqual(@as(u16, if (oom) 500 else 400), http.status);
+    }
+}
+
 test "turnRefusal: forbidden is a 400 with the scheduler detail, busy is a 503" {
     const forbidden = turnRefusal(.forbidden, "this model has no think tags");
     try std.testing.expectEqual(@as(u16, 400), forbidden.status);
@@ -1649,12 +1951,20 @@ fn refusedField(e: ReqError, diag: Diag) []const u8 {
         error.ThinkingConflict => "disagree",
         error.BadStop => "stop",
         error.TooManyParts, error.ContentPartUnsupported => "content",
+        error.BadRole => "role",
+        error.BadTools, error.TooManyTools, error.ToolsUnsupported => "tools",
+        error.BadToolChoice, error.ToolChoiceUnsupported => "tool_choice",
+        error.BadToolCall, error.TooManyToolCalls => "tool call",
         error.OutOfMemory => unreachable,
     };
 }
 
 const valid_messages =
     \\[{"role":"system","content":"s"},{"role":"user","content":"u"}]
+;
+
+const valid_tools =
+    \\[{"type":"function","function":{"name":"f","parameters":{}}}]
 ;
 
 /// Each field of a chat body with a value that the parse accepts.
@@ -1680,6 +1990,9 @@ const body_fields = [_]struct { name: []const u8, valid: []const u8 }{
     .{ .name = "reasoning", .valid = "{\"effort\":\"low\",\"max_tokens\":64,\"exclude\":true}" },
     .{ .name = "include_reasoning", .valid = "false" },
     .{ .name = "stream_options", .valid = "{\"include_usage\":true}" },
+    .{ .name = "tools", .valid = valid_tools },
+    .{ .name = "tool_choice", .valid = "\"auto\"" },
+    .{ .name = "parallel_tool_calls", .valid = "false" },
 };
 
 /// Values at and past the edges of every field, and values of the wrong type.
@@ -1714,6 +2027,9 @@ const body_values = [_][]const u8{
     "{\"effort\":\"off\"}",
     "{\"enabled\":false,\"max_tokens\":0}",
     "{\"reasoning_effort\":\"off\",\"enable_thinking\":true}",
+    "[{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"f\",\"arguments\":\"[]\"}}]}]",
+    "[{\"type\":\"function\",\"function\":{\"name\":\"a b\"}}]",
+    "\"required\"",
     "99999999999999999999",
     "-9223372036854775808",
 };
@@ -1801,6 +2117,14 @@ fn checkChatMutation(_: void, seed: u64) anyerror!void {
         .{ .inkling = .high },
     };
     for (kinds) |kind| {
+        if (resolveTools(kind, req)) |tools| {
+            try std.testing.expectEqual(tools.turn.on, tools.render.len > 0);
+        } else |err| {
+            const http = reqErrorToHttp(err, .{});
+            try std.testing.expectEqual(@as(u16, 400), http.status);
+            try std.testing.expect(std.mem.find(u8, http.message, "tools") != null);
+        }
+
         for ([_]bool{ false, true }) |forced_close| {
             const turn = resolveTurn(kind, req.think, forced_close) catch |err| {
                 const http = reqErrorToHttp(err, .{});

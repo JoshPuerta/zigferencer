@@ -10,7 +10,6 @@ const args = @import("args.zig");
 const flags_mod = @import("flag_groups.zig");
 const codec_parts = @import("boot/codec_parts.zig");
 const serve_boot = @import("boot/serve_boot.zig");
-const chat_format = @import("../core/chat_format.zig");
 const limits = @import("../core/limits.zig");
 const http_server = @import("../serve/openai/http_server.zig");
 const map = @import("../serve/openai/map.zig");
@@ -37,10 +36,6 @@ const OpenAiLauncher = struct {
         parts: codec_parts.CodecParts,
         sched_cfg: scheduler_mod.Config,
     ) !void {
-        // A format with a think block gives the reasoning split its two ids.
-        const think_format = chat_format.formatOf(parts.kind).hasThink();
-        std.debug.assert((parts.think_ids != null) == think_format);
-
         // Build the codec from the model parts and the request defaults.
         const defaults = self.sampling_defaults;
         const codec: RawCodec = .{
@@ -48,7 +43,6 @@ const OpenAiLauncher = struct {
             .pieces = parts.pieces,
             .eos_id = parts.eos_id,
             .kind = parts.kind,
-            .think_ids = parts.think_ids,
             .model_id = sched_cfg.model_name,
             .max_seq = sched_cfg.max_seq,
             .default_max_tokens = map.resolveDefaultMaxTokens(

@@ -64,6 +64,12 @@
 //! Routes. A method off its route gets 405 with `allow`, and an unknown method gets 501. HEAD on
 //! a GET route gets the GET reply with no body.
 //!
+//! Tools. The Qwen3.5-2B fixture answers a request with tools with a parsed call: `tool_calls`
+//! in the message and in one stream delta, and the finish reason `tool_calls`. The test checks
+//! the shape, never the skill of the model. The choice `none` gives no call, and a past call with
+//! its result renders. A model with no tool syntax gives a 400 to tools, unless the choice is
+//! `none`.
+//!
 //! Control tokens. One test runs the real codec over the control vocab of the harness and needs no
 //! model file. A control token adds no text to a buffered or a streamed reply, and no chunk goes
 //! out for it. The usage still counts it.
@@ -174,7 +180,6 @@ const Fixture = struct {
             .pieces = pieces,
             .eos_id = fx.vocab.eos_id,
             .kind = .chatml_smollm2,
-            .think_ids = null,
             .model_id = "fixture",
             .max_seq = max_seq,
             .default_max_tokens = map.resolveDefaultMaxTokens(
@@ -1118,7 +1123,6 @@ test "openai thinking: an effort opens the block, and the reasoning goes under b
         .pieces = try zigferencer.codec_parts.buildPieces(arena, &vocab),
         .eos_id = vocab.eos_id,
         .kind = kind,
-        .think_ids = null,
         .model_id = "fixture",
         .max_seq = window,
         .default_max_tokens = 24,
@@ -1228,6 +1232,212 @@ test "openai thinking: an effort opens the block, and the reasoning goes under b
     try std.testing.expect(std.mem.find(u8, closed.body, "\"reasoning_tokens\"") == null);
 }
 
+// -- tools ------------------------------------------------------------------
+
+const ToolCallReply = struct {
+    id: []const u8,
+    type: []const u8,
+    function: struct { name: []const u8, arguments: []const u8 },
+};
+
+const ToolCompletion = struct {
+    choices: []const struct {
+        message: struct {
+            content: []const u8,
+            tool_calls: ?[]const ToolCallReply = null,
+        },
+        finish_reason: []const u8,
+    },
+};
+
+const ToolChunk = struct {
+    choices: []const struct {
+        delta: struct {
+            tool_calls: ?[]const struct {
+                index: u32,
+                id: []const u8,
+                type: []const u8,
+                function: struct { name: []const u8, arguments: []const u8 },
+            } = null,
+        },
+        finish_reason: ?[]const u8 = null,
+    },
+};
+
+const weather_tools =
+    \\,"tools":[{"type":"function","function":{"name":"get_weather",
+    \\"description":"Get the current weather in a city.","parameters":{"type":"object",
+    \\"properties":{"city":{"type":"string"}},"required":["city"]}}}]
+;
+
+/// A call of the reply names the tool, and its arguments are the JSON text of an object.
+fn expectWeatherCall(
+    arena: std.mem.Allocator,
+    id: []const u8,
+    name: []const u8,
+    args: []const u8,
+) !void {
+    try std.testing.expect(std.mem.startsWith(u8, id, "call_"));
+    try std.testing.expectEqualStrings("get_weather", name);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, args, .{});
+    try std.testing.expect(parsed == .object);
+}
+
+test "openai tools: a request with tools gets a parsed call, buffered and streamed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+
+    // Boot the server over the Qwen3.5-2B fixture with its call tags and the launcher's builder.
+    // The tool section is long, so the window is wider than in the thinking test.
+    const kind: chat.Kind = .{ .chatml_qwen = .none };
+    const window: u32 = 1024;
+    const fixture = try zigferencer.test_fixtures.path(arena, "Qwen3.5-2B-Q8_0");
+    var loaded = try loader.load(io, arena, fixture);
+    defer loaded.close();
+
+    const vocab = try vocab_mod.buildFromParsed(arena, loaded.parsed);
+    const tags = try zigferencer.codec_parts.replyTagsOf(arena, &vocab, kind, 0);
+    try std.testing.expect(tags.hasCalls());
+
+    const policy = test_policy.policy();
+    var cpu_pool: test_policy.Pool = undefined;
+    try test_policy.startPool(&cpu_pool, io, policy);
+    defer cpu_pool.deinit();
+
+    var runner = try QwenCpu.init(arena, &loaded, .{
+        .plan = zigferencer.kv_budget.pinned(1, window),
+        .max_rows = 0,
+        .pool = &cpu_pool,
+        .policy = policy,
+        .kv_dtype = .f32,
+    });
+    var sessions = try Sessions(QwenCpu).init(arena, &runner);
+    const codec: RawCodec = .{
+        .vocab = &vocab,
+        .pieces = try zigferencer.codec_parts.buildPieces(arena, &vocab),
+        .eos_id = vocab.eos_id,
+        .kind = kind,
+        .model_id = "fixture",
+        .max_seq = window,
+        .default_max_tokens = 64,
+        .think_forced_close = true,
+    };
+    var server = try QwenServer.init(arena, gpa, io, &sessions, &codec, .{
+        .max_sessions = 1,
+        .max_batch = 1,
+        .max_seq = window,
+        .max_step_rows = runner.maxStepRows(),
+        .allow_shutdown = true,
+        .model_name = "fixture",
+        .vocab_size = loaded.card.vocab_size,
+        .eos_id = vocab.eos_id,
+        .think = tags,
+    }, .{ .tcp = .{} });
+    var run_future = try io.concurrent(runQwenServer, .{&server});
+    defer server.stopFromOwner(&run_future);
+
+    var uri_buf: [128]u8 = undefined;
+    const uri = try std.Uri.parse(try std.fmt.bufPrint(
+        &uri_buf,
+        "http://{f}/v1/chat/completions",
+        .{server.boundAddress()},
+    ));
+
+    // The test checks the shape of the reply, never the skill of the model. A greedy turn of
+    // this fixture calls the tool for this prompt.
+    const prompt = "What is the weather in Paris right now? Use the tool.";
+    const extra = weather_tools ++ ",\"max_tokens\":64,\"temperature\":0";
+    const buffered = try postTo(gpa, io, uri, arena, try chatBody(arena, prompt, extra));
+    try std.testing.expectEqual(std.http.Status.ok, buffered.status);
+    const completion = try std.json.parseFromSliceLeaky(
+        ToolCompletion,
+        arena,
+        buffered.body,
+        .{ .ignore_unknown_fields = true },
+    );
+    const choice = completion.choices[0];
+    try std.testing.expectEqualStrings("tool_calls", choice.finish_reason);
+    const calls = choice.message.tool_calls orelse return error.NoToolCalls;
+    try std.testing.expect(calls.len >= 1);
+    try std.testing.expectEqualStrings("function", calls[0].type);
+    try expectWeatherCall(arena, calls[0].id, calls[0].function.name, calls[0].function.arguments);
+    try std.testing.expect(std.mem.find(u8, choice.message.content, "<tool_call>") == null);
+
+    // The stream sends the same call whole in one delta, and the finish chunk names it.
+    const streamed = try postTo(
+        gpa,
+        io,
+        uri,
+        arena,
+        try chatBody(arena, prompt, extra ++ ",\"stream\":true"),
+    );
+    try std.testing.expectEqual(std.http.Status.ok, streamed.status);
+    var stream_calls: usize = 0;
+    var finish: []const u8 = "";
+    for (try streamEvents(arena, streamed.body)) |event| {
+        const chunk = try std.json.parseFromSliceLeaky(
+            ToolChunk,
+            arena,
+            event,
+            .{ .ignore_unknown_fields = true },
+        );
+        if (chunk.choices.len == 0) continue;
+
+        const c = chunk.choices[0];
+        if (c.finish_reason) |f| {
+            finish = f;
+        }
+        const entries = c.delta.tool_calls orelse continue;
+        for (entries) |e| {
+            try std.testing.expectEqual(@as(u32, @intCast(stream_calls)), e.index);
+            try std.testing.expectEqualStrings(calls[stream_calls].function.name, e.function.name);
+            try std.testing.expectEqualStrings(
+                calls[stream_calls].function.arguments,
+                e.function.arguments,
+            );
+            try expectWeatherCall(arena, e.id, e.function.name, e.function.arguments);
+            stream_calls += 1;
+        }
+    }
+    try std.testing.expectEqual(calls.len, stream_calls);
+    try std.testing.expectEqualStrings("tool_calls", finish);
+
+    // The choice none renders no tool, so the reply holds no call.
+    const none = try postTo(
+        gpa,
+        io,
+        uri,
+        arena,
+        try chatBody(arena, prompt, extra ++ ",\"tool_choice\":\"none\""),
+    );
+    try std.testing.expectEqual(std.http.Status.ok, none.status);
+    const plain = try std.json.parseFromSliceLeaky(
+        ToolCompletion,
+        arena,
+        none.body,
+        .{ .ignore_unknown_fields = true },
+    );
+    try std.testing.expect(plain.choices[0].message.tool_calls == null);
+    try std.testing.expect(!std.mem.eql(u8, "tool_calls", plain.choices[0].finish_reason));
+
+    // The round trip: the past call and its result render, and the server answers.
+    const round = try std.fmt.allocPrint(
+        arena,
+        "{{\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}," ++
+            "{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"{s}\"," ++
+            "\"type\":\"function\",\"function\":{{\"name\":\"get_weather\"," ++
+            "\"arguments\":\"{{\\\"city\\\":\\\"Paris\\\"}}\"}}}}]}}," ++
+            "{{\"role\":\"tool\",\"tool_call_id\":\"{s}\",\"content\":\"sunny, 21 C\"}}]{s}}}",
+        .{ prompt, calls[0].id, calls[0].id, extra },
+    );
+    const answered = try postTo(gpa, io, uri, arena, round);
+    try std.testing.expectEqual(std.http.Status.ok, answered.status);
+}
+
 // -- control tokens ---------------------------------------------------------
 
 const FakePool = Sessions(harness.FakeRunner);
@@ -1253,7 +1463,6 @@ test "openai loopback: a control token sends no text and still counts" {
         .pieces = try zigferencer.codec_parts.buildPieces(arena, &vocab),
         .eos_id = vocab.eos_id,
         .kind = .none,
-        .think_ids = null,
         .model_id = "fake",
         .max_seq = window,
         .default_max_tokens = 8,
@@ -1350,6 +1559,85 @@ test "openai loopback: a control token sends no text and still counts" {
     }
 
     try std.testing.expectEqualStrings(harness.control_reply_text, text.items);
+}
+
+test "openai tools: a model with no tool syntax refuses tools unless the choice is none" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+
+    // The server runs the real codec over the control vocab, a kind with no tool syntax.
+    const vocab = try harness.controlVocab(arena);
+    const window = 16;
+    const codec: RawCodec = .{
+        .vocab = &vocab,
+        .pieces = try zigferencer.codec_parts.buildPieces(arena, &vocab),
+        .eos_id = vocab.eos_id,
+        .kind = .none,
+        .model_id = "fake",
+        .max_seq = window,
+        .default_max_tokens = 8,
+    };
+    var runner: harness.FakeRunner = .{
+        .n_slots = 1,
+        .max_seq = window,
+        .logits = try arena.alloc(f32, vocab.tokens.len),
+    };
+    @memset(runner.logits, 0);
+    var pool = try FakePool.init(arena, &runner);
+    var server = try FakeServer.init(arena, gpa, io, &pool, &codec, .{
+        .max_sessions = 1,
+        .max_batch = 1,
+        .max_seq = window,
+        .max_step_rows = 1,
+        .allow_shutdown = true,
+        .model_name = "fake",
+        .vocab_size = @intCast(vocab.tokens.len),
+        .eos_id = vocab.eos_id,
+    }, .{ .tcp = .{} });
+    var run_future = try io.concurrent(runFakeServer, .{&server});
+    defer server.stopFromOwner(&run_future);
+
+    var uri_buf: [128]u8 = undefined;
+    const uri = try std.Uri.parse(try std.fmt.bufPrint(
+        &uri_buf,
+        "http://{f}/v1/chat/completions",
+        .{server.boundAddress()},
+    ));
+
+    const refused = try postTo(gpa, io, uri, arena, try chatBody(arena, "d", weather_tools));
+    try std.testing.expectEqual(std.http.Status.bad_request, refused.status);
+    const err = try std.json.parseFromSliceLeaky(
+        PlainErrorReply,
+        arena,
+        refused.body,
+        .{ .ignore_unknown_fields = true },
+    );
+    try std.testing.expectEqualStrings("invalid_request_error", err.@"error".type);
+    try std.testing.expectEqualStrings(
+        "tools do not apply to this model, because its chat template has no tool syntax. " ++
+            "Send no tools, or tool_choice none",
+        err.@"error".message,
+    );
+
+    // The choice none renders no tool, so the plain reply comes back.
+    const none = weather_tools ++ ",\"tool_choice\":\"none\",\"temperature\":0";
+    const served = try postTo(gpa, io, uri, arena, try chatBody(arena, "d", none));
+    try std.testing.expectEqual(std.http.Status.ok, served.status);
+    const completion = try std.json.parseFromSliceLeaky(
+        Completion,
+        arena,
+        served.body,
+        .{ .ignore_unknown_fields = true },
+    );
+    try std.testing.expectEqualStrings(
+        harness.control_reply_text,
+        completion.choices[0].message.content,
+    );
+    try std.testing.expectEqualStrings("stop", completion.choices[0].finish_reason);
 }
 
 // -- deadlines and hang-up --------------------------------------------------

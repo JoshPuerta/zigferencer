@@ -1,7 +1,7 @@
 //! The OpenAI frontend's codec: the scheduler's text-to-token boundary. The HTTP task already
-//! rendered the whole conversation with `chat.promptMessagesAlloc`, so a turn only tokenizes, with
-//! BOS on the prefill turn. The plain ranges of the render ride with the text, so the request text
-//! encodes as plain text.
+//! rendered the whole conversation with `chat.promptConversationAlloc`, so a turn only
+//! tokenizes, with BOS on the prefill turn. The plain ranges of the render ride with the text, so
+//! the request text encodes as plain text.
 //!
 //! System text. A session opens with no system text, except for a `--preload` text. The codec
 //! wraps that text in the system block itself. For a template kind, a control token follows the
@@ -27,8 +27,6 @@ pub const RawCodec = struct {
     pieces: []const []const u8,
     eos_id: u32,
     kind: chat.Kind, // for the render of the HTTP task and the system block
-    /// The think open and close ids of a kind whose format has a think block, else null.
-    think_ids: ?chat.ThinkIds,
     model_id: []const u8, // for response JSON + /v1/models
     max_seq: u32, // hard ceiling on a turn
     default_max_tokens: u32, // when a request omits a budget

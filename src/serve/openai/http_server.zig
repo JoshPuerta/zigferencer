@@ -20,11 +20,14 @@
 //! field completes it. An error after the head becomes one error event and then the `[DONE]`
 //! event, the llama.cpp shape. It never reads as a finish.
 //!
-//! Reply. `ReplyFold` folds the channel of each token event into the reply fields. A stream with
+//! Reply. `ReplyFold` folds the channel of each token event into the reply fields and the calls.
+//! A stream sends each call whole in one delta. A call id joins a random draw of the request and
+//! the index of the call, so the ids of a conversation differ. A stream with
 //! `stream_options.include_usage` sends the usage chunk after the finish chunk and before the
 //! `[DONE]` event.
 //!
-//! Stop. A request with stop strings passes the reply text through `StopMatcher` first. The
+//! Stop. A request with stop strings passes the reply text through `StopMatcher` first, in parts
+//! of at most `limits.max_token_text_bytes`, because the fold can release a whole reply. The
 //! matcher holds back a tail that can still start a stop string, and the UTF-8 hold acts on what it
 //! releases. So no emitted byte belongs to a later match, and no chunk ends inside a codepoint. A
 //! match cancels the turn, and the task drains the events up to its `done`.
@@ -67,7 +70,9 @@ const chat = @import("../../core/chat.zig");
 const limits = @import("../../core/limits.zig");
 const types = @import("types.zig");
 const map = @import("map.zig");
+const chat_format = @import("../../core/chat_format.zig");
 const reply_fold = @import("reply_fold.zig");
+const reply_scan = @import("../reply_scan.zig");
 const stop_matcher = @import("stop_matcher.zig");
 const RawCodec = @import("raw_codec.zig").RawCodec;
 
@@ -113,7 +118,15 @@ const TurnInput = struct {
     include_usage: bool,
     /// The stop strings of the request, in the request arena.
     stop: []const []const u8,
+    tools: reply_scan.ToolsTurn,
+    /// The tool values of the request, which the parse of a call reads.
+    tool_specs: []const std.json.Value,
+    /// The random part of the call ids of the turn.
+    call_base: u64,
 };
+
+/// The text of a call id: `call_`, 16 hex digits, `_`, and an index of at most 3 digits.
+const CallId = [32]u8;
 
 /// What a reply leaves the connection in. `close` ends it after a complete reply. `refused`
 /// ends it after an error reply, and the client can still be sending its request.
@@ -208,13 +221,22 @@ const HttpAdapter = struct {
 /// string per reply field, and the JSON response carries each one whole.
 const BufSink = struct {
     arena: Allocator,
+    call_base: u64,
     content: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
+    calls: std.ArrayList(types.RespToolCall) = .empty,
 
     fn onPiece(self: *BufSink, out: reply_fold.Out) !void {
         switch (out) {
             .content => |piece| try self.content.appendSlice(self.arena, piece),
             .reasoning => |piece| try self.reasoning.appendSlice(self.arena, piece),
+            .call => |call| {
+                var id_buf: CallId = undefined;
+                try self.calls.append(self.arena, .{
+                    .id = try self.arena.dupe(u8, callId(&id_buf, self.call_base, call.index)),
+                    .function = .{ .name = call.name, .arguments = call.arguments_json },
+                });
+            },
         }
     }
 };
@@ -231,11 +253,13 @@ const SseSink = struct {
     pending: [4]u8 = undefined,
     pending_len: usize = 0,
     pending_field: reply_fold.Field = .content,
+    call_base: u64,
 
     fn onPiece(self: *SseSink, out: reply_fold.Out) !void {
         const field = std.meta.activeTag(out);
         const piece = switch (out) {
-            inline else => |text| text,
+            .reasoning, .content => |text| text,
+            .call => |call| return self.onCall(call),
         };
         // A think tag ends the field, so a held tail can never complete. Drop it.
         if (field != self.pending_field) {
@@ -260,6 +284,23 @@ const SseSink = struct {
         const delta = fieldDelta(field, all[0..emit_len]);
         try writeDelta(&body.writer, self.id, self.model, delta, null);
         // `BodyWriter.flush` sends only the connection buffer, so drain `body_buf` first.
+        try body.writer.flush();
+        try body.flush();
+    }
+
+    /// Send one call whole. The call ends the field of a held tail, so the tail drops.
+    fn onCall(self: *SseSink, call: reply_fold.Call) !void {
+        self.pending_len = 0;
+        self.pending_field = .call;
+
+        var id_buf: CallId = undefined;
+        const entry = [_]types.DeltaToolCall{.{
+            .index = call.index,
+            .id = callId(&id_buf, self.call_base, call.index),
+            .function = .{ .name = call.name, .arguments = call.arguments_json },
+        }};
+        const body = try self.open();
+        try writeDelta(&body.writer, self.id, self.model, .{ .tool_calls = &entry }, null);
         try body.writer.flush();
         try body.flush();
     }
@@ -458,7 +499,13 @@ fn HttpTasks(comptime Eng: type) type {
             const mode = map.resolveTurn(codec.kind, req.think, forced_close) catch |e| {
                 return respondError(request, map.reqErrorToHttp(e, .{}));
             };
-            const prompt = try chat.promptMessagesAlloc(arena, mode.kind, req.messages);
+            const tools = map.resolveTools(codec.kind, req) catch |e| {
+                return respondError(request, map.reqErrorToHttp(e, .{}));
+            };
+            const prompt = chat.promptConversationAlloc(arena, mode.kind, .{
+                .messages = req.messages,
+                .tools = tools.render,
+            }) catch |e| return respondError(request, map.renderErrorToHttp(e));
             const input: TurnInput = .{
                 .rendered = prompt.text,
                 .plain = try arena.dupe(chat.PlainRange, prompt.plain()),
@@ -469,6 +516,10 @@ fn HttpTasks(comptime Eng: type) type {
                 .exclude_reasoning = req.think.exclude,
                 .include_usage = req.include_usage,
                 .stop = req.stop,
+                .tools = tools.turn,
+                .tool_specs = tools.render,
+                // A call id needs no secret, so a failed draw takes a fixed base.
+                .call_base = drawSeed(engine.io) orelse 0,
             };
             const seed = req.sampling.seed orelse drawSeed(engine.io) orelse {
                 return respondError(request, .{
@@ -613,6 +664,7 @@ fn HttpTasks(comptime Eng: type) type {
                     .plain = plain,
                     .think_open = input.think_on,
                     .think_budget = input.think_budget,
+                    .tools = input.tools,
                 },
             } }) catch {
                 engine.gpa.free(text);
@@ -622,8 +674,14 @@ fn HttpTasks(comptime Eng: type) type {
 
             // Drain the events until the turn ends. A stop match cancels the turn, and the events
             // up to its `done` then drop.
+            const fold_tools: ?reply_fold.Tools = if (input.tools.on) .{
+                .format = chat_format.formatOf(engine.codec.kind),
+                .specs = input.tool_specs,
+                .arena = arena,
+            } else null;
             var fold: reply_fold.ReplyFold = .init(.{
                 .exclude_reasoning = input.exclude_reasoning,
+                .tools = fold_tools,
             });
             var matcher: stop_matcher.StopMatcher = .init(input.stop);
             var stopped = false;
@@ -639,21 +697,17 @@ fn HttpTasks(comptime Eng: type) type {
                 }
 
                 switch (ev.body) {
-                    // The scheduler emits the terminal EOS token. OpenAI content omits it.
-                    .token => |t| if (!stopped and t.token_id != engine.codec.eos_id) {
-                        if (fold.feed(t.channel, t.text[0..t.text_len])) |out| {
-                            // A stop string matches the reply text, and never the reasoning.
-                            if (out != .content or input.stop.len == 0) {
-                                try sink.onPiece(out);
-                            } else {
-                                const cut = matcher.feed(out.content);
-                                if (cut.text.len > 0) {
-                                    try sink.onPiece(.{ .content = cut.text });
-                                }
-                                if (cut.stopped) {
-                                    stopped = true;
-                                    try cancelTurn(engine, c, sid);
-                                }
+                    // The scheduler emits the terminal EOS token. OpenAI content omits it, and
+                    // only a call that it closes reads it.
+                    .token => |t| {
+                        const eos = t.token_id == engine.codec.eos_id;
+                        const fed = !stopped and (!eos or t.channel == .call_tag);
+                        const piece = if (eos) "" else t.text[0..t.text_len];
+                        const out = if (fed) try fold.feed(t.channel, piece) else null;
+                        if (out) |o| {
+                            if (try emit(sink, &matcher, input.stop.len > 0, o)) {
+                                stopped = true;
+                                try cancelTurn(engine, c, sid);
                             }
                         }
                     },
@@ -662,6 +716,17 @@ fn HttpTasks(comptime Eng: type) type {
                             "turn: session {d}, {d} tokens, finish {t}, stop matched {}",
                             .{ sid, d.gen_tokens, d.finish_reason, stopped },
                         );
+                        // The fold releases its held text before the finish reads its calls.
+                        // After a stop match the text drops, as the events after it do.
+                        var releases: u32 = 0;
+                        while (try fold.release()) |out| {
+                            releases += 1;
+                            std.debug.assert(releases <= 1);
+                            if (!stopped) {
+                                stopped = try emit(sink, &matcher, input.stop.len > 0, out);
+                            }
+                        }
+
                         // A held tail that no stop string completed belongs to the reply.
                         if (!stopped and input.stop.len > 0) {
                             const rest = matcher.finish();
@@ -693,6 +758,33 @@ fn HttpTasks(comptime Eng: type) type {
             }
         }
 
+        /// Send one output of the fold to `sink`. A stop string matches the reply text, and never
+        /// the reasoning or a call. True when a stop string matched.
+        fn emit(
+            sink: anytype,
+            matcher: *stop_matcher.StopMatcher,
+            stops_on: bool,
+            out: reply_fold.Out,
+        ) !bool {
+            if (out != .content or !stops_on) {
+                try sink.onPiece(out);
+                return false;
+            }
+
+            // A release can hold a whole reply, and the matcher takes one token text at a time.
+            var rest = out.content;
+            while (rest.len > 0) {
+                const n = @min(rest.len, limits.max_token_text_bytes);
+                const cut = matcher.feed(rest[0..n]);
+                rest = rest[n..];
+                if (cut.text.len > 0) {
+                    try sink.onPiece(.{ .content = cut.text });
+                }
+                if (cut.stopped) return true;
+            }
+            return false;
+        }
+
         fn bufferChat(
             engine: *Eng,
             c: *Conn,
@@ -703,7 +795,7 @@ fn HttpTasks(comptime Eng: type) type {
             id_str: []const u8,
         ) !Verdict {
             // Run the turn into a buffer.
-            var sink: BufSink = .{ .arena = arena };
+            var sink: BufSink = .{ .arena = arena, .call_base = input.call_base };
             const turn = switch (try runTurn(engine, c, arena, sid, input, &sink)) {
                 .done => |d| d,
                 .failed => |he| return respondError(request, he),
@@ -718,6 +810,7 @@ fn HttpTasks(comptime Eng: type) type {
                 .content = sink.content.items,
                 .reasoning_content = reasoning,
                 .reasoning = reasoning,
+                .tool_calls = if (sink.calls.items.len > 0) sink.calls.items else null,
             };
             const resp: types.ChatResponse = .{
                 .id = id_str,
@@ -745,6 +838,7 @@ fn HttpTasks(comptime Eng: type) type {
                 .id = id_str,
                 .model = engine.codec.model_id,
                 .close_delimited = request.head.version == .@"HTTP/1.0",
+                .call_base = input.call_base,
             };
             const after: Verdict = if (sink.close_delimited) .close else .keep;
             switch (try runTurn(engine, c, arena, sid, input, &sink)) {
@@ -953,7 +1047,13 @@ fn fieldDelta(field: reply_fold.Field, text: []const u8) types.Delta {
     return switch (field) {
         .reasoning => .{ .reasoning_content = text, .reasoning = text },
         .content => .{ .content = text },
+        // A call goes out whole in `SseSink.onCall`.
+        .call => unreachable,
     };
+}
+
+fn callId(buf: *CallId, base: u64, index: u8) []const u8 {
+    return std.fmt.bufPrint(buf, "call_{x:0>16}_{d}", .{ base, index }) catch unreachable;
 }
 
 fn stripQuery(target: []const u8) []const u8 {

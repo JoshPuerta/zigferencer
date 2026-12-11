@@ -21,6 +21,7 @@ const Scheduler = scheduler.Scheduler;
 const Token = scheduler.Token;
 const Resumed = scheduler.Resumed;
 const ReplyTags = scheduler.ReplyTags;
+const ToolsTurn = @import("reply_scan.zig").ToolsTurn;
 const Tick = scheduler.Tick;
 const HandleResult = scheduler.HandleResult;
 const SessionPhase = scheduler.SessionPhase;
@@ -1928,6 +1929,69 @@ test "call tags with tools off: a Llama call tag is markup, and the reply stays 
         .reason = .eos,
         .chans = &.{ .content, .markup, .markup, .content },
     });
+}
+
+/// Send a `generate` that asks for `tools`, and return the channels of its tokens.
+fn toolsTurn(
+    fx: *Fixture,
+    sid: u32,
+    tools: ToolsTurn,
+    out: []protocol.Channel,
+) !usize {
+    const from = fx.sink.n;
+    const dup = try std.testing.allocator.dupe(u8, "3");
+    _ = fx.sched.handle(.{ .conn = 1, .request_id = 9, .session_id = sid, .body = .{
+        .generate = .{ .max_tokens = 8, .sampling = null, .text = dup, .tools = tools },
+    } }, fx.sink);
+    fx.drain();
+    var n: usize = 0;
+    for (fx.sink.seen()[from..]) |e| {
+        if (e.ev.body != .token) continue;
+        out[n] = e.ev.body.token.channel;
+        n += 1;
+    }
+
+    return n;
+}
+
+test "tools on: the request turns the call channels on, and a model with no call tags refuses" {
+    var tags: ReplyTags = .{ .calls_max = 1, .call_ends_at_eos = true };
+    tags.rules[0] = .{ .id = 5, .action = .call_open };
+    tags.rules[1] = .{ .id = 6, .action = .call_close };
+    tags.rules_len = 2;
+    var fx = try Fixture.setUpThink(std.testing.allocator, 65, 0, tags);
+    defer fx.tearDown();
+
+    // The chain 4, 5, 6, 7: the call opens at 5 and closes at 6.
+    const sid = try fx.openSession(1, "");
+    var chans: [16]protocol.Channel = undefined;
+    const n = try toolsTurn(&fx, sid, .{ .on = true }, &chans);
+    try std.testing.expectEqualSlices(
+        protocol.Channel,
+        &.{ .content, .call_tag, .call_tag, .content },
+        chans[0..n],
+    );
+
+    // A request cap of 0 opens no call, so the tags are markup.
+    const capped = try toolsTurn(&fx, sid, .{ .on = true, .calls_max = 0 }, &chans);
+    try std.testing.expectEqualSlices(
+        protocol.Channel,
+        &.{ .content, .markup, .markup, .content },
+        chans[0..capped],
+    );
+
+    // A model with no call tags refuses the turn, and the session stays idle.
+    var plain = try Fixture.setUp(std.testing.allocator, 1, 64, null);
+    defer plain.tearDown();
+
+    const plain_sid = try plain.openSession(1, "");
+    _ = try toolsTurn(&plain, plain_sid, .{ .on = true }, &chans);
+    try expectErr(
+        plain.sink.last(),
+        .forbidden,
+        "this model has no call tags, so tools do not apply",
+    );
+    try std.testing.expectEqual(SessionPhase.idle, plain.sched.entries[0].state);
 }
 
 test "think config: an open turn on a model without think tags fails the request" {

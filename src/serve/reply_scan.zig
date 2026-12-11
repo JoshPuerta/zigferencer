@@ -131,6 +131,13 @@ pub const ToolsError = ScanError || error{
 
 pub const Region = enum { out, reasoning, text, call };
 
+/// The tools of one turn, as its request asks. The default is off, so a turn opens no call.
+pub const ToolsTurn = struct {
+    on: bool = false,
+    /// The call cap of the request. Null takes the cap of the config. The turn takes the lower cap.
+    calls_max: ?u8 = null,
+};
+
 /// The scan state of one turn: the region, the count inside reasoning blocks, the budget, the
 /// forced ids left, and the closed calls.
 pub const ReplyTurn = struct {
@@ -162,7 +169,7 @@ pub const ReplyTurn = struct {
         open_request: ?bool,
         budget_request: ?u32,
     ) ScanError!ReplyTurn {
-        return beginTools(tags, open_request, budget_request, false) catch |err| switch (err) {
+        return beginTools(tags, open_request, budget_request, .{}) catch |err| switch (err) {
             error.NoThinkTags => error.NoThinkTags,
             error.NoForcedClose => error.NoForcedClose,
             // A turn with tools off asks for no call tags.
@@ -176,7 +183,7 @@ pub const ReplyTurn = struct {
         tags: *const ReplyTags,
         open_request: ?bool,
         budget_request: ?u32,
-        tools_on: bool,
+        tools: ToolsTurn,
     ) ToolsError!ReplyTurn {
         // The decode of a request bounds its budget.
         if (budget_request) |b| std.debug.assert(b <= limits.max_model_ctx);
@@ -188,7 +195,7 @@ pub const ReplyTurn = struct {
         const budget = budget_request orelse tags.budget;
         std.debug.assert(budget <= limits.max_model_ctx);
         if (budget > 0 and tags.force_len == 0) return error.NoForcedClose;
-        if (tools_on and !tags.hasCalls()) return error.NoCallTags;
+        if (tools.on and !tags.hasCalls()) return error.NoCallTags;
 
         const prompt_form = tags.think_opens == .prompt;
         const turn: ReplyTurn = .{
@@ -196,8 +203,8 @@ pub const ReplyTurn = struct {
             .think_on = open,
             .closed = !open and !prompt_form,
             .budget = budget,
-            .tools_on = tools_on,
-            .call_cap = tags.calls_max,
+            .tools_on = tools.on,
+            .call_cap = @min(tags.calls_max, tools.calls_max orelse tags.calls_max),
         };
         if (turn.think_on) std.debug.assert(tags.hasThink());
         if (turn.closed) std.debug.assert(tags.force_len >= 1);
@@ -782,7 +789,7 @@ fn checkCalls(_: void, case: CallCase) anyerror!void {
     const tags = call_configs[case.config];
     // A model with no think tags takes only a closed turn.
     const open = case.open and tags.hasThink();
-    var turn = try ReplyTurn.beginTools(tags, open, null, case.tools_on);
+    var turn = try ReplyTurn.beginTools(tags, open, null, .{ .on = case.tools_on });
     var call_tags: u32 = 0;
     for (case.sampled[0..case.len]) |sampled| {
         const token = turn.takeForced() orelse sampled;
@@ -891,7 +898,7 @@ fn expectRun(
 ) !ReplyTurn {
     std.debug.assert(ids.len == want.len);
 
-    var turn = try ReplyTurn.beginTools(tags, open, null, tools_on);
+    var turn = try ReplyTurn.beginTools(tags, open, null, .{ .on = tools_on });
     for (ids, want) |sampled, channel| {
         const token = turn.takeForced() orelse sampled;
         try std.testing.expectEqual(channel, turn.accept(tags, token, eos_id));
@@ -983,21 +990,33 @@ test "the scan gives the channels of the call anchors of the model" {
 }
 
 test "beginTools refuses tools on a model with no call tags" {
-    const no_cap = ReplyTurn.beginTools(&test_qwen, null, null, true);
+    const no_cap = ReplyTurn.beginTools(&test_qwen, null, null, .{ .on = true });
     try std.testing.expectError(error.NoCallTags, no_cap);
     const cap_only: ReplyTags = blk: {
         var t = test_think;
         t.calls_max = 2;
         break :blk t;
     };
-    const no_tags = ReplyTurn.beginTools(&cap_only, null, null, true);
+    const no_tags = ReplyTurn.beginTools(&cap_only, null, null, .{ .on = true });
     try std.testing.expectError(error.NoCallTags, no_tags);
 
-    const on = try ReplyTurn.beginTools(&test_qwen_tools, true, null, true);
+    const on = try ReplyTurn.beginTools(&test_qwen_tools, true, null, .{ .on = true });
     try std.testing.expect(on.tools_on);
     try std.testing.expectEqual(test_qwen_tools.calls_max, on.call_cap);
-    const off = try ReplyTurn.beginTools(&test_qwen_tools, true, null, false);
+    const off = try ReplyTurn.beginTools(&test_qwen_tools, true, null, .{});
     try std.testing.expect(!off.tools_on);
+
+    // A request cap lowers the cap of the config, and never raises it.
+    const one = try ReplyTurn.beginTools(&test_qwen_tools, true, null, .{
+        .on = true,
+        .calls_max = 1,
+    });
+    try std.testing.expectEqual(@as(u8, 1), one.call_cap);
+    const wide = try ReplyTurn.beginTools(&test_qwen_tools, true, null, .{
+        .on = true,
+        .calls_max = std.math.maxInt(u8),
+    });
+    try std.testing.expectEqual(test_qwen_tools.calls_max, wide.call_cap);
 }
 
 test "tools off: a call that the model writes gives no call channel in any family" {

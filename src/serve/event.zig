@@ -23,6 +23,7 @@ const zmtp = @import("zmtp.zig");
 const limits = @import("../core/limits.zig");
 const chat = @import("../core/chat.zig");
 const chat_format = @import("../core/chat_format.zig");
+const reply_scan = @import("reply_scan.zig");
 const bpe = @import("../core/tokenizer/bpe.zig");
 const vocab_mod = @import("../core/tokenizer/vocab.zig");
 
@@ -55,6 +56,8 @@ pub const Request = struct {
             think_budget: ?u32 = null,
             /// True restarts the sampling stream at the `sampling` seed. False ignores that seed.
             reseed: bool = false,
+            /// The tools of the turn. The default is off, so the scan opens no call.
+            tools: reply_scan.ToolsTurn = .{},
         },
         /// The pair records of a `session_append`, as the decoder checked them, duped into the gpa.
         session_append: struct {

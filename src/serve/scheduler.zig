@@ -677,10 +677,16 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             // The render and the entry read this one value, so the tail of the wrap and the think
             // state agree.
             const think_cfg = &self.cfg.think;
-            const think = ReplyTurn.begin(think_cfg, m.think_open, m.think_budget) catch |err| {
+            const think = ReplyTurn.beginTools(
+                think_cfg,
+                m.think_open,
+                m.think_budget,
+                m.tools,
+            ) catch |err| {
                 const detail = switch (err) {
                     error.NoThinkTags => "this model has no think tags",
                     error.NoForcedClose => "this model has no forced close",
+                    error.NoCallTags => "this model has no call tags, so tools do not apply",
                 };
                 return self.refuse(req, sink, .forbidden, detail);
             };

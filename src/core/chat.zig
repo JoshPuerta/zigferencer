@@ -193,10 +193,7 @@ pub const ThinkingFlag = enum {
     }
 };
 
-/// The ids of the `<think>` and `</think>` tags in a model's vocab.
-pub const ThinkIds = struct { open: u32, close: u32 };
-
-/// A conversation role, in the OpenAI sense. `promptMessagesAlloc` renders it
+/// A conversation role, in the OpenAI sense. `promptConversationAlloc` renders it
 /// verbatim into the model's chat scaffolding.
 pub const Role = enum {
     system,
@@ -221,7 +218,7 @@ pub const PastCall = struct {
 };
 
 /// One message in a conversation, the value the OpenAI connector passes to
-/// `promptMessagesAlloc`. `reasoning` is the past reasoning of an assistant message. Null and
+/// `promptConversationAlloc`. `reasoning` is the past reasoning of an assistant message. Null and
 /// empty differ for Qwen3.5: with null, its template takes the reasoning from the content.
 pub const Message = struct {
     role: Role,
@@ -520,7 +517,7 @@ pub fn promptConversationAlloc(
     std.debug.assert(messages.len >= 1);
     std.debug.assert(messages.len <= limits.max_chat_messages);
     if (conversation.tools.len > limits.openai_max_tools) return error.TooManyTools;
-    if (toolFormOf(kind) == .none) {
+    if (chat_format.formatOf(kind).tools == .none) {
         if (conversation.tools.len > 0) return error.ToolsUnsupported;
         for (messages) |m| {
             if (m.tool_calls.len > 0) return error.ToolsUnsupported;
@@ -566,13 +563,6 @@ fn hasSystem(messages: []const Message) bool {
     }
 
     return false;
-}
-
-/// The call syntax of `kind`, in the type of the tool forms.
-fn toolFormOf(kind: Kind) tool_form.ToolForm {
-    return switch (chat_format.formatOf(kind).tools) {
-        inline else => |form| @field(tool_form.ToolForm, @tagName(form)),
-    };
 }
 
 /// The ChatML families: SmolLM2, Qwen3.5, and Bonsai. With tools, the Qwen3.5 and Bonsai
@@ -639,7 +629,7 @@ fn renderChatml(out: *tool_form.Out, kind: Kind, conversation: Conversation) Ren
             break :blk m.content;
         };
         if (m.tool_calls.len > 0) {
-            try writeCalls(out, toolFormOf(kind), m, trimSpace(content).len > 0);
+            try writeCalls(out, chat_format.formatOf(kind).tools, m, trimSpace(content).len > 0);
         }
         try out.writeTemplate("<|im_end|>\n");
     }
