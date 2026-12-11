@@ -21,10 +21,11 @@
 //! RoPE. The pairs are half-split (`RopeStyle.neox`) inside the first `rope_dim` lanes, and the
 //! lanes `[rope_dim, D)` keep their values. Pair i turns by `t * base^(-2i / rope_dim)`.
 //!
-//! Dense and sparse. A Qwen4 attention layer selects positions with an indexer: every complete
-//! group of `group` positions up to a budget of `token_budget` positions, plus the open group. Up
-//! to `denseMaxPositions` positions the selection holds every causal position, so dense causal
-//! attention gives the result of the definition. Above it the indexer must run.
+//! Dense and sparse. A Qwen4 attention layer selects positions with an indexer: the complete
+//! groups of `group` positions with the best scores, up to a budget of `token_budget` positions,
+//! plus the open group. Up to `denseMaxPositions` positions the selection holds every causal
+//! position, so dense causal attention gives the result of the definition. Above it the
+//! selection of `indexer.zig` decides the positions.
 
 const std = @import("std");
 const naive = @import("naive.zig");

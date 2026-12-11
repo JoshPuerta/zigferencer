@@ -422,6 +422,7 @@ test {
     _ = @import("ops/engram.zig");
     _ = @import("ops/gated_attention.zig");
     _ = @import("ops/gated_residual.zig");
+    _ = @import("ops/indexer.zig");
     _ = @import("ops/inkling.zig");
     _ = @import("ops/moe.zig");
     _ = q8_input;

@@ -233,6 +233,14 @@ pub const rel_bias_rank_max: u32 = 64;
 /// width, and the runner keeps one value of it per row. Inkling-2-Mini has 64.
 pub const loop_gate_rank_max: u32 = 1024;
 
+/// The most query heads of a sparse attention indexer. A row keeps one index query of heads times
+/// key width values. Qwen4 has 4.
+pub const indexer_heads_max: u32 = 8;
+
+/// The widest head of a sparse attention indexer. The bound keeps one index query of a row at
+/// 2048 values with `indexer_heads_max`. Qwen4 has 128.
+pub const indexer_key_width_max: u32 = 256;
+
 /// Largest vocab the engine allocates token tables for. Llama-3.1 uses 128k, SmolLM2 uses 49k, and
 /// Qwen3.5 uses 248k. 262144 clears every one of them.
 pub const max_vocab: u32 = 262_144;

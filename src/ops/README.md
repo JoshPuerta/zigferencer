@@ -28,6 +28,7 @@ on no backend.
 | `moe.zig` | The mixture-of-experts math of Inkling-2 and Qwen4: the sigmoid and the softmax router top-k, the route weights, the expert groups of a step, SiTU, the expert sum, and the gated shared expert. |
 | `gated_residual.zig` | The gated residual of Qwen4: the mix of the residual streams before a unit and the weighted write back after it. |
 | `gated_attention.zig` | The gated attention of the Qwen families: the parameter set, the split of the fused q and gate output, and the prologue with the norms and the RoPE. The attention and the gate are the ops of `naive.zig`. |
+| `indexer.zig` | The indexer of the Qwen4 sparse attention: the index query, the group key, the score words of the groups, the rank order, and the selection list of a row. |
 | `engram.zig` | The engram of Qwen4: the n-gram ids, the hash of the table entries, the gate of the values, and the dilated short convolution. |
 | `inkling.zig` | The Inkling-2 math: the depth mix, the loop control, the short convolution, the norm clip, the log scale, the bias table, the attention with a relative bias and a sink (a scalar fold and a vector fold over tiles of `limits.attn_cpu_tile` positions), and the softcap. |
 
