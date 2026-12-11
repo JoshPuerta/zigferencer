@@ -1597,7 +1597,7 @@ test "think budget: the budget forces the close, and the model steps the forced 
 
     // 5 and 6 use the budget of two, so 3 and 0 replace the sampled 7 and 4.
     // The forced close is a close tag. The later sampled 2 and 3 are markup, because the block is
-    // closed and the prompt form never opens it again. The wire carries markup as content.
+    // closed and the prompt form never opens it again.
     try expectThinkTurn(&fx, sid, .{
         .open = true,
         .prompt = "4",

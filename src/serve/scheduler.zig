@@ -155,6 +155,12 @@ comptime {
     std.debug.assert(protocol.header_bytes + 2 + 2 + detail_max <= protocol.max_server_frame_bytes);
 }
 
+/// The refusal of tools on a model whose reply tags hold no call tags.
+const no_call_tags_detail = "this model has no call tags, so tools do not apply";
+
+/// The refusal of tool results in the first turn of a session, which follows no call.
+const results_first_detail = "tool results need a reply before them";
+
 // -- types ------------------------------------------------------------------
 
 pub const Config = struct {
@@ -246,6 +252,10 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
 
         /// The pool can snapshot a KV prefix. Without it the prefix-cache paths compile away.
         const can_snapshot = @hasDecl(SessionPool, "can_snapshot") and SessionPool.can_snapshot;
+
+        /// The codec renders the tool text of a binary request. A codec of whole rendered
+        /// conversations has no such render, and its server takes no binary tools.
+        const codec_renders_tools = @hasDecl(CodecT, "toolTokens");
 
         /// The owner of an entry that is not free. A detached entry holds the
         /// deadline of its lease, and no connection reaches it.
@@ -460,9 +470,10 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 .stats => self.reply(sink, req, self.statsAck(req)),
                 .session_open => |m| {
                     defer self.gpa.free(m.system_prompt);
+                    defer self.gpa.free(m.tools);
 
                     if (self.refuseFrequency(req, m.sampling, sink)) return .ok;
-                    self.handleOpen(req, m.sampling, m.system_prompt, sink);
+                    self.handleOpen(req, m.sampling, m.system_prompt, m.tools, sink);
                 },
                 .session_clone => |m| self.handleClone(req, m.sampling, sink),
                 .generate => |m| {
@@ -513,6 +524,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 .eos_id = self.cfg.eos_id,
                 .think_mode = self.cfg.think.mode(),
                 .think_budget = self.cfg.think.budget,
+                .tool_form = self.toolForm(),
                 .resume_ttl_max_ms = self.cfg.resume_ttl_max_ms,
                 .recommended_think = self.cfg.recommended_think,
                 .recommended_plain = self.cfg.recommended_plain,
@@ -550,8 +562,13 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             req: Request,
             sampling: protocol.Sampling,
             system_prompt: []const u8,
+            tools: []const u8,
             sink: anytype,
         ) void {
+            if (tools.len > 0 and self.toolForm() == .none) {
+                return self.refuseNoSession(req, sink, .forbidden, no_call_tags_detail);
+            }
+
             // Bind an entry to a new engine session.
             const taken = self.admitEntry(req, sink) orelse return;
             const entry = taken.entry;
@@ -578,20 +595,22 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             );
             self.next_proto_id += 1;
 
-            // An empty system prompt ends the open here.
-            if (system_prompt.len == 0) return self.emitOpened(entry, sink);
+            // An empty system prompt with no tools ends the open here.
+            if (system_prompt.len == 0 and tools.len == 0) return self.emitOpened(entry, sink);
 
-            // Tokenize the system prompt, and refuse one past the window.
-            // A system block has no think tail, so the switch changes no id.
-            const tokens = self.codec.turnTokens(
-                self.gpa,
-                .system,
-                system_prompt,
-                &.{},
-                self.cfg.think.open_default,
-            ) catch {
+            // Tokenize the system block, and refuse one past the window.
+            const tokens = self.openTokens(system_prompt, tools) catch |err| {
                 self.dropEntry(entry);
-                self.refuseNoSession(req, sink, .internal, "tokenize failed");
+                const detail: []const u8 = switch (err) {
+                    error.ToolsUnusable => "the tool list is not a JSON array of tools",
+                    error.ToolsUnsupported => "this model takes its tools in a user turn",
+                    error.TokenizeFailed => "tokenize failed",
+                };
+                const code: protocol.ErrorCode = if (err == error.TokenizeFailed)
+                    .internal
+                else
+                    .forbidden;
+                self.refuseNoSession(req, sink, code, detail);
                 return;
             };
             const window = self.pool.capacityRemaining(engine_id);
@@ -686,16 +705,23 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 const detail = switch (err) {
                     error.NoThinkTags => "this model has no think tags",
                     error.NoForcedClose => "this model has no forced close",
-                    error.NoCallTags => "this model has no call tags, so tools do not apply",
+                    error.NoCallTags => no_call_tags_detail,
                 };
                 return self.refuse(req, sink, .forbidden, detail);
             };
 
             if (m.reseed) std.debug.assert(m.sampling != null);
+            if (m.tool_results) {
+                if (self.toolForm() == .none) {
+                    return self.refuse(req, sink, .forbidden, no_call_tags_detail);
+                }
+                if (entry.turns_done == 0) {
+                    return self.refuse(req, sink, .forbidden, results_first_detail);
+                }
+            }
 
             // Encode the turn, with any carried token first.
-            const tokens =
-                self.encodeTurn(req, entry, m.text, m.plain, think.think_on, sink) orelse return;
+            const tokens = self.encodeTurn(req, entry, m, think.think_on, sink) orelse return;
 
             // Every refusal is behind, so a refused turn leaves the sampler
             // of the session unchanged.
@@ -732,14 +758,23 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             self: *Self,
             req: Request,
             entry: *SessionEntry,
-            text: []const u8,
-            plain: []const chat.PlainRange,
+            m: @FieldType(Request.Body, "generate"),
             open: bool,
             sink: anytype,
         ) ?[]u32 {
             const turn = turnKind(entry.has_system_prompt, entry.turns_done);
-            const encoded = self.codec.turnTokens(self.gpa, turn, text, plain, open) catch {
-                self.refuse(req, sink, .internal, "tokenize failed");
+            if (m.tool_results) std.debug.assert(turn == .continuation);
+
+            const encoded = self.turnIds(turn, m, open) catch |err| {
+                const detail = switch (err) {
+                    error.ToolsUnsupported => "this model takes no tool results",
+                    error.TokenizeFailed => "tokenize failed",
+                };
+                const code: protocol.ErrorCode = if (err == error.TokenizeFailed)
+                    .internal
+                else
+                    .forbidden;
+                self.refuse(req, sink, code, detail);
                 return null;
             };
             const carry_before = entry.carry;
@@ -948,6 +983,64 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             detail: []const u8,
         ) void {
             self.reply(sink, req, OutEvent.fail(req.request_id, 0, code, detail));
+        }
+
+        /// The call syntax that `hello_ack` names: the form of a codec with a tool render when the
+        /// reply tags hold the call tags, else none.
+        fn toolForm(self: *const Self) protocol.ToolForm {
+            if (comptime !codec_renders_tools) return .none;
+            if (!self.cfg.think.hasCalls()) return .none;
+
+            return self.codec.toolForm();
+        }
+
+        /// The ids of a system block, with the tool list when the open names one. A system block
+        /// has no think tail, so the switch changes no id.
+        fn openTokens(
+            self: *Self,
+            system_prompt: []const u8,
+            tools: []const u8,
+        ) error{ ToolsUnusable, ToolsUnsupported, TokenizeFailed }![]u32 {
+            const open = self.cfg.think.open_default;
+            if (tools.len == 0) {
+                return self.codec.turnTokens(self.gpa, .system, system_prompt, &.{}, open) catch
+                    error.TokenizeFailed;
+            }
+
+            if (comptime !codec_renders_tools) unreachable;
+            std.debug.assert(self.toolForm() != .none);
+            const text: event.ToolText = .{
+                .open = .{ .system_prompt = system_prompt, .tools_json = tools },
+            };
+            return self.codec.toolTokens(self.gpa, text, open) catch |err| switch (err) {
+                error.ToolsUnusable => error.ToolsUnusable,
+                error.ToolsUnsupported => error.ToolsUnsupported,
+                else => error.TokenizeFailed,
+            };
+        }
+
+        /// The ids of a turn: the user wrap, or with tool results the result turn.
+        fn turnIds(
+            self: *Self,
+            turn: event.TurnKind,
+            m: @FieldType(Request.Body, "generate"),
+            open: bool,
+        ) error{ ToolsUnsupported, TokenizeFailed }![]u32 {
+            if (!m.tool_results) {
+                return self.codec.turnTokens(self.gpa, turn, m.text, m.plain, open) catch
+                    error.TokenizeFailed;
+            }
+
+            if (comptime !codec_renders_tools) unreachable;
+            std.debug.assert(m.plain.len == 0);
+            // The reader decoded the records, and the text is a copy of them.
+            const records = protocol.toolResultsOf(m.text) catch unreachable;
+            return self.codec.toolTokens(self.gpa, .{ .results = records }, open) catch |err| {
+                return switch (err) {
+                    error.ToolsUnsupported => error.ToolsUnsupported,
+                    else => error.TokenizeFailed,
+                };
+            };
         }
 
         /// The entry of the session that `req` names. A refusal goes out when none matches.

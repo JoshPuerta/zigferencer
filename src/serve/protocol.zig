@@ -7,7 +7,7 @@
 //!
 //!     off  field        type  rule
 //!     0    magic        u32   0x4647495A ("ZIGF" read as bytes)
-//!     4    version      u16   3. Any other value is refused.
+//!     4    version      u16   4. Any other value is refused.
 //!     6    msg_type     u16   known MsgType value
 //!     8    request_id   u32   client-chosen, and echoed verbatim in every reply
 //!     12   session_id   u32   0 = server scope, otherwise a live session id
@@ -39,10 +39,17 @@
 //! Generate payload. `max_tokens`, the flags byte, the sampling block when bit 0 is set, a u32
 //! think budget when bit 3 is set, then the text. Bit 1 says that the request carries a think
 //! switch, and bit 2 is its value. Bit 2 is legal only with bit 1, bit 4 only with bit 0, and
-//! bits 5 to 7 are refused. A budget of 0 is unbounded, as in `hello_ack`. A switch that opens the
+//! bit 7 is refused. A budget of 0 is unbounded, as in `hello_ack`. A switch that opens the
 //! block, or a budget, on a model with no think tags fails the request. Bit 4 restarts the
 //! sampling stream of the session at the seed of the sampling block. Without bit 4 the server
-//! ignores that seed, and the stream continues.
+//! ignores that seed, and the stream continues. Bit 5 says that the text holds tool results:
+//! 1 to `limits.openai_max_tool_calls` records of `u32 nlen, name, u32 clen, content`, the record
+//! shape of `session_append`. Bit 6 turns the tools on for the turn, so the server can stream a
+//! call on channels 4 and 5.
+//!
+//! Tools. A `session_open` payload ends with a u32 length and the tool list: a JSON array of
+//! tools in the OpenAI form, or empty for no tools. `hello_ack` names the tool form of the model,
+//! so a client knows the syntax of a call body.
 //!
 //! Session verbs. `serve/README.md` names the reply and the errors of `session_keep` and
 //! `session_resume`. The two other verbs fail like this:
@@ -73,20 +80,32 @@
 const std = @import("std");
 const limits = @import("../core/limits.zig");
 const prop = @import("../core/utils/prop.zig");
+const tool_form = @import("../core/tool_form.zig");
 
 // -- constants --------------------------------------------------------------
 
 pub const magic: u32 = 0x4647495A;
-pub const protocol_version: u16 = 3;
+pub const protocol_version: u16 = 4;
 pub const header_bytes: usize = 20;
 
 /// Hard cap on a frame payload. A system prompt or turn beyond 64 KiB of UTF-8 is outside the
 /// serving use case. The piece and model-name bounds live in `core/limits.zig`.
 pub const max_frame_payload_bytes: u32 = 64 * 1024;
 
-/// The largest system prompt that one `session_open` frame carries. The
-/// payload holds the sampling settings, a u32 length, and the prompt.
-pub const system_prompt_bytes_max: usize = max_frame_payload_bytes - Sampling.wire_bytes - 4;
+/// The largest system prompt and tool list that one `session_open` frame carries together. The
+/// payload holds the sampling settings, then a u32 length and the bytes of each text.
+pub const system_prompt_bytes_max: usize = max_frame_payload_bytes - Sampling.wire_bytes - 8;
+
+/// The detail of the refusal of a header of another version. A client of an older version reads
+/// the version that it needs.
+pub const version_refused_detail = std.fmt.comptimePrint(
+    "unsupported protocol version, this server speaks version {d}",
+    .{protocol_version},
+);
+
+comptime {
+    std.debug.assert(version_refused_detail.len <= 64);
+}
 
 comptime {
     const prompt = [_]u8{0} ** system_prompt_bytes_max;
@@ -102,7 +121,7 @@ pub const turn_too_long_fmt = "turn of {d} tokens, {d} positions left";
 pub const system_too_long_fmt = "system prompt of {d} tokens, window of {d} positions";
 
 /// The largest frame the server encodes: a `token` frame, 20 + 4 + 1 + 2 + 256 = 283 bytes.
-/// The other frames fit under it: `hello_ack` 20 + 165, `appended` 20 + 2 + 4 * max pairs,
+/// The other frames fit under it: `hello_ack` 20 + 166, `appended` 20 + 2 + 4 * max pairs,
 /// `err` 20 + 4 + 64, `kept` 40, and `resumed` 58.
 pub const max_server_frame_bytes: usize = header_bytes + 4 + 1 + 2 + limits.max_token_text_bytes;
 
@@ -116,7 +135,9 @@ const generate_flag_think_switch: u8 = 1 << 1;
 const generate_flag_think_open: u8 = 1 << 2;
 const generate_flag_think_budget: u8 = 1 << 3;
 const generate_flag_reseed: u8 = 1 << 4;
-const generate_flags_known: u8 = 0x1F;
+const generate_flag_tool_results: u8 = 1 << 5;
+const generate_flag_tools_on: u8 = 1 << 6;
+const generate_flags_known: u8 = 0x7F;
 
 /// The bytes of a `generate` payload outside its text: count, flags, sampling, budget, length.
 const generate_fixed_bytes_max: usize = 4 + 1 + Sampling.wire_bytes + 4 + 4;
@@ -146,8 +167,24 @@ pub const frequency_unsupported_detail = "frequency_penalty is not supported";
 pub const frequency_penalty_max: f32 = limits.max_presence_penalty;
 
 /// The `hello_ack` payload bytes outside the model name.
-const hello_ack_fixed_bytes: usize = 2 + 4 + 2 + 2 + 4 + 4 + 1 + 4 + 4 + 2 * Sampling.wire_bytes +
-    2;
+const hello_ack_fixed_bytes: usize = 2 + 4 + 2 + 2 + 4 + 4 + 1 + 4 + 1 + 4 +
+    2 * Sampling.wire_bytes + 2;
+
+comptime {
+    // The wire byte of each tool form. A change of the order of `ToolForm` changes the wire.
+    const forms = [_]ToolForm{
+        .none,
+        .qwen35_xml,
+        .bonsai_xml,
+        .qwen4_xml,
+        .llama_json,
+        .inkling_json,
+    };
+    std.debug.assert(forms.len == std.enums.values(ToolForm).len);
+    for (forms, 0..) |form, byte| {
+        std.debug.assert(@intFromEnum(form) == byte);
+    }
+}
 
 comptime {
     // Every server frame fits the writer frame, at its largest form.
@@ -161,12 +198,13 @@ comptime {
         .eos_id = 0,
         .think_mode = .none,
         .think_budget = 0,
+        .tool_form = .none,
         .resume_ttl_max_ms = 0,
         .recommended_think = Sampling.greedy,
         .recommended_plain = Sampling.greedy,
         .model_name = &name,
     } };
-    std.debug.assert(serverFrameLen(hello) == header_bytes + 165);
+    std.debug.assert(serverFrameLen(hello) == header_bytes + 166);
     std.debug.assert(serverFrameLen(hello) <= max_server_frame_bytes);
     const kept: ServerMsg = .{ .kept = .{ .granted_ms = 0, .token = @splat(0) } };
     std.debug.assert(serverFrameLen(kept) == 40);
@@ -297,8 +335,8 @@ pub const Resumed = struct {
 };
 
 /// What one streamed token is. A tag keeps its text, so a client that ignores the channel prints
-/// the same bytes. The wire of this version carries the first four values. The server holds the
-/// rest: a call tag, a call body, and markup, the structure that belongs to no reply field.
+/// the same bytes. A call tag opens or closes a call, a call body is the text that the tool form
+/// parses, and markup is the structure that belongs to no reply field.
 pub const Channel = enum(u8) {
     content = 0,
     reasoning = 1,
@@ -309,20 +347,8 @@ pub const Channel = enum(u8) {
     markup = 6,
 };
 
-/// The last channel that the wire of this version carries.
-pub const wire_channel_last: Channel = .close_tag;
-
-/// The channel that the wire of this version carries for `c`. The piece of a markup token is
-/// empty or plain text, so a client sees the same bytes as content. A binary turn has no tools,
-/// so no call channel reaches the wire.
-pub fn wireChannelV3(c: Channel) Channel {
-    std.debug.assert(c != .call_tag);
-    std.debug.assert(c != .call);
-
-    const out: Channel = if (c == .markup) .content else c;
-    std.debug.assert(@intFromEnum(out) <= @intFromEnum(wire_channel_last));
-    return out;
-}
+/// The call syntax of the model, as `hello_ack` names it. The byte is the order of the value.
+pub const ToolForm = tool_form.ToolForm;
 
 /// The think mode of the server. `none` is a model with no think tags.
 pub const ThinkMode = enum(u8) {
@@ -375,6 +401,29 @@ pub const PairIterator = struct {
     }
 };
 
+/// One tool result of a `generate` with bit 5: the name of the tool and its result text.
+pub const ToolResult = struct { name: []const u8, content: []const u8 };
+
+/// The tool results of a `generate` text. `bytes` holds `n` records of `u32 nlen, name, u32 clen,
+/// content`. The decoder checks every length first, so `iterator` trusts them.
+pub const ToolResults = struct {
+    n: u8,
+    bytes: []const u8,
+
+    pub fn iterator(self: ToolResults) ResultIterator {
+        return .{ .pairs = .{ .bytes = self.bytes, .left = self.n } };
+    }
+};
+
+pub const ResultIterator = struct {
+    pairs: PairIterator,
+
+    pub fn next(it: *ResultIterator) ?ToolResult {
+        const pair = it.pairs.next() orelse return null;
+        return .{ .name = pair.user, .content = pair.assistant };
+    }
+};
+
 /// The reply to a `session_append`: the position after each pair, in order.
 pub const Appended = struct {
     n: u16,
@@ -390,14 +439,22 @@ pub const Appended = struct {
 
 pub const ClientMsg = union(enum) {
     hello,
-    session_open: struct { sampling: Sampling, system_prompt: []const u8 },
+    session_open: struct {
+        sampling: Sampling,
+        system_prompt: []const u8,
+        /// A JSON array of tools in the OpenAI form. Empty is no tools.
+        tools: []const u8 = "",
+    },
     generate: struct {
         max_tokens: u32,
         sampling: ?Sampling,
+        /// The user text, or with `tool_results` the records of `ToolResults`.
         text: []const u8,
         think_open: ?bool = null,
         think_budget: ?u32 = null,
         reseed: bool = false,
+        tool_results: bool = false,
+        tools_on: bool = false,
     },
     cancel,
     session_close,
@@ -425,6 +482,8 @@ pub const ServerMsg = union(enum) {
         think_mode: ThinkMode,
         /// Think tokens before a forced close. 0 is unbounded.
         think_budget: u32,
+        /// The call syntax of the model. `none` is a model with no call tags.
+        tool_form: ToolForm,
         /// The longest lease a `session_keep` gets. 0 is resumption off.
         resume_ttl_max_ms: u32,
         /// The sampling that the model card recommends inside and outside the think block.
@@ -561,6 +620,7 @@ pub fn decodeClientPayload(t: MsgType, payload: []const u8) DecodeError!ClientMs
         .session_open => .{ .session_open = .{
             .sampling = try takeSampling(&c),
             .system_prompt = try c.takeSlice(try c.take(u32)),
+            .tools = try c.takeSlice(try c.take(u32)),
         } },
         .session_clone => .{ .session_clone = .{ .sampling = try takeSampling(&c) } },
         .session_append => .{ .session_append = try takeAppendPairs(&c) },
@@ -599,8 +659,13 @@ pub fn decodeClientPayload(t: MsgType, payload: []const u8) DecodeError!ClientMs
                 if (b > limits.max_model_ctx) return error.PayloadMalformed;
             }
 
-            // Read the text, which ends the payload.
+            // Read the text, which ends the payload. Tool results must fill it with records.
             const text = try c.takeSlice(try c.take(u32));
+            const tool_results = flags & generate_flag_tool_results != 0;
+            if (tool_results) {
+                _ = try toolResultsOf(text);
+            }
+
             break :blk .{ .generate = .{
                 .max_tokens = max_tokens,
                 .sampling = sampling,
@@ -608,6 +673,8 @@ pub fn decodeClientPayload(t: MsgType, payload: []const u8) DecodeError!ClientMs
                 .think_open = if (has_switch) open else null,
                 .think_budget = budget,
                 .reseed = reseed,
+                .tool_results = tool_results,
+                .tools_on = flags & generate_flag_tools_on != 0,
             } };
         },
         else => return error.UnknownMsgType, // a server-direction type on the client path
@@ -634,9 +701,6 @@ pub fn decodeServerPayload(t: MsgType, payload: []const u8) DecodeError!ServerMs
                 Channel,
                 try c.take(u8),
             ) orelse return error.PayloadMalformed;
-            if (@intFromEnum(channel) > @intFromEnum(wire_channel_last)) {
-                return error.PayloadMalformed;
-            }
 
             const text = try c.takeSlice(try c.take(u16));
             if (text.len > limits.max_token_text_bytes) return error.PayloadMalformed;
@@ -697,9 +761,13 @@ pub fn encodeClientMsg(msg: ClientMsg, request_id: u32, session_id: u32, out: []
     switch (msg) {
         .hello, .cancel, .session_close, .stats, .ping, .shutdown => {},
         .session_open => |m| {
+            std.debug.assert(m.system_prompt.len + m.tools.len <= system_prompt_bytes_max);
+
             putSampling(&w, m.sampling);
             w.put(u32, @intCast(m.system_prompt.len));
             w.putSlice(m.system_prompt);
+            w.put(u32, @intCast(m.tools.len));
+            w.putSlice(m.tools);
         },
         .session_clone => |m| putSampling(&w, m.sampling),
         .session_append => |m| {
@@ -715,14 +783,14 @@ pub fn encodeClientMsg(msg: ClientMsg, request_id: u32, session_id: u32, out: []
 
             if (m.think_budget) |b| std.debug.assert(b <= limits.max_model_ctx);
             if (m.reseed) std.debug.assert(m.sampling != null);
+            if (m.tool_results) {
+                _ = toolResultsOf(m.text) catch unreachable;
+            }
 
             // Write the count, the flags, and the optional fields in flag order.
             std.debug.assert(m.text.len <= generate_text_bytes_max);
             w.put(u32, m.max_tokens);
-            w.put(
-                u8,
-                generateFlags(m.sampling != null, m.think_open, m.think_budget != null, m.reseed),
-            );
+            w.put(u8, generateFlags(m));
             if (m.sampling) |s| {
                 putSampling(&w, s);
             }
@@ -765,7 +833,7 @@ pub fn encodeServerMsg(msg: ServerMsg, request_id: u32, session_id: u32, out: []
             std.debug.assert(m.text.len <= limits.max_token_text_bytes);
 
             w.put(u32, m.token_id);
-            w.put(u8, @intFromEnum(wireChannelV3(m.channel)));
+            w.put(u8, @intFromEnum(m.channel));
             w.put(u16, @intCast(m.text.len));
             w.putSlice(m.text);
         },
@@ -847,6 +915,53 @@ pub fn encodeAppendPairs(pairs: []const Pair, out: []u8) AppendPairs {
     return .{ .n = @intCast(pairs.len), .bytes = out[0..len] };
 }
 
+/// The records of a tool result text: at least one, at most `limits.openai_max_tool_calls`, and
+/// the text must end at the last record.
+pub fn toolResultsOf(text: []const u8) DecodeError!ToolResults {
+    var c: Cursor = .{ .buf = text };
+    var n: usize = 0;
+    // Each pass reads one record, and the text bound ends the loop.
+    while (c.i < text.len) : (n += 1) {
+        if (n == limits.openai_max_tool_calls) return error.PayloadMalformed;
+        _ = try c.takeSlice(try c.take(u32));
+        _ = try c.takeSlice(try c.take(u32));
+    }
+
+    if (n == 0) return error.PayloadMalformed;
+    std.debug.assert(c.i == text.len);
+    return .{ .n = @intCast(n), .bytes = text };
+}
+
+/// The bytes that `results` take in a `generate` text.
+pub fn toolResultsBytes(results: []const ToolResult) usize {
+    var total: usize = 0;
+    for (results) |r| {
+        total += pair_overhead_bytes + r.name.len + r.content.len;
+    }
+
+    return total;
+}
+
+/// Write the records of `results` into `out` and return the text. `out` must hold
+/// `toolResultsBytes(results)`.
+pub fn encodeToolResults(results: []const ToolResult, out: []u8) []const u8 {
+    std.debug.assert(results.len >= 1);
+    std.debug.assert(results.len <= limits.openai_max_tool_calls);
+
+    const len = toolResultsBytes(results);
+    std.debug.assert(out.len >= len);
+    var w: Writer = .{ .buf = out[0..len] };
+    for (results) |r| {
+        w.put(u32, @intCast(r.name.len));
+        w.putSlice(r.name);
+        w.put(u32, @intCast(r.content.len));
+        w.putSlice(r.content);
+    }
+
+    std.debug.assert(w.i == len);
+    return out[0..len];
+}
+
 // -- helpers ----------------------------------------------------------------
 
 fn encodeHeader(h: Header, out: *[header_bytes]u8) void {
@@ -863,7 +978,7 @@ fn encodeHeader(h: Header, out: *[header_bytes]u8) void {
 fn clientFrameLen(msg: ClientMsg) usize {
     return header_bytes + switch (msg) {
         .hello, .cancel, .session_close, .stats, .ping, .shutdown => 0,
-        .session_open => |m| Sampling.wire_bytes + 4 + m.system_prompt.len,
+        .session_open => |m| Sampling.wire_bytes + 4 + m.system_prompt.len + 4 + m.tools.len,
         .session_clone => Sampling.wire_bytes,
         .session_append => |m| 2 + m.bytes.len,
         .generate => |m| 4 + 1 + (if (m.sampling != null) Sampling.wire_bytes else 0) +
@@ -965,6 +1080,7 @@ fn takeHelloAck(c: *Cursor) DecodeError!@FieldType(ServerMsg, "hello_ack") {
         try c.take(u8),
     ) orelse return error.PayloadMalformed;
     const think_budget = try c.take(u32);
+    const form = std.enums.fromInt(ToolForm, try c.take(u8)) orelse return error.PayloadMalformed;
     const resume_ttl_max_ms = try c.take(u32);
     if (resume_ttl_max_ms > limits.max_resume_ttl_ms) return error.PayloadMalformed;
 
@@ -983,6 +1099,7 @@ fn takeHelloAck(c: *Cursor) DecodeError!@FieldType(ServerMsg, "hello_ack") {
         .eos_id = eos_id,
         .think_mode = think_mode,
         .think_budget = think_budget,
+        .tool_form = form,
         .resume_ttl_max_ms = resume_ttl_max_ms,
         .recommended_think = recommended_think,
         .recommended_plain = recommended_plain,
@@ -1002,6 +1119,7 @@ fn putHelloAck(w: *Writer, m: @FieldType(ServerMsg, "hello_ack")) void {
     w.put(u32, m.eos_id);
     w.put(u8, @intFromEnum(m.think_mode));
     w.put(u32, m.think_budget);
+    w.put(u8, @intFromEnum(m.tool_form));
     std.debug.assert(m.resume_ttl_max_ms <= limits.max_resume_ttl_ms);
     w.put(u32, m.resume_ttl_max_ms);
     putSampling(w, m.recommended_think);
@@ -1070,25 +1188,33 @@ fn putResumed(w: *Writer, r: Resumed) void {
 
 /// The flags byte of a `generate`. A switch value of null sets neither
 /// think bit.
-fn generateFlags(sampling: bool, think_open: ?bool, budget: bool, reseed: bool) u8 {
+fn generateFlags(m: @FieldType(ClientMsg, "generate")) u8 {
     var flags: u8 = 0;
-    if (sampling) {
+    if (m.sampling != null) {
         flags |= generate_flag_sampling;
     }
 
-    if (reseed) {
+    if (m.reseed) {
         flags |= generate_flag_reseed;
     }
 
-    if (think_open) |open| {
+    if (m.think_open) |open| {
         flags |= generate_flag_think_switch;
         if (open) {
             flags |= generate_flag_think_open;
         }
     }
 
-    if (budget) {
+    if (m.think_budget != null) {
         flags |= generate_flag_think_budget;
+    }
+
+    if (m.tool_results) {
+        flags |= generate_flag_tool_results;
+    }
+
+    if (m.tools_on) {
+        flags |= generate_flag_tools_on;
     }
 
     std.debug.assert(flags & ~generate_flags_known == 0);
@@ -1160,23 +1286,67 @@ fn roundTripServer(msg: ServerMsg, request_id: u32, session_id: u32) !void {
     try std.testing.expectEqualDeep(msg, decoded);
 }
 
-test "the version 3 wire carries markup as content, and the wire channels as they are" {
+test "the version 4 wire carries every channel as its own byte" {
     var buf: [max_frame_payload_bytes]u8 = undefined;
-    const Case = struct { server: Channel, wire: Channel };
-    const cases = [_]Case{
-        .{ .server = .content, .wire = .content },
-        .{ .server = .reasoning, .wire = .reasoning },
-        .{ .server = .open_tag, .wire = .open_tag },
-        .{ .server = .close_tag, .wire = .close_tag },
-        .{ .server = .markup, .wire = .content },
+    const bytes = [_]u8{ 0, 1, 2, 3, 4, 5, 6 };
+    const channels = [_]Channel{
+        .content,
+        .reasoning,
+        .open_tag,
+        .close_tag,
+        .call_tag,
+        .call,
+        .markup,
     };
-    for (cases) |c| {
-        const msg: ServerMsg = .{ .token = .{ .token_id = 9, .channel = c.server, .text = "" } };
+    for (channels, bytes) |channel, byte| {
+        const msg: ServerMsg = .{ .token = .{ .token_id = 9, .channel = channel, .text = "x" } };
         const n = encodeServerMsg(msg, 1, 2, &buf);
-        try std.testing.expectEqual(@intFromEnum(c.wire), buf[header_bytes + 4]);
+        try std.testing.expectEqual(byte, buf[header_bytes + 4]);
         const decoded = try decodeServerPayload(.token, buf[header_bytes..n]);
-        try std.testing.expectEqual(c.wire, decoded.token.channel);
+        try std.testing.expectEqual(channel, decoded.token.channel);
     }
+}
+
+test "tool results: records round trip, and a text that is not whole records is malformed" {
+    var buf: [128]u8 = undefined;
+    const results = [_]ToolResult{
+        .{ .name = "get_weather", .content = "{\"temp\": 21}" },
+        .{ .name = "", .content = "" },
+    };
+    const text = encodeToolResults(&results, &buf);
+    try std.testing.expectEqual(toolResultsBytes(&results), text.len);
+    const records = try toolResultsOf(text);
+    try std.testing.expectEqual(@as(u8, 2), records.n);
+    var it = records.iterator();
+    for (results) |want| {
+        const got = it.next().?;
+        try std.testing.expectEqualStrings(want.name, got.name);
+        try std.testing.expectEqualStrings(want.content, got.content);
+    }
+    try std.testing.expect(it.next() == null);
+
+    // Every cut inside a record and an empty text are malformed. A cut after the first record
+    // holds one whole record.
+    const first = toolResultsBytes(results[0..1]);
+    for (0..text.len) |cut| {
+        if (cut == first) {
+            try std.testing.expectEqual(@as(u8, 1), (try toolResultsOf(text[0..cut])).n);
+            continue;
+        }
+        try std.testing.expectError(error.PayloadMalformed, toolResultsOf(text[0..cut]));
+    }
+
+    // One record past the cap is malformed.
+    const one: ToolResult = .{ .name = "f", .content = "r" };
+    const many = [_]ToolResult{one} ** limits.openai_max_tool_calls;
+    var big: [limits.openai_max_tool_calls * 10 + 10]u8 = undefined;
+    const full = encodeToolResults(&many, &big);
+    try std.testing.expectEqual(limits.openai_max_tool_calls, (try toolResultsOf(full)).n);
+    const extra = encodeToolResults(&.{one}, big[full.len..]);
+    try std.testing.expectError(
+        error.PayloadMalformed,
+        toolResultsOf(big[0 .. full.len + extra.len]),
+    );
 }
 
 test "round-trip: every client message" {
@@ -1185,6 +1355,24 @@ test "round-trip: every client message" {
         .sampling = .{ .temperature = 0.8, .top_k = 40, .top_p = 0.95, .seed = 0xDEAD_BEEF },
         .system_prompt = "You are a helpful assistant.",
     } }, 2, 0);
+    try roundTripClient(.{ .session_open = .{
+        .sampling = Sampling.greedy,
+        .system_prompt = "",
+        .tools = "[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]",
+    } }, 2, 0);
+    var results_buf: [32]u8 = undefined;
+    const results = encodeToolResults(&.{.{ .name = "f", .content = "42" }}, &results_buf);
+    for ([_]bool{ false, true }) |tool_results| {
+        for ([_]bool{ false, true }) |tools_on| {
+            try roundTripClient(.{ .generate = .{
+                .max_tokens = 3,
+                .sampling = null,
+                .text = if (tool_results) results else "hi",
+                .tool_results = tool_results,
+                .tools_on = tools_on,
+            } }, 3, 7);
+        }
+    }
     try roundTripClient(
         .{ .generate = .{ .max_tokens = 64, .sampling = null, .text = "Hi" } },
         3,
@@ -1268,6 +1456,7 @@ test "round-trip: every server message" {
         .eos_id = 2,
         .think_mode = .on,
         .think_budget = 512,
+        .tool_form = .qwen35_xml,
         .resume_ttl_max_ms = 60_000,
         .recommended_think = .{
             .temperature = 1,
@@ -1312,7 +1501,7 @@ test "round-trip: every server message" {
     }
 
     try roundTripServer(.{ .session_opened = .{ .kv_pos = 37 } }, 2, 3);
-    for (std.enums.values(Channel)[0 .. @intFromEnum(wire_channel_last) + 1]) |channel| {
+    for (std.enums.values(Channel)) |channel| {
         try roundTripServer(
             .{ .token = .{ .token_id = 1234, .channel = channel, .text = " hello" } },
             3,
@@ -1371,12 +1560,13 @@ test "the longest token message fills max_server_frame_bytes" {
         .eos_id = 0,
         .think_mode = .none,
         .think_budget = 0,
+        .tool_form = .inkling_json,
         .resume_ttl_max_ms = limits.max_resume_ttl_ms,
         .recommended_think = Sampling.greedy,
         .recommended_plain = Sampling.greedy,
         .model_name = &name,
     } };
-    try std.testing.expectEqual(@as(usize, header_bytes + 165), serverFrameLen(hello_ack));
+    try std.testing.expectEqual(@as(usize, header_bytes + 166), serverFrameLen(hello_ack));
     try std.testing.expect(serverFrameLen(hello_ack) < max_server_frame_bytes);
     var buf: [max_server_frame_bytes]u8 = undefined;
     try std.testing.expectEqual(serverFrameLen(hello_ack), encodeServerMsg(hello_ack, 1, 0, &buf));
@@ -1561,6 +1751,44 @@ const open_greedy: GuardMsg = .{
 const open_p: GuardMsg = .{
     .client = .{ .session_open = .{ .sampling = Sampling.greedy, .system_prompt = "p" } },
 };
+const open_tools: GuardMsg = .{
+    .client = .{ .session_open = .{
+        .sampling = Sampling.greedy,
+        .system_prompt = "p",
+        .tools = "[]",
+    } },
+};
+const open_tools_len_at = header_bytes + Sampling.wire_bytes + 4 + 1;
+const tools_len_past = setU32(open_tools_len_at, 99);
+/// One record of the name "ab" and the content "c".
+const gen_results: GuardMsg = .{ .client = .{ .generate = .{
+    .max_tokens = 4,
+    .sampling = null,
+    .text = &.{ 2, 0, 0, 0, 'a', 'b', 1, 0, 0, 0, 'c' },
+    .tool_results = true,
+} } };
+/// The text length grows by one, and a zero byte follows the record.
+const results_tail: []const Patch = &.{
+    .{ .set = .{ .at = header_bytes + 5, .bytes = &le(u32, 12) } },
+    .{ .extend = 1 },
+};
+const hello_qwen: GuardMsg = .{ .server = .{ .hello_ack = .{
+    .protocol_version = protocol_version,
+    .max_seq = 1,
+    .max_sessions = 1,
+    .max_batch = 1,
+    .vocab_size = 1,
+    .eos_id = 0,
+    .think_mode = .on,
+    .think_budget = 0,
+    .tool_form = .qwen35_xml,
+    .resume_ttl_max_ms = 0,
+    .recommended_think = Sampling.greedy,
+    .recommended_plain = Sampling.greedy,
+    .model_name = "m",
+} } };
+/// The tool form byte follows the think budget.
+const tool_form_at = header_bytes + 2 + 4 + 2 + 2 + 4 + 4 + 1 + 4;
 const ping_msg: GuardMsg = .{ .client = .ping };
 const pong_msg: GuardMsg = .{ .server = .pong };
 const flags_at = header_bytes + 4;
@@ -1671,7 +1899,8 @@ test "guards: every refused frame returns its typed error, and every edge decode
         header("version 99", setU16(4, 99), error.BadVersion),
         header("version 2", setU16(4, 2), error.BadVersion),
         header("version 1", setU16(4, 1), error.BadVersion),
-        header("version 4", setU16(4, 4), error.BadVersion),
+        header("version 3", setU16(4, 3), error.BadVersion),
+        header("version 5", setU16(4, 5), error.BadVersion),
         header("unknown type", setU16(6, 0x7777), error.UnknownMsgType),
         header("frame too large", setU32(16, max_frame_payload_bytes + 1), error.FrameTooLarge),
         headerFor("resume with no session id", 0, lease_resume, &.{}, null),
@@ -1685,9 +1914,12 @@ test "guards: every refused frame returns its typed error, and every edge decode
         genFlags("think switch and open", think_switch_open, null),
         genFlags("think open alone", generate_flag_think_open, bad),
         genFlags("reseed without sampling", generate_flag_reseed, bad),
-        genFlags("flag bit 5", 1 << 5, bad),
-        genFlags("flag bit 6", 1 << 6, bad),
+        genFlags("tool results over a text that is no record", generate_flag_tool_results, bad),
+        genFlags("tools on", generate_flag_tools_on, null),
         genFlags("flag bit 7", 1 << 7, bad),
+        guard("tool results intact", gen_results, &.{}, null),
+        guard("tool results with a long name", gen_results, setU32(after_flags_at + 4, 9), bad),
+        guard("tool results with a trailing byte", gen_results, results_tail, bad),
         guard("sampling without reseed", gen_sampled, &.{}, null),
         guard("sampling with reseed", gen_reseeded, &.{}, null),
         guard("think budget at the bound", gen_budget, &.{}, null),
@@ -1698,7 +1930,12 @@ test "guards: every refused frame returns its typed error, and every edge decode
         // Payload shape.
         guard("cut session_open", open_greedy, &.{.{ .truncate = 3 }}, bad),
         guard("trailing byte", open_p, extend(1), bad),
-        guard("channel past the last", token_close_tag, setByte(header_bytes + 4, 4), bad),
+        guard("channel 6 decodes", token_close_tag, setByte(header_bytes + 4, 6), null),
+        guard("channel past the last", token_close_tag, setByte(header_bytes + 4, 7), bad),
+        guard("open with tools intact", open_tools, &.{}, null),
+        guard("open with a tool length past the payload", open_tools, tools_len_past, bad),
+        guard("hello_ack intact", hello_qwen, &.{}, null),
+        guard("hello_ack tool form past the last", hello_qwen, setByte(tool_form_at, 6), bad),
         guard("last error code decodes", err_cancelled, &.{}, null),
         guard("error code 0", err_cancelled, setU16(header_bytes, 0), bad),
         guard("error code past the last", err_cancelled, setU16(rp, error_code_past), bad),
@@ -1946,7 +2183,8 @@ fn genClientMsg(r: std.Random, size: u32, text: *[256]u8, pair_buf: *[256]u8) Cl
         .session_open => .{
             .session_open = .{
                 .sampling = genSampling(r),
-                .system_prompt = genBytes(r, text, size * 4),
+                .system_prompt = genBytes(r, text[0..128], size * 4),
+                .tools = genBytes(r, text[128..], size * 4),
             },
         },
         .session_clone => .{ .session_clone = .{ .sampling = genSampling(r) } },
@@ -1954,13 +2192,19 @@ fn genClientMsg(r: std.Random, size: u32, text: *[256]u8, pair_buf: *[256]u8) Cl
         .session_resume => .{ .session_resume = .{ .token = genToken(r) } },
         .generate => blk: {
             const sampling: ?Sampling = if (r.boolean()) genSampling(r) else null;
+            const tool_results = r.boolean();
             break :blk .{ .generate = .{
                 .max_tokens = 1 + r.uintLessThan(u32, std.math.maxInt(u32)),
                 .sampling = sampling,
-                .text = genBytes(r, text, size * 2),
+                .text = if (tool_results)
+                    genResults(r, text, pair_buf)
+                else
+                    genBytes(r, text, size * 2),
                 .think_open = if (r.boolean()) r.boolean() else null,
                 .think_budget = if (r.boolean()) r.uintAtMost(u32, limits.max_model_ctx) else null,
                 .reseed = sampling != null and r.boolean(),
+                .tool_results = tool_results,
+                .tools_on = r.boolean(),
             } };
         },
         .session_append => blk: {
@@ -1979,6 +2223,21 @@ fn genClientMsg(r: std.Random, size: u32, text: *[256]u8, pair_buf: *[256]u8) Cl
     };
 }
 
+/// The records of 1 to 4 tool results, with names and contents from `text`.
+fn genResults(r: std.Random, text: *[256]u8, out: *[256]u8) []const u8 {
+    var results: [4]ToolResult = undefined;
+    const n = 1 + r.uintLessThan(usize, results.len);
+    var used: usize = 0;
+    for (results[0..n]) |*res| {
+        res.name = genBytes(r, text[used..], 8);
+        used += res.name.len;
+        res.content = genBytes(r, text[used..], 16);
+        used += res.content.len;
+    }
+
+    return encodeToolResults(results[0..n], out);
+}
+
 fn genServerMsg(r: std.Random, size: u32, text: *[256]u8) ServerMsg {
     // Pick a random message kind and fill its fields.
     const tag = r.enumValue(std.meta.Tag(ServerMsg));
@@ -1993,6 +2252,7 @@ fn genServerMsg(r: std.Random, size: u32, text: *[256]u8) ServerMsg {
             .eos_id = r.int(u32),
             .think_mode = r.enumValue(ThinkMode),
             .think_budget = r.int(u32),
+            .tool_form = r.enumValue(ToolForm),
             .resume_ttl_max_ms = r.uintAtMost(u32, limits.max_resume_ttl_ms),
             .recommended_think = genSampling(r),
             .recommended_plain = genSampling(r),
@@ -2001,7 +2261,7 @@ fn genServerMsg(r: std.Random, size: u32, text: *[256]u8) ServerMsg {
         .session_opened => .{ .session_opened = .{ .kv_pos = r.int(u32) } },
         .token => .{ .token = .{
             .token_id = r.int(u32),
-            .channel = @enumFromInt(r.uintAtMost(u8, @intFromEnum(wire_channel_last))),
+            .channel = r.enumValue(Channel),
             .text = genBytes(r, text, @min(size * 4, limits.max_token_text_bytes)),
         } },
         .done => .{ .done = .{

@@ -470,9 +470,15 @@ fn turnChannel(open: bool, token: u32, close_id: u32) protocol.Channel {
     return if (token == close_id) .close_tag else .reasoning;
 }
 
-/// The channel that the version 3 wire carries.
+/// The channel that the version 3 wire carries. That reader folds markup into content and knows
+/// no call.
 fn wireV3(c: protocol.Channel) protocol.Channel {
-    return protocol.wireChannelV3(c);
+    std.debug.assert(c != .call_tag);
+    std.debug.assert(c != .call);
+
+    const out: protocol.Channel = if (c == .markup) .content else c;
+    std.debug.assert(@intFromEnum(out) <= @intFromEnum(protocol.Channel.close_tag));
+    return out;
 }
 
 const test_configs = [_]ReplyTags{

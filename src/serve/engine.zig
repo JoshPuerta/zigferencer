@@ -695,7 +695,10 @@ pub fn acceptNext(listener: *net.Server, io: Io) ?net.Stream {
 /// wire.
 pub fn freeRequestText(gpa: Allocator, req: Request) void {
     switch (req.body) {
-        .session_open => |m| gpa.free(m.system_prompt),
+        .session_open => |m| {
+            gpa.free(m.system_prompt);
+            gpa.free(m.tools);
+        },
         .generate => |m| {
             gpa.free(m.text);
             gpa.free(m.plain);

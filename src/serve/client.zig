@@ -32,6 +32,12 @@
 //! request id of its `generate`, unless the turn ends first. A cancel on an idle session produces
 //! no frame. An unknown session produces an `err` frame under the returned request id.
 //!
+//! Tools. `openSessionWith` sends a tool list, `TurnOptions.tools_on` turns the tools on for a
+//! turn, and `generateResults` sends the results of the calls. A `CallCollector` hook gathers the
+//! call bodies of a turn, and `parseCall` gives the name and the JSON arguments of each, with the
+//! tool form of `hello_ack`. A family that writes a call as the whole reply (`llama_json`) writes
+//! no call tag, so its caller parses the reply text.
+//!
 //! Collected turns. `collectTurn` fills `ids_out` and `text_out` each as far as it fits, and
 //! `n_tokens` and `text_total` stay the true totals. Once `hello` has run, the text of the
 //! end-of-sequence token is not copied, and its id still lands in `ids_out`.
@@ -44,6 +50,7 @@ const protocol = @import("protocol.zig");
 const zmtp = @import("zmtp.zig");
 const limits = @import("../core/limits.zig");
 const timed_stream = @import("timed_stream.zig");
+const tool_form = @import("../core/tool_form.zig");
 
 const log = std.log.scoped(.serve_client);
 
@@ -63,6 +70,95 @@ pub const Event = struct {
     header: protocol.Header,
     msg: protocol.ServerMsg,
 };
+
+pub const ToolForm = protocol.ToolForm;
+pub const CallText = tool_form.CallText;
+pub const ParsedCall = tool_form.ParsedCall;
+pub const ParseCallError = tool_form.ParseError || error{ToolsUnusable};
+
+/// The call bodies of one turn, the token hook of `collectTurnWith`. A call tag opens a call and
+/// the next one closes it. The markup before the open tag is the header of the call when the
+/// form writes the name there (`inkling_json`). The hook cannot fail, so it keeps its first
+/// failure, and `calls` returns it.
+pub const CallCollector = struct {
+    arena: Allocator,
+    form: ToolForm,
+    texts: std.ArrayList(CallText) = .empty,
+    body: std.ArrayList(u8) = .empty,
+    markup: std.ArrayList(u8) = .empty,
+    header: ?[]const u8 = null,
+    in_call: bool = false,
+    failure: ?Failure = null,
+
+    pub const Failure = error{ OutOfMemory, TooManyCalls };
+
+    pub fn onToken(self: *CallCollector, _: u32, channel: protocol.Channel, text: []const u8) void {
+        if (self.failure != null) return;
+        self.take(channel, text) catch |err| {
+            self.failure = err;
+        };
+    }
+
+    /// The calls of the turn. A call that stays open at the end is no call.
+    pub fn calls(self: *const CallCollector) Failure![]const CallText {
+        if (self.failure) |err| return err;
+        std.debug.assert(self.texts.items.len <= limits.openai_max_tool_calls);
+
+        return self.texts.items;
+    }
+
+    fn take(self: *CallCollector, channel: protocol.Channel, text: []const u8) Failure!void {
+        if (channel != .markup and channel != .call_tag) {
+            self.markup.clearRetainingCapacity();
+        }
+
+        switch (channel) {
+            .markup => try self.markup.appendSlice(self.arena, text),
+            .call => {
+                std.debug.assert(self.in_call);
+                try self.body.appendSlice(self.arena, text);
+            },
+            .call_tag => if (self.in_call) {
+                if (self.texts.items.len == limits.openai_max_tool_calls) return error.TooManyCalls;
+                self.in_call = false;
+                try self.texts.append(self.arena, .{
+                    .body = try self.arena.dupe(u8, self.body.items),
+                    .header = self.header,
+                });
+            } else {
+                self.in_call = true;
+                self.body.clearRetainingCapacity();
+                self.header = if (self.form == .inkling_json)
+                    try self.arena.dupe(u8, self.markup.items)
+                else
+                    null;
+                self.markup.clearRetainingCapacity();
+            },
+            .content, .reasoning, .open_tag, .close_tag => {},
+        }
+    }
+};
+
+/// The name and the JSON arguments of one call, for the tool list that the session opened with.
+/// Every allocation goes to `arena`.
+pub fn parseCall(
+    arena: Allocator,
+    form: ToolForm,
+    call: CallText,
+    tools_json: []const u8,
+) ParseCallError!ParsedCall {
+    std.debug.assert(form != .none);
+
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, tools_json, .{}) catch |err| {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ToolsUnusable,
+        };
+    };
+    if (value != .array) return error.ToolsUnusable;
+
+    return tool_form.parseCall(form, arena, call, value.array.items);
+}
 
 /// A fixed-size copy of a borrowed `Event`, for a caller that hands frames across tasks.
 pub const OwnedEvent = struct {
@@ -364,6 +460,8 @@ pub const Client = struct {
         eos_id: u32,
         think_mode: protocol.ThinkMode,
         think_budget: u32,
+        /// The call syntax of the model. `none` is a model with no call tags.
+        tool_form: ToolForm,
         /// The longest lease a keep gets. 0 is resumption off.
         resume_ttl_max_ms: u32,
         recommended_think: protocol.Sampling,
@@ -438,10 +536,25 @@ pub const Client = struct {
         system_prompt: []const u8,
         sampling: protocol.Sampling,
     ) ReplyError!Opened {
-        _ = self.send(
-            .{ .session_open = .{ .sampling = sampling, .system_prompt = system_prompt } },
-            0,
-        ) catch |err| return self.sendFailed(err);
+        return self.openSessionWith(system_prompt, sampling, "");
+    }
+
+    /// `openSessionInfo` with a tool list: a JSON array of tools in the OpenAI form, or empty.
+    /// The prompt and the list share `protocol.system_prompt_bytes_max`.
+    pub fn openSessionWith(
+        self: *Client,
+        system_prompt: []const u8,
+        sampling: protocol.Sampling,
+        tools_json: []const u8,
+    ) ReplyError!Opened {
+        std.debug.assert(system_prompt.len + tools_json.len <= protocol.system_prompt_bytes_max);
+
+        const open: protocol.ClientMsg = .{ .session_open = .{
+            .sampling = sampling,
+            .system_prompt = system_prompt,
+            .tools = tools_json,
+        } };
+        _ = self.send(open, 0) catch |err| return self.sendFailed(err);
         const ev = try self.nextReply();
         if (self.recordErr(ev.msg)) return error.ServerError;
         if (ev.msg != .session_opened) return error.UnexpectedReply;
@@ -555,6 +668,8 @@ pub const Client = struct {
         think_open: ?bool = null,
         /// Think tokens before the forced close, at most `limits.max_model_ctx`. 0 is unbounded.
         think_budget: ?u32 = null,
+        /// Let the model call a tool in this turn.
+        tools_on: bool = false,
     };
 
     /// `generate` with every per-turn field of the wire. A text past
@@ -571,6 +686,37 @@ pub const Client = struct {
         if (opts.reseed) std.debug.assert(opts.sampling != null);
         if (text.len > protocol.generate_text_bytes_max) return error.TextTooLong;
 
+        return self.sendTurn(session_id, text, false, opts);
+    }
+
+    /// Send the results of the calls of the last reply as a turn. The records must fit one frame.
+    pub fn generateResults(
+        self: *Client,
+        session_id: u32,
+        results: []const protocol.ToolResult,
+        opts: TurnOptions,
+    ) GenerateError!u32 {
+        std.debug.assert(results.len >= 1);
+        std.debug.assert(results.len <= limits.openai_max_tool_calls);
+
+        const bytes = protocol.toolResultsBytes(results);
+        if (bytes > protocol.generate_text_bytes_max) return error.TextTooLong;
+        std.debug.assert(bytes <= self.pair_buf.len);
+
+        const text = protocol.encodeToolResults(results, self.pair_buf);
+        return self.sendTurn(session_id, text, true, opts);
+    }
+
+    fn sendTurn(
+        self: *Client,
+        session_id: u32,
+        text: []const u8,
+        tool_results: bool,
+        opts: TurnOptions,
+    ) GenerateError!u32 {
+        std.debug.assert(opts.max_tokens > 0);
+        std.debug.assert(text.len <= protocol.generate_text_bytes_max);
+
         return self.send(.{ .generate = .{
             .max_tokens = opts.max_tokens,
             .sampling = opts.sampling,
@@ -578,6 +724,8 @@ pub const Client = struct {
             .think_open = opts.think_open,
             .think_budget = opts.think_budget,
             .reseed = opts.reseed,
+            .tool_results = tool_results,
+            .tools_on = opts.tools_on,
         } }, session_id);
     }
 
@@ -761,6 +909,7 @@ pub const Client = struct {
             .eos_id = m.eos_id,
             .think_mode = m.think_mode,
             .think_budget = m.think_budget,
+            .tool_form = m.tool_form,
             .resume_ttl_max_ms = m.resume_ttl_max_ms,
             .recommended_think = m.recommended_think,
             .recommended_plain = m.recommended_plain,
@@ -1057,4 +1206,66 @@ test "generateWith: a text past the frame bound is refused before any frame goes
         .think_open = true,
         .think_budget = 1,
     }));
+}
+
+test "CallCollector gathers each call body, with the Inkling name as its header" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const Sent = struct { channel: protocol.Channel, text: []const u8 };
+    const qwen_body = "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n" ++
+        "</function>\n";
+    const qwen = [_]Sent{
+        .{ .channel = .content, .text = "Let me check." },
+        .{ .channel = .call_tag, .text = "<tool_call>" },
+        .{ .channel = .call, .text = qwen_body[0..9] },
+        .{ .channel = .call, .text = qwen_body[9..] },
+        .{ .channel = .call_tag, .text = "</tool_call>" },
+        .{ .channel = .markup, .text = "<think>" },
+    };
+    var collector: CallCollector = .{ .arena = arena, .form = .qwen35_xml };
+    for (qwen) |t| {
+        collector.onToken(1, t.channel, t.text);
+    }
+    const qwen_calls = try collector.calls();
+    try std.testing.expectEqual(@as(usize, 1), qwen_calls.len);
+    try std.testing.expectEqualStrings(qwen_body, qwen_calls[0].body);
+    try std.testing.expect(qwen_calls[0].header == null);
+
+    const tools =
+        \\[{"type": "function", "function": {"name": "get_weather",
+        \\"parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]
+    ;
+    const parsed = try parseCall(arena, .qwen35_xml, qwen_calls[0], tools);
+    try std.testing.expectEqualStrings("get_weather", parsed.name);
+    try std.testing.expectEqualStrings("{\"city\":\"Paris\"}", parsed.arguments_json);
+    const not_list = parseCall(arena, .qwen35_xml, qwen_calls[0], "{}");
+    try std.testing.expectError(error.ToolsUnusable, not_list);
+
+    // The Inkling header is the markup between the end of the text and the call tag.
+    const inkling = [_]Sent{
+        .{ .channel = .content, .text = "ok" },
+        .{ .channel = .markup, .text = "" },
+        .{ .channel = .markup, .text = "get_weather" },
+        .{ .channel = .call_tag, .text = "" },
+        .{ .channel = .call, .text = "{\"name\": \"get_weather\"}" },
+        .{ .channel = .call_tag, .text = "" },
+    };
+    var ink: CallCollector = .{ .arena = arena, .form = .inkling_json };
+    for (inkling) |t| {
+        ink.onToken(1, t.channel, t.text);
+    }
+    const ink_calls = try ink.calls();
+    try std.testing.expectEqual(@as(usize, 1), ink_calls.len);
+    try std.testing.expectEqualStrings("get_weather", ink_calls[0].header.?);
+
+    // A call past the cap is a failure that the collector keeps.
+    var many: CallCollector = .{ .arena = arena, .form = .qwen35_xml };
+    for (0..limits.openai_max_tool_calls + 1) |_| {
+        many.onToken(1, .call_tag, "");
+        many.onToken(1, .call, "x");
+        many.onToken(1, .call_tag, "");
+    }
+    try std.testing.expectError(error.TooManyCalls, many.calls());
 }

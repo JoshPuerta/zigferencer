@@ -288,6 +288,7 @@ fn readerLoop(engine: anytype, conn: anytype) void {
         const message = conn.ext.payload_buf[0..@intCast(head.size)];
         r.interface.readSliceAll(message) catch return;
         const h = protocol.decodeHeader(message[0..protocol.header_bytes]) catch |e| {
+            if (e == error.BadVersion) return refuseVersion(engine, conn, message);
             return fatalFrame(engine, conn, decodeErrorCode(e), @errorName(e));
         };
         const payload = message[protocol.header_bytes..];
@@ -345,6 +346,19 @@ fn fatalFrame(engine: anytype, conn: anytype, code: protocol.ErrorCode, detail: 
     }
 
     dropInputAfterFatal(engine, conn);
+}
+
+/// A client of another wire version gets the version of this server in the detail, and the log
+/// names the version of the client.
+fn refuseVersion(engine: anytype, conn: anytype, message: []const u8) void {
+    std.debug.assert(message.len >= protocol.header_bytes);
+
+    const version = std.mem.readInt(u16, message[4..6], .little);
+    std.debug.assert(version != protocol.protocol_version);
+    log.info("frame: conn {d} speaks protocol version {d}, this server speaks version {d}", .{
+        engine.connId(conn), version, protocol.protocol_version,
+    });
+    fatalFrame(engine, conn, .unsupported_version, protocol.version_refused_detail);
 }
 
 fn decodeErrorCode(e: protocol.DecodeError) protocol.ErrorCode {
@@ -426,19 +440,29 @@ fn toRequest(
         .stats => .stats,
         .ping => .ping,
         .shutdown => .shutdown,
-        .session_open => |m| .{ .session_open = .{
-            .sampling = m.sampling,
-            .system_prompt = try gpa.dupe(u8, m.system_prompt),
-        } },
+        .session_open => |m| blk: {
+            const system_prompt = try gpa.dupe(u8, m.system_prompt);
+            errdefer gpa.free(system_prompt);
+            break :blk .{ .session_open = .{
+                .sampling = m.sampling,
+                .system_prompt = system_prompt,
+                .tools = try gpa.dupe(u8, m.tools),
+            } };
+        },
         .session_clone => |m| .{ .session_clone = .{ .sampling = m.sampling } },
-        .generate => |m| .{ .generate = .{
-            .max_tokens = m.max_tokens,
-            .sampling = m.sampling,
-            .text = try gpa.dupe(u8, m.text),
-            .think_open = m.think_open,
-            .think_budget = m.think_budget,
-            .reseed = m.reseed,
-        } },
+        .generate => |m| .{
+            .generate = .{
+                .max_tokens = m.max_tokens,
+                .sampling = m.sampling,
+                .text = try gpa.dupe(u8, m.text),
+                .think_open = m.think_open,
+                .think_budget = m.think_budget,
+                .reseed = m.reseed,
+                // A binary turn asks for every call of the cap of the model.
+                .tools = .{ .on = m.tools_on },
+                .tool_results = m.tool_results,
+            },
+        },
         .session_keep => |m| .{ .session_keep = .{ .ttl_ms = m.ttl_ms } },
         .session_resume => |m| .{ .session_resume = .{ .token = m.token } },
         .session_append => |m| .{ .session_append = .{
@@ -470,6 +494,7 @@ fn encodeMessage(ev: *const OutEvent, frame: []u8) usize {
             .eos_id = m.eos_id,
             .think_mode = m.think_mode,
             .think_budget = m.think_budget,
+            .tool_form = m.tool_form,
             .resume_ttl_max_ms = m.resume_ttl_max_ms,
             .recommended_think = m.recommended_think,
             .recommended_plain = m.recommended_plain,

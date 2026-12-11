@@ -5,7 +5,9 @@
 //! to stderr.
 //!
 //! Shades. The server marks the think tags on the channel of each token event, so the client needs
-//! no tag text. A tag prints nothing. Think text never enters the transcript.
+//! no tag text. A tag prints nothing. Think text never enters the transcript. The client turns no
+//! tools on, so a call tag, a call body, and markup are structure of the reply. They print nothing
+//! and never enter the transcript.
 
 const std = @import("std");
 const Io = std.Io;
@@ -100,22 +102,21 @@ pub const ThinkView = struct {
     /// The shade after the last event, for the bytes a turn end flushes.
     last: Shade = .reply,
 
-    /// The shade of one event. A tag prints nothing.
+    /// The shade of one event. A tag prints nothing. Structure keeps the shade of the bytes that
+    /// a turn end flushes.
     pub fn step(v: *ThinkView, channel: protocol.Channel) Shade {
         switch (channel) {
             .content => v.last = .reply,
             .reasoning => v.last = .think,
             .open_tag => v.last = .think,
             .close_tag => v.last = .reply,
-            // The decoder of the wire refuses a channel that only the server holds.
-            .call_tag, .call, .markup => unreachable,
+            .call_tag, .call, .markup => {},
         }
 
         return switch (channel) {
             .content => .reply,
             .reasoning => .think,
-            .open_tag, .close_tag => .tag,
-            .call_tag, .call, .markup => unreachable,
+            .open_tag, .close_tag, .call_tag, .call, .markup => .tag,
         };
     }
 };
@@ -719,6 +720,32 @@ fn feed(shades: *ReplyShades, pieces: []const Piece) void {
     }
 
     shades.onToken(shades.eos_id, .content, "<eos>");
+}
+
+test "ReplyShades: a call, its tags, and markup print nothing and stay out of the transcript" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var shades: ReplyShades = try .init(arena_state.allocator(), 64, 7);
+    feed(&shades, &.{
+        .{ .text = "Hi " },
+        .{ .text = "<tool_call>", .channel = .call_tag },
+        .{ .text = "{}", .channel = .call },
+        .{ .text = "</tool_call>", .channel = .call_tag },
+        .{ .text = "<think>", .channel = .markup },
+        .{ .text = "ok" },
+    });
+    const text = "Hi <tool_call>{}</tool_call><think>ok";
+    try std.testing.expectEqual(text.len, shades.total);
+    try expectShades(&shades, text, "G(Hi )G(ok)");
+
+    const t = try std.testing.allocator.create(Transcript);
+    defer std.testing.allocator.destroy(t);
+    t.init();
+    t.begin("q");
+    shades.record(t, text);
+    _ = t.finish(1);
+    try std.testing.expectEqualStrings("Hi ok", t.reply(0));
 }
 
 test "ThinkView: the channels split the events into reply and think shades" {

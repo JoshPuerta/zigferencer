@@ -41,6 +41,11 @@
 //! model file. A control token frame carries its id and no text. The reply text and the kept reply
 //! hold the text of every other token, a user-defined tag included.
 //!
+//! Tools. A Qwen session opens with a tool list, a turn with the tools on streams a call that the
+//! reference client parses, and a turn of results follows it. The test checks the shape, never the
+//! skill of the model. A client of an older wire version gets `unsupported_version` with the
+//! version of the server, and no model file is needed for that.
+//!
 //! Skips. Every test over a model returns `error.SkipZigTest` when no fixture exists. The unix
 //! transport test skips on a target with no unix sockets.
 
@@ -1376,6 +1381,110 @@ test "thinking on the qwen CPU runner: the echo, the budget, the forced close, t
     }
 }
 
+// -- tools ------------------------------------------------------------------
+
+const weather_tools =
+    \\[{"type": "function", "function": {"name": "get_weather",
+    \\"description": "Get the current weather in a city.",
+    \\"parameters": {"type": "object", "properties": {"city": {"type": "string",
+    \\"description": "The name of the city."}}, "required": ["city"]}}}]
+;
+
+/// The window of the tool test: the tool section of the system block, the turn, and the results.
+const tools_window: u32 = 1024;
+
+test "tools on the qwen CPU runner: a tool list, a parsed call, then a turn of results" {
+    var h = try harness.QwenHarness.boot(
+        std.testing.allocator,
+        std.testing.io,
+        .tcp,
+        .{ .window = tools_window, .kind = .{ .chatml_qwen = .none } },
+    );
+    defer h.deinit();
+
+    var client = try h.connect();
+    defer client.deinit();
+    defer h.stop(&client);
+
+    const info = try client.hello();
+    try std.testing.expectEqual(protocol.ToolForm.qwen35_xml, info.tool_form);
+    const plain = try client.openSessionInfo("", protocol.Sampling.greedy);
+    const opened = try client.openSessionWith("", protocol.Sampling.greedy, weather_tools);
+    // The tool section fills the system block.
+    try std.testing.expectEqual(@as(u32, 0), plain.kv_pos);
+    try std.testing.expect(opened.kv_pos > 100);
+
+    _ = try client.generateWith(opened.id, "What is the weather in Paris right now?", .{
+        .max_tokens = 64,
+        .tools_on = true,
+    });
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    var collector: zigferencer.serve_client.CallCollector = .{
+        .arena = arena,
+        .form = info.tool_form,
+    };
+    var ids: [64]u32 = undefined;
+    var text: [1024]u8 = undefined;
+    const turn = try client.collectTurnWith(&ids, &text, &collector);
+    try std.testing.expectEqual(protocol.FinishReason.eos, turn.finish_reason);
+
+    // One call: its name is a declared tool, and its arguments are a JSON object.
+    const calls = try collector.calls();
+    try std.testing.expectEqual(@as(usize, 1), calls.len);
+    const parseCall = zigferencer.serve_client.parseCall;
+    const call = try parseCall(arena, info.tool_form, calls[0], weather_tools);
+    try std.testing.expectEqualStrings("get_weather", call.name);
+    const json = call.arguments_json;
+    const arguments = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+    try std.testing.expect(arguments == .object);
+    try std.testing.expect(arguments.object.get("city") != null);
+
+    // The results turn renders after the reply and answers in content.
+    _ = try client.generateResults(opened.id, &.{
+        .{ .name = "get_weather", .content = "{\"temp_c\": 21, \"sky\": \"clear\"}" },
+    }, .{ .max_tokens = 16, .tools_on = true });
+    var after: zigferencer.serve_client.CallCollector = .{ .arena = arena, .form = info.tool_form };
+    const answer = try client.collectTurnWith(&ids, &text, &after);
+    try std.testing.expect(answer.kv_pos > turn.kv_pos);
+    try std.testing.expect(answer.gen_tokens >= 1);
+}
+
+test "tool results before any reply and a tool list that is no list of tools are forbidden" {
+    var h = try harness.QwenHarness.boot(
+        std.testing.allocator,
+        std.testing.io,
+        .tcp,
+        .{ .window = tools_window, .kind = .{ .chatml_qwen = .none } },
+    );
+    defer h.deinit();
+
+    var client = try h.connect();
+    defer client.deinit();
+    defer h.stop(&client);
+
+    _ = try client.hello();
+    const sid = try client.openSession("", protocol.Sampling.greedy);
+    _ = try client.generateResults(sid, &.{.{ .name = "f", .content = "1" }}, .{ .max_tokens = 4 });
+    var ids: [4]u32 = undefined;
+    var text: [64]u8 = undefined;
+    try std.testing.expectError(error.ServerError, client.collectTurn(&ids, &text));
+    try std.testing.expectEqual(protocol.ErrorCode.forbidden, client.last_error.?.code);
+    try std.testing.expectEqualStrings(
+        "tool results need a reply before them",
+        client.last_error.?.detail(),
+    );
+
+    // A list that is no JSON array of tools refuses the open.
+    try std.testing.expectError(
+        error.ServerError,
+        client.openSessionWith("", protocol.Sampling.greedy, "{}"),
+    );
+    try std.testing.expectEqual(protocol.ErrorCode.forbidden, client.last_error.?.code);
+}
+
 // -- control tokens ---------------------------------------------------------
 
 const FakePool = zigferencer.session.Sessions(harness.FakeRunner);
@@ -1478,4 +1587,59 @@ test "a control token frame carries its id and no text, and the kept reply holds
 
 fn runFakeServer(server: *FakeServer) void {
     server.run() catch {};
+}
+
+test "a client of the version 3 wire gets unsupported_version with the version of the server" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const vocab = try harness.controlVocab(arena);
+    const codec: event.Codec = .{
+        .vocab = &vocab,
+        .kind = .none,
+        .pieces = try zigferencer.codec_parts.buildPieces(arena, &vocab),
+        .eos_id = vocab.eos_id,
+    };
+    var runner: harness.FakeRunner = .{
+        .n_slots = 1,
+        .max_seq = 16,
+        .logits = try arena.alloc(f32, vocab.tokens.len),
+    };
+    @memset(runner.logits, 0);
+    var pool = try FakePool.init(arena, &runner);
+    var server = try FakeServer.init(arena, gpa, io, &pool, &codec, .{
+        .max_sessions = 1,
+        .max_batch = 1,
+        .max_seq = 16,
+        .max_step_rows = 1,
+        .allow_shutdown = true,
+        .model_name = "fake",
+        .vocab_size = @intCast(vocab.tokens.len),
+        .eos_id = vocab.eos_id,
+    }, .{ .tcp = .{} });
+    var run_future = try io.concurrent(runFakeServer, .{&server});
+    defer server.stopFromOwner(&run_future);
+
+    var client = try Client.connectTcp(gpa, io, server.boundAddress());
+    defer client.deinit();
+
+    // A hello frame with version 3 in its header.
+    const zmtp = zigferencer.serve_zmtp;
+    var frame: [zmtp.long_head_bytes + protocol.header_bytes]u8 = undefined;
+    const body = frame[zmtp.long_head_bytes..];
+    const n = protocol.encodeClientMsg(.hello, 1, 0, body);
+    std.mem.writeInt(u16, body[4..6], 3, .little);
+    const head_len = zmtp.encodeFrameHead(n, false, frame[0..zmtp.long_head_bytes]);
+    try client.writer.interface.writeAll(frame[0..head_len]);
+    try client.writer.interface.writeAll(body[0..n]);
+    try client.writer.interface.flush();
+
+    const ev = try client.next();
+    try std.testing.expect(ev.msg == .err);
+    try std.testing.expectEqual(protocol.ErrorCode.unsupported_version, ev.msg.err.code);
+    try std.testing.expectEqualStrings(protocol.version_refused_detail, ev.msg.err.detail);
+    try std.testing.expect(std.mem.endsWith(u8, ev.msg.err.detail, "version 4"));
 }

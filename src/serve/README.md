@@ -347,16 +347,19 @@ SmolLM2, Qwen3.5, and Llama-3.1 files that token is a control token, so its fram
 `hello` records its id, `collectTurn` skips its text, and a client that renders text skips the
 token whose id equals `eos_id` from `hello_ack`.
 
-The wire is `protocol_version` 3. The server refuses a header of any other version, version 2
-included, with `unsupported_version` and closes the connection. Each `token` frame carries a channel
-byte: 0 content, 1 reasoning, 2 the open tag of a think block, 3 its close tag. A tag keeps its
-text, so a client that ignores the channel prints the same bytes. A tag outside every block and the
-block structure of a model that opens its own blocks carry channel 0. `done` counts the reasoning
-tokens. `hello_ack` names the think mode of the server (0 no tags, 1 off, 2 on) and the think budget
-(0 is unbounded). It also names `resume_ttl_max_ms`, the longest lease (0 is resumption off). It
-also carries two card entries, `recommended_think` and `recommended_plain`. They hold the sampling
-that the model card recommends for a turn inside the think block and for a turn outside it. A model
-with no card values gets greedy. A client picks the entry of the mode of each turn.
+The wire is `protocol_version` 4. The server refuses a header of any other version, version 3
+included, with `unsupported_version` and a detail that names version 4, and closes the connection.
+Each `token` frame carries a channel byte: 0 content, 1 reasoning, 2 the open tag of a think block,
+3 its close tag, 4 a call tag, 5 a call body, 6 markup. A tag keeps its text, so a client that
+ignores the channel prints the same bytes. A tag outside every block and the block structure of a
+model that opens its own blocks carry channel 6. `done` counts the reasoning tokens. `hello_ack`
+names the think mode of the server (0 no tags, 1 off, 2 on) and the think budget (0 is unbounded).
+It also names the tool form, the syntax of a call body: 0 none, 1 `qwen35_xml`, 2 `bonsai_xml`,
+3 `qwen4_xml`, 4 `llama_json`, 5 `inkling_json`. It also names `resume_ttl_max_ms`, the longest
+lease (0 is resumption off). It also carries two card entries, `recommended_think` and
+`recommended_plain`. They hold the sampling that the model card recommends for a turn inside the
+think block and for a turn outside it. A model with no card values gets greedy. A client picks the
+entry of the mode of each turn.
 
 `Sampling` is 36 bytes. It carries a presence penalty in [-2, 2], a repetition
 penalty in (0, 2], and a min_p in [0, 1]. The identity values are 0, 1, and 0.
@@ -366,7 +369,7 @@ the detail `frequency_penalty is not supported`, changes nothing, and the
 connection lives. A value out of range or NaN is `malformed_frame`, like every
 other guard. The server never drops the field.
 
-The flags byte of `generate` holds five bits. Bit 0 says that a sampling block
+The flags byte of `generate` holds seven bits. Bit 0 says that a sampling block
 follows. Bit 1 says that the turn carries a think switch, and bit 2 is its
 value: 1 opens the turn inside the think block, or lets a model that opens its own blocks
 reason. Bit 3 says that a `u32` think
@@ -375,7 +378,15 @@ at most `limits.max_model_ctx`. A request budget replaces the server value for
 that turn only. Bit 4 restarts the sampling stream of the session at the seed
 of the sampling block, so a turn replays. Without bit 4 the server ignores
 that seed, and the stream of the session continues. Bit 2 without bit 1, bit 4
-without bit 0, and any of bits 5 to 7 are malformed. A refused `generate`
+without bit 0, and bit 7 are malformed. Bit 5 says that the text holds tool results: 1 to 16
+(`limits.openai_max_tool_calls`) records of `u32` name length, name, `u32` result length, result.
+A text that is not whole records is malformed. Bit 6 turns the tools on for the turn, so a call
+streams on channels 4 and 5. A `session_open` payload ends with a `u32` length and a tool list, a
+JSON array of tools in the OpenAI form. The server renders the list into the system block, and
+the results after the last reply. A list on a model with no call tags, a list that is no array of
+tools, and results before the first reply get `err` with `forbidden`. The Llama-3.1 template
+writes its tools into the first user message, so a list at the open on that model gets
+`forbidden` too. A refused `generate`
 leaves the sampling of the session unchanged. On a
 model with no think tags, a switch that opens the block or any budget gets
 `err` with `forbidden`. A switch that keeps the block closed passes, because it
@@ -390,9 +401,9 @@ against a live server in `tests/serve_integration_test.zig`.
 | Wire verb | Client method | Family | Terminal message |
 | --- | --- | --- | --- |
 | `hello` | `hello` | terminal-wait | `hello_ack` |
-| `session_open` | `openSession`, or `openSessionInfo` for the `kv_pos` too | terminal-wait | `session_opened` |
+| `session_open` | `openSession`, `openSessionInfo` for the `kv_pos` too, or `openSessionWith` for a tool list | terminal-wait | `session_opened` |
 | `session_clone` | `cloneSession`, or `cloneSessionInfo` for the `kv_pos` too | terminal-wait | `session_opened`, the new id in the header |
-| `generate` | `generate`, then `next` per frame, `collectTurn`, or `collectTurnWith` for a hook per token | send-only | `done` |
+| `generate` | `generate`, `generateWith`, or `generateResults` for tool results, then `next` per frame, `collectTurn`, or `collectTurnWith` for a hook per token | send-only | `done` |
 | `session_append` | `append`, or `sendAppend` then `next` | terminal-wait | `appended` with the position after each pair, or `err`. A `turn_too_long` refusal feeds no pair. A `cancel` during the append gives `err` with `cancelled`, and the fed rows stay, so the client closes the session |
 | `cancel` | `cancel` | send-only | the turn's `done` with `cancelled`, under the request id of the `generate`. A cancel on an idle session or on a session in its opening prefill produces no frame, so a turn of that session must be in flight |
 | `session_close` | `closeSession` | terminal-wait | `session_closed`. Frames of an in-flight turn drain first, and the method skips them |
@@ -411,7 +422,9 @@ A `done` frame ends every turn with one of four finish reasons: `eos`, `max_toke
 `turn_too_long` detail with `protocol.turn_too_long_fmt` and `protocol.system_too_long_fmt`.
 
 `generateWith` sends a `generate` with every per-turn field: the sampling
-block, the think switch, and the think budget.
+block, the think switch, the think budget, and the tools switch. A `CallCollector` hook of
+`collectTurnWith` gathers the call bodies of a turn, and `parseCall` gives the name and the JSON
+arguments of each call.
 
 `session_keep{u32 ttl_ms}` keeps a session past a drop of this connection. The grant is `min(ttl_ms,
 resume_ttl_max_ms)`. The `kept` reply is 40 bytes: the `u32` grant, then a 16-byte token. A grant of
