@@ -20,6 +20,10 @@
 //! field completes it. An error after the head becomes one error event and then the `[DONE]`
 //! event, the llama.cpp shape. It never reads as a finish.
 //!
+//! Reply. `ReplyFold` folds the channel of each token event into the reply fields. A stream with
+//! `stream_options.include_usage` sends the usage chunk after the finish chunk and before the
+//! `[DONE]` event.
+//!
 //! Stop. A request with stop strings passes the reply text through `StopMatcher` first. The
 //! matcher holds back a tail that can still start a stop string, and the UTF-8 hold acts on what it
 //! releases. So no emitted byte belongs to a later match, and no chunk ends inside a codepoint. A
@@ -63,7 +67,7 @@ const chat = @import("../../core/chat.zig");
 const limits = @import("../../core/limits.zig");
 const types = @import("types.zig");
 const map = @import("map.zig");
-const reasoning_split = @import("reasoning_split.zig");
+const reply_fold = @import("reply_fold.zig");
 const stop_matcher = @import("stop_matcher.zig");
 const RawCodec = @import("raw_codec.zig").RawCodec;
 
@@ -103,6 +107,10 @@ const TurnInput = struct {
     think_on: bool,
     /// Null takes the server budget.
     think_budget: ?u32,
+    /// The reply omits the reasoning text.
+    exclude_reasoning: bool,
+    /// A stream ends with a usage chunk.
+    include_usage: bool,
     /// The stop strings of the request, in the request arena.
     stop: []const []const u8,
 };
@@ -203,13 +211,11 @@ const BufSink = struct {
     content: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
 
-    fn onPiece(self: *BufSink, field: reasoning_split.Field, piece: []const u8) !void {
-        const buf = switch (field) {
-            .content => &self.content,
-            .reasoning => &self.reasoning,
-        };
-
-        try buf.appendSlice(self.arena, piece);
+    fn onPiece(self: *BufSink, out: reply_fold.Out) !void {
+        switch (out) {
+            .content => |piece| try self.content.appendSlice(self.arena, piece),
+            .reasoning => |piece| try self.reasoning.appendSlice(self.arena, piece),
+        }
     }
 };
 
@@ -224,9 +230,13 @@ const SseSink = struct {
     body: ?http.BodyWriter = null,
     pending: [4]u8 = undefined,
     pending_len: usize = 0,
-    pending_field: reasoning_split.Field = .content,
+    pending_field: reply_fold.Field = .content,
 
-    fn onPiece(self: *SseSink, field: reasoning_split.Field, piece: []const u8) !void {
+    fn onPiece(self: *SseSink, out: reply_fold.Out) !void {
+        const field = std.meta.activeTag(out);
+        const piece = switch (out) {
+            inline else => |text| text,
+        };
         // A think tag ends the field, so a held tail can never complete. Drop it.
         if (field != self.pending_field) {
             self.pending_len = 0;
@@ -247,7 +257,8 @@ const SseSink = struct {
 
         // Send the complete part as one chunk.
         const body = try self.open();
-        try writeChunk(body, self.id, self.model, fieldDelta(field, all[0..emit_len]), null);
+        const delta = fieldDelta(field, all[0..emit_len]);
+        try writeDelta(&body.writer, self.id, self.model, delta, null);
         // `BodyWriter.flush` sends only the connection buffer, so drain `body_buf` first.
         try body.writer.flush();
         try body.flush();
@@ -269,7 +280,7 @@ const SseSink = struct {
             .{ .respond_options = options },
         );
         const body = &self.body.?;
-        try writeChunk(body, self.id, self.model, .{ .role = "assistant" }, null);
+        try writeDelta(&body.writer, self.id, self.model, .{ .role = "assistant" }, null);
         return body;
     }
 };
@@ -443,12 +454,8 @@ fn HttpTasks(comptime Eng: type) type {
             }
 
             // Resolve the thinking mode, the rendered prompt, and the sampling.
-            const mode = map.resolveTurn(
-                codec.kind,
-                req.thinking,
-                req.think_budget,
-                codec.think_forced_close,
-            ) catch |e| {
+            const forced_close = codec.think_forced_close;
+            const mode = map.resolveTurn(codec.kind, req.think, forced_close) catch |e| {
                 return respondError(request, map.reqErrorToHttp(e, .{}));
             };
             const prompt = try chat.promptMessagesAlloc(arena, mode.kind, req.messages);
@@ -459,6 +466,8 @@ fn HttpTasks(comptime Eng: type) type {
                 .think_open = chat.thinkOpen(mode.kind),
                 .think_on = chat.canThink(mode.kind),
                 .think_budget = mode.think_budget,
+                .exclude_reasoning = req.think.exclude,
+                .include_usage = req.include_usage,
                 .stop = req.stop,
             };
             const seed = req.sampling.seed orelse drawSeed(engine.io) orelse {
@@ -475,12 +484,13 @@ fn HttpTasks(comptime Eng: type) type {
                 seed,
             );
             log.debug(
-                "chat: {d} B body, stream={}, max_tokens {d}, think open {}, temperature " ++
-                    "{d}, seed {d}",
+                "chat: {d} B body, stream={}, max_tokens {d}, kind {t}, think open {}, " ++
+                    "temperature {d}, seed {d}",
                 .{
                     body.len,
                     req.stream,
                     req.max_tokens,
+                    mode.kind,
                     input.think_open,
                     sampling.temperature,
                     sampling.seed,
@@ -556,8 +566,25 @@ fn HttpTasks(comptime Eng: type) type {
         }
 
         const Turn = union(enum) {
-            done: struct { n: u32, reasoning: u32, finish: []const u8 },
+            done: Done,
             failed: map.HttpError,
+        };
+
+        const Done = struct {
+            n: u32,
+            reasoning: u32,
+            finish: []const u8,
+
+            fn usage(done: Done, prompt_tokens: u32) types.Usage {
+                return .{
+                    .prompt_tokens = prompt_tokens,
+                    .completion_tokens = done.n,
+                    .total_tokens = prompt_tokens + done.n,
+                    .completion_tokens_details = if (done.reasoning > 0) .{
+                        .reasoning_tokens = done.reasoning,
+                    } else null,
+                };
+            }
         };
 
         /// Submit the generate turn and drain the out-queue, handing each piece to `sink` with its
@@ -595,8 +622,9 @@ fn HttpTasks(comptime Eng: type) type {
 
             // Drain the events until the turn ends. A stop match cancels the turn, and the events
             // up to its `done` then drop.
-            var split: reasoning_split.ReasoningSplit =
-                .init(engine.codec.think_ids, input.think_open);
+            var fold: reply_fold.ReplyFold = .init(.{
+                .exclude_reasoning = input.exclude_reasoning,
+            });
             var matcher: stop_matcher.StopMatcher = .init(input.stop);
             var stopped = false;
             while (true) {
@@ -613,16 +641,16 @@ fn HttpTasks(comptime Eng: type) type {
                 switch (ev.body) {
                     // The scheduler emits the terminal EOS token. OpenAI content omits it.
                     .token => |t| if (!stopped and t.token_id != engine.codec.eos_id) {
-                        if (split.route(t.token_id, t.text[0..t.text_len])) |p| {
+                        if (fold.feed(t.channel, t.text[0..t.text_len])) |out| {
                             // A stop string matches the reply text, and never the reasoning.
-                            if (p.field == .reasoning or input.stop.len == 0) {
-                                try sink.onPiece(p.field, p.text);
+                            if (out != .content or input.stop.len == 0) {
+                                try sink.onPiece(out);
                             } else {
-                                const out = matcher.feed(p.text);
-                                if (out.text.len > 0) {
-                                    try sink.onPiece(.content, out.text);
+                                const cut = matcher.feed(out.content);
+                                if (cut.text.len > 0) {
+                                    try sink.onPiece(.{ .content = cut.text });
                                 }
-                                if (out.stopped) {
+                                if (cut.stopped) {
                                     stopped = true;
                                     try cancelTurn(engine, c, sid);
                                 }
@@ -638,7 +666,7 @@ fn HttpTasks(comptime Eng: type) type {
                         if (!stopped and input.stop.len > 0) {
                             const rest = matcher.finish();
                             if (rest.len > 0) {
-                                try sink.onPiece(.content, rest);
+                                try sink.onPiece(.{ .content = rest });
                             }
                         }
 
@@ -646,12 +674,13 @@ fn HttpTasks(comptime Eng: type) type {
                             .done = .{
                                 .n = d.gen_tokens,
                                 .reasoning = d.reasoning_tokens,
-                                .finish = if (stopped) "stop" else finishStr(d.finish_reason),
+                                .finish = fold.finishReason(d.finish_reason, stopped),
                             },
                         };
                     },
-                    .err => |e| return .{
-                        .failed = try turnError(engine, arena, e.code, input),
+                    .err => |e| {
+                        const detail = e.detail[0..e.detail_len];
+                        return .{ .failed = try turnError(engine, arena, e.code, detail, input) };
                     },
                     // Only the binary reader task produces these, in its own queue.
                     .zmtp_pong, .zmtp_error => unreachable,
@@ -681,26 +710,20 @@ fn HttpTasks(comptime Eng: type) type {
             };
 
             // Build the response.
-            const prompt_tokens = countPrompt(engine, input);
+            const reasoning: ?[]const u8 = if (sink.reasoning.items.len > 0)
+                sink.reasoning.items
+            else
+                null;
             const message: types.RespMessage = .{
                 .content = sink.content.items,
-                .reasoning_content = if (sink.reasoning.items.len > 0)
-                    sink.reasoning.items
-                else
-                    null,
+                .reasoning_content = reasoning,
+                .reasoning = reasoning,
             };
             const resp: types.ChatResponse = .{
                 .id = id_str,
                 .model = engine.codec.model_id,
                 .choices = &.{.{ .message = message, .finish_reason = turn.finish }},
-                .usage = .{
-                    .prompt_tokens = prompt_tokens,
-                    .completion_tokens = turn.n,
-                    .total_tokens = prompt_tokens + turn.n,
-                    .completion_tokens_details = if (turn.reasoning > 0) .{
-                        .reasoning_tokens = turn.reasoning,
-                    } else null,
-                },
+                .usage = turn.usage(countPrompt(engine, input)),
             };
 
             // Send the reply with its length, which every HTTP version reads.
@@ -726,9 +749,13 @@ fn HttpTasks(comptime Eng: type) type {
             const after: Verdict = if (sink.close_delimited) .close else .keep;
             switch (try runTurn(engine, c, arena, sid, input, &sink)) {
                 .done => |turn| {
+                    const usage: ?types.Usage = if (input.include_usage)
+                        turn.usage(countPrompt(engine, input))
+                    else
+                        null;
                     const body = try sink.open();
-                    try writeChunk(body, id_str, engine.codec.model_id, .{}, turn.finish);
-                    try body.writer.writeAll("data: [DONE]\n\n");
+                    const model = engine.codec.model_id;
+                    try writeStreamEnd(&body.writer, id_str, model, turn.finish, usage);
                     try body.end();
                     return after;
                 },
@@ -762,27 +789,21 @@ fn HttpTasks(comptime Eng: type) type {
             return @intCast(ids.len);
         }
 
-        /// The session opens empty, so its window is `max_seq` and the
-        /// refused turn is the whole rendered prompt.
+        /// The session opens empty, so its window is `max_seq` and the refused turn is the whole
+        /// rendered prompt. The detail lives in the event, so the error takes a copy.
         fn turnError(
             engine: *Eng,
             arena: Allocator,
             code: protocol.ErrorCode,
+            detail: []const u8,
             input: TurnInput,
         ) !map.HttpError {
-            return switch (code) {
-                .turn_too_long => try map.exceedContextError(
-                    arena,
-                    countPrompt(engine, input),
-                    engine.codec.max_seq,
-                ),
-                .sessions_exhausted, .session_busy => .{
-                    .status = 503,
-                    .type = "server_error",
-                    .message = "server busy",
-                },
-                else => .{ .status = 500, .type = "server_error", .message = "internal error" },
-            };
+            if (code == .turn_too_long) {
+                const n_prompt = countPrompt(engine, input);
+                return map.exceedContextError(arena, n_prompt, engine.codec.max_seq);
+            }
+
+            return map.turnRefusal(code, try arena.dupe(u8, detail));
         }
     };
 }
@@ -885,41 +906,53 @@ fn drawSeed(io: Io) ?u64 {
     return std.mem.readInt(u64, &bytes, .little);
 }
 
+/// The end of a stream: the finish chunk, the usage chunk when the request asks for it, and the
+/// `[DONE]` event. A client reads the stream up to `[DONE]`, so the usage chunk comes before it.
+fn writeStreamEnd(
+    w: *Io.Writer,
+    id: []const u8,
+    model: []const u8,
+    finish: []const u8,
+    usage: ?types.Usage,
+) Io.Writer.Error!void {
+    try writeDelta(w, id, model, .{}, finish);
+    if (usage) |u| {
+        try writeChunk(w, .{ .id = id, .model = model, .choices = &.{}, .usage = u });
+    }
+    try w.writeAll("data: [DONE]\n\n");
+}
+
 fn writeErrorEvent(w: *Io.Writer, e: map.HttpError) Io.Writer.Error!void {
     try w.writeAll("data: ");
     try std.json.Stringify.value(map.errorObject(e), json_opts, w);
     try w.writeAll("\n\ndata: [DONE]\n\n");
 }
 
-fn writeChunk(
-    body: *http.BodyWriter,
+fn writeDelta(
+    w: *Io.Writer,
     id: []const u8,
     model: []const u8,
     delta: types.Delta,
     finish: ?[]const u8,
-) !void {
-    const chunk: types.ChatChunk = .{
+) Io.Writer.Error!void {
+    try writeChunk(w, .{
         .id = id,
         .model = model,
         .choices = &.{.{ .delta = delta, .finish_reason = finish }},
-    };
-    try body.writer.writeAll("data: ");
-    try std.json.Stringify.value(chunk, json_opts, &body.writer);
-    try body.writer.writeAll("\n\n");
+    });
 }
 
-fn fieldDelta(field: reasoning_split.Field, text: []const u8) types.Delta {
+fn writeChunk(w: *Io.Writer, chunk: types.ChatChunk) Io.Writer.Error!void {
+    try w.writeAll("data: ");
+    try std.json.Stringify.value(chunk, json_opts, w);
+    try w.writeAll("\n\n");
+}
+
+/// The delta of one reply piece. The reasoning text goes under both of its names.
+fn fieldDelta(field: reply_fold.Field, text: []const u8) types.Delta {
     return switch (field) {
-        .reasoning => .{ .reasoning_content = text },
+        .reasoning => .{ .reasoning_content = text, .reasoning = text },
         .content => .{ .content = text },
-    };
-}
-
-fn finishStr(r: protocol.FinishReason) []const u8 {
-    return switch (r) {
-        .eos => "stop",
-        .max_tokens, .context_full => "length",
-        .cancelled => "stop",
     };
 }
 
@@ -1026,13 +1059,18 @@ test "writeErrorEvent: one error event in the llama.cpp shape, then the end even
     try std.testing.expectEqualStrings(want_open ++ want_message ++ want_rest, w.buffered());
 }
 
-test "the reply fields: reasoning_content sits next to content and vanishes when null" {
+test "the reply fields: the reasoning goes under both names and vanishes when null" {
     var buf: [512]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    const split: types.RespMessage = .{ .content = "A.", .reasoning_content = "R." };
+    const split: types.RespMessage = .{
+        .content = "A.",
+        .reasoning_content = "R.",
+        .reasoning = "R.",
+    };
     try std.json.Stringify.value(split, json_opts, &w);
     try std.testing.expectEqualStrings(
-        "{\"role\":\"assistant\",\"content\":\"A.\",\"reasoning_content\":\"R.\"}",
+        "{\"role\":\"assistant\",\"content\":\"A.\",\"reasoning_content\":\"R.\"," ++
+            "\"reasoning\":\"R.\"}",
         w.buffered(),
     );
 
@@ -1043,9 +1081,39 @@ test "the reply fields: reasoning_content sits next to content and vanishes when
 
     w = .fixed(&buf);
     try std.json.Stringify.value(fieldDelta(.reasoning, "r"), json_opts, &w);
-    try std.testing.expectEqualStrings("{\"reasoning_content\":\"r\"}", w.buffered());
+    try std.testing.expectEqualStrings(
+        "{\"reasoning_content\":\"r\",\"reasoning\":\"r\"}",
+        w.buffered(),
+    );
 
     w = .fixed(&buf);
     try std.json.Stringify.value(fieldDelta(.content, "c"), json_opts, &w);
     try std.testing.expectEqualStrings("{\"content\":\"c\"}", w.buffered());
+}
+
+test "writeStreamEnd: the finish chunk, then the usage chunk, then the end event" {
+    const usage: types.Usage = .{
+        .prompt_tokens = 5,
+        .completion_tokens = 7,
+        .total_tokens = 12,
+        .completion_tokens_details = .{ .reasoning_tokens = 3 },
+    };
+    const head = "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":0,";
+    const finish = head ++ "\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{}," ++
+        "\"finish_reason\":\"stop\"}]}\n\n";
+    const usage_chunk = head ++ "\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":5," ++
+        "\"completion_tokens\":7,\"total_tokens\":12," ++
+        "\"completion_tokens_details\":{\"reasoning_tokens\":3}}}\n\n";
+    const done = "data: [DONE]\n\n";
+
+    var buf: [1024]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try writeStreamEnd(&w, "c", "m", "stop", usage);
+    try std.testing.expectEqualStrings(finish ++ usage_chunk ++ done, w.buffered());
+
+    // A request that does not ask for the usage gets no usage chunk.
+    w = .fixed(&buf);
+    try writeStreamEnd(&w, "c", "m", "length", null);
+    try std.testing.expect(std.mem.find(u8, w.buffered(), "usage") == null);
+    try std.testing.expect(std.mem.endsWith(u8, w.buffered(), "}\n\n" ++ done));
 }

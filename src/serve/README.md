@@ -48,7 +48,7 @@ persists across turns. One forward pass per tick advances a batch of sessions. `
 | `openai/http_server.zig` | The OpenAI HTTP adapter. |
 | `openai/body.zig` | The HTTP body: the framing rules of a head and the strict chunked decoder. |
 | `openai/map.zig` | The HTTP trust boundary: parse, validate, and map a body to a value. |
-| `openai/reasoning_split.zig` | `ReasoningSplit`: routes the token events of a turn to `reasoning_content` and `content`. |
+| `openai/reply_fold.zig` | `ReplyFold`: folds the channel of each token event of a turn into the reply fields. |
 | `openai/stop_matcher.zig` | `StopMatcher`: cuts the reply text before the first stop string. |
 | `openai/unknown_field_set.zig` | `UnknownFields`: the bounded set of unknown request field names that the server logs once. |
 | `openai/types.zig` | The OpenAI request and response structs. |
@@ -547,7 +547,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 
 | Field | Rule |
 | --- | --- |
-| `messages` | honored, at most 64 messages. A `content` is a string, an array of `text` parts, or null on an assistant message. The texts of the parts join in order with no separator. A part of another type, for example `image_url`, gets a 400 that names the type, because the model takes text only. A message holds at most 64 parts |
+| `messages` | honored, at most 64 messages. A `content` is a string, an array of `text` parts, or null on an assistant message. The texts of the parts join in order with no separator. A part of another type, for example `image_url`, gets a 400 that names the type, because the model takes text only. A message holds at most 64 parts. Role `developer` is `system`. An assistant message carries its past reasoning in `reasoning_content` or `reasoning`, and the render puts it where the template of the model keeps it |
 | `model`, `stream`, `max_tokens`, `max_completion_tokens`, `n` | honored. `n` above 1 gets a 400. A `model` that is not the served id gets a 404 |
 | `stop` | honored, a string or an array of at most 4 strings of 1 to 64 bytes. The reply ends at the first token after which the reply text holds a complete stop string. Of the stop strings complete at that token, the one that starts first sets the cut, and the reply ends just before it. So when stop strings overlap, the token boundaries can decide the cut. `finish_reason` is `stop`. A stop string in the reasoning text does nothing. A stream holds back at most 63 bytes that can still start a stop string. `usage.completion_tokens` also counts the tokens that the model made after the match and before the cancel landed |
 | `temperature` | honored, finite and 0 or more. 0 is greedy |
@@ -559,16 +559,24 @@ curl -N http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 | `frequency_penalty` | 0 is accepted. Any other value gets a 400, because the engine has no frequency penalty |
 | `seed` | honored. Without it, the server draws a seed from the secure random source per request |
 | `thinking_token_budget` | -1 or absent takes `--thinking-budget`. 0 turns thinking off. N from 1 to 262144 closes the block after N think tokens |
-| `chat_template_kwargs.enable_thinking` | true is on, false is off, absent is the server mode |
-| any other field | ignored. The server logs each of the first 32 unknown names (`UnknownFields.table_cap`) once. Examples: `tools`, `tool_choice`, `logprobs`, `response_format`, `stream_options`, `logit_bias`, and `user` |
+| `reasoning.max_tokens` | the same as `thinking_token_budget` N, from 0 to 262144 |
+| `chat_template_kwargs.enable_thinking`, `reasoning.enabled` | true is on, false is off, absent is the server mode |
+| `reasoning_effort`, `reasoning.effort`, `chat_template_kwargs.reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. The template field also takes `off`, the same as `none`. The model renders the effort line of its template for the word, for example Qwen4 renders `medium` as `high` |
+| `reasoning.exclude`, `include_reasoning` | `exclude: true` or `include_reasoning: false` runs the think block and omits the reasoning text from the reply |
+| `stream_options.include_usage` | true ends a stream with a chunk that holds no choice and the `usage` of the turn, after the finish chunk and before `[DONE]` |
+| any other field | ignored. The server logs each of the first 32 unknown names (`UnknownFields.table_cap`) once. Examples: `tools`, `tool_choice`, `logprobs`, `response_format`, `logit_bias`, and `user` |
 
 A field refusal is a 400 of type `invalid_request_error`, and its message names
 the field. A range refusal also names the range. A `model` mismatch gets 404 of
 type `model_not_found`, and a prompt past the window gets 400 of type
 `exceed_context_size_error`. A model with no think tags accepts only the
-closed modes. `enable_thinking: true` or a budget above 0 gets a 400. A
-budget of 0 or -1 passes. A model with think tags and no forced close also
-refuses a budget above 0. A budget of 0 wins over `enable_thinking: true`.
+closed modes. `enable_thinking: true`, an effort other than `none`, or a budget above 0 gets a
+400. A budget of 0 or -1 passes. A model with think tags and no forced close also
+refuses a budget above 0. A budget of 0 wins over every other thinking field, then an effort
+wins over the server mode. Two effort fields, two switches, or two budgets that disagree get a
+400 that names both fields. So do a switch and an effort that disagree, for example
+`enable_thinking: false` with the effort `high`. A turn that the scheduler refuses as `forbidden`
+gets a 400 with the reason of the scheduler.
 A field with a value of the wrong JSON type, for example a string for
 `top_k`, gets a 400 that names the field (`error.BadField` in `map.zig`).
 
@@ -625,12 +633,14 @@ one build, and one request give one reply. Under the card defaults,
 reply can differ from the pure greedy stream. `--sampling greedy`
 gives the pure greedy stream.
 
-The buffered reply adds `usage.completion_tokens_details.reasoning_tokens`
-when the turn has think tokens.
+The reply carries the reasoning text under two names, `reasoning_content` and `reasoning`, on
+`message` and on `delta`. The usage adds `completion_tokens_details.reasoning_tokens` when the turn
+has think tokens.
 
-A control token adds no text to `content` or `reasoning_content`, and a stream sends no chunk for
-it. `usage.completion_tokens` still counts it. A user-defined token, such as `<tool_call>`, keeps
-its text in the reply.
+A control token adds no text to `content` or the reasoning, and a stream sends no chunk for it.
+`usage.completion_tokens` still counts it. Outside a think block, a tag of the chat format, such
+as a stray `<think>` or a `<tool_call>`, adds no text to the reply either, also when the model
+file holds it as a user-defined token. Another user-defined token keeps its text in the reply.
 
 ## Policy points
 

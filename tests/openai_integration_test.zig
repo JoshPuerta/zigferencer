@@ -16,7 +16,13 @@
 //!
 //! Thinking. A request switches the thinking mode with `chat_template_kwargs`. The fixture has no
 //! thinking mode, so `enable_thinking: true` gets a 400 in one sentence. `false` and an absent
-//! switch give the plain reply, byte for byte.
+//! switch give the plain reply, byte for byte. So does the effort `none`, and any other effort gets
+//! a 400. One group of tests runs the Qwen3.5-2B fixture with its think tags: an effort opens the
+//! block, a budget closes it after its count, the reasoning goes under both of its names in a
+//! buffered and in a streamed reply, and an excluded reasoning leaves only the usage count.
+//!
+//! Usage. A stream with `stream_options.include_usage` ends with the finish chunk, then a chunk
+//! with no choice and the usage of the buffered reply, then the end event.
 //!
 //! Sampling. The fixture serves a sampled card entry as the default of each omitted field, the
 //! shape of a model with a card under `--sampling model`. Every test that compares reply text
@@ -918,6 +924,308 @@ test "openai loopback: min_p and repetition_penalty reach the sampler" {
     // greedy count moves off its plain path.
     const penalized = try replyText(&fx, arena, prompt, greedy ++ ",\"repetition_penalty\":2");
     try std.testing.expect(!std.mem.eql(u8, plain, penalized));
+}
+
+test "openai loopback: the effort none is the plain reply, another effort gets 400" {
+    var fx: Fixture = undefined;
+    try fx.setUp();
+    defer fx.tearDown();
+
+    var arena_state = std.heap.ArenaAllocator.init(fx.gpa);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+
+    const greedy = ",\"max_tokens\":8,\"temperature\":0";
+    const plain = try replyText(&fx, arena, "Hello", greedy);
+    const nones = [_][]const u8{
+        ",\"reasoning_effort\":\"none\"",
+        ",\"reasoning\":{\"effort\":\"none\",\"enabled\":false}",
+        ",\"chat_template_kwargs\":{\"reasoning_effort\":\"off\"}",
+    };
+    for (nones) |extra| {
+        const both = try std.mem.concat(arena, u8, &.{ greedy, extra });
+        try std.testing.expectEqualStrings(plain, try replyText(&fx, arena, "Hello", both));
+    }
+
+    const want = "a reasoning effort other than none does not apply to this model, " ++
+        "because its chat template has no thinking mode";
+    const high_body = try chatBody(arena, "Hello", ",\"reasoning_effort\":\"high\"");
+    const high = try post(&fx, arena, high_body);
+    try std.testing.expectEqual(std.http.Status.bad_request, high.status);
+    const e = (try std.json.parseFromSliceLeaky(PlainErrorReply, arena, high.body, .{})).@"error";
+    try std.testing.expectEqualStrings(want, e.message);
+}
+
+/// The events of a stream before its end event. The stream must end with the end event.
+fn streamEvents(arena: std.mem.Allocator, body: []const u8) ![]const []const u8 {
+    const end_event = "data: [DONE]\n\n";
+    try std.testing.expect(std.mem.endsWith(u8, body, end_event));
+
+    var out: std.ArrayList([]const u8) = .empty;
+    var events = std.mem.splitSequence(u8, body[0 .. body.len - end_event.len], "\n\n");
+    while (events.next()) |event| {
+        if (event.len == 0) continue;
+
+        try std.testing.expect(std.mem.startsWith(u8, event, "data: "));
+        try out.append(arena, event["data: ".len..]);
+    }
+
+    return out.items;
+}
+
+const UsageChunk = struct {
+    choices: []const struct {},
+    usage: struct {
+        prompt_tokens: u32,
+        completion_tokens: u32,
+        total_tokens: u32,
+        completion_tokens_details: ?struct { reasoning_tokens: u32 } = null,
+    },
+};
+
+test "openai loopback: include_usage ends a stream with the usage chunk before the end event" {
+    var fx: Fixture = undefined;
+    try fx.setUp();
+    defer fx.tearDown();
+
+    var arena_state = std.heap.ArenaAllocator.init(fx.gpa);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+
+    const greedy = ",\"max_tokens\":8,\"temperature\":0";
+    const buffered = try post(&fx, arena, try chatBody(arena, "Hello", greedy));
+    try std.testing.expectEqual(std.http.Status.ok, buffered.status);
+    const completion = try std.json.parseFromSliceLeaky(
+        Completion,
+        arena,
+        buffered.body,
+        .{ .ignore_unknown_fields = true },
+    );
+
+    const with_usage = greedy ++ ",\"stream\":true,\"stream_options\":{\"include_usage\":true}";
+    const streamed = try post(&fx, arena, try chatBody(arena, "Hello", with_usage));
+    try std.testing.expectEqual(std.http.Status.ok, streamed.status);
+    const events = try streamEvents(arena, streamed.body);
+    try std.testing.expect(events.len >= 3);
+
+    // The finish chunk comes second to last, and the usage chunk last.
+    const finish = try std.json.parseFromSliceLeaky(
+        ChunkReply,
+        arena,
+        events[events.len - 2],
+        .{ .ignore_unknown_fields = true },
+    );
+    try std.testing.expectEqualStrings(
+        completion.choices[0].finish_reason,
+        finish.choices[0].finish_reason.?,
+    );
+    const usage = try std.json.parseFromSliceLeaky(
+        UsageChunk,
+        arena,
+        events[events.len - 1],
+        .{ .ignore_unknown_fields = true },
+    );
+    try std.testing.expectEqual(@as(usize, 0), usage.choices.len);
+    try std.testing.expectEqual(completion.usage.prompt_tokens, usage.usage.prompt_tokens);
+    try std.testing.expectEqual(completion.usage.completion_tokens, usage.usage.completion_tokens);
+    try std.testing.expectEqual(
+        usage.usage.prompt_tokens + usage.usage.completion_tokens,
+        usage.usage.total_tokens,
+    );
+    try std.testing.expect(usage.usage.completion_tokens_details == null);
+
+    // A stream that does not ask for the usage carries none.
+    const plain = try post(&fx, arena, try chatBody(arena, "Hello", greedy ++ ",\"stream\":true"));
+    try std.testing.expect(std.mem.find(u8, plain.body, "\"usage\"") == null);
+}
+
+// -- thinking ---------------------------------------------------------------
+
+const QwenCpu = zigferencer.family.Of(.qwen35).Cpu;
+const QwenServer = http_server.Server(Sessions(QwenCpu));
+
+fn runQwenServer(server: *QwenServer) void {
+    server.run() catch {};
+}
+
+const ThinkCompletion = struct {
+    choices: []const struct {
+        message: struct {
+            content: []const u8,
+            reasoning_content: ?[]const u8 = null,
+            reasoning: ?[]const u8 = null,
+        },
+        finish_reason: []const u8,
+    },
+    usage: struct {
+        completion_tokens: u32,
+        completion_tokens_details: ?struct { reasoning_tokens: u32 } = null,
+    },
+};
+
+const ThinkChunk = struct {
+    choices: []const struct {
+        delta: struct {
+            role: ?[]const u8 = null,
+            content: ?[]const u8 = null,
+            reasoning_content: ?[]const u8 = null,
+            reasoning: ?[]const u8 = null,
+        },
+        finish_reason: ?[]const u8 = null,
+    },
+    usage: ?struct {
+        completion_tokens: u32,
+        completion_tokens_details: ?struct { reasoning_tokens: u32 } = null,
+    } = null,
+};
+
+test "openai thinking: an effort opens the block, and the reasoning goes under both names" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+
+    // Boot the server over the Qwen3.5-2B fixture with its think tags and the launcher's builder.
+    const kind: chat.Kind = .{ .chatml_qwen = .none };
+    const window: u32 = 256;
+    const fixture = try zigferencer.test_fixtures.path(arena, "Qwen3.5-2B-Q8_0");
+    var loaded = try loader.load(io, arena, fixture);
+    defer loaded.close();
+
+    const vocab = try vocab_mod.buildFromParsed(arena, loaded.parsed);
+    const tags = try zigferencer.codec_parts.replyTagsOf(arena, &vocab, kind, 0);
+    try std.testing.expect(tags.force_len >= 1);
+
+    const policy = test_policy.policy();
+    var cpu_pool: test_policy.Pool = undefined;
+    try test_policy.startPool(&cpu_pool, io, policy);
+    defer cpu_pool.deinit();
+
+    var runner = try QwenCpu.init(arena, &loaded, .{
+        .plan = zigferencer.kv_budget.pinned(1, window),
+        .max_rows = 0,
+        .pool = &cpu_pool,
+        .policy = policy,
+        .kv_dtype = .f32,
+    });
+    var sessions = try Sessions(QwenCpu).init(arena, &runner);
+    const codec: RawCodec = .{
+        .vocab = &vocab,
+        .pieces = try zigferencer.codec_parts.buildPieces(arena, &vocab),
+        .eos_id = vocab.eos_id,
+        .kind = kind,
+        .think_ids = null,
+        .model_id = "fixture",
+        .max_seq = window,
+        .default_max_tokens = 24,
+        .think_forced_close = true,
+    };
+    var server = try QwenServer.init(arena, gpa, io, &sessions, &codec, .{
+        .max_sessions = 1,
+        .max_batch = 1,
+        .max_seq = window,
+        .max_step_rows = runner.maxStepRows(),
+        .allow_shutdown = true,
+        .model_name = "fixture",
+        .vocab_size = loaded.card.vocab_size,
+        .eos_id = vocab.eos_id,
+        .think = tags,
+    }, .{ .tcp = .{} });
+    var run_future = try io.concurrent(runQwenServer, .{&server});
+    defer server.stopFromOwner(&run_future);
+
+    var uri_buf: [128]u8 = undefined;
+    const uri = try std.Uri.parse(try std.fmt.bufPrint(
+        &uri_buf,
+        "http://{f}/v1/chat/completions",
+        .{server.boundAddress()},
+    ));
+
+    // A budget of 8 closes the block after 8 think tokens, and the reply follows it.
+    const budget: u32 = 8;
+    const think = ",\"max_tokens\":24,\"temperature\":0,\"reasoning_effort\":\"high\"," ++
+        "\"reasoning\":{\"max_tokens\":8}";
+    const prompt = "What is 2+3?";
+    const buffered = try postTo(gpa, io, uri, arena, try chatBody(arena, prompt, think));
+    try std.testing.expectEqual(std.http.Status.ok, buffered.status);
+    const completion = try std.json.parseFromSliceLeaky(
+        ThinkCompletion,
+        arena,
+        buffered.body,
+        .{ .ignore_unknown_fields = true },
+    );
+    const message = completion.choices[0].message;
+    const reasoning = message.reasoning_content orelse return error.NoReasoning;
+    try std.testing.expect(reasoning.len > 0);
+    try std.testing.expectEqualStrings(reasoning, message.reasoning orelse "");
+    try std.testing.expect(std.mem.find(u8, message.content, "</think>") == null);
+    const details = completion.usage.completion_tokens_details orelse return error.NoDetails;
+    try std.testing.expectEqual(budget, details.reasoning_tokens);
+
+    // The stream carries the same fields in order: the role, the reasoning, then the content.
+    const stream_extra = think ++ ",\"stream\":true,\"stream_options\":{\"include_usage\":true}";
+    const streamed = try postTo(gpa, io, uri, arena, try chatBody(arena, prompt, stream_extra));
+    try std.testing.expectEqual(std.http.Status.ok, streamed.status);
+    var stream_reasoning: std.ArrayList(u8) = .empty;
+    var stream_content: std.ArrayList(u8) = .empty;
+    var stream_usage: ?u32 = null;
+    for (try streamEvents(arena, streamed.body)) |event| {
+        const chunk = try std.json.parseFromSliceLeaky(
+            ThinkChunk,
+            arena,
+            event,
+            .{ .ignore_unknown_fields = true },
+        );
+        if (chunk.usage) |u| {
+            stream_usage = u.completion_tokens_details.?.reasoning_tokens;
+        }
+        if (chunk.choices.len == 0) continue;
+
+        const delta = chunk.choices[0].delta;
+        try std.testing.expect(stream_usage == null);
+        if (delta.reasoning_content) |r| {
+            try std.testing.expectEqualStrings(r, delta.reasoning orelse "");
+            try std.testing.expectEqual(@as(usize, 0), stream_content.items.len);
+            try stream_reasoning.appendSlice(arena, r);
+        }
+        if (delta.content) |text| {
+            try stream_content.appendSlice(arena, text);
+        }
+    }
+    try std.testing.expectEqualStrings(reasoning, stream_reasoning.items);
+    try std.testing.expectEqualStrings(message.content, stream_content.items);
+    try std.testing.expectEqual(@as(?u32, budget), stream_usage);
+
+    // An excluded reasoning still runs the block, so only the usage shows it.
+    const excluded = try postTo(
+        gpa,
+        io,
+        uri,
+        arena,
+        try chatBody(arena, prompt, think ++ ",\"include_reasoning\":false"),
+    );
+    try std.testing.expectEqual(std.http.Status.ok, excluded.status);
+    try std.testing.expect(std.mem.find(u8, excluded.body, "\"reasoning_content\"") == null);
+    try std.testing.expect(std.mem.find(u8, excluded.body, "\"reasoning\"") == null);
+    const quiet = try std.json.parseFromSliceLeaky(
+        ThinkCompletion,
+        arena,
+        excluded.body,
+        .{ .ignore_unknown_fields = true },
+    );
+    try std.testing.expectEqualStrings(message.content, quiet.choices[0].message.content);
+    try std.testing.expectEqual(budget, quiet.usage.completion_tokens_details.?.reasoning_tokens);
+
+    // The effort none keeps the block closed.
+    const none = ",\"max_tokens\":8,\"temperature\":0,\"reasoning_effort\":\"none\"";
+    const closed = try postTo(gpa, io, uri, arena, try chatBody(arena, prompt, none));
+    try std.testing.expectEqual(std.http.Status.ok, closed.status);
+    try std.testing.expect(std.mem.find(u8, closed.body, "\"reasoning_content\"") == null);
+    try std.testing.expect(std.mem.find(u8, closed.body, "\"reasoning_tokens\"") == null);
 }
 
 // -- control tokens ---------------------------------------------------------

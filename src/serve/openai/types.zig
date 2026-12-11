@@ -11,8 +11,12 @@
 //! Sampling. Every sampling field is a named field here, so no sampling value drops in silence.
 //!
 //! Serialize. The serializer omits a null optional field, so every body keeps the OpenAI shape.
-//! A streamed `Delta` carries `{role}` first, then `{reasoning_content}` chunks for a think block
-//! and `{content}` chunks for the reply. The final chunk carries `{}` plus a `finish_reason`.
+//! A streamed `Delta` carries `{role}` first, then `{reasoning_content, reasoning}` chunks for a
+//! think block and `{content}` chunks for the reply. The finish chunk carries `{}` plus a
+//! `finish_reason`. With `stream_options.include_usage`, a chunk with no choice and the `usage`
+//! follows it.
+//!
+//! Reasoning. Clients read the reasoning text under two names, so a reply carries it under both.
 
 const std = @import("std");
 
@@ -23,6 +27,10 @@ pub const ChatMessage = struct {
     role: []const u8,
     /// A string, an array of content parts, or null. An absent field is the empty string.
     content: std.json.Value = .{ .string = "" },
+    /// The past reasoning of an assistant message.
+    reasoning_content: ?[]const u8 = null,
+    /// The past reasoning under its other name. `reasoning_content` wins when both are set.
+    reasoning: ?[]const u8 = null,
 };
 
 pub const ChatRequest = struct {
@@ -42,15 +50,39 @@ pub const ChatRequest = struct {
     frequency_penalty: ?f32 = null,
     /// The vLLM field: -1 takes the server value, 0 turns thinking off.
     thinking_token_budget: ?i64 = null,
+    /// The OpenAI effort word.
+    reasoning_effort: ?[]const u8 = null,
+    /// The reasoning object of the OpenRouter API.
+    reasoning: ?ReasoningOptions = null,
+    /// False omits the reasoning text from the reply.
+    include_reasoning: ?bool = null,
+    stream_options: ?StreamOptions = null,
     n: ?u32 = null,
     /// A string or an array of strings. Null and an absent field set no stop string.
     stop: std.json.Value = .null,
     chat_template_kwargs: ?ChatTemplateKwargs = null,
 };
 
-/// The template switches of the vLLM and llama.cpp servers. Only `enable_thinking` has an effect.
+/// The template switches of the vLLM and llama.cpp servers. Only `enable_thinking` and
+/// `reasoning_effort` have an effect.
 pub const ChatTemplateKwargs = struct {
     enable_thinking: ?bool = null,
+    /// An effort word, or the template word `off`.
+    reasoning_effort: ?[]const u8 = null,
+};
+
+pub const ReasoningOptions = struct {
+    effort: ?[]const u8 = null,
+    /// A think budget: 0 turns thinking off, N closes the block after N think tokens.
+    max_tokens: ?i64 = null,
+    enabled: ?bool = null,
+    /// True omits the reasoning text from the reply.
+    exclude: ?bool = null,
+};
+
+pub const StreamOptions = struct {
+    /// True sends a last chunk with the `usage` of the turn.
+    include_usage: ?bool = null,
 };
 
 pub const Usage = struct {
@@ -70,6 +102,7 @@ pub const RespMessage = struct {
     role: []const u8 = "assistant",
     content: []const u8,
     reasoning_content: ?[]const u8 = null,
+    reasoning: ?[]const u8 = null,
 };
 
 pub const Choice = struct {
@@ -92,6 +125,7 @@ pub const Delta = struct {
     role: ?[]const u8 = null,
     content: ?[]const u8 = null,
     reasoning_content: ?[]const u8 = null,
+    reasoning: ?[]const u8 = null,
 };
 
 pub const ChunkChoice = struct {
@@ -105,7 +139,10 @@ pub const ChatChunk = struct {
     object: []const u8 = "chat.completion.chunk",
     created: i64 = 0,
     model: []const u8,
+    /// Empty in the usage chunk.
     choices: []const ChunkChoice,
+    /// Set in the usage chunk alone.
+    usage: ?Usage = null,
 };
 
 pub const ModelEntry = struct {

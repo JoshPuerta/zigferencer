@@ -14,9 +14,12 @@
 //! NaN fails it. The ranges are the binary wire guards, so the scheduler accepts every value that
 //! passes.
 //!
-//! Thinking. A budget of 0 turns thinking off, so it wins over `enable_thinking`.
-//! A model with no think tags accepts only the closed modes, the rule of the binary wire. A
-//! budget above 0 also needs the ids of a forced close, or the scheduler refuses it.
+//! Thinking. Each family of fields resolves to one value: the effort fields to one effort, the
+//! switches to one flag, and the budgets to one budget. Two fields of one family that disagree get
+//! a 400 that names both, and so do a switch and an effort that disagree. A budget of 0 turns
+//! thinking off, so it wins over every other field. An effort maps to the effort line of the
+//! family of the model. A model with no think tags accepts only the closed modes, the rule of the
+//! binary wire. A budget above 0 also needs the ids of a forced close, or the scheduler refuses it.
 //!
 //! Content. A message `content` is a string, an array of text parts, or null on an assistant
 //! message. The parse joins the texts of the parts in order with no separator, so the joined text
@@ -26,8 +29,13 @@
 //! JSON string must be valid UTF-8, so the shell emits the prefix that `completeUtf8Len` returns
 //! and carries the remainder of at most three bytes into the next chunk.
 //!
-//! Parts. `reasoning_split.zig` routes the token events of a turn to `reasoning_content` and
-//! `content`. `stop_matcher.zig` cuts the reply text before the first stop string.
+//! Roles. `developer` is `system`, as the templates render it. Any other unknown role is `user`.
+//!
+//! Errors. A turn that the scheduler refuses as `forbidden` is a request the model cannot serve, so
+//! it is a 400 with the detail of the scheduler.
+//!
+//! Parts. `reply_fold.zig` folds the token events of a turn into the reply fields.
+//! `stop_matcher.zig` cuts the reply text before the first stop string.
 //! `unknown_field_set.zig` holds the ignored field names that the parse logs once.
 
 const std = @import("std");
@@ -38,7 +46,7 @@ const limits = @import("../../core/limits.zig");
 const types = @import("types.zig");
 const protocol = @import("../protocol.zig");
 const prop = @import("../../core/utils/prop.zig");
-const reasoning_split = @import("reasoning_split.zig");
+const reply_fold = @import("reply_fold.zig");
 const stop_matcher = @import("stop_matcher.zig");
 const unknown_field_set = @import("unknown_field_set.zig");
 
@@ -64,6 +72,10 @@ const budget_unsupported_message = "thinking_token_budget above 0 does not apply
 const budget_no_forced_close_message =
     "thinking_token_budget above 0 does not apply to this model, " ++
     "because the server has no forced close for its think block";
+const effort_unsupported_message = "a reasoning effort other than none does not apply to this " ++
+    "model, because its chat template has no thinking mode";
+const bad_effort_message = "a reasoning effort must be none, minimal, low, medium, high, " ++
+    "xhigh, or max. chat_template_kwargs.reasoning_effort also takes off";
 
 // -- types ------------------------------------------------------------------
 
@@ -85,6 +97,13 @@ pub const ReqError = error{
     ThinkingUnsupported,
     BudgetUnsupported,
     BudgetNoForcedClose,
+    /// An effort field holds a word outside the effort set.
+    BadEffort,
+    BadReasoningMaxTokens,
+    /// Two thinking fields disagree. `Diag.detail` names both.
+    ThinkingConflict,
+    /// An effort other than `none` on a model with no think tags.
+    EffortUnsupported,
     /// `stop` is not a string or an array of short strings.
     BadStop,
     /// A message holds more content parts than `limits.openai_max_content_parts`.
@@ -101,7 +120,8 @@ pub const ChatField = std.meta.FieldEnum(types.ChatRequest);
 pub const Diag = struct {
     /// Set with `error.BadField`, null otherwise.
     field: ?ChatField = null,
-    /// The arena-owned message of `error.ContentPartUnsupported`, null otherwise.
+    /// The arena-owned message of `error.ContentPartUnsupported` and `error.ThinkingConflict`,
+    /// null otherwise.
     detail: ?[]const u8 = null,
 };
 
@@ -171,6 +191,18 @@ pub const ThinkBudget = union(enum) {
     tokens: u32,
 };
 
+/// The thinking fields of a request, each family resolved to one value.
+pub const ThinkRequest = struct {
+    /// `enable_thinking` and `reasoning.enabled`: true is `on`, false is `off`, absent is `auto`.
+    flag: chat.ThinkingFlag = .auto,
+    /// The effort of the three effort fields, or null when the request sends none.
+    effort: ?chat_format.Effort = null,
+    /// `thinking_token_budget` and `reasoning.max_tokens`.
+    budget: ThinkBudget = .server,
+    /// `reasoning.exclude` and `include_reasoning: false`: the reply omits the reasoning text.
+    exclude: bool = false,
+};
+
 /// The thinking of one turn, resolved against the model.
 pub const TurnMode = struct {
     kind: chat.Kind,
@@ -186,11 +218,11 @@ pub const Request = struct {
     sampling: SamplingFields,
     max_tokens: u32,
     stream: bool,
-    /// `enable_thinking`: true is `on`, false is `off`, absent or null is `auto`.
-    thinking: chat.ThinkingFlag,
-    think_budget: ThinkBudget,
+    think: ThinkRequest,
     /// At most `limits.openai_max_stops` strings, each 1 to `limits.openai_max_stop_bytes` long.
     stop: []const []const u8,
+    /// `stream_options.include_usage`: a stream ends with a usage chunk.
+    include_usage: bool,
 };
 
 pub const HttpError = struct {
@@ -260,8 +292,9 @@ pub fn reqErrorToHttp(e: ReqError, diag: Diag) HttpError {
     // Check that the diagnostic matches the error.
     if (e == error.BadField) std.debug.assert(diag.field != null);
     if (e != error.BadField) std.debug.assert(diag.field == null);
-    if (e == error.ContentPartUnsupported) std.debug.assert(diag.detail != null);
-    if (e != error.ContentPartUnsupported) std.debug.assert(diag.detail == null);
+    const detailed = e == error.ContentPartUnsupported or e == error.ThinkingConflict;
+    if (detailed) std.debug.assert(diag.detail != null);
+    if (!detailed) std.debug.assert(diag.detail == null);
 
     // Pick the message of the error.
     const message: []const u8 = switch (e) {
@@ -294,6 +327,13 @@ pub fn reqErrorToHttp(e: ReqError, diag: Diag) HttpError {
         error.ThinkingUnsupported => thinking_unsupported_message,
         error.BudgetUnsupported => budget_unsupported_message,
         error.BudgetNoForcedClose => budget_no_forced_close_message,
+        error.BadEffort => bad_effort_message,
+        error.BadReasoningMaxTokens => std.fmt.comptimePrint(
+            "reasoning.max_tokens must be a count from 0 to {d}",
+            .{limits.max_model_ctx},
+        ),
+        error.ThinkingConflict => diag.detail.?,
+        error.EffortUnsupported => effort_unsupported_message,
         error.BadStop => std.fmt.comptimePrint(
             "stop must be a string or an array of at most {d} strings, each of 1 to {d} bytes",
             .{ limits.openai_max_stops, limits.openai_max_stop_bytes },
@@ -314,16 +354,50 @@ pub fn reqErrorToHttp(e: ReqError, diag: Diag) HttpError {
     return .{ .status = 400, .type = "invalid_request_error", .message = message };
 }
 
-/// Resolve the thinking of a turn against the model.
+/// Map the refusal of a turn by the scheduler to its OpenAI HTTP error. The shell answers
+/// `turn_too_long` with the numbers of the prompt, so it never passes that code. `detail` is the
+/// text of the scheduler, in the request arena.
+pub fn turnRefusal(code: protocol.ErrorCode, detail: []const u8) HttpError {
+    std.debug.assert(code != .turn_too_long);
+
+    const out: HttpError = switch (code) {
+        .forbidden => .{
+            .status = 400,
+            .type = "invalid_request_error",
+            .message = if (detail.len > 0) detail else "the model cannot serve this request",
+        },
+        .sessions_exhausted, .session_busy => .{
+            .status = 503,
+            .type = "server_error",
+            .message = "server busy",
+        },
+        else => .{ .status = 500, .type = "server_error", .message = "internal error" },
+    };
+    std.debug.assert(out.message.len > 0);
+    std.debug.assert(out.overflow == null);
+    return out;
+}
+
+/// Resolve the thinking of a turn against the model. A budget of 0 wins, then an effort, then the
+/// switch.
 pub fn resolveTurn(
     server_kind: chat.Kind,
-    flag: chat.ThinkingFlag,
-    budget: ThinkBudget,
+    think: ThinkRequest,
     forced_close: bool,
-) error{ ThinkingUnsupported, BudgetUnsupported, BudgetNoForcedClose }!TurnMode {
+) error{
+    ThinkingUnsupported,
+    BudgetUnsupported,
+    BudgetNoForcedClose,
+    EffortUnsupported,
+}!TurnMode {
+    const budget = think.budget;
     const tagged = chat_format.formatOf(server_kind).hasThink();
-    const effective: chat.ThinkingFlag = if (budget == .off) .off else flag;
-    const kind = try chat.resolveThinking(server_kind, effective);
+    const kind: chat.Kind = if (budget == .off)
+        try chat.resolveThinking(server_kind, .off)
+    else if (think.effort) |effort| blk: {
+        if (effort != .none and !tagged) return error.EffortUnsupported;
+        break :blk chat.withEffort(server_kind, effort);
+    } else try chat.resolveThinking(server_kind, think.flag);
     const think_budget: ?u32 = switch (budget) {
         .server, .off => null,
         .tokens => |n| blk: {
@@ -333,7 +407,10 @@ pub fn resolveTurn(
         },
     };
 
-    if (budget == .off) std.debug.assert(!chat.thinkOpen(kind));
+    if (budget == .off) std.debug.assert(!chat.canThink(kind));
+    if (budget != .off) {
+        if (think.effort) |effort| std.debug.assert(chat.canThink(kind) == (effort != .none));
+    }
     if (think_budget) |n| std.debug.assert(n >= 1 and n <= limits.max_model_ctx);
 
     return .{ .kind = kind, .think_budget = think_budget };
@@ -450,29 +527,24 @@ fn parseChatRequestWith(
     const msgs = try messagesOf(arena, req.messages, diag);
     const stop = try parseStop(arena, req.stop);
 
-    // Resolve the sampling, the budgets, and the thinking switch.
+    // Resolve the sampling, the budgets, and the thinking fields.
     const sampling = try parseSampling(req);
-    const think_budget = try parseThinkBudget(req.thinking_token_budget);
+    const think = try parseThink(arena, req, diag);
 
     const want = req.max_completion_tokens orelse req.max_tokens orelse default_max_tokens;
     const max_tokens = if (want == 0) default_max_tokens else @min(want, max_seq);
     std.debug.assert(max_tokens >= 1);
 
-    const kwargs = req.chat_template_kwargs orelse types.ChatTemplateKwargs{};
-    const thinking: chat.ThinkingFlag = if (kwargs.enable_thinking) |on|
-        (if (on) .on else .off)
-    else
-        .auto;
-
+    const stream_options = req.stream_options orelse types.StreamOptions{};
     return .{
         .model = req.model,
         .messages = msgs,
         .sampling = sampling,
         .max_tokens = max_tokens,
         .stream = req.stream,
-        .thinking = thinking,
-        .think_budget = think_budget,
+        .think = think,
         .stop = stop,
+        .include_usage = stream_options.include_usage orelse false,
     };
 }
 
@@ -534,7 +606,13 @@ fn messagesOf(
     const msgs = try arena.alloc(chat.Message, sent.len);
     for (sent, msgs) |src, *dst| {
         const role = parseRole(src.role);
-        dst.* = .{ .role = role, .content = try messageText(arena, role, src.content, diag) };
+        // Only an assistant message renders a past reasoning.
+        const reasoning = src.reasoning_content orelse src.reasoning;
+        dst.* = .{
+            .role = role,
+            .content = try messageText(arena, role, src.content, diag),
+            .reasoning = if (role == .assistant) reasoning else null,
+        };
     }
 
     return msgs;
@@ -612,6 +690,105 @@ fn parseThinkBudget(raw: ?i64) ReqError!ThinkBudget {
     if (!(n >= 1 and n <= limits.max_model_ctx)) return error.BadThinkingBudget;
 
     return .{ .tokens = @intCast(n) };
+}
+
+/// `reasoning.max_tokens` is a count, so it has no form for the server value.
+fn parseReasoningMaxTokens(n: i64) ReqError!ThinkBudget {
+    if (!(n >= 0 and n <= limits.max_model_ctx)) return error.BadReasoningMaxTokens;
+    if (n == 0) return .off;
+
+    return .{ .tokens = @intCast(n) };
+}
+
+/// The effort of one effort field. The chat template word `off` is a template switch, so only
+/// the template field takes it.
+fn parseEffort(raw: []const u8, template_field: bool) ReqError!chat_format.Effort {
+    if (template_field and std.mem.eql(u8, raw, "off")) return .none;
+    return std.meta.stringToEnum(chat_format.Effort, raw) orelse error.BadEffort;
+}
+
+/// The refusal of two thinking fields that disagree. The message names both.
+fn conflict(arena: Allocator, diag: *Diag, a: []const u8, b: []const u8) ReqError {
+    diag.detail = try std.fmt.allocPrint(
+        arena,
+        "{s} and {s} disagree. Send one of them, or values that agree",
+        .{ a, b },
+    );
+    return error.ThinkingConflict;
+}
+
+/// The thinking fields of a request, each family resolved to one value.
+fn parseThink(arena: Allocator, req: types.ChatRequest, diag: *Diag) ReqError!ThinkRequest {
+    const kwargs = req.chat_template_kwargs orelse types.ChatTemplateKwargs{};
+    const opts = req.reasoning orelse types.ReasoningOptions{};
+    var out: ThinkRequest = .{};
+
+    // The budgets. The server value of one field leaves the other to decide.
+    out.budget = try parseThinkBudget(req.thinking_token_budget);
+    if (opts.max_tokens) |n| {
+        const budget = try parseReasoningMaxTokens(n);
+        if (out.budget != .server and !std.meta.eql(out.budget, budget)) {
+            return conflict(arena, diag, "thinking_token_budget", "reasoning.max_tokens");
+        }
+        out.budget = budget;
+    }
+
+    // The efforts.
+    const Source = struct { name: []const u8, raw: ?[]const u8, template_field: bool };
+    const sources = [_]Source{
+        .{ .name = "reasoning_effort", .raw = req.reasoning_effort, .template_field = false },
+        .{ .name = "reasoning.effort", .raw = opts.effort, .template_field = false },
+        .{
+            .name = "chat_template_kwargs.reasoning_effort",
+            .raw = kwargs.reasoning_effort,
+            .template_field = true,
+        },
+    };
+    var effort_name: []const u8 = "";
+    for (sources) |src| {
+        const raw = src.raw orelse continue;
+        const effort = try parseEffort(raw, src.template_field);
+        if (out.effort) |prev| {
+            if (prev != effort) return conflict(arena, diag, effort_name, src.name);
+        }
+        out.effort = effort;
+        effort_name = src.name;
+    }
+
+    // The switches, and a switch against the effort.
+    var flag_name: []const u8 = "";
+    const switches = [_]struct { name: []const u8, value: ?bool }{
+        .{ .name = "chat_template_kwargs.enable_thinking", .value = kwargs.enable_thinking },
+        .{ .name = "reasoning.enabled", .value = opts.enabled },
+    };
+    for (switches) |sw| {
+        const on = sw.value orelse continue;
+        const flag: chat.ThinkingFlag = if (on) .on else .off;
+        if (out.flag != .auto and out.flag != flag) {
+            return conflict(arena, diag, flag_name, sw.name);
+        }
+        out.flag = flag;
+        flag_name = sw.name;
+    }
+    if (out.effort) |effort| {
+        const effort_on = effort != .none;
+        if (out.flag == .on and !effort_on) return conflict(arena, diag, flag_name, effort_name);
+        if (out.flag == .off and effort_on) return conflict(arena, diag, flag_name, effort_name);
+    }
+
+    // The reasoning text of the reply.
+    if (opts.exclude) |exclude| {
+        if (req.include_reasoning) |include| {
+            if (exclude == include) {
+                return conflict(arena, diag, "reasoning.exclude", "include_reasoning");
+            }
+        }
+    }
+    out.exclude = opts.exclude orelse !(req.include_reasoning orelse true);
+
+    if (out.flag != .auto) std.debug.assert(flag_name.len > 0);
+    if (out.effort != null) std.debug.assert(effort_name.len > 0);
+    return out;
 }
 
 /// The text of one message `content`: a string, the joined texts of an array of text parts, or
@@ -692,6 +869,7 @@ fn parseStop(arena: Allocator, value: std.json.Value) ReqError![]const []const u
 
 fn parseRole(s: []const u8) chat.Role {
     if (std.mem.eql(u8, s, "system")) return .system;
+    if (std.mem.eql(u8, s, "developer")) return .system;
     if (std.mem.eql(u8, s, "assistant")) return .assistant;
     return .user; // "user" and any other or unknown role (for example "tool")
 }
@@ -700,7 +878,7 @@ fn parseRole(s: []const u8) chat.Role {
 
 test {
     _ = stop_matcher;
-    _ = reasoning_split;
+    _ = reply_fold;
     _ = unknown_field_set;
 }
 
@@ -717,6 +895,9 @@ const ParseWant = struct {
     sampling: ?SamplingFields = null,
     think_budget: ?ThinkBudget = null,
     thinking: ?chat.ThinkingFlag = null,
+    effort: ?chat_format.Effort = null,
+    exclude: ?bool = null,
+    include_usage: ?bool = null,
     stops: ?usize = null,
 };
 
@@ -803,11 +984,23 @@ fn checkParse(c: ParseCase) !void {
     }
 
     if (w.think_budget) |v| {
-        try std.testing.expectEqual(v, r.think_budget);
+        try std.testing.expectEqual(v, r.think.budget);
     }
 
     if (w.thinking) |v| {
-        try std.testing.expectEqual(v, r.thinking);
+        try std.testing.expectEqual(v, r.think.flag);
+    }
+
+    if (w.effort) |v| {
+        try std.testing.expectEqual(@as(?chat_format.Effort, v), r.think.effort);
+    }
+
+    if (w.exclude) |v| {
+        try std.testing.expectEqual(v, r.think.exclude);
+    }
+
+    if (w.include_usage) |v| {
+        try std.testing.expectEqual(v, r.include_usage);
     }
 
     if (w.stops) |v| {
@@ -824,7 +1017,7 @@ test "parseChatRequest: unknown fields parse and each name is recorded once" {
     defer arena_state.deinit();
 
     var seen: UnknownFields = .{};
-    const body = withExtra(",\"reasoning_effort\":\"low\",\"tools\":[]");
+    const body = withExtra(",\"logprobs\":true,\"tools\":[]");
     for (0..2) |_| {
         var diag: Diag = .{};
         const req = try parseChatRequestWith(&seen, arena_state.allocator(), body, 64, 512, &diag);
@@ -832,7 +1025,7 @@ test "parseChatRequest: unknown fields parse and each name is recorded once" {
     }
 
     try std.testing.expectEqual(@as(u32, 2), seen.count);
-    try std.testing.expectEqual(UnknownFields.Verdict.seen, seen.note("reasoning_effort"));
+    try std.testing.expectEqual(UnknownFields.Verdict.seen, seen.note("logprobs"));
     try std.testing.expectEqual(UnknownFields.Verdict.seen, seen.note("tools"));
     try std.testing.expectEqual(@as(u32, 2), seen.count);
 }
@@ -1113,44 +1306,235 @@ test "resolveTurn: the budget picks the mode, and a tagless model accepts only t
     const qwen_on: chat.Kind = .{ .chatml_qwen = .high };
     const qwen_off: chat.Kind = .{ .chatml_qwen = .none };
 
-    // Budget 0 closes the block even against enable_thinking true.
+    // Budget 0 closes the block even against enable_thinking true and an effort.
     for ([_]chat.ThinkingFlag{ .auto, .on, .off }) |flag| {
-        const t = try resolveTurn(qwen_on, flag, .off, true);
+        const t = try resolveTurn(qwen_on, .{ .flag = flag, .budget = .off }, true);
         try std.testing.expect(!chat.thinkOpen(t.kind));
         try std.testing.expectEqual(@as(?u32, null), t.think_budget);
     }
+    const high_off = try resolveTurn(qwen_off, .{ .effort = .high, .budget = .off }, true);
+    try std.testing.expect(!chat.canThink(high_off.kind));
 
-    const server = try resolveTurn(qwen_on, .auto, .server, true);
+    const server = try resolveTurn(qwen_on, .{}, true);
     try std.testing.expect(chat.thinkOpen(server.kind));
     try std.testing.expectEqual(@as(?u32, null), server.think_budget);
-    const capped = try resolveTurn(qwen_off, .on, .{ .tokens = 64 }, true);
+    const capped = try resolveTurn(qwen_off, .{ .flag = .on, .budget = .{ .tokens = 64 } }, true);
     try std.testing.expect(chat.thinkOpen(capped.kind));
     try std.testing.expectEqual(@as(?u32, 64), capped.think_budget);
     // A budget does not open the block. It caps a block that the mode opens.
-    const closed = try resolveTurn(qwen_off, .auto, .{ .tokens = 64 }, true);
+    const closed = try resolveTurn(qwen_off, .{ .budget = .{ .tokens = 64 } }, true);
     try std.testing.expect(!chat.thinkOpen(closed.kind));
 
     const smol: chat.Kind = .chatml_smollm2;
     try std.testing.expectError(
         error.BudgetUnsupported,
-        resolveTurn(smol, .auto, .{ .tokens = 1 }, true),
+        resolveTurn(smol, .{ .budget = .{ .tokens = 1 } }, true),
     );
-    try std.testing.expectError(error.ThinkingUnsupported, resolveTurn(smol, .on, .server, true));
+    try std.testing.expectError(
+        error.ThinkingUnsupported,
+        resolveTurn(smol, .{ .flag = .on }, true),
+    );
+    try std.testing.expectError(
+        error.EffortUnsupported,
+        resolveTurn(smol, .{ .effort = .low }, true),
+    );
     for ([_]ThinkBudget{ .server, .off }) |b| {
-        const t = try resolveTurn(smol, .auto, b, true);
+        const t = try resolveTurn(smol, .{ .budget = b }, true);
         try std.testing.expectEqual(smol, t.kind);
         try std.testing.expectEqual(@as(?u32, null), t.think_budget);
     }
+    // The effort none is a closed mode, so a tagless model takes it.
+    try std.testing.expectEqual(smol, (try resolveTurn(smol, .{ .effort = .none }, true)).kind);
 
     // Budget 0 turns enable_thinking true into off, so it passes on a tagless model.
-    _ = try resolveTurn(smol, .on, .off, true);
+    _ = try resolveTurn(smol, .{ .flag = .on, .budget = .off }, true);
     // A tagged model with no forced close refuses a budget above 0 and keeps the rest.
     try std.testing.expectError(
         error.BudgetNoForcedClose,
-        resolveTurn(qwen_on, .auto, .{ .tokens = 8 }, false),
+        resolveTurn(qwen_on, .{ .budget = .{ .tokens = 8 } }, false),
     );
     for ([_]ThinkBudget{ .server, .off }) |b| {
-        _ = try resolveTurn(qwen_on, .auto, b, false);
+        _ = try resolveTurn(qwen_on, .{ .budget = b }, false);
+    }
+}
+
+test "resolveTurn: an effort takes the line of the family, and the switch keeps the server mode" {
+    const Case = struct {
+        server: chat.Kind,
+        think: ThinkRequest,
+        want: chat.Kind,
+    };
+    const cases = [_]Case{
+        // Qwen4: medium maps to the line high, and each word sets the effort of the render.
+        .{ .server = .{ .chatml_qwen4 = .high }, .think = .{ .effort = .medium }, .want = .{
+            .chatml_qwen4 = .medium,
+        } },
+        .{ .server = .{ .chatml_qwen4 = .high }, .think = .{ .effort = .none }, .want = .{
+            .chatml_qwen4 = .none,
+        } },
+        .{ .server = .{ .chatml_qwen4 = .none }, .think = .{ .effort = .xhigh }, .want = .{
+            .chatml_qwen4 = .xhigh,
+        } },
+        // The switch on keeps a server effort that thinks, else takes the template default.
+        .{ .server = .{ .chatml_qwen4 = .low }, .think = .{ .flag = .on }, .want = .{
+            .chatml_qwen4 = .low,
+        } },
+        .{ .server = .{ .chatml_qwen4 = .none }, .think = .{ .flag = .on }, .want = .{
+            .chatml_qwen4 = .high,
+        } },
+        .{ .server = .{ .chatml_bonsai = .none }, .think = .{ .flag = .on }, .want = .{
+            .chatml_bonsai = .medium,
+        } },
+        // A switch that agrees with the effort leaves the effort to decide.
+        .{
+            .server = .{ .chatml_qwen = .none },
+            .think = .{ .flag = .on, .effort = .low },
+            .want = .{ .chatml_qwen = .low },
+        },
+        // The model form: the effort sets the number line, and none closes every block.
+        .{ .server = .{ .inkling = .high }, .think = .{ .effort = .minimal }, .want = .{
+            .inkling = .minimal,
+        } },
+        .{ .server = .{ .inkling = .high }, .think = .{ .flag = .off }, .want = .{
+            .inkling = .none,
+        } },
+        .{ .server = .llama3, .think = .{ .effort = .none }, .want = .llama3 },
+    };
+    for (cases, 0..) |c, i| {
+        errdefer std.debug.print("effort case {d}\n", .{i});
+        const got = try resolveTurn(c.server, c.think, true);
+        try std.testing.expectEqual(c.want, got.kind);
+        try std.testing.expectEqual(@as(?u32, null), got.think_budget);
+    }
+
+    try std.testing.expectEqualStrings(
+        "high",
+        chat_format.qwen4.efforts.get(chat.effortOf(cases[0].want).?).text.?,
+    );
+    try std.testing.expectError(
+        error.EffortUnsupported,
+        resolveTurn(.llama3, .{ .effort = .max }, true),
+    );
+}
+
+test "parseChatRequest: the thinking fields resolve to one value per family or name a conflict" {
+    const Case = struct { extra: []const u8, want: ParseWant };
+    const kw = ",\"chat_template_kwargs\":";
+    const cases = [_]Case{
+        // The three effort fields, and the template word off in the template field alone.
+        .{ .extra = ",\"reasoning_effort\":\"low\"", .want = .{ .effort = .low } },
+        .{ .extra = ",\"reasoning\":{\"effort\":\"max\"}", .want = .{ .effort = .max } },
+        .{ .extra = kw ++ "{\"reasoning_effort\":\"off\"}", .want = .{ .effort = .none } },
+        .{ .extra = kw ++ "{\"reasoning_effort\":\"xhigh\"}", .want = .{ .effort = .xhigh } },
+        .{
+            .extra = ",\"reasoning_effort\":\"none\"" ++ kw ++ "{\"reasoning_effort\":\"off\"}",
+            .want = .{ .effort = .none },
+        },
+        .{ .extra = ",\"reasoning_effort\":\"off\"", .want = .{ .err = error.BadEffort } },
+        .{ .extra = ",\"reasoning\":{\"effort\":\"High\"}", .want = .{ .err = error.BadEffort } },
+        .{
+            .extra = ",\"reasoning_effort\":\"low\",\"reasoning\":{\"effort\":\"high\"}",
+            .want = .{ .err = error.ThinkingConflict },
+        },
+        // The switches, alone, together, and against an effort.
+        .{ .extra = ",\"reasoning\":{\"enabled\":false}", .want = .{ .thinking = .off } },
+        .{
+            .extra = ",\"reasoning\":{\"enabled\":true}" ++ kw ++ "{\"enable_thinking\":true}",
+            .want = .{ .thinking = .on },
+        },
+        .{
+            .extra = ",\"reasoning\":{\"enabled\":true}" ++ kw ++ "{\"enable_thinking\":false}",
+            .want = .{ .err = error.ThinkingConflict },
+        },
+        .{
+            .extra = ",\"reasoning_effort\":\"none\"" ++ kw ++ "{\"enable_thinking\":true}",
+            .want = .{ .err = error.ThinkingConflict },
+        },
+        .{
+            .extra = ",\"reasoning_effort\":\"low\"" ++ kw ++ "{\"enable_thinking\":false}",
+            .want = .{ .err = error.ThinkingConflict },
+        },
+        .{
+            .extra = ",\"reasoning\":{\"effort\":\"low\",\"enabled\":true}",
+            .want = .{ .thinking = .on, .effort = .low },
+        },
+        // The budgets: reasoning.max_tokens is a count, and two budgets must agree.
+        .{ .extra = ",\"reasoning\":{\"max_tokens\":0}", .want = .{ .think_budget = .off } },
+        .{
+            .extra = ",\"reasoning\":{\"max_tokens\":32}",
+            .want = .{ .think_budget = .{ .tokens = 32 } },
+        },
+        .{
+            .extra = ",\"reasoning\":{\"max_tokens\":-1}",
+            .want = .{ .err = error.BadReasoningMaxTokens },
+        },
+        .{
+            .extra = ",\"thinking_token_budget\":-1,\"reasoning\":{\"max_tokens\":8}",
+            .want = .{ .think_budget = .{ .tokens = 8 } },
+        },
+        .{
+            .extra = ",\"thinking_token_budget\":8,\"reasoning\":{\"max_tokens\":8}",
+            .want = .{ .think_budget = .{ .tokens = 8 } },
+        },
+        .{
+            .extra = ",\"thinking_token_budget\":0,\"reasoning\":{\"max_tokens\":8}",
+            .want = .{ .err = error.ThinkingConflict },
+        },
+        // The reasoning text of the reply, and the usage chunk of a stream.
+        .{ .extra = "", .want = .{ .exclude = false, .include_usage = false } },
+        .{ .extra = ",\"include_reasoning\":false", .want = .{ .exclude = true } },
+        .{ .extra = ",\"reasoning\":{\"exclude\":true}", .want = .{ .exclude = true } },
+        .{
+            .extra = ",\"reasoning\":{\"exclude\":true},\"include_reasoning\":true",
+            .want = .{ .err = error.ThinkingConflict },
+        },
+        .{
+            .extra = ",\"stream_options\":{\"include_usage\":true}",
+            .want = .{ .include_usage = true },
+        },
+        .{ .extra = ",\"stream_options\":{}", .want = .{ .include_usage = false } },
+    };
+    inline for (cases, 0..) |c, i| {
+        errdefer std.debug.print("thinking case {d}: {s}\n", .{ i, c.extra });
+        try checkParse(.{ .body = withExtra(c.extra), .want = c.want });
+    }
+}
+
+test "parseChatRequest: developer is system, and an assistant message keeps its past reasoning" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const body =
+        \\{"messages":[{"role":"developer","content":"d","reasoning_content":"x"},
+        \\{"role":"user","content":"u"},
+        \\{"role":"assistant","content":"a","reasoning_content":"r1","reasoning":"r2"},
+        \\{"role":"assistant","content":"b","reasoning":"r3"},
+        \\{"role":"assistant","content":"c"}]}
+    ;
+    var diag: Diag = .{};
+    const r = try parseChatRequest(arena_state.allocator(), body, 8, 64, &diag);
+    try std.testing.expectEqual(chat.Role.system, r.messages[0].role);
+    try std.testing.expectEqual(@as(?[]const u8, null), r.messages[0].reasoning);
+    try std.testing.expectEqualStrings("r1", r.messages[2].reasoning.?);
+    try std.testing.expectEqualStrings("r3", r.messages[3].reasoning.?);
+    // A message with no reasoning field keeps null, which the Qwen3.5 render reads apart from "".
+    try std.testing.expectEqual(@as(?[]const u8, null), r.messages[4].reasoning);
+}
+
+test "turnRefusal: forbidden is a 400 with the scheduler detail, busy is a 503" {
+    const forbidden = turnRefusal(.forbidden, "this model has no think tags");
+    try std.testing.expectEqual(@as(u16, 400), forbidden.status);
+    try std.testing.expectEqualStrings("invalid_request_error", forbidden.type);
+    try std.testing.expectEqualStrings("this model has no think tags", forbidden.message);
+    try std.testing.expectEqual(@as(u16, 400), turnRefusal(.forbidden, "").status);
+
+    for ([_]protocol.ErrorCode{ .sessions_exhausted, .session_busy }) |code| {
+        try std.testing.expectEqual(@as(u16, 503), turnRefusal(code, "").status);
+    }
+    for ([_]protocol.ErrorCode{ .internal, .unknown_session, .malformed_frame }) |code| {
+        const e = turnRefusal(code, "detail");
+        try std.testing.expectEqual(@as(u16, 500), e.status);
+        try std.testing.expectEqualStrings("internal error", e.message);
     }
 }
 
@@ -1260,6 +1644,9 @@ fn refusedField(e: ReqError, diag: Diag) []const u8 {
         error.BudgetNoForcedClose,
         => "thinking_token_budget",
         error.ThinkingUnsupported => "enable_thinking",
+        error.BadEffort, error.EffortUnsupported => "effort",
+        error.BadReasoningMaxTokens => "reasoning.max_tokens",
+        error.ThinkingConflict => "disagree",
         error.BadStop => "stop",
         error.TooManyParts, error.ContentPartUnsupported => "content",
         error.OutOfMemory => unreachable,
@@ -1289,6 +1676,10 @@ const body_fields = [_]struct { name: []const u8, valid: []const u8 }{
     .{ .name = "max_completion_tokens", .valid = "8" },
     .{ .name = "chat_template_kwargs", .valid = "{\"enable_thinking\":true}" },
     .{ .name = "thinking_token_budget", .valid = "64" },
+    .{ .name = "reasoning_effort", .valid = "\"low\"" },
+    .{ .name = "reasoning", .valid = "{\"effort\":\"low\",\"max_tokens\":64,\"exclude\":true}" },
+    .{ .name = "include_reasoning", .valid = "false" },
+    .{ .name = "stream_options", .valid = "{\"include_usage\":true}" },
 };
 
 /// Values at and past the edges of every field, and values of the wrong type.
@@ -1318,6 +1709,11 @@ const body_values = [_][]const u8{
     "[{}]",
     "[{\"role\":\"tool\",\"content\":\"\"}]",
     "{\"enable_thinking\":\"yes\"}",
+    "\"none\"",
+    "\"xhigh\"",
+    "{\"effort\":\"off\"}",
+    "{\"enabled\":false,\"max_tokens\":0}",
+    "{\"reasoning_effort\":\"off\",\"enable_thinking\":true}",
     "99999999999999999999",
     "-9223372036854775808",
 };
@@ -1400,15 +1796,13 @@ fn checkChatMutation(_: void, seed: u64) anyerror!void {
         .llama3,
         .{ .chatml_qwen = .none },
         .{ .chatml_qwen = .high },
+        .{ .chatml_qwen4 = .high },
+        .{ .chatml_bonsai = .medium },
+        .{ .inkling = .high },
     };
     for (kinds) |kind| {
         for ([_]bool{ false, true }) |forced_close| {
-            const turn = resolveTurn(
-                kind,
-                req.thinking,
-                req.think_budget,
-                forced_close,
-            ) catch |err| {
+            const turn = resolveTurn(kind, req.think, forced_close) catch |err| {
                 const http = reqErrorToHttp(err, .{});
                 try std.testing.expectEqual(@as(u16, 400), http.status);
                 try std.testing.expect(
@@ -1420,7 +1814,7 @@ fn checkChatMutation(_: void, seed: u64) anyerror!void {
             // The resolver asserts every range that the wire guards hold.
             _ = resolveSampling(
                 req.sampling,
-                entries.entry(chat.thinkOpen(turn.kind)),
+                entries.entry(chat.canThink(turn.kind)),
                 req.sampling.seed orelse 0,
             );
         }
