@@ -33,6 +33,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const chat = @import("../../core/chat.zig");
+const chat_format = @import("../../core/chat_format.zig");
 const limits = @import("../../core/limits.zig");
 const types = @import("types.zig");
 const protocol = @import("../protocol.zig");
@@ -320,7 +321,7 @@ pub fn resolveTurn(
     budget: ThinkBudget,
     forced_close: bool,
 ) error{ ThinkingUnsupported, BudgetUnsupported, BudgetNoForcedClose }!TurnMode {
-    const tagged = chat.thinkText(server_kind) != null;
+    const tagged = chat_format.formatOf(server_kind).hasThink();
     const effective: chat.ThinkingFlag = if (budget == .off) .off else flag;
     const kind = try chat.resolveThinking(server_kind, effective);
     const think_budget: ?u32 = switch (budget) {
@@ -1109,8 +1110,8 @@ test "resolveSampling: greedy defaults keep every omitted field at the greedy id
 }
 
 test "resolveTurn: the budget picks the mode, and a tagless model accepts only the closed modes" {
-    const qwen_on: chat.Kind = .{ .chatml_qwen = .on };
-    const qwen_off: chat.Kind = .{ .chatml_qwen = .off };
+    const qwen_on: chat.Kind = .{ .chatml_qwen = .high };
+    const qwen_off: chat.Kind = .{ .chatml_qwen = .none };
 
     // Budget 0 closes the block even against enable_thinking true.
     for ([_]chat.ThinkingFlag{ .auto, .on, .off }) |flag| {
@@ -1397,8 +1398,8 @@ fn checkChatMutation(_: void, seed: u64) anyerror!void {
         .none,
         .chatml_smollm2,
         .llama3,
-        .{ .chatml_qwen = .off },
-        .{ .chatml_qwen = .on },
+        .{ .chatml_qwen = .none },
+        .{ .chatml_qwen = .high },
     };
     for (kinds) |kind| {
         for ([_]bool{ false, true }) |forced_close| {

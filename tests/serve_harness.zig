@@ -228,12 +228,8 @@ pub fn HarnessFor(comptime Runner: type) type {
                 },
             };
 
-            // The launcher's own builder, so the harness boots the think config the server boots.
-            const think = zigferencer.codec_parts.schedulerThink(
-                try zigferencer.codec_parts.thinkTagsOf(arena, vocab, opts.kind),
-                opts.kind,
-                0,
-            );
+            // The launcher's own builder, so the harness boots the reply tags the server boots.
+            const think = try zigferencer.codec_parts.replyTagsOf(arena, vocab, opts.kind, 0);
 
             const server = try arena.create(ServeServer);
             server.* = try ServeServer.init(arena, gpa, io, engine, codec, .{

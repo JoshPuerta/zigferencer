@@ -270,7 +270,7 @@ test "resumption: a resumed seeded session reseeded at turn 4 gives the ids of i
 test "resumption: a resumed Qwen session gives the turn 4 ids of its twin, thinking off" {
     try resumeMatchesTwin(
         harness.QwenHarness,
-        .{ .chatml_qwen = .off },
+        .{ .chatml_qwen = .none },
         qwen_turn_tokens,
         protocol.Sampling.greedy,
         null,
@@ -306,7 +306,7 @@ test "resumption: a Qwen session with a think budget matches its twin on ids and
     };
     try resumeMatchesTwinWith(
         harness.QwenHarness,
-        .{ .chatml_qwen = .on },
+        .{ .chatml_qwen = .high },
         protocol.Sampling.greedy,
         turn,
         turn,

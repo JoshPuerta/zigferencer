@@ -303,7 +303,7 @@ fn stageBound(
 
     const chat_kind: chat.Kind = switch (Family.arch) {
         .llama => .chatml_smollm2,
-        .qwen35 => .{ .chatml_qwen = .off },
+        .qwen35 => .{ .chatml_qwen = .none },
         .inkling2_loop => .inkling,
         .qwen4exp => @compileError("no layer file of the qwen4exp family exists"),
     };

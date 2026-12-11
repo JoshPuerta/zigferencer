@@ -40,6 +40,7 @@ const build_options = @import("build_options");
 const limits = @import("../core/limits.zig");
 const dtype = @import("../core/dtype.zig");
 const chat = @import("../core/chat.zig");
+const chat_format = @import("../core/chat_format.zig");
 const registry = @import("../core/registry.zig");
 const kv_budget = @import("../core/kv_budget.zig");
 const kv_index = @import("../core/kv_index.zig");
@@ -290,7 +291,8 @@ pub fn early(kind: Kind, input: Input, entry: Entry) Result(Early) {
     const thinking: chat.ThinkingFlag = if (kind == .bench) .auto else flags.thinking;
     const chat_kind = chat.resolveThinking(entry.chat_template_kind, thinking) catch
         return .{ .refused = .thinking_unsupported };
-    if (kind == .serve and flags.thinking_budget > 0 and chat_kind != .chatml_qwen) {
+    const think_tags = chat_format.formatOf(chat_kind).hasThink();
+    if (kind == .serve and flags.thinking_budget > 0 and !think_tags) {
         return .{ .refused = .thinking_budget_unsupported };
     }
 
@@ -765,7 +767,7 @@ const smollm2_entry: Entry = .{
 };
 const qwen_entry: Entry = .{
     .pub_name = "Qwen3.5-2B-Q8_0",
-    .chat_template_kind = .{ .chatml_qwen = .off },
+    .chat_template_kind = .{ .chatml_qwen = .none },
     .kv_dtype_default = .f16,
 };
 

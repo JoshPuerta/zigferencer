@@ -321,9 +321,12 @@ test "the inkling chat wraps encode to the reference ids of the hand render" {
     };
     const Wrap = struct { prompt: chat.Prompt, ids: []const u32 };
     const wraps = [_]Wrap{
-        .{ .prompt = try chat.promptAlloc(arena, .inkling, p1_text), .ids = &chat_p1_ids },
         .{
-            .prompt = try chat.promptMessagesAlloc(arena, .inkling, &msgs),
+            .prompt = try chat.promptAlloc(arena, .{ .inkling = .high }, p1_text),
+            .ids = &chat_p1_ids,
+        },
+        .{
+            .prompt = try chat.promptMessagesAlloc(arena, .{ .inkling = .high }, &msgs),
             .ids = &chat_conversation_ids,
         },
     };

@@ -359,6 +359,10 @@ pub const max_resume_ttl_ms: u32 = 3_600_000;
 /// then the separator after it. Each slot holds a queue of this length.
 pub const think_force_ids_max: u8 = 4;
 
+/// The most tag rules of one chat format. The reply scan finds an id by a linear search over them.
+/// The value is a project choice. The widest format of the registry holds five.
+pub const reply_tags_max: u8 = 8;
+
 /// Largest sampler top-k candidate pool, which lives on the stack in `sample`. A positive top-k
 /// runs every cut within the pool, and a top-k of 0 runs them over the full vocab.
 pub const max_top_k: u32 = 256;
@@ -413,7 +417,8 @@ pub const close_linger_ms: u32 = 5_000;
 /// input drops the unread refusal. The value is a project choice, not a measurement. A refused
 /// client that keeps its socket open holds the acceptor for at most this time.
 pub const refuse_linger_ms: u32 = 250;
-/// The most messages in one rendered conversation. A render holds one plain range per message.
+/// The most messages in one rendered conversation. A render holds at most two plain ranges per
+/// message: a past reasoning and a content.
 pub const max_chat_messages: usize = 64;
 /// The most messages in one OpenAI request, equal to the render bound.
 pub const openai_max_messages: usize = max_chat_messages;

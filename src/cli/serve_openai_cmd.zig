@@ -10,6 +10,7 @@ const args = @import("args.zig");
 const flags_mod = @import("flag_groups.zig");
 const codec_parts = @import("boot/codec_parts.zig");
 const serve_boot = @import("boot/serve_boot.zig");
+const chat_format = @import("../core/chat_format.zig");
 const limits = @import("../core/limits.zig");
 const http_server = @import("../serve/openai/http_server.zig");
 const map = @import("../serve/openai/map.zig");
@@ -36,8 +37,9 @@ const OpenAiLauncher = struct {
         parts: codec_parts.CodecParts,
         sched_cfg: scheduler_mod.Config,
     ) !void {
-        // Only `chatml_qwen` can resolve the thinking mode to on, and the splitter then needs tags.
-        std.debug.assert((parts.think_ids != null) == (parts.kind == .chatml_qwen));
+        // A format with a think block gives the reasoning split its two ids.
+        const think_format = chat_format.formatOf(parts.kind).hasThink();
+        std.debug.assert((parts.think_ids != null) == think_format);
 
         // Build the codec from the model parts and the request defaults.
         const defaults = self.sampling_defaults;

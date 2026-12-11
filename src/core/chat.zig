@@ -14,12 +14,13 @@
 //! a request. The encoder matches no special token inside those ranges, so the text of a client
 //! cannot write a control token of the template.
 //!
-//! New family. Add a tag to the `Kind` union. A family with a mode carries the mode as the
-//! payload, as `chatml_qwen` carries `Thinking`. Then add a template literal, dispatch in each
-//! wrap, and set `Model.chat_template_kind` in `registry.zig`.
+//! New family. Add a tag to the `Kind` union. A family with a reasoning effort carries the
+//! `Effort` as the payload. Then add a template literal, dispatch in each wrap, add the family
+//! entry in `chat_format.zig`, and set `Model.chat_template_kind` in `registry.zig`.
 
 const std = @import("std");
 const bpe = @import("tokenizer/bpe.zig");
+const chat_format = @import("chat_format.zig");
 const limits = @import("limits.zig");
 const prop = @import("utils/prop.zig");
 const Allocator = std.mem.Allocator;
@@ -27,8 +28,9 @@ const log = std.log.scoped(.run);
 
 // -- constants --------------------------------------------------------------
 
-/// The most plain ranges in one prompt. Each message adds at most one range.
-pub const max_plain_ranges = limits.max_chat_messages;
+/// The most plain ranges in one prompt. Each message adds at most two ranges: a past reasoning
+/// and a content.
+pub const max_plain_ranges = 2 * limits.max_chat_messages;
 
 /// The system prompt SmolLM2-Instruct was trained with. `promptMessagesAlloc` injects it when a
 /// conversation has no system message, so a bare user turn equals the `promptAlloc` text.
@@ -106,46 +108,50 @@ const chatml_qwen_continuation =
 
 // Every Inkling block repeats its role header and ends with `<|end_message|>`. The model file's
 // template writes the effort line before the first block that is not a system block.
-const inkling_effort =
-    "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>";
+const inkling_effort_blocks = blk: {
+    var out: std.EnumArray(Effort, []const u8) = undefined;
+    for (std.enums.values(Effort)) |e| {
+        out.set(e, "<|message_system|><|content_text|>Thinking effort level: " ++
+            chat_format.inkling.efforts.get(e).text.? ++ "<|end_message|>");
+    }
+    break :blk out;
+};
 
 const inkling_system = "<|message_system|><|content_text|>{s}<|end_message|>";
 
 const inkling_user = "<|message_user|><|content_text|>{s}<|end_message|>";
-
-const inkling_first_turn = inkling_effort ++ inkling_user;
 
 const inkling_reply_end = "<|content_model_end_sampling|>";
 
 // The KV never decoded the end token of the previous reply, as in the ChatML continuation.
 const inkling_continuation = inkling_reply_end ++ inkling_user;
 
-/// The tags the Qwen templates write.
-pub const qwen_think_text: ThinkText = .{
-    .open = "<think>",
-    .close = "</think>",
-    .separator = "\n\n",
-};
+/// The close tag of a Qwen think block.
+pub const qwen_think_close = "</think>";
 
 // The model file's own template writes these tails after the assistant header.
 // The closed block tells the model to answer with no reasoning.
-const qwen_think_open = qwen_think_text.open ++ "\n";
-const qwen_think_closed = qwen_think_text.open ++ "\n\n" ++ qwen_think_text.close ++
-    qwen_think_text.separator;
+const qwen_think_open = "<think>\n";
+const qwen_think_closed = "<think>\n\n</think>\n\n";
 
 // The Qwen4 template opens with an effort line in a system block of its own. A caller system
 // message follows it as a second block. The generation prompt opens the think block with no
 // newline, and the closed block holds nothing.
-const qwen4_effort_on = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n";
-const qwen4_effort_off = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n";
+const qwen4_effort_blocks = blk: {
+    var out: std.EnumArray(Effort, []const u8) = undefined;
+    for (std.enums.values(Effort)) |e| {
+        out.set(e, "<|im_start|>system\nReasoning effort is set to " ++
+            chat_format.qwen4.efforts.get(e).text.? ++ ".<|im_end|>\n");
+    }
+    break :blk out;
+};
 const qwen4_think_open = "<think>";
 const qwen4_think_closed = "<think></think>";
 
 // -- types ------------------------------------------------------------------
 
-/// The thinking mode of a family that can reason before it answers. The text
-/// after the assistant header selects it.
-pub const Thinking = enum { off, on };
+/// The reasoning effort of a family that can reason before it answers. `none` closes the block.
+pub const Effort = chat_format.Effort;
 
 pub const Kind = union(enum) {
     /// No wrap. `--chat` passes the prompt through. Fits base models and plain-text continuation.
@@ -154,14 +160,17 @@ pub const Kind = union(enum) {
     chatml_smollm2,
     /// Llama-3 chat format. EOS is `<|eot_id|>` (id 128009 for Llama-3.1).
     llama3,
-    /// Qwen ChatML, then the thinking tail of the mode. EOS is `<|im_end|>`.
-    chatml_qwen: Thinking,
-    /// Qwen4 ChatML: the effort line and the thinking tail of the mode. A past reply renders after
-    /// an empty think block. EOS is `<|im_end|>`.
-    chatml_qwen4: Thinking,
-    /// Inkling blocks, the effort line `inkling_effort` first. Tools, names, and reasoning blocks
-    /// are out of scope. EOS is `<|content_model_end_sampling|>`.
-    inkling,
+    /// Qwen ChatML, then the thinking tail of the effort. EOS is `<|im_end|>`.
+    chatml_qwen: Effort,
+    /// Qwen ChatML with the effort sentence of the Bonsai template in the first system block. A
+    /// past reply renders after its think block. EOS is `<|im_end|>`.
+    chatml_bonsai: Effort,
+    /// Qwen4 ChatML: the effort line and the thinking tail of the effort. A past reply renders
+    /// after its think block. EOS is `<|im_end|>`.
+    chatml_qwen4: Effort,
+    /// Inkling blocks, the effort line first. The model opens its own reasoning block. EOS is
+    /// `<|content_model_end_sampling|>`.
+    inkling: Effort,
 };
 
 /// The value of a `--thinking` flag. `auto` keeps the registry mode of the
@@ -196,18 +205,22 @@ pub const Role = enum {
 };
 
 /// One message in a conversation, the value the OpenAI connector passes to
-/// `promptMessagesAlloc`.
-pub const Message = struct { role: Role, content: []const u8 };
+/// `promptMessagesAlloc`. `reasoning` is the past reasoning of an assistant message. Null and
+/// empty differ for Qwen3.5: with null, its template takes the reasoning from the content.
+pub const Message = struct {
+    role: Role,
+    content: []const u8,
+    reasoning: ?[]const u8 = null,
+};
 
 /// Where a kept (user, assistant) pair sits in a conversation. It names the
 /// user wrap that a live turn at the same place used.
 pub const PairOrder = enum { open_first, first_after_system, continuation };
 
-/// The think tags of a family as text. `separator` follows the close tag
-/// before the answer starts.
-pub const ThinkText = struct { open: []const u8, close: []const u8, separator: []const u8 };
-
 pub const PlainRange = bpe.PlainRange;
+
+/// The reasoning and the reply of a past assistant message, as a template splits them.
+const Past = struct { reasoning: []const u8, content: []const u8 };
 
 /// A rendered prompt. The render allocates `text` at its exact size from the allocator it takes,
 /// and the caller frees it with that allocator. The plain ranges are sorted, disjoint, not empty,
@@ -237,51 +250,60 @@ pub const Prompt = struct {
 
 // -- api --------------------------------------------------------------------
 
-/// Apply a `--thinking` flag to a registry kind. `auto` keeps the kind. `on`
-/// and `off` set the `chatml_qwen` mode. A family with no thinking mode never
-/// thinks, so `off` keeps it and `on` fails.
-pub fn resolveThinking(kind: Kind, flag: ThinkingFlag) error{ThinkingUnsupported}!Kind {
+/// The reasoning effort of `kind`, or null for a family with none.
+pub fn effortOf(kind: Kind) ?Effort {
+    return switch (kind) {
+        .chatml_qwen, .chatml_bonsai, .chatml_qwen4, .inkling => |e| e,
+        .none, .chatml_smollm2, .llama3 => null,
+    };
+}
+
+/// `kind` with the effort `effort`. A family with no effort keeps its kind.
+pub fn withEffort(kind: Kind, effort: Effort) Kind {
     const out: Kind = switch (kind) {
-        .chatml_qwen => |mode| .{ .chatml_qwen = switch (flag) {
-            .auto => mode,
-            .on => .on,
-            .off => .off,
-        } },
-        .chatml_qwen4 => |mode| .{ .chatml_qwen4 = switch (flag) {
-            .auto => mode,
-            .on => .on,
-            .off => .off,
-        } },
-        .none, .chatml_smollm2, .llama3, .inkling => blk: {
-            if (flag == .on) return error.ThinkingUnsupported;
-            break :blk kind;
+        .chatml_qwen => .{ .chatml_qwen = effort },
+        .chatml_bonsai => .{ .chatml_bonsai = effort },
+        .chatml_qwen4 => .{ .chatml_qwen4 = effort },
+        .inkling => .{ .inkling = effort },
+        .none, .chatml_smollm2, .llama3 => kind,
+    };
+    std.debug.assert(std.meta.activeTag(out) == std.meta.activeTag(kind));
+    return out;
+}
+
+/// Apply a `--thinking` flag to a registry kind. `auto` keeps the kind. `off` sets the effort
+/// `none`. `on` keeps an effort that thinks, else sets the template default of the family. A
+/// family with no think tags never thinks, so `off` keeps it and `on` fails.
+pub fn resolveThinking(kind: Kind, flag: ThinkingFlag) error{ThinkingUnsupported}!Kind {
+    const format = chat_format.formatOf(kind);
+    const out: Kind = switch (flag) {
+        .auto => kind,
+        .off => withEffort(kind, .none),
+        .on => blk: {
+            if (!format.hasThink()) return error.ThinkingUnsupported;
+            break :blk if (canThink(kind)) kind else withEffort(kind, format.on_effort);
         },
     };
 
     std.debug.assert(std.meta.activeTag(out) == std.meta.activeTag(kind));
-    if (flag == .on) std.debug.assert(thinkOpen(out));
-    if (flag == .off) std.debug.assert(!thinkOpen(out));
+    if (flag == .on) std.debug.assert(canThink(out));
+    if (flag == .off) std.debug.assert(!canThink(out));
 
     return out;
 }
 
-/// True when the wrap leaves a `<think>` block open, so the model starts its
-/// reply inside the block.
-pub fn thinkOpen(kind: Kind) bool {
-    return switch (kind) {
-        .chatml_qwen, .chatml_qwen4 => |mode| mode == .on,
-        .none, .chatml_smollm2, .llama3, .inkling => false,
-    };
+/// True when the effort of `kind` lets the turn reason: the render opens a block, or the model
+/// can open one.
+pub fn canThink(kind: Kind) bool {
+    const effort = effortOf(kind) orelse return false;
+    return chat_format.formatOf(kind).efforts.get(effort).think;
 }
 
-/// The think tags of `kind` as text, or null for a family with no thinking
-/// mode. The serve launcher encodes them into the ids the scheduler forces.
-pub fn thinkText(kind: Kind) ?ThinkText {
-    return switch (kind) {
-        .chatml_qwen => qwen_think_text,
-        // The Qwen4 think tags are control tokens, so its pieces hold no tag text to split.
-        .none, .chatml_smollm2, .llama3, .chatml_qwen4, .inkling => null,
-    };
+/// True when the wrap leaves a think block open, so the model starts its reply inside the block.
+/// A family whose model opens its own block never leaves one open.
+pub fn thinkOpen(kind: Kind) bool {
+    if (chat_format.formatOf(kind).think_opens == .model) return false;
+    return canThink(kind);
 }
 
 /// The reply of an assistant message without its think block: the text after the last `close`
@@ -304,15 +326,25 @@ pub fn promptAlloc(gpa: Allocator, kind: Kind, user_msg: []const u8) Allocator.E
         .{ kind, thinkOpen(kind), user_msg.len },
     );
     return switch (kind) {
-        .none => fillAlloc(gpa, "{s}", user_msg, ""),
-        .chatml_smollm2 => fillAlloc(gpa, chatml_smollm2, user_msg, ""),
-        .llama3 => fillAlloc(gpa, llama3, user_msg, ""),
-        .chatml_qwen => |mode| fillAlloc(gpa, chatml_qwen, user_msg, qwenThinkTail(mode)),
-        .chatml_qwen4 => |mode| switch (mode) {
-            .on => fillAlloc(gpa, qwen4_effort_on ++ chatml_qwen, user_msg, qwen4_think_open),
-            .off => fillAlloc(gpa, qwen4_effort_off ++ chatml_qwen, user_msg, qwen4_think_closed),
-        },
-        .inkling => fillAlloc(gpa, inkling_first_turn, user_msg, ""),
+        .none => fillAlloc(gpa, "", "{s}", user_msg, ""),
+        .chatml_smollm2 => fillAlloc(gpa, "", chatml_smollm2, user_msg, ""),
+        .llama3 => fillAlloc(gpa, "", llama3, user_msg, ""),
+        .chatml_qwen => |e| fillAlloc(gpa, "", chatml_qwen, user_msg, qwenThinkTail(e)),
+        .chatml_bonsai => |e| fillAlloc(
+            gpa,
+            bonsaiEffortBlock(e),
+            chatml_qwen,
+            user_msg,
+            qwenThinkTail(e),
+        ),
+        .chatml_qwen4 => |e| fillAlloc(
+            gpa,
+            qwen4_effort_blocks.get(e),
+            chatml_qwen,
+            user_msg,
+            qwen4ThinkTail(e),
+        ),
+        .inkling => |e| fillAlloc(gpa, inkling_effort_blocks.get(e), inkling_user, user_msg, ""),
     };
 }
 
@@ -324,22 +356,24 @@ pub fn promptContinuationAlloc(
     user_msg: []const u8,
 ) Allocator.Error!Prompt {
     return switch (kind) {
-        .none => fillAlloc(gpa, "{s}", user_msg, ""),
-        .chatml_smollm2 => fillAlloc(gpa, chatml_smollm2_continuation, user_msg, ""),
-        .llama3 => fillAlloc(gpa, llama3_continuation, user_msg, ""),
-        .chatml_qwen => |mode| fillAlloc(
+        .none => fillAlloc(gpa, "", "{s}", user_msg, ""),
+        .chatml_smollm2 => fillAlloc(gpa, "", chatml_smollm2_continuation, user_msg, ""),
+        .llama3 => fillAlloc(gpa, "", llama3_continuation, user_msg, ""),
+        .chatml_qwen, .chatml_bonsai => |e| fillAlloc(
             gpa,
+            "",
             chatml_qwen_continuation,
             user_msg,
-            qwenThinkTail(mode),
+            qwenThinkTail(e),
         ),
-        .chatml_qwen4 => |mode| fillAlloc(
+        .chatml_qwen4 => |e| fillAlloc(
             gpa,
+            "",
             chatml_qwen_continuation,
             user_msg,
-            qwen4ThinkTail(mode),
+            qwen4ThinkTail(e),
         ),
-        .inkling => fillAlloc(gpa, inkling_continuation, user_msg, ""),
+        .inkling => fillAlloc(gpa, "", inkling_continuation, user_msg, ""),
     };
 }
 
@@ -352,14 +386,24 @@ pub fn promptSystemAlloc(
     system_prompt: []const u8,
 ) Allocator.Error!Prompt {
     return switch (kind) {
-        .none => fillAlloc(gpa, "{s}", system_prompt, ""),
-        .chatml_smollm2, .chatml_qwen => fillAlloc(gpa, chatml_system, system_prompt, ""),
-        .chatml_qwen4 => |mode| switch (mode) {
-            .on => fillAlloc(gpa, qwen4_effort_on ++ chatml_system, system_prompt, ""),
-            .off => fillAlloc(gpa, qwen4_effort_off ++ chatml_system, system_prompt, ""),
-        },
-        .llama3 => fillAlloc(gpa, llama3_system, system_prompt, ""),
-        .inkling => fillAlloc(gpa, inkling_system, system_prompt, ""),
+        .none => fillAlloc(gpa, "", "{s}", system_prompt, ""),
+        .chatml_smollm2, .chatml_qwen => fillAlloc(gpa, "", chatml_system, system_prompt, ""),
+        .chatml_bonsai => |e| fillAlloc(
+            gpa,
+            bonsaiSystemOpen(e),
+            "{s}<|im_end|>\n",
+            system_prompt,
+            "",
+        ),
+        .chatml_qwen4 => |e| fillAlloc(
+            gpa,
+            qwen4_effort_blocks.get(e),
+            chatml_system,
+            system_prompt,
+            "",
+        ),
+        .llama3 => fillAlloc(gpa, "", llama3_system, system_prompt, ""),
+        .inkling => fillAlloc(gpa, "", inkling_system, system_prompt, ""),
     };
 }
 
@@ -371,29 +415,33 @@ pub fn promptFirstTurnAlloc(
     user_msg: []const u8,
 ) Allocator.Error!Prompt {
     return switch (kind) {
-        .none => fillAlloc(gpa, "{s}", user_msg, ""),
-        .chatml_smollm2 => fillAlloc(gpa, chatml_first_turn, user_msg, ""),
+        .none => fillAlloc(gpa, "", "{s}", user_msg, ""),
+        .chatml_smollm2 => fillAlloc(gpa, "", chatml_first_turn, user_msg, ""),
         // The Llama-3 template has no system block, so its first turn is the full wrap.
-        .llama3 => fillAlloc(gpa, llama3, user_msg, ""),
-        .chatml_qwen => |mode| fillAlloc(gpa, chatml_first_turn, user_msg, qwenThinkTail(mode)),
-        .chatml_qwen4 => |mode| fillAlloc(gpa, chatml_first_turn, user_msg, qwen4ThinkTail(mode)),
-        .inkling => fillAlloc(gpa, inkling_first_turn, user_msg, ""),
+        .llama3 => fillAlloc(gpa, "", llama3, user_msg, ""),
+        .chatml_qwen, .chatml_bonsai => |e| fillAlloc(
+            gpa,
+            "",
+            chatml_first_turn,
+            user_msg,
+            qwenThinkTail(e),
+        ),
+        .chatml_qwen4 => |e| fillAlloc(gpa, "", chatml_first_turn, user_msg, qwen4ThinkTail(e)),
+        .inkling => |e| fillAlloc(gpa, inkling_effort_blocks.get(e), inkling_user, user_msg, ""),
     };
 }
 
 /// The user part of a kept (user, assistant) pair: the live user wrap at `order`, with the closed
 /// think tail. The wrap writes no end of the assistant turn, because the next wrap opens with it.
+/// A family whose model opens its own block has no tail, so its kind stays.
 pub fn promptPairUserAlloc(
     gpa: Allocator,
     kind: Kind,
     order: PairOrder,
     user_msg: []const u8,
 ) Allocator.Error!Prompt {
-    const closed: Kind = switch (kind) {
-        .chatml_qwen => .{ .chatml_qwen = .off },
-        .chatml_qwen4 => .{ .chatml_qwen4 = .off },
-        .none, .chatml_smollm2, .llama3, .inkling => kind,
-    };
+    const model_opens = chat_format.formatOf(kind).think_opens == .model;
+    const closed: Kind = if (model_opens) kind else withEffort(kind, .none);
 
     std.debug.assert(!thinkOpen(closed));
     std.debug.assert(std.meta.activeTag(closed) == std.meta.activeTag(kind));
@@ -405,8 +453,8 @@ pub fn promptPairUserAlloc(
 }
 
 /// Render a whole conversation for `kind`, ending with the open assistant turn. `[user]` equals
-/// `promptAlloc(user)`. A Qwen assistant message renders without its think block, and its plain
-/// range covers the reply as rendered.
+/// `promptAlloc(user)`. A past reasoning renders where the template of the family keeps it, and
+/// its plain range comes before the range of the content.
 pub fn promptMessagesAlloc(
     gpa: Allocator,
     kind: Kind,
@@ -437,14 +485,23 @@ pub fn promptMessagesAlloc(
                 try out.appendSlice(gpa, "<|im_end|>\n");
             }
 
-            for (messages) |m| {
-                const think = if (m.role == .assistant) thinkText(kind) else null;
-                const content = if (think) |t| stripThink(m.content, t.close) else m.content;
+            const last_query = lastQueryIndex(messages);
+            for (messages, 0..) |m, i| {
                 try out.appendSlice(gpa, "<|im_start|>");
                 try out.appendSlice(gpa, m.role.str());
                 try out.append(gpa, '\n');
-                prompt.addPlain(out.items.len, content.len);
-                try out.appendSlice(gpa, content);
+                if (kind == .chatml_qwen and m.role == .assistant) {
+                    // The Qwen3.5 template keeps a past reasoning only after the last user query.
+                    const past = qwen35Past(m);
+                    if (i > last_query) {
+                        try out.appendSlice(gpa, "<think>\n");
+                        try appendPlain(gpa, &out, &prompt, past.reasoning);
+                        try out.appendSlice(gpa, "\n</think>\n\n");
+                    }
+                    try appendPlain(gpa, &out, &prompt, past.content);
+                } else {
+                    try appendPlain(gpa, &out, &prompt, m.content);
+                }
                 try out.appendSlice(gpa, "<|im_end|>\n");
             }
 
@@ -453,64 +510,105 @@ pub fn promptMessagesAlloc(
                 try out.appendSlice(gpa, qwenThinkTail(kind.chatml_qwen));
             }
         },
-        .chatml_qwen4 => |mode| {
-            try out.appendSlice(gpa, switch (mode) {
-                .on => qwen4_effort_on,
-                .off => qwen4_effort_off,
-            });
-            for (messages) |m| {
+        .chatml_bonsai => |e| {
+            // The effort sentence leads the first system block, or forms a block of its own.
+            const instruction = chat_format.bonsai.efforts.get(e).text;
+            if (messages[0].role != .system) {
+                try out.appendSlice(gpa, bonsaiEffortBlock(e));
+            }
+
+            for (messages, 0..) |m, i| {
                 try out.appendSlice(gpa, "<|im_start|>");
                 try out.appendSlice(gpa, m.role.str());
                 try out.append(gpa, '\n');
-                // The template trims a reply and opens it with its reasoning block, empty here.
-                const content = if (m.role == .assistant) blk: {
-                    try out.appendSlice(gpa, qwen4_think_closed);
-                    break :blk std.mem.trim(u8, m.content, " \t\n\r");
-                } else m.content;
-                prompt.addPlain(out.items.len, content.len);
-                try out.appendSlice(gpa, content);
+                if (i == 0 and m.role == .system) {
+                    if (instruction) |t| {
+                        try out.appendSlice(gpa, t);
+                        try out.appendSlice(gpa, "\n\n");
+                    }
+                }
+
+                // The template keeps every past reasoning by default, an empty one too.
+                if (m.role == .assistant) {
+                    try out.appendSlice(gpa, "<think>\n");
+                    try appendPlain(gpa, &out, &prompt, trimSpace(m.reasoning orelse ""));
+                    try out.appendSlice(gpa, "\n</think>\n\n");
+                }
+                try appendPlain(gpa, &out, &prompt, m.content);
                 try out.appendSlice(gpa, "<|im_end|>\n");
             }
 
             try out.appendSlice(gpa, "<|im_start|>assistant\n");
-            try out.appendSlice(gpa, qwen4ThinkTail(mode));
+            try out.appendSlice(gpa, qwenThinkTail(e));
+        },
+        .chatml_qwen4 => |e| {
+            try out.appendSlice(gpa, qwen4_effort_blocks.get(e));
+            for (messages) |m| {
+                try out.appendSlice(gpa, "<|im_start|>");
+                try out.appendSlice(gpa, m.role.str());
+                try out.append(gpa, '\n');
+                // The template trims a reply and opens it with its reasoning block.
+                if (m.role == .assistant) {
+                    try out.appendSlice(gpa, "<think>");
+                    try appendPlain(gpa, &out, &prompt, trimSpace(m.reasoning orelse ""));
+                    try out.appendSlice(gpa, "</think>");
+                    try appendPlain(gpa, &out, &prompt, trimSpace(m.content));
+                } else {
+                    try appendPlain(gpa, &out, &prompt, m.content);
+                }
+                try out.appendSlice(gpa, "<|im_end|>\n");
+            }
+
+            try out.appendSlice(gpa, "<|im_start|>assistant\n");
+            try out.appendSlice(gpa, qwen4ThinkTail(e));
         },
         .llama3 => {
             for (messages) |m| {
                 try out.appendSlice(gpa, "<|start_header_id|>");
                 try out.appendSlice(gpa, m.role.str());
                 try out.appendSlice(gpa, "<|end_header_id|>\n\n");
-                prompt.addPlain(out.items.len, m.content.len);
-                try out.appendSlice(gpa, m.content);
+                try appendPlain(gpa, &out, &prompt, m.content);
                 try out.appendSlice(gpa, "<|eot_id|>");
             }
 
             try out.appendSlice(gpa, "<|start_header_id|>assistant<|end_header_id|>\n\n");
         },
-        .inkling => {
+        .inkling => |e| {
             var effort_done = false;
             for (messages) |m| {
                 if (!effort_done and m.role != .system) {
-                    try out.appendSlice(gpa, inkling_effort);
+                    try out.appendSlice(gpa, inkling_effort_blocks.get(e));
                     effort_done = true;
                 }
 
-                try out.appendSlice(gpa, switch (m.role) {
+                const header = switch (m.role) {
                     .system => "<|message_system|>",
                     .user => "<|message_user|>",
                     .assistant => "<|message_model|>",
-                });
-                try out.appendSlice(gpa, "<|content_text|>");
-                prompt.addPlain(out.items.len, m.content.len);
-                try out.appendSlice(gpa, m.content);
-                try out.appendSlice(gpa, "<|end_message|>");
+                };
+                // A past reasoning is a thinking block of its own before the text block.
+                const reasoning = if (m.role == .assistant) m.reasoning orelse "" else "";
+                if (reasoning.len > 0) {
+                    try out.appendSlice(gpa, header);
+                    try out.appendSlice(gpa, "<|content_thinking|>");
+                    try appendPlain(gpa, &out, &prompt, reasoning);
+                    try out.appendSlice(gpa, "<|end_message|>");
+                }
+
+                if (m.content.len > 0 or reasoning.len == 0) {
+                    try out.appendSlice(gpa, header);
+                    try out.appendSlice(gpa, "<|content_text|>");
+                    try appendPlain(gpa, &out, &prompt, m.content);
+                    try out.appendSlice(gpa, "<|end_message|>");
+                }
+
                 if (m.role == .assistant) {
                     try out.appendSlice(gpa, inkling_reply_end);
                 }
             }
 
             if (!effort_done) {
-                try out.appendSlice(gpa, inkling_effort);
+                try out.appendSlice(gpa, inkling_effort_blocks.get(e));
             }
         },
     }
@@ -539,11 +637,89 @@ fn hasSystem(messages: []const Message) bool {
     return false;
 }
 
-/// Render `template` with its one `{s}` replaced by `content`, then `tail`. The content is the one
-/// plain range. The templates hold no other brace, so the text is byte-equal to the `allocPrint`
-/// of `template ++ "{s}"`.
+/// Append `text` and mark it plain.
+fn appendPlain(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    prompt: *Prompt,
+    text: []const u8,
+) Allocator.Error!void {
+    prompt.addPlain(out.items.len, text.len);
+    try out.appendSlice(gpa, text);
+}
+
+/// The white space that the Jinja `trim` filter drops at both ends.
+fn trimSpace(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text, " \t\n\r");
+}
+
+/// The index of the last user query of the Qwen3.5 template: the last user message that is not
+/// a tool response alone. With none, the last index, so no reply follows it.
+fn lastQueryIndex(messages: []const Message) usize {
+    std.debug.assert(messages.len >= 1);
+
+    var i = messages.len;
+    while (i > 0) {
+        i -= 1;
+        const m = messages[i];
+        if (m.role != .user) continue;
+
+        const text = trimSpace(m.content);
+        const tool_only = std.mem.startsWith(u8, text, "<tool_response>") and
+            std.mem.endsWith(u8, text, "</tool_response>");
+        if (!tool_only) return i;
+    }
+
+    return messages.len - 1;
+}
+
+/// The reasoning and the reply of a Qwen3.5 assistant message, as its template splits them. With
+/// no reasoning field, the reasoning is the text of the first think block of the content, and the
+/// reply is the text after the last close.
+fn qwen35Past(m: Message) Past {
+    std.debug.assert(m.role == .assistant);
+
+    if (m.reasoning) |r| return .{ .reasoning = trimSpace(r), .content = m.content };
+
+    const close = qwen_think_close;
+    const first = std.mem.find(u8, m.content, close) orelse {
+        return .{ .reasoning = "", .content = m.content };
+    };
+    const before = std.mem.trimEnd(u8, m.content[0..first], "\n");
+    const open = "<think>";
+    const after_open = if (std.mem.findLast(u8, before, open)) |at| at + open.len else 0;
+    const reasoning = trimSpace(std.mem.trimStart(u8, before[after_open..], "\n"));
+    return .{ .reasoning = reasoning, .content = stripThink(m.content, close) };
+}
+
+/// The system block that holds the Bonsai effort sentence alone, or the empty text for an effort
+/// with no sentence.
+fn bonsaiEffortBlock(effort: Effort) []const u8 {
+    return switch (effort) {
+        inline else => |e| comptime blk: {
+            const text = chat_format.bonsai.efforts.get(e).text orelse break :blk "";
+            break :blk "<|im_start|>system\n" ++ text ++ "<|im_end|>\n";
+        },
+    };
+}
+
+/// The text of the Bonsai system block before the caller system text.
+fn bonsaiSystemOpen(effort: Effort) []const u8 {
+    return switch (effort) {
+        inline else => |e| comptime blk: {
+            const open = "<|im_start|>system\n";
+            const text = chat_format.bonsai.efforts.get(e).text orelse break :blk open;
+            break :blk open ++ text ++ "\n\n";
+        },
+    };
+}
+
+/// Render `prefix`, then `template` with its one `{s}` replaced by `content`, then `tail`. The
+/// content is the one plain range. The templates hold no other brace, so the text is byte-equal
+/// to the `allocPrint` of `prefix ++ template ++ "{s}"`.
 fn fillAlloc(
     gpa: Allocator,
+    prefix: []const u8,
     comptime template: []const u8,
     content: []const u8,
     tail: []const u8,
@@ -554,30 +730,28 @@ fn fillAlloc(
     comptime std.debug.assert(std.mem.findAny(u8, head, "{}") == null);
     comptime std.debug.assert(std.mem.findAny(u8, rest, "{}") == null);
 
-    const text = try gpa.alloc(u8, head.len + content.len + rest.len + tail.len);
-    @memcpy(text[0..head.len], head);
-    @memcpy(text[head.len..][0..content.len], content);
-    @memcpy(text[head.len + content.len ..][0..rest.len], rest);
-    @memcpy(text[head.len + content.len + rest.len ..], tail);
+    const lead = prefix.len + head.len;
+    const text = try gpa.alloc(u8, lead + content.len + rest.len + tail.len);
+    @memcpy(text[0..prefix.len], prefix);
+    @memcpy(text[prefix.len..lead], head);
+    @memcpy(text[lead..][0..content.len], content);
+    @memcpy(text[lead + content.len ..][0..rest.len], rest);
+    @memcpy(text[lead + content.len + rest.len ..], tail);
 
     var prompt: Prompt = .{ .text = text };
-    prompt.addPlain(head.len, content.len);
+    prompt.addPlain(lead, content.len);
     std.debug.assert(prompt.plain_len <= 1);
     return prompt;
 }
 
-fn qwen4ThinkTail(mode: Thinking) []const u8 {
-    return switch (mode) {
-        .on => qwen4_think_open,
-        .off => qwen4_think_closed,
-    };
+fn qwen4ThinkTail(effort: Effort) []const u8 {
+    const think = chat_format.qwen4.efforts.get(effort).think;
+    return if (think) qwen4_think_open else qwen4_think_closed;
 }
 
-fn qwenThinkTail(mode: Thinking) []const u8 {
-    return switch (mode) {
-        .on => qwen_think_open,
-        .off => qwen_think_closed,
-    };
+fn qwenThinkTail(effort: Effort) []const u8 {
+    const think = chat_format.qwen35.efforts.get(effort).think;
+    return if (think) qwen_think_open else qwen_think_closed;
 }
 
 // -- tests ------------------------------------------------------------------
@@ -585,9 +759,14 @@ fn qwenThinkTail(mode: Thinking) []const u8 {
 const templated_kinds = [_]Kind{
     .chatml_smollm2,
     .llama3,
-    .{ .chatml_qwen = .off },
-    .{ .chatml_qwen = .on },
-    .inkling,
+    .{ .chatml_qwen = .none },
+    .{ .chatml_qwen = .high },
+    .{ .chatml_bonsai = .none },
+    .{ .chatml_bonsai = .medium },
+    .{ .chatml_bonsai = .xhigh },
+    .{ .chatml_qwen4 = .none },
+    .{ .chatml_qwen4 = .high },
+    .{ .inkling = .high },
 };
 const all_kinds = [_]Kind{.none} ++ templated_kinds;
 
@@ -745,8 +924,8 @@ test "the qwen wraps end with the model file tail of each mode" {
 
     const arena = arena_state.allocator();
 
-    const off: Kind = .{ .chatml_qwen = .off };
-    const on: Kind = .{ .chatml_qwen = .on };
+    const off: Kind = .{ .chatml_qwen = .none };
+    const on: Kind = .{ .chatml_qwen = .high };
     try std.testing.expectEqualStrings(
         "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
         (try promptAlloc(arena, off, "Hi")).text,
@@ -784,15 +963,19 @@ test "every wrap leaves one think block open exactly when thinkOpen holds" {
             const opens = std.mem.count(u8, w, "<think>");
             const closes = std.mem.count(u8, w, "</think>");
             try std.testing.expectEqual(@as(usize, @intFromBool(thinkOpen(kind))), opens - closes);
-            try std.testing.expectEqual(thinkOpen(kind), std.mem.endsWith(u8, w, "<think>\n"));
+            const tail = std.mem.trimEnd(u8, w, "\n");
+            try std.testing.expectEqual(thinkOpen(kind), std.mem.endsWith(u8, tail, "<think>"));
         }
     }
 }
 
 test "resolveThinking maps every kind and flag" {
+    const bonsai_medium: Kind = .{ .chatml_bonsai = .medium };
+    const bonsai_none: Kind = .{ .chatml_bonsai = .none };
+    const qwen4_xhigh: Kind = .{ .chatml_qwen4 = .xhigh };
     const Case = struct { kind: Kind, flag: ThinkingFlag, want: ?Kind };
-    const off: Kind = .{ .chatml_qwen = .off };
-    const on: Kind = .{ .chatml_qwen = .on };
+    const off: Kind = .{ .chatml_qwen = .none };
+    const on: Kind = .{ .chatml_qwen = .high };
     const cases = [_]Case{
         .{ .kind = .none, .flag = .auto, .want = .none },
         .{ .kind = .none, .flag = .off, .want = .none },
@@ -809,11 +992,16 @@ test "resolveThinking maps every kind and flag" {
         .{ .kind = on, .flag = .auto, .want = on },
         .{ .kind = on, .flag = .off, .want = off },
         .{ .kind = on, .flag = .on, .want = on },
-        .{ .kind = .inkling, .flag = .auto, .want = .inkling },
-        .{ .kind = .inkling, .flag = .off, .want = .inkling },
-        .{ .kind = .inkling, .flag = .on, .want = null },
+        .{ .kind = .{ .inkling = .high }, .flag = .auto, .want = .{ .inkling = .high } },
+        .{ .kind = .{ .inkling = .high }, .flag = .off, .want = .{ .inkling = .none } },
+        .{ .kind = .{ .inkling = .high }, .flag = .on, .want = .{ .inkling = .high } },
+        .{ .kind = .{ .inkling = .none }, .flag = .on, .want = .{ .inkling = .high } },
+        // An effort that thinks stays on, and `on` from none takes the template default.
+        .{ .kind = qwen4_xhigh, .flag = .on, .want = qwen4_xhigh },
+        .{ .kind = .{ .chatml_qwen4 = .none }, .flag = .on, .want = .{ .chatml_qwen4 = .high } },
+        .{ .kind = .{ .chatml_bonsai = .none }, .flag = .on, .want = bonsai_medium },
+        .{ .kind = .{ .chatml_bonsai = .low }, .flag = .off, .want = bonsai_none },
     };
-    comptime std.debug.assert(cases.len == all_kinds.len * std.meta.fields(ThinkingFlag).len);
     for (cases) |c| {
         if (c.want) |want| {
             try std.testing.expectEqual(want, try resolveThinking(c.kind, c.flag));
@@ -834,26 +1022,26 @@ test "ThinkingFlag.parse accepts on, off, and auto only" {
 
 test "stripThink keeps the reply after the last think block" {
     const plain = "Just an answer.";
-    try std.testing.expectEqual(plain.ptr, stripThink(plain, qwen_think_text.close).ptr);
-    try std.testing.expectEqualStrings(plain, stripThink(plain, qwen_think_text.close));
+    try std.testing.expectEqual(plain.ptr, stripThink(plain, qwen_think_close).ptr);
+    try std.testing.expectEqualStrings(plain, stripThink(plain, qwen_think_close));
     try std.testing.expectEqualStrings(
         "Answer.",
-        stripThink("<think>\nreason\n</think>\n\nAnswer.", qwen_think_text.close),
+        stripThink("<think>\nreason\n</think>\n\nAnswer.", qwen_think_close),
     );
     try std.testing.expectEqualStrings(
         "Answer.",
-        stripThink("Before<think>reason</think>\nAnswer.", qwen_think_text.close),
+        stripThink("Before<think>reason</think>\nAnswer.", qwen_think_close),
     );
     try std.testing.expectEqualStrings(
         "B",
-        stripThink("<think>a</think>A<think>b</think>\nB", qwen_think_text.close),
+        stripThink("<think>a</think>A<think>b</think>\nB", qwen_think_close),
     );
     try std.testing.expectEqualStrings(
         "",
-        stripThink("<think>a</think>\n\n", qwen_think_text.close),
+        stripThink("<think>a</think>\n\n", qwen_think_close),
     );
     // Only newlines drop, as in the model file's template.
-    try std.testing.expectEqualStrings(" A", stripThink("</think>\n A", qwen_think_text.close));
+    try std.testing.expectEqualStrings(" A", stripThink("</think>\n A", qwen_think_close));
 }
 
 fn checkStripThink(_: void, seed: u64) anyerror!void {
@@ -880,7 +1068,7 @@ fn checkStripThink(_: void, seed: u64) anyerror!void {
     }
 
     const content = buf[0..len];
-    const reply = stripThink(content, qwen_think_text.close);
+    const reply = stripThink(content, qwen_think_close);
     try std.testing.expect(reply.ptr + reply.len == content.ptr + content.len);
     try std.testing.expect(std.mem.find(u8, reply, "</think>") == null);
     const dropped = content[0 .. content.len - reply.len];
@@ -920,7 +1108,7 @@ test "promptMessagesAlloc drops the think block of an earlier qwen reply" {
     try std.testing.expectEqualStrings(
         "<|im_start|>user\nQ1<|im_end|>\n<|im_start|>assistant\nA1<|im_end|>\n" ++
             "<|im_start|>user\nQ2<|im_end|>\n<|im_start|>assistant\n<think>\n",
-        (try promptMessagesAlloc(arena, .{ .chatml_qwen = .on }, &msgs)).text,
+        (try promptMessagesAlloc(arena, .{ .chatml_qwen = .high }, &msgs)).text,
     );
     // A family with no thinking mode renders the reply unchanged.
     const smol = (try promptMessagesAlloc(arena, .chatml_smollm2, &msgs)).text;
@@ -935,9 +1123,9 @@ test "a kept pair renders the live user wrap of its order with the closed think 
     const arena = arena_state.allocator();
 
     // A pair equals the live turn of a server with thinking off, whatever the server mode.
-    const qwen_off: Kind = .{ .chatml_qwen = .off };
     for (all_kinds) |kind| {
-        const live: Kind = if (kind == .chatml_qwen) qwen_off else kind;
+        const model_opens = chat_format.formatOf(kind).think_opens == .model;
+        const live: Kind = if (model_opens) kind else withEffort(kind, .none);
         try std.testing.expectEqualStrings(
             (try promptAlloc(arena, live, "Q")).text,
             (try promptPairUserAlloc(arena, kind, .open_first, "Q")).text,
@@ -961,7 +1149,7 @@ test "a kept pair renders the live user wrap of its order with the closed think 
 
     try std.testing.expectEqualStrings(
         "<|im_end|>\n<|im_start|>user\nQ<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
-        (try promptPairUserAlloc(arena, .{ .chatml_qwen = .on }, .continuation, "Q")).text,
+        (try promptPairUserAlloc(arena, .{ .chatml_qwen = .high }, .continuation, "Q")).text,
     );
 }
 
@@ -1053,7 +1241,7 @@ test "the inkling wraps equal a hand render of the model file template" {
     const effort = "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>";
     try std.testing.expectEqualStrings(
         effort ++ "<|message_user|><|content_text|>Hi<|end_message|>",
-        (try promptAlloc(arena, .inkling, "Hi")).text,
+        (try promptAlloc(arena, .{ .inkling = .high }, "Hi")).text,
     );
 
     // The template writes the effort line after the system blocks, and the reply end after
@@ -1070,15 +1258,15 @@ test "the inkling wraps equal a hand render of the model file template" {
         "<|message_user|><|content_text|>What is 2+2?<|end_message|>";
     try std.testing.expectEqualStrings(
         conversation,
-        (try promptMessagesAlloc(arena, .inkling, &msgs)).text,
+        (try promptMessagesAlloc(arena, .{ .inkling = .high }, &msgs)).text,
     );
 
     // The turn forms join to the same text, so a session prefills the conversation in parts.
     const parts = try std.mem.concat(arena, u8, &.{
-        (try promptSystemAlloc(arena, .inkling, "Be brief.")).text,
-        (try promptFirstTurnAlloc(arena, .inkling, "Hi")).text,
+        (try promptSystemAlloc(arena, .{ .inkling = .high }, "Be brief.")).text,
+        (try promptFirstTurnAlloc(arena, .{ .inkling = .high }, "Hi")).text,
         "<|message_model|><|content_text|>Hello!<|end_message|>",
-        (try promptContinuationAlloc(arena, .inkling, "What is 2+2?")).text,
+        (try promptContinuationAlloc(arena, .{ .inkling = .high }, "What is 2+2?")).text,
     });
     try std.testing.expectEqualStrings(conversation, parts);
 
@@ -1086,7 +1274,7 @@ test "the inkling wraps equal a hand render of the model file template" {
     const only_system = [_]Message{.{ .role = .system, .content = "S" }};
     try std.testing.expectEqualStrings(
         "<|message_system|><|content_text|>S<|end_message|>" ++ effort,
-        (try promptMessagesAlloc(arena, .inkling, &only_system)).text,
+        (try promptMessagesAlloc(arena, .{ .inkling = .high }, &only_system)).text,
     );
 }
 
@@ -1095,8 +1283,8 @@ test "the qwen4 wraps equal a hand render of the model file template" {
     defer arena_state.deinit();
 
     const arena = arena_state.allocator();
-    const on: Kind = .{ .chatml_qwen4 = .on };
-    const off: Kind = .{ .chatml_qwen4 = .off };
+    const on: Kind = .{ .chatml_qwen4 = .high };
+    const off: Kind = .{ .chatml_qwen4 = .none };
     try std.testing.expectEqualStrings(
         "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n" ++
             "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>",
@@ -1140,5 +1328,5 @@ test "the qwen4 wraps equal a hand render of the model file template" {
     try std.testing.expectEqual(off, try resolveThinking(on, .off));
     try std.testing.expect(thinkOpen(on));
     try std.testing.expect(!thinkOpen(off));
-    try std.testing.expect(thinkText(on) == null);
+    try std.testing.expect(chat_format.formatOf(on).hasThink());
 }

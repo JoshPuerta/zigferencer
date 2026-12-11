@@ -125,7 +125,7 @@ const Flags = struct {
         .draft_max = flags_mod.draft_max_doc,
         .expert_frames = boot_resources.expert_frames_doc,
         .thinking = args.Doc{
-            .group = "thinking (qwen35)",
+            .group = "thinking",
             .text = "thinking mode under --chat",
             .default = "auto, the model's own",
         },

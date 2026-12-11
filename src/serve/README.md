@@ -33,7 +33,7 @@ persists across turns. One forward pass per tick advances a batch of sessions. `
 | `scheduler_test.zig` | The fake runner with the swap surface, the fake sink, the pools over them, and the tests of `Scheduler`. |
 | `test_fakes_serve.zig` | `FakeCodec`, the codec fake of the server and scheduler tests. |
 | `session_id_sets.zig` | `SessionIdSets`, the presence set and the context set of each session. |
-| `think_block.zig` | `Think` and `ThinkTurn`, the think config and the think state of one turn. |
+| `reply_scan.zig` | `ReplyTags` and `ReplyTurn`, the tag rules of the model and the scan state of one turn, which gives each token its channel. |
 | `engine.zig` | `ServeEngine`, the engine thread, the queues, and the connection lifecycle. |
 | `conn_slots.zig` | `ConnSlots`, the connection slot table and the steps of each thread. |
 | `timed_stream.zig` | The socket reader and writer with a deadline, the wake, the hang-up probe, and the close of a refused socket. |
@@ -350,7 +350,8 @@ token whose id equals `eos_id` from `hello_ack`.
 The wire is `protocol_version` 3. The server refuses a header of any other version, version 2
 included, with `unsupported_version` and closes the connection. Each `token` frame carries a channel
 byte: 0 content, 1 reasoning, 2 the open tag of a think block, 3 its close tag. A tag keeps its
-text, so a client that ignores the channel prints the same bytes. `done` counts the reasoning
+text, so a client that ignores the channel prints the same bytes. A tag outside every block and the
+block structure of a model that opens its own blocks carry channel 0. `done` counts the reasoning
 tokens. `hello_ack` names the think mode of the server (0 no tags, 1 off, 2 on) and the think budget
 (0 is unbounded). It also names `resume_ttl_max_ms`, the longest lease (0 is resumption off). It
 also carries two card entries, `recommended_think` and `recommended_plain`. They hold the sampling
@@ -367,7 +368,8 @@ other guard. The server never drops the field.
 
 The flags byte of `generate` holds five bits. Bit 0 says that a sampling block
 follows. Bit 1 says that the turn carries a think switch, and bit 2 is its
-value: 1 opens the turn inside the think block. Bit 3 says that a `u32` think
+value: 1 opens the turn inside the think block, or lets a model that opens its own blocks
+reason. Bit 3 says that a `u32` think
 budget follows the sampling block. A budget of 0 is unbounded, and a budget is
 at most `limits.max_model_ctx`. A request budget replaces the server value for
 that turn only. Bit 4 restarts the sampling stream of the session at the seed

@@ -26,6 +26,7 @@ const flags_mod = @import("../flag_groups.zig");
 const family = @import("../../resolve/family.zig");
 const resolve_mod = @import("../../resolve/resolve.zig");
 const chat = @import("../../core/chat.zig");
+const chat_format = @import("../../core/chat_format.zig");
 const dtype = @import("../../core/dtype.zig");
 const kv_budget = @import("../../core/kv_budget.zig");
 const limits = @import("../../core/limits.zig");
@@ -74,6 +75,11 @@ const family_tag_buf_len: usize = @max(fused_tag.len, cpu_tag.len) + dtype.kv_ta
 const thinking_budget_past_window_fmt = "--thinking-budget {d} is at " ++
     "or past the window of {d} positions, so it can never close the block. " ++
     "Use a smaller budget or a larger --max-seq";
+
+/// The refusal of a reasoning effort that the model cannot take. It takes the effort and the
+/// `--thinking` value.
+const reasoning_effort_refused_fmt = "--reasoning-effort {s} needs a model with think tags, " ++
+    "or the effort none, and --thinking auto (it is {s})";
 
 // -- types ------------------------------------------------------------------
 
@@ -166,14 +172,20 @@ pub fn buildAndServe(
     try thread_policy.initPool(&pool, ctx.io, opened.policy);
     defer pool.deinit();
 
-    // Build the codec parts and the think tags.
+    // Build the codec parts and the reply tags.
     var v = try vocab_mod.buildFromParsed(ctx.arena, opened.loaded.parsed);
     const pieces = try codec_parts.buildPieces(ctx.arena, &v);
-    const kind = opened.boot.plan.early.chat_kind;
+    const plan_kind = opened.boot.plan.early.chat_kind;
+    const kind = serveKind(plan_kind, serve.engine.thinking, serve.reasoning_effort) orelse {
+        return args.fail(ctx.io, reasoning_effort_refused_fmt, .{
+            @tagName(serve.reasoning_effort.?), @tagName(serve.engine.thinking),
+        });
+    };
     const thinking_budget = serve.engine.thinking_budget;
-    const think_tags = try codec_parts.thinkTagsOf(ctx.arena, &v, kind);
-    log.info("thinking: {s}, budget {d}", .{
-        if (chat.thinkOpen(kind)) "on" else "off",
+    const think = try codec_parts.replyTagsOf(ctx.arena, &v, kind, thinking_budget);
+    log.info("thinking: {s}, effort {s}, budget {d}", .{
+        if (chat.canThink(kind)) "on" else "off",
+        if (chat.effortOf(kind)) |e| @tagName(e) else "none",
         thinking_budget,
     });
 
@@ -188,10 +200,9 @@ pub fn buildAndServe(
         .device_input = opened.boot.device_input,
         .pool = &pool,
         .policy = opened.policy,
-        .parts = codec_parts.codecParts(&v, pieces, kind, think_tags),
+        .parts = codec_parts.codecParts(&v, pieces, kind, &think),
     };
 
-    const think = codec_parts.schedulerThink(think_tags, kind, thinking_budget);
     const sched_cfg = schedulerConfig(&boot, wire, think);
     logSamplerRam(samplerRam(opened.loaded.card.vocab_size, serve.max_sessions));
     boot_lines.logPrecision(&opened.loaded, boot.kvDtype());
@@ -222,6 +233,18 @@ pub fn printReadyUnix(w: *Io.Writer, path: []const u8) !void {
 
 // -- helpers ----------------------------------------------------------------
 
+/// The served kind with `--reasoning-effort` applied, or null for a refusal. The flag needs
+/// `--thinking auto`, and an effort other than none needs a model with think tags.
+fn serveKind(kind: chat.Kind, thinking: chat.ThinkingFlag, effort: ?chat.Effort) ?chat.Kind {
+    const e = effort orelse return kind;
+    if (thinking != .auto) return null;
+    if (e != .none and !chat_format.formatOf(kind).hasThink()) return null;
+
+    const out = chat.withEffort(kind, e);
+    std.debug.assert(std.meta.activeTag(out) == std.meta.activeTag(kind));
+    return out;
+}
+
 fn printReady(w: *Io.Writer, comptime fmt: []const u8, fmt_args: anytype) !void {
     try w.print(fmt, fmt_args);
     try w.flush();
@@ -232,7 +255,7 @@ fn printReady(w: *Io.Writer, comptime fmt: []const u8, fmt_args: anytype) !void 
 fn schedulerConfig(
     b: *const ServeBoot,
     wire: serve_checks.Wire,
-    think: scheduler_mod.Think,
+    think: scheduler_mod.ReplyTags,
 ) scheduler_mod.Config {
     const checked = b.checked;
     const model = b.model;
@@ -778,6 +801,19 @@ test "serve capacity: the resolved dtype sizes the plan and the ledger" {
     try std.testing.expectEqual(ledger[0].ram.swap_stages / 2, ledger[1].ram.swap_stages);
     try std.testing.expectEqual(ledger[0].host_layers, ledger[1].host_layers);
     try std.testing.expectEqual(ledger[0].weight_resident, ledger[1].weight_resident);
+}
+
+test "serveKind: the effort flag sets the effort of a think family, and refuses the rest" {
+    const qwen4: chat.Kind = .{ .chatml_qwen4 = .high };
+    try std.testing.expectEqual(qwen4, serveKind(qwen4, .auto, null).?);
+    const xhigh: chat.Kind = .{ .chatml_qwen4 = .xhigh };
+    try std.testing.expectEqual(xhigh, serveKind(qwen4, .auto, .xhigh).?);
+    const ink_none: chat.Kind = .{ .inkling = .none };
+    try std.testing.expectEqual(ink_none, serveKind(.{ .inkling = .high }, .auto, .none).?);
+    // The flag needs --thinking auto, and an effort that thinks needs think tags.
+    try std.testing.expect(serveKind(qwen4, .on, .low) == null);
+    try std.testing.expect(serveKind(.llama3, .auto, .high) == null);
+    try std.testing.expectEqual(chat.Kind.llama3, serveKind(.llama3, .auto, .none).?);
 }
 
 test "thinkingBudgetFits: a budget must sit below the window, and zero is unbounded" {

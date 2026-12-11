@@ -98,6 +98,9 @@ const TurnInput = struct {
     /// The request's thinking mode leaves the block open at the end of the
     /// rendered prompt.
     think_open: bool,
+    /// The think switch of the scheduler: the turn can reason. A model that opens its own blocks
+    /// can reason with no open block in the prompt.
+    think_on: bool,
     /// Null takes the server budget.
     think_budget: ?u32,
     /// The stop strings of the request, in the request arena.
@@ -454,6 +457,7 @@ fn HttpTasks(comptime Eng: type) type {
                 .plain = try arena.dupe(chat.PlainRange, prompt.plain()),
                 .max_tokens = req.max_tokens,
                 .think_open = chat.thinkOpen(mode.kind),
+                .think_on = chat.canThink(mode.kind),
                 .think_budget = mode.think_budget,
                 .stop = req.stop,
             };
@@ -467,7 +471,7 @@ fn HttpTasks(comptime Eng: type) type {
             };
             const sampling = map.resolveSampling(
                 req.sampling,
-                codec.defaults.entry(input.think_open),
+                codec.defaults.entry(input.think_on),
                 seed,
             );
             log.debug(
@@ -580,7 +584,7 @@ fn HttpTasks(comptime Eng: type) type {
                     .sampling = null,
                     .text = text,
                     .plain = plain,
-                    .think_open = input.think_open,
+                    .think_open = input.think_on,
                     .think_budget = input.think_budget,
                 },
             } }) catch {

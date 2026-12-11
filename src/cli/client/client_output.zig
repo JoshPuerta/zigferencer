@@ -107,12 +107,15 @@ pub const ThinkView = struct {
             .reasoning => v.last = .think,
             .open_tag => v.last = .think,
             .close_tag => v.last = .reply,
+            // The decoder of the wire refuses a channel that only the server holds.
+            .call_tag, .call, .markup => unreachable,
         }
 
         return switch (channel) {
             .content => .reply,
             .reasoning => .think,
             .open_tag, .close_tag => .tag,
+            .call_tag, .call, .markup => unreachable,
         };
     }
 };

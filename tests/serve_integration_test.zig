@@ -1316,7 +1316,64 @@ test "kept pairs give the ids of the live turns on SmolLM2" {
 }
 
 test "kept pairs give the ids of the live turns on the qwen CPU runner, thinking off" {
-    try keptPairsMatchLive(harness.QwenHarness, .{ .chatml_qwen = .off });
+    try keptPairsMatchLive(harness.QwenHarness, .{ .chatml_qwen = .none });
+}
+
+/// The channel of each token frame of one turn.
+const ChannelLog = struct {
+    chans: [64]protocol.Channel = undefined,
+    n: usize = 0,
+
+    pub fn onToken(self: *ChannelLog, id: u32, channel: protocol.Channel, text: []const u8) void {
+        _ = id;
+        _ = text;
+        if (self.n < self.chans.len) {
+            self.chans[self.n] = channel;
+        }
+        self.n += 1;
+    }
+};
+
+test "thinking on the qwen CPU runner: the echo, the budget, the forced close, then content" {
+    var h = try harness.QwenHarness.boot(
+        std.testing.allocator,
+        std.testing.io,
+        .tcp,
+        .{ .window = kept_window, .kind = .{ .chatml_qwen = .none } },
+    );
+    defer h.deinit();
+
+    var client = try h.connect();
+    defer client.deinit();
+    defer h.stop(&client);
+
+    _ = try client.hello();
+    const sid = try client.openSession("", protocol.Sampling.greedy);
+    const budget = 4;
+    _ = try client.generateWith(sid, "What is 2+2?", .{
+        .max_tokens = 12,
+        .think_open = true,
+        .think_budget = budget,
+    });
+    var ids: [64]u32 = undefined;
+    var text: [1024]u8 = undefined;
+    var log: ChannelLog = .{};
+    const turn = try client.collectTurnWith(&ids, &text, &log);
+
+    // The echo of the open, the budget of reasoning ids, the forced close and separator of the
+    // file, and the reply. The test checks the shape, never the skill of the model.
+    try std.testing.expectEqual(@as(u32, budget), turn.reasoning_tokens);
+    try std.testing.expect(turn.n_tokens >= budget + 3);
+    try std.testing.expectEqual(protocol.Channel.open_tag, log.chans[0]);
+    try std.testing.expectEqual(@as(u32, 248068), ids[0]);
+    for (log.chans[1 .. budget + 1]) |ch| {
+        try std.testing.expectEqual(protocol.Channel.reasoning, ch);
+    }
+    try std.testing.expectEqual(protocol.Channel.close_tag, log.chans[budget + 1]);
+    try std.testing.expectEqualSlices(u32, &.{ 248069, 271 }, ids[budget + 1 .. budget + 3]);
+    for (log.chans[budget + 2 .. turn.n_tokens]) |ch| {
+        try std.testing.expectEqual(protocol.Channel.content, ch);
+    }
 }
 
 // -- control tokens ---------------------------------------------------------

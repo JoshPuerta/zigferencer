@@ -38,7 +38,7 @@
 //! turn before the step that does not fit. The stop reason of a turn is written once, so a natural
 //! stop keeps its reason and its carry while it waits for `done`.
 //!
-//! Think block. `ThinkTurn` (`think_block.zig`) holds the think state of a turn. A forced id also
+//! Reply scan. `ReplyTurn` (`reply_scan.zig`) holds the scan state of a turn. A forced id also
 //! replaces the pending token of the engine. A parked echo holds the event cell, so the turn
 //! prefills cold.
 //!
@@ -113,9 +113,8 @@ const prefill_chunk = @import("prefill_chunk.zig");
 const chat = @import("../core/chat.zig");
 const sampler = @import("../runtime/sampler.zig");
 const SessionIdSets = @import("session_id_sets.zig");
-const think_block = @import("think_block.zig");
-const ThinkTurn = think_block.ThinkTurn;
-const tokenChannel = think_block.tokenChannel;
+const reply_scan = @import("reply_scan.zig");
+const ReplyTurn = reply_scan.ReplyTurn;
 const Request = event.Request;
 const OutEvent = event.OutEvent;
 
@@ -145,7 +144,7 @@ const detail_advance_failed = "engine advance failed";
 /// The pin value of a scheduler that reads the real clock.
 const clock_unpinned: i64 = std.math.minInt(i64);
 
-pub const no_token = think_block.no_token;
+pub const no_token = reply_scan.no_token;
 
 /// The detail bound of an error event. The reference client keeps the same
 /// number of bytes, so it never cuts a detail this server sends.
@@ -182,8 +181,8 @@ pub const Config = struct {
     eos_id: u32,
     /// Every prefix-cache option, in the one group `prefix_manager.zig` reads.
     cache: prefix_manager.CacheConfig = .{},
-    /// The think block of the model. The default holds no tags, so a turn never opens a block.
-    think: Think = .{},
+    /// The reply tags of the model. The default holds no tags, so a turn never opens a block.
+    think: ReplyTags = .{},
     /// The sampling for a turn inside the think block.
     recommended_think: protocol.Sampling = protocol.Sampling.greedy,
     /// The sampling for a turn outside the think block.
@@ -227,7 +226,7 @@ pub const Resumed = struct {
     ready: bool,
 };
 
-pub const Think = think_block.Think;
+pub const ReplyTags = reply_scan.ReplyTags;
 
 pub const Tick = enum { worked, idle };
 pub const HandleResult = enum { ok, shutdown };
@@ -302,7 +301,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             last_token: u32 = 0,
             carry: ?u32 = null,
             stop: ?protocol.FinishReason = null,
-            think: ThinkTurn = .{},
+            think: ReplyTurn = .{},
             pending_event: ?OutEvent = null,
             t_turn_start: Io.Clock.Timestamp = undefined,
             t_prefill_end: Io.Clock.Timestamp = undefined,
@@ -411,7 +410,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 .spare_rows => {},
             }
 
-            think_block.assertThinkConfig(cfg.think, cfg.eos_id, cfg.vocab_size);
+            reply_scan.assertReplyTags(cfg.think, cfg.eos_id, cfg.vocab_size);
 
             // Allocate the session table and its id sets.
             const entries = try arena.alloc(SessionEntry, cfg.max_sessions);
@@ -678,7 +677,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             // The render and the entry read this one value, so the tail of the wrap and the think
             // state agree.
             const think_cfg = &self.cfg.think;
-            const think = ThinkTurn.begin(think_cfg, m.think_open, m.think_budget) catch |err| {
+            const think = ReplyTurn.begin(think_cfg, m.think_open, m.think_budget) catch |err| {
                 const detail = switch (err) {
                     error.NoThinkTags => "this model has no think tags",
                     error.NoForcedClose => "this model has no forced close",
@@ -690,7 +689,7 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
 
             // Encode the turn, with any carried token first.
             const tokens =
-                self.encodeTurn(req, entry, m.text, m.plain, think.open, sink) orelse return;
+                self.encodeTurn(req, entry, m.text, m.plain, think.think_on, sink) orelse return;
 
             // Every refusal is behind, so a refused turn leaves the sampler
             // of the session unchanged.
@@ -710,13 +709,13 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
             entry.t_turn_start = Io.Clock.Timestamp.now(self.io, .awake);
             self.id_sets.clearPresence(self.indexOf(entry));
 
-            // The echo goes out before the prefill.
-            if (think.open) {
+            // The echo of a block that the render opens goes out before the prefill.
+            if (think.region == .reasoning) {
                 self.emitEcho(entry, req.request_id, sink);
             }
 
-            std.debug.assert(entry.think.open == think.open);
-            if (entry.think.budget > 0) std.debug.assert(self.cfg.think.hasTags());
+            std.debug.assert(entry.think.region == think.region);
+            if (entry.think.budget > 0) std.debug.assert(self.cfg.think.hasThink());
 
             self.startPrefill(entry, req.request_id, tokens, .turn, sink);
         }
@@ -1992,8 +1991,9 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 );
             }
 
-            // The event goes out or parks before the stop decision.
-            const channel = tokenChannel(entry.think.open, token, self.cfg.think.close_id);
+            // The scan reads the token first, and the event goes out or parks before the stop
+            // decision.
+            const channel = entry.think.accept(&self.cfg.think, token, self.cfg.eos_id);
             self.emitOrPark(
                 entry,
                 sink,
@@ -2006,14 +2006,13 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
                 ),
             );
 
-            // Decide the stop, then update the think block.
+            // Decide the stop.
             if (token == self.cfg.eos_id) {
                 entry.stop = .eos;
             } else if (entry.generated >= entry.max_tokens_turn) {
                 entry.stop = .max_tokens;
             }
 
-            entry.think.accept(&self.cfg.think, token);
             if (entry.stop) |reason| {
                 log.info(
                     "stop: session {d} {t} after {d} tokens",
@@ -2180,9 +2179,9 @@ pub fn Scheduler(comptime SessionPool: type, comptime CodecT: type) type {
         fn emitEcho(self: *Self, entry: *SessionEntry, request_id: u32, sink: anytype) void {
             std.debug.assert(entry.state == .idle);
             std.debug.assert(entry.pending_event == null);
-            std.debug.assert(entry.think.open);
+            std.debug.assert(entry.think.region == .reasoning);
 
-            const id = self.cfg.think.open_id;
+            const id = self.cfg.think.echoId();
             log.debug("echo: session {d} opens in the think block", .{entry.proto_id});
             self.emitOrPark(
                 entry,
@@ -2553,5 +2552,5 @@ fn msDuration(ms: u32) Io.Clock.Duration {
 
 test {
     _ = SessionIdSets;
-    _ = think_block;
+    _ = reply_scan;
 }

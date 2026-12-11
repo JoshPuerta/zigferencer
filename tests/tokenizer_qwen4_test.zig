@@ -97,13 +97,13 @@ test "the qwen4 chat wrap ends with the think id and holds no other think tag" {
 
     const arena = arena_state.allocator();
     const vocab = try loadVocab(arena);
-    const p = try chat.promptAlloc(arena, .{ .chatml_qwen4 = .on }, "Hi");
+    const p = try chat.promptAlloc(arena, .{ .chatml_qwen4 = .high }, "Hi");
     const ids = try bpe.encodePromptAlloc(&vocab, arena, p.text, p.plain(), true);
     try std.testing.expectEqual(think_open, ids[ids.len - 1]);
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u32, ids, &.{im_start}));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, ids, &.{think_open}));
 
-    const off = try chat.promptAlloc(arena, .{ .chatml_qwen4 = .off }, "Hi");
+    const off = try chat.promptAlloc(arena, .{ .chatml_qwen4 = .none }, "Hi");
     const off_ids = try bpe.encodePromptAlloc(&vocab, arena, off.text, off.plain(), true);
     const tail = off_ids[off_ids.len - 2 ..];
     try std.testing.expectEqualSlices(u32, &.{ think_open, think_close }, tail);

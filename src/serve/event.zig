@@ -22,6 +22,7 @@ const protocol = @import("protocol.zig");
 const zmtp = @import("zmtp.zig");
 const limits = @import("../core/limits.zig");
 const chat = @import("../core/chat.zig");
+const chat_format = @import("../core/chat_format.zig");
 const bpe = @import("../core/tokenizer/bpe.zig");
 const vocab_mod = @import("../core/tokenizer/vocab.zig");
 
@@ -275,12 +276,13 @@ pub const Codec = struct {
 
 // -- helpers ----------------------------------------------------------------
 
-/// The kind that renders a turn with the think switch `open`. A family with no thinking mode
-/// renders one way, and the scheduler refuses an open turn on it first.
+/// The kind that renders a turn with the think switch `open`. An open switch keeps the effort of
+/// the server when it thinks. A family with no thinking mode renders one way, and the scheduler
+/// refuses an open turn on it first.
 fn renderKind(kind: chat.Kind, open: bool) chat.Kind {
     const out = chat.resolveThinking(kind, if (open) .on else .off) catch kind;
     std.debug.assert(std.meta.activeTag(out) == std.meta.activeTag(kind));
-    if (chat.thinkText(kind) != null) std.debug.assert(chat.thinkOpen(out) == open);
+    if (chat_format.formatOf(kind).hasThink()) std.debug.assert(chat.canThink(out) == open);
 
     return out;
 }
@@ -296,8 +298,8 @@ test "a token event carries a piece at the full text bound" {
 
 test "renderKind: the switch picks the think tail of the turn wrap" {
     const gpa = std.testing.allocator;
-    const qwen_on: chat.Kind = .{ .chatml_qwen = .on };
-    const qwen_off: chat.Kind = .{ .chatml_qwen = .off };
+    const qwen_on: chat.Kind = .{ .chatml_qwen = .high };
+    const qwen_off: chat.Kind = .{ .chatml_qwen = .none };
     for ([_]chat.Kind{ qwen_on, qwen_off }) |server| {
         for ([_]bool{ true, false }) |open| {
             const kind = renderKind(server, open);
@@ -323,4 +325,19 @@ test "renderKind: the switch picks the think tail of the turn wrap" {
     // A family with no thinking mode renders one way.
     try std.testing.expectEqual(chat.Kind.chatml_smollm2, renderKind(.chatml_smollm2, false));
     try std.testing.expectEqual(chat.Kind.llama3, renderKind(.llama3, true));
+}
+
+test "renderKind: an open switch keeps the server effort, and a closed one renders none" {
+    const Case = struct { server: chat.Kind, open: bool, want: chat.Kind };
+    const bonsai_xhigh: chat.Kind = .{ .chatml_bonsai = .xhigh };
+    const cases = [_]Case{
+        .{ .server = bonsai_xhigh, .open = true, .want = bonsai_xhigh },
+        .{ .server = bonsai_xhigh, .open = false, .want = .{ .chatml_bonsai = .none } },
+        .{ .server = .{ .chatml_qwen4 = .none }, .open = true, .want = .{ .chatml_qwen4 = .high } },
+        .{ .server = .{ .inkling = .high }, .open = false, .want = .{ .inkling = .none } },
+        .{ .server = .{ .inkling = .low }, .open = true, .want = .{ .inkling = .low } },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c.want, renderKind(c.server, c.open));
+    }
 }

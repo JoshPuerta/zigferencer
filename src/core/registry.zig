@@ -72,7 +72,7 @@ const models = [_]Model{
         .file_name = "Qwen3.5-2B-Q8_0.gguf",
         .download_url = "https://huggingface.co/lmstudio-community/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q8_0.gguf",
         // The model file's template thinks only when enable_thinking is true.
-        .chat_template_kind = .{ .chatml_qwen = .off },
+        .chat_template_kind = .{ .chatml_qwen = .none },
         .kv_dtype_default = .f16,
         // The card values for text tasks, from
         // https://huggingface.co/Qwen/Qwen3.5-2B/raw/main/README.md.
@@ -101,7 +101,7 @@ const models = [_]Model{
         .file_name = "Qwen3.5-9B-Q8_0.gguf",
         .download_url = "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q8_0.gguf",
         // The model file's template thinks unless enable_thinking is false.
-        .chat_template_kind = .{ .chatml_qwen = .on },
+        .chat_template_kind = .{ .chatml_qwen = .high },
         .kv_dtype_default = .f16,
         // The card values for general tasks, from
         // https://huggingface.co/Qwen/Qwen3.5-9B/raw/main/README.md.
@@ -134,7 +134,7 @@ const models = [_]Model{
         .download_url = "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/28a7093cc25bc151cc2b284c5570f12ce343fdcf/Ternary-Bonsai-2.5-27B-Q2_0.gguf",
         // The model file's template thinks unless enable_thinking is false. This kind renders it
         // at the reasoning effort medium, which adds no system line.
-        .chat_template_kind = .{ .chatml_qwen = .on },
+        .chat_template_kind = .{ .chatml_bonsai = .medium },
         // The card values, from
         // https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/raw/28a7093cc25bc151cc2b284c5570f12ce343fdcf/README.md.
         .sampling = .{
@@ -161,7 +161,7 @@ const models = [_]Model{
         .local_path = "prism-ml_Ternary-Bonsai-2.5-27B-GGUF",
         .file_name = "Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",
         .download_url = "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/28a7093cc25bc151cc2b284c5570f12ce343fdcf/Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",
-        .chat_template_kind = .{ .chatml_qwen = .on },
+        .chat_template_kind = .{ .chatml_bonsai = .medium },
         .sampling = .{
             .thinking = .{
                 .temperature = 1.0,
@@ -188,7 +188,7 @@ const models = [_]Model{
         .local_path = "AtomicChat_Inkling-2-Mini-Uncensored-GGUF",
         .file_name = "Inkling-2-Mini-Uncensored-AD-IQ2_M.gguf",
         .download_url = "https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF/resolve/08c8d66f208fc48bb0d801cd5374e38fc691cfd3/Inkling-2-Mini-Uncensored-AD-IQ2_M.gguf",
-        .chat_template_kind = .inkling,
+        .chat_template_kind = .{ .inkling = .high },
     },
     // A mixture of experts with residual streams, sparse attention, and an n-gram table, in two
     // shard files. The second shard holds the n-gram table alone. The URL pins one repo commit.
@@ -202,12 +202,32 @@ const models = [_]Model{
         .file_name = "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
         .shard_count = 2,
         .download_url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
-        .chat_template_kind = .{ .chatml_qwen4 = .on },
+        .chat_template_kind = .{ .chatml_qwen4 = .high },
         .window = .{
             .cpu = .{ .ceiling = 262_144, .default = 16_384 },
             .fused = .{ .ceiling = 2051, .default = 2051 },
         },
         .prefault = false,
+        // The card values, from
+        // https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/raw/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c/README.md.
+        .sampling = .{
+            .thinking = .{
+                .temperature = 1.0,
+                .top_k = 20,
+                .top_p = 0.95,
+                .presence_penalty = 0,
+                .min_p = 0,
+                .repetition_penalty = 1,
+            },
+            .non_thinking = .{
+                .temperature = 0.7,
+                .top_k = 20,
+                .top_p = 0.8,
+                .presence_penalty = 1.5,
+                .min_p = 0,
+                .repetition_penalty = 1,
+            },
+        },
     },
 };
 
@@ -508,9 +528,10 @@ test "lookup finds first model by exact name" {
     try std.testing.expectEqual(@intFromPtr(&models[0]), @intFromPtr(m));
 }
 
-test "the qwen35 entries carry the card sampling of each mode, and the rest none" {
+test "the qwen entries carry the card sampling of each mode, and the rest none" {
     for (all()) |m| {
         const qwen = std.mem.startsWith(u8, m.pub_name, "Qwen3.5-") or
+            std.mem.startsWith(u8, m.pub_name, "Qwen4-") or
             std.mem.startsWith(u8, m.pub_name, "Ternary-Bonsai-");
         try std.testing.expectEqual(qwen, m.sampling != null);
     }
@@ -558,6 +579,10 @@ test "the qwen35 entries carry the card sampling of each mode, and the rest none
     try std.testing.expectEqual(0, bonsai.min_p);
     const bonsai_mtp = recommendedSampling("Ternary-Bonsai-2.5-27B-Q2_0-mtp", true).?;
     try std.testing.expectEqual(bonsai, bonsai_mtp);
+    // Qwen4 thinks with no presence penalty and answers plain with one.
+    const qwen4 = "Qwen4-35B-A3B-UD-Q4_K_XL";
+    try std.testing.expectEqual(0, recommendedSampling(qwen4, true).?.presence_penalty);
+    try std.testing.expectEqual(big, recommendedSampling(qwen4, false).?);
     try std.testing.expect(recommendedSampling("SmolLM2-135M-Instruct-Q8_0", false) == null);
     try std.testing.expect(recommendedSampling("does-not-exist", true) == null);
 }

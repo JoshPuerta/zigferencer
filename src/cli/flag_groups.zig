@@ -68,12 +68,12 @@ pub const EngineDocs = struct {
                 "the GPU that the free VRAM holds",
         },
         .thinking = Doc{
-            .group = "thinking (qwen35)",
+            .group = "thinking",
             .text = "thinking mode of the chat template",
             .default = "auto, the model's own",
         },
         .thinking_budget = Doc{
-            .group = "thinking (qwen35)",
+            .group = "thinking",
             .text = "think tokens before the server closes the block",
             .default = "0, unbounded",
         },
@@ -111,6 +111,8 @@ pub const ServeFlags = struct {
     preload: args.Repeated([]const u8, limits.serve_preload_max) = .{},
     /// Null is `auto` on a runner with frame needs.
     expert_frames: ?[]const u8 = null,
+    /// Null keeps the effort that `--thinking` resolves.
+    reasoning_effort: ?chat.Effort = null,
 
     pub const docs_from = EngineDocs;
     pub const docs = .{
@@ -196,6 +198,12 @@ pub const ServeFlags = struct {
             .text = "disk ceiling for prefix-cache entries. They survive\n" ++
                 "restarts ($ZIGFERENCER_CACHE_DIR)",
             .default = "off",
+        },
+        .reasoning_effort = Doc{
+            .group = "thinking",
+            .text = "reasoning effort of the chat template. Each family maps\n" ++
+                "the word to its own effort line. none closes the block",
+            .default = "the effort of --thinking",
         },
         .preload = Doc{
             .group = "kv",

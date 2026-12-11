@@ -20,7 +20,7 @@ const OutEvent = event.OutEvent;
 const Scheduler = scheduler.Scheduler;
 const Token = scheduler.Token;
 const Resumed = scheduler.Resumed;
-const Think = scheduler.Think;
+const ReplyTags = scheduler.ReplyTags;
 const Tick = scheduler.Tick;
 const HandleResult = scheduler.HandleResult;
 const SessionPhase = scheduler.SessionPhase;
@@ -232,7 +232,7 @@ const Fixture = struct {
     }
 
     /// Three slots with think tags. `Scheduler.init` checks the think config.
-    fn setUpThink(gpa: Allocator, max_seq: u32, prefix_bytes: u64, think: Think) !Fixture {
+    fn setUpThink(gpa: Allocator, max_seq: u32, prefix_bytes: u64, think: ReplyTags) !Fixture {
         return build(
             gpa,
             3,
@@ -249,7 +249,7 @@ const Fixture = struct {
         max_seq: u32,
         max_batch: ?u16,
         cache: prefix_manager.CacheConfig,
-        think: Think,
+        think: ReplyTags,
     ) !Fixture {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         errdefer arena_state.deinit();
@@ -1477,13 +1477,17 @@ test "scheduler: an engine that cannot snapshot serves without a cache" {
 
 const Client = @import("client.zig").Client;
 
-const think_tags: Think = .{
-    .open_default = true,
-    .open_id = 2,
-    .close_id = 3,
-    .budget = 2,
-    .force = .{ 3, 0, no_token, no_token },
-    .force_len = 2,
+const think_tags: ReplyTags = blk: {
+    var t: ReplyTags = .{
+        .open_default = true,
+        .budget = 2,
+        .force = .{ 3, 0, no_token, no_token },
+        .force_len = 2,
+    };
+    t.rules[0] = .{ .id = 2, .action = .think_open };
+    t.rules[1] = .{ .id = 3, .action = .think_close };
+    t.rules_len = 2;
+    break :blk t;
 };
 
 /// One turn of one session as the sink saw it: the token ids, the echo
@@ -1570,7 +1574,7 @@ fn expectThinkTurn(fx: *Fixture, sid: u32, c: ThinkCase) !void {
     try std.testing.expect(accepted.len >= 1);
     try std.testing.expectEqual(@as(u32, @intCast(accepted.len)), turn.done.gen_tokens);
     if (c.open) {
-        try std.testing.expectEqual(think_tags.open_id, c.want[0]);
+        try std.testing.expectEqual(think_tags.echoId(), c.want[0]);
     }
 
     const rows = fx.runner.rowsSeen()[rows_before..];
@@ -1591,7 +1595,8 @@ test "think budget: the budget forces the close, and the model steps the forced 
     const sid = try fx.openSession(1, "");
 
     // 5 and 6 use the budget of two, so 3 and 0 replace the sampled 7 and 4.
-    // The forced close is a close tag. The later sampled 3 is content, because the block is closed.
+    // The forced close is a close tag. The later sampled 2 and 3 are markup, because the block is
+    // closed and the prompt form never opens it again. The wire carries markup as content.
     try expectThinkTurn(&fx, sid, .{
         .open = true,
         .prompt = "4",
@@ -1605,8 +1610,8 @@ test "think budget: the budget forces the close, and the model steps the forced 
             .close_tag,
             .content,
             .content,
-            .content,
-            .content,
+            .markup,
+            .markup,
             .content,
             .content,
             .content,
@@ -1614,7 +1619,7 @@ test "think budget: the budget forces the close, and the model steps the forced 
         },
         .reasoning = 2,
     });
-    try std.testing.expect(!fx.sched.entries[0].think.open);
+    try std.testing.expect(fx.sched.entries[0].think.region != .reasoning);
     try std.testing.expectEqual(@as(u32, 2), fx.sched.entries[0].think.n);
 }
 
@@ -1748,7 +1753,7 @@ test "think budget: end-of-sequence inside the block ends the turn open" {
         .reason = .eos,
         .reasoning = 4,
     });
-    try std.testing.expect(fx.sched.entries[0].think.open);
+    try std.testing.expect(fx.sched.entries[0].think.region == .reasoning);
     try std.testing.expectEqual(@as(u32, 4), fx.sched.entries[0].think.n);
 }
 
@@ -1770,7 +1775,7 @@ test "a cancel in the prefill of an open turn ends it with the echo alone and no
     // The echo is no generated token, so the cut turn has no last token to carry.
     const seen = fx.sink.seen()[from..];
     try std.testing.expectEqual(@as(usize, 2), seen.len);
-    try std.testing.expectEqual(think_tags.open_id, seen[0].ev.body.token.token_id);
+    try std.testing.expectEqual(think_tags.echoId(), seen[0].ev.body.token.token_id);
     try std.testing.expectEqual(protocol.Channel.open_tag, seen[0].ev.body.token.channel);
     const done = seen[1].ev.body.done;
     try std.testing.expectEqual(protocol.FinishReason.cancelled, done.finish_reason);
@@ -1829,6 +1834,100 @@ test "think echo: a parked echo holds the prefill and skips the prefix restore" 
     try std.testing.expectEqualSlices(u32, &.{ 2, 5, 6, 7 }, c.tokens());
     try std.testing.expectEqual(@as(u64, 1), fx.sched.prefix.hits);
     try std.testing.expectEqual(rows_c + 2, fx.runner.rows_log_len);
+}
+
+/// The Inkling form on the fake chain: the header 1, the thinking block 2, the block close 5, and
+/// the text block 6. A budget forces the close, the header, and the text block.
+const inkling_tags: ReplyTags = blk: {
+    var t: ReplyTags = .{
+        .think_opens = .model,
+        .outside = .markup,
+        .open_default = true,
+        .force = .{ 5, 1, 6, no_token },
+        .force_len = 3,
+    };
+    t.rules[0] = .{ .id = 2, .action = .think_open };
+    t.rules[1] = .{ .id = 6, .action = .text_open };
+    t.rules[2] = .{ .id = 5, .action = .block_close };
+    t.rules[3] = .{ .id = 1, .action = .header };
+    t.rules_len = 4;
+    break :blk t;
+};
+
+test "model form: the model opens its block, and the scan splits reasoning from the answer" {
+    var fx = try Fixture.setUpThink(std.testing.allocator, 65, 0, inkling_tags);
+    defer fx.tearDown();
+
+    const sid = try fx.openSession(1, "");
+    // No echo: the model writes the header, the open, two reasoning ids, the close, and a text
+    // block that the end-of-sequence id ends.
+    try expectThinkTurn(&fx, sid, .{
+        .open = false,
+        .prompt = "0",
+        .fed = &.{0},
+        .want = &.{ 1, 2, 3, 4, 5, 6, 7 },
+        .reason = .eos,
+        .chans = &.{ .markup, .open_tag, .reasoning, .reasoning, .close_tag, .markup, .content },
+        .reasoning = 2,
+    });
+}
+
+test "model form: a budget forces the close and the next text block" {
+    var tags = inkling_tags;
+    tags.budget = 1;
+    var fx = try Fixture.setUpThink(std.testing.allocator, 65, 0, tags);
+    defer fx.tearDown();
+
+    const sid = try fx.openSession(1, "");
+    // The 3 reaches the budget, so 5, 1, and 6 replace the sampled 4, 5, and 6.
+    try expectThinkTurn(&fx, sid, .{
+        .open = false,
+        .prompt = "0",
+        .fed = &.{0},
+        .want = &.{ 1, 2, 3, 5, 1, 6, 7 },
+        .reason = .eos,
+        .chans = &.{ .markup, .open_tag, .reasoning, .close_tag, .markup, .markup, .content },
+        .reasoning = 1,
+    });
+}
+
+test "model form: a closed switch closes every block at once" {
+    var fx = try Fixture.setUpThink(std.testing.allocator, 65, 0, inkling_tags);
+    defer fx.tearDown();
+
+    const sid = try fx.openSession(1, "");
+    const from = fx.sink.n;
+    try generateWith(&fx, 1, sid, "0", 64, null, false, null);
+    fx.drain();
+    var ids: [16]u32 = undefined;
+    var n: usize = 0;
+    for (fx.sink.seen()[from..]) |e| {
+        if (e.ev.body != .token) continue;
+        ids[n] = e.ev.body.token.token_id;
+        n += 1;
+    }
+
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 5, 1, 6, 7 }, ids[0..n]);
+    try std.testing.expectEqual(@as(u32, 0), fx.sink.last().ev.body.done.reasoning_tokens);
+}
+
+test "call tags with tools off: a Llama call tag is markup, and the reply stays content" {
+    var tags: ReplyTags = .{};
+    tags.rules[0] = .{ .id = 5, .action = .call_open };
+    tags.rules[1] = .{ .id = 6, .action = .call_close };
+    tags.rules_len = 2;
+    var fx = try Fixture.setUpThink(std.testing.allocator, 65, 0, tags);
+    defer fx.tearDown();
+
+    const sid = try fx.openSession(1, "");
+    try expectThinkTurn(&fx, sid, .{
+        .open = false,
+        .prompt = "3",
+        .fed = &.{3},
+        .want = &.{ 4, 5, 6, 7 },
+        .reason = .eos,
+        .chans = &.{ .content, .markup, .markup, .content },
+    });
 }
 
 test "think config: an open turn on a model without think tags fails the request" {
@@ -4001,7 +4100,7 @@ test "per-turn budget: a request budget forces the close at its count, not at th
 
         try std.testing.expectEqualSlices(u32, c.want, ids[0..n]);
         try std.testing.expectEqual(c.reasoning, fx.sink.last().ev.body.done.reasoning_tokens);
-        try std.testing.expectEqual(c.open_after, fx.sched.entries[0].think.open);
+        try std.testing.expectEqual(c.open_after, fx.sched.entries[0].think.region == .reasoning);
     }
 
     // A turn with no budget takes the server value again.
@@ -4032,7 +4131,7 @@ test "per-turn budget: a request budget forces the close when the server budget 
 
     // The echo of the open is event 0, so the close is event budget + 1.
     try std.testing.expect(n > budget + 1);
-    try std.testing.expectEqual(tags.close_id, ids[budget + 1]);
+    try std.testing.expectEqual(tags.closeId().?, ids[budget + 1]);
     try std.testing.expectEqualSlices(u32, &.{ 2, 4, 5, 6, 3, 0, 1, 2, 3, 4, 5, 6, 7 }, ids[0..n]);
     try std.testing.expectEqual(budget, fx.sink.last().ev.body.done.reasoning_tokens);
 }
@@ -4059,7 +4158,7 @@ test "per-turn switch: the render and the session read the one resolved value" {
         const from = fx.sink.n;
         try generateWith(&fx, 1, sid, "4", 2, null, c.open, null);
         try std.testing.expectEqual(c.resolved, opens.seen[i]);
-        try std.testing.expectEqual(c.resolved, fx.sched.entries[0].think.open);
+        try std.testing.expectEqual(c.resolved, fx.sched.entries[0].think.think_on);
         fx.drain();
         try std.testing.expectEqual(c.first, fx.sink.seen()[from].ev.body.token.token_id);
     }

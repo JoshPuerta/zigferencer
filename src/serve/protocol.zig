@@ -297,13 +297,32 @@ pub const Resumed = struct {
 };
 
 /// What one streamed token is. A tag keeps its text, so a client that ignores the channel prints
-/// the same bytes.
+/// the same bytes. The wire of this version carries the first four values. The server holds the
+/// rest: a call tag, a call body, and markup, the structure that belongs to no reply field.
 pub const Channel = enum(u8) {
     content = 0,
     reasoning = 1,
     open_tag = 2,
     close_tag = 3,
+    call_tag = 4,
+    call = 5,
+    markup = 6,
 };
+
+/// The last channel that the wire of this version carries.
+pub const wire_channel_last: Channel = .close_tag;
+
+/// The channel that the wire of this version carries for `c`. The piece of a markup token is
+/// empty or plain text, so a client sees the same bytes as content. A binary turn has no tools,
+/// so no call channel reaches the wire.
+pub fn wireChannelV3(c: Channel) Channel {
+    std.debug.assert(c != .call_tag);
+    std.debug.assert(c != .call);
+
+    const out: Channel = if (c == .markup) .content else c;
+    std.debug.assert(@intFromEnum(out) <= @intFromEnum(wire_channel_last));
+    return out;
+}
 
 /// The think mode of the server. `none` is a model with no think tags.
 pub const ThinkMode = enum(u8) {
@@ -615,6 +634,10 @@ pub fn decodeServerPayload(t: MsgType, payload: []const u8) DecodeError!ServerMs
                 Channel,
                 try c.take(u8),
             ) orelse return error.PayloadMalformed;
+            if (@intFromEnum(channel) > @intFromEnum(wire_channel_last)) {
+                return error.PayloadMalformed;
+            }
+
             const text = try c.takeSlice(try c.take(u16));
             if (text.len > limits.max_token_text_bytes) return error.PayloadMalformed;
 
@@ -742,7 +765,7 @@ pub fn encodeServerMsg(msg: ServerMsg, request_id: u32, session_id: u32, out: []
             std.debug.assert(m.text.len <= limits.max_token_text_bytes);
 
             w.put(u32, m.token_id);
-            w.put(u8, @intFromEnum(m.channel));
+            w.put(u8, @intFromEnum(wireChannelV3(m.channel)));
             w.put(u16, @intCast(m.text.len));
             w.putSlice(m.text);
         },
@@ -1137,6 +1160,25 @@ fn roundTripServer(msg: ServerMsg, request_id: u32, session_id: u32) !void {
     try std.testing.expectEqualDeep(msg, decoded);
 }
 
+test "the version 3 wire carries markup as content, and the wire channels as they are" {
+    var buf: [max_frame_payload_bytes]u8 = undefined;
+    const Case = struct { server: Channel, wire: Channel };
+    const cases = [_]Case{
+        .{ .server = .content, .wire = .content },
+        .{ .server = .reasoning, .wire = .reasoning },
+        .{ .server = .open_tag, .wire = .open_tag },
+        .{ .server = .close_tag, .wire = .close_tag },
+        .{ .server = .markup, .wire = .content },
+    };
+    for (cases) |c| {
+        const msg: ServerMsg = .{ .token = .{ .token_id = 9, .channel = c.server, .text = "" } };
+        const n = encodeServerMsg(msg, 1, 2, &buf);
+        try std.testing.expectEqual(@intFromEnum(c.wire), buf[header_bytes + 4]);
+        const decoded = try decodeServerPayload(.token, buf[header_bytes..n]);
+        try std.testing.expectEqual(c.wire, decoded.token.channel);
+    }
+}
+
 test "round-trip: every client message" {
     try roundTripClient(.hello, 1, 0);
     try roundTripClient(.{ .session_open = .{
@@ -1270,7 +1312,7 @@ test "round-trip: every server message" {
     }
 
     try roundTripServer(.{ .session_opened = .{ .kv_pos = 37 } }, 2, 3);
-    for (std.enums.values(Channel)) |channel| {
+    for (std.enums.values(Channel)[0 .. @intFromEnum(wire_channel_last) + 1]) |channel| {
         try roundTripServer(
             .{ .token = .{ .token_id = 1234, .channel = channel, .text = " hello" } },
             3,
@@ -1959,7 +2001,7 @@ fn genServerMsg(r: std.Random, size: u32, text: *[256]u8) ServerMsg {
         .session_opened => .{ .session_opened = .{ .kv_pos = r.int(u32) } },
         .token => .{ .token = .{
             .token_id = r.int(u32),
-            .channel = r.enumValue(Channel),
+            .channel = @enumFromInt(r.uintAtMost(u8, @intFromEnum(wire_channel_last))),
             .text = genBytes(r, text, @min(size * 4, limits.max_token_text_bytes)),
         } },
         .done => .{ .done = .{

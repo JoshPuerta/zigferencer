@@ -1,18 +1,20 @@
-//! The vocabulary values a serve frontend needs: the token pieces of its codec and the think
-//! tags of the scheduler.
+//! The vocabulary values a serve frontend needs: the token pieces of its codec and the reply tags
+//! of the scheduler.
 //!
-//! Think tags. A vocab that breaks a rule of `thinkTagsFrom` refuses the boot, which keeps model
-//! data away from the scheduler asserts. Each tag is one id. The forced ids start with the close,
-//! number at most `think_force_ids_max`, and hold no end-of-sequence id.
+//! Reply tags. A vocab that breaks a rule of `replyTagsFrom` refuses the boot, which keeps model
+//! data away from the scheduler asserts. Each tag of the chat format is one id, no id has two
+//! rules, and no rule is on the end-of-sequence id. The forced ids start with the think close,
+//! number at most `think_force_ids_max`, and hold no end-of-sequence id and no open tag.
 
 const std = @import("std");
 
 const bpe = @import("../../core/tokenizer/bpe.zig");
 const chat = @import("../../core/chat.zig");
+const chat_format = @import("../../core/chat_format.zig");
 const limits = @import("../../core/limits.zig");
 const parser = @import("../../io/gguf/parser.zig");
 const vocab_mod = @import("../../core/tokenizer/vocab.zig");
-const think_block = @import("../../serve/think_block.zig");
+const reply_scan = @import("../../serve/reply_scan.zig");
 
 const log = std.log.scoped(.serve);
 
@@ -25,15 +27,8 @@ pub const CodecParts = struct {
     /// The registry kind with the `--thinking` flag applied.
     kind: chat.Kind,
     eos_id: u32,
-    /// The think tags as ids, for a kind that has a thinking mode.
+    /// The think open and the think close as ids, for a kind whose format has a think block.
     think_ids: ?chat.ThinkIds = null,
-};
-
-/// The think tags as the scheduler reads them: the two tags and the ids that a full budget forces.
-pub const ThinkTags = struct {
-    ids: chat.ThinkIds,
-    force: [limits.think_force_ids_max]u32,
-    force_len: u8,
 };
 
 // -- api --------------------------------------------------------------------
@@ -65,131 +60,159 @@ pub fn buildPieces(arena: std.mem.Allocator, v: *const vocab_mod.Vocab) ![]const
     return pieces;
 }
 
-/// The think tags of `kind`, or null for a kind with no thinking mode.
-pub fn thinkTagsOf(
+/// The reply tags of `kind` as ids, with the server budget. A kind with no tags gets a config
+/// with no rule, so the scheduler refuses every open turn and budget.
+pub fn replyTagsOf(
     arena: std.mem.Allocator,
     v: *const vocab_mod.Vocab,
     kind: chat.Kind,
-) !?ThinkTags {
-    const text = chat.thinkText(kind) orelse return null;
-    return try thinkTags(arena, v, text);
+    budget: u32,
+) !reply_scan.ReplyTags {
+    const format = chat_format.formatOf(kind);
+    std.debug.assert(format.tags.len <= limits.reply_tags_max);
+
+    // Encode each tag text, and the close with the text forced after it.
+    var encoded: [limits.reply_tags_max][]const u32 = undefined;
+    for (format.tags, 0..) |t, i| {
+        encoded[i] = try bpe.encodeAlloc(v, arena, t.text, false);
+    }
+
+    var force: []const u32 = &.{};
+    if (format.thinkCloseText()) |close| {
+        if (format.hasThink()) {
+            const text = try std.mem.concat(arena, u8, &.{ close, format.resume_text });
+            force = try bpe.encodeAlloc(v, arena, text, false);
+        }
+    }
+
+    var tags = replyTagsFrom(format, encoded[0..format.tags.len], force, v.eos_id) catch |err| {
+        for (format.tags, encoded[0..format.tags.len]) |t, ids| {
+            log.err("reply tags: {s} encodes to {any}", .{ t.text, ids });
+        }
+        log.err("reply tags: the forced close encodes to {any}", .{force});
+        log.err("reply tags: each tag must be one id, with one rule, other than " ++
+            "end-of-sequence {d}. The forced close must start with the close and hold at most " ++
+            "{d} ids, none of them end-of-sequence or an open tag", .{
+            v.eos_id, limits.think_force_ids_max,
+        });
+        return err;
+    };
+    tags.open_default = chat.canThink(kind);
+    tags.budget = budget;
+    std.debug.assert(budget == 0 or tags.force_len >= 1);
+
+    log.debug("reply tags: {d} rules, forced {any}", .{
+        tags.rules_len, tags.force[0..tags.force_len],
+    });
+    return tags;
 }
 
-/// The scheduler think config of `kind`. A kind with no tags gets the empty config, so the
-/// scheduler refuses every open turn and budget.
-pub fn schedulerThink(tags: ?ThinkTags, kind: chat.Kind, budget: u32) think_block.Think {
-    const t = tags orelse return .{};
-    return .{
-        .open_default = chat.thinkOpen(kind),
-        .open_id = t.ids.open,
-        .close_id = t.ids.close,
-        .budget = budget,
-        .force = t.force,
-        .force_len = t.force_len,
-    };
+/// The think open and close ids of a scan config, for the reasoning split of the OpenAI frontend.
+pub fn thinkIdsOf(tags: *const reply_scan.ReplyTags) ?chat.ThinkIds {
+    if (!tags.hasThink()) return null;
+    return .{ .open = tags.idOf(.think_open).?, .close = tags.closeId().? };
 }
 
 pub fn codecParts(
     v: *const vocab_mod.Vocab,
     pieces: []const []const u8,
     kind: chat.Kind,
-    think_tags: ?ThinkTags,
+    tags: *const reply_scan.ReplyTags,
 ) CodecParts {
     return .{
         .vocab = v,
         .pieces = pieces,
         .kind = kind,
         .eos_id = v.eos_id,
-        .think_ids = if (think_tags) |t| t.ids else null,
+        .think_ids = thinkIdsOf(tags),
     };
 }
 
 // -- helpers ----------------------------------------------------------------
 
-/// Encode the think tags of a model with a thinking mode.
-fn thinkTags(
-    arena: std.mem.Allocator,
-    v: *const vocab_mod.Vocab,
-    text: chat.ThinkText,
-) !ThinkTags {
-    const open = try bpe.encodeAlloc(v, arena, text.open, false);
-    const close = try bpe.encodeAlloc(v, arena, text.close, false);
-
-    // The forced ids are the close and the separator that the template writes after a block.
-    const force_text = try std.mem.concat(arena, u8, &.{ text.close, text.separator });
-    const force = try bpe.encodeAlloc(v, arena, force_text, false);
-
-    const tags = thinkTagsFrom(open, close, force, v.eos_id) catch |err| {
-        log.err("think tags: {s} encodes to {any}, {s} to {any}, the forced close to {any}", .{
-            text.open, open, text.close, close, force,
-        });
-        log.err("think tags: each tag must be one id. " ++
-            "The forced close must start with {s} and hold at most {d} ids, " ++
-            "none of them end-of-sequence {d}", .{
-            text.close, limits.think_force_ids_max, v.eos_id,
-        });
-        return err;
-    };
-    log.debug("think tags: open {d}, close {d}, forced {any}", .{
-        tags.ids.open, tags.ids.close, tags.force[0..tags.force_len],
-    });
-    return tags;
-}
-
-/// The rules that the scheduler asserts at init, checked on the encoded ids.
-fn thinkTagsFrom(
-    open: []const u32,
-    close: []const u32,
+/// The rules that the scheduler asserts at init, checked on the encoded ids. `encoded` holds the
+/// ids of each tag text of `format`, and `force` the ids of the forced close.
+fn replyTagsFrom(
+    format: *const chat_format.Format,
+    encoded: []const []const u32,
     force: []const u32,
     eos_id: u32,
-) error{ThinkTagsUnusable}!ThinkTags {
-    if (open.len != 1 or close.len != 1) return error.ThinkTagsUnusable;
-    if (force.len == 0 or force.len > limits.think_force_ids_max) return error.ThinkTagsUnusable;
-    if (force[0] != close[0]) return error.ThinkTagsUnusable;
-    if (close[0] == eos_id) return error.ThinkTagsUnusable;
+) error{ReplyTagsUnusable}!reply_scan.ReplyTags {
+    std.debug.assert(encoded.len == format.tags.len);
+    std.debug.assert(encoded.len <= limits.reply_tags_max);
 
-    for (force) |id| {
-        if (id == eos_id) return error.ThinkTagsUnusable;
+    var tags: reply_scan.ReplyTags = .{
+        .think_opens = format.think_opens,
+        .outside = format.outside,
+    };
+    for (format.tags, encoded) |t, ids| {
+        if (ids.len != 1) return error.ReplyTagsUnusable;
+        if (ids[0] == eos_id) return error.ReplyTagsUnusable;
+        if (tags.actionOf(ids[0]) != null) return error.ReplyTagsUnusable;
+
+        tags.rules[tags.rules_len] = .{ .id = ids[0], .action = t.action };
+        tags.rules_len += 1;
     }
 
-    var tags: ThinkTags = .{
-        .ids = .{ .open = open[0], .close = close[0] },
-        .force = @splat(think_block.no_token),
-        .force_len = @intCast(force.len),
-    };
+    if (!format.hasThink()) {
+        std.debug.assert(force.len == 0);
+        return tags;
+    }
+
+    if (force.len == 0 or force.len > limits.think_force_ids_max) return error.ReplyTagsUnusable;
+    if (force[0] != tags.closeId().?) return error.ReplyTagsUnusable;
+    for (force) |id| {
+        if (id == eos_id) return error.ReplyTagsUnusable;
+        if (tags.actionOf(id) == .think_open) return error.ReplyTagsUnusable;
+    }
+
     @memcpy(tags.force[0..force.len], force);
-    std.debug.assert(tags.force[0] == tags.ids.close);
+    tags.force_len = @intCast(force.len);
+    std.debug.assert(tags.force[0] == tags.closeId().?);
+    std.debug.assert(tags.rules_len == format.tags.len);
     return tags;
 }
 
 // -- tests ------------------------------------------------------------------
 
-test "thinkTagsFrom: one id per tag, the close first, and no end-of-sequence id" {
-    // The Qwen3.5 ids: the two tags, and the `\n\n` separator of the forced close.
-    const open = [_]u32{248068};
-    const close = [_]u32{248069};
+test "replyTagsFrom: one id per tag, the close first, and no end-of-sequence id" {
+    // The Qwen3.5 ids: the four tags, and the `\n\n` separator of the forced close.
+    const qwen = &chat_format.qwen35;
+    const tags_ok = [_][]const u32{ &.{248068}, &.{248069}, &.{248058}, &.{248059} };
     const sep: u32 = 271;
     const eos: u32 = 248046;
-    const tags = try thinkTagsFrom(&open, &close, &.{ 248069, sep }, eos);
-    try std.testing.expectEqual(@as(u32, 248068), tags.ids.open);
-    try std.testing.expectEqual(@as(u32, 248069), tags.ids.close);
+    const tags = try replyTagsFrom(qwen, &tags_ok, &.{ 248069, sep }, eos);
+    try std.testing.expectEqual(@as(?u32, 248068), tags.idOf(.think_open));
+    try std.testing.expectEqual(@as(?u32, 248069), tags.closeId());
+    try std.testing.expectEqual(@as(?chat_format.TagAction, .call_open), tags.actionOf(248058));
     try std.testing.expectEqualSlices(u32, &.{ 248069, sep }, tags.force[0..tags.force_len]);
 
     // Each refusal below breaks one rule.
-    const bad = error.ThinkTagsUnusable;
-    try std.testing.expectError(bad, thinkTagsFrom(&.{ 27, 28 }, &close, &.{ 248069, sep }, eos));
-    try std.testing.expectError(bad, thinkTagsFrom(&open, &.{ 27, 28 }, &.{ 27, 28 }, eos));
-    try std.testing.expectError(bad, thinkTagsFrom(&open, &close, &.{ sep, 248069 }, eos));
-    try std.testing.expectError(bad, thinkTagsFrom(&open, &close, &.{}, eos));
+    const bad = error.ReplyTagsUnusable;
+    const split = [_][]const u32{ &.{ 27, 28 }, &.{248069}, &.{248058}, &.{248059} };
+    try std.testing.expectError(bad, replyTagsFrom(qwen, &split, &.{ 248069, sep }, eos));
+    const twice = [_][]const u32{ &.{248068}, &.{248069}, &.{248068}, &.{248059} };
+    try std.testing.expectError(bad, replyTagsFrom(qwen, &twice, &.{ 248069, sep }, eos));
+    const on_eos = [_][]const u32{ &.{248068}, &.{248069}, &.{eos}, &.{248059} };
+    try std.testing.expectError(bad, replyTagsFrom(qwen, &on_eos, &.{ 248069, sep }, eos));
+    try std.testing.expectError(bad, replyTagsFrom(qwen, &tags_ok, &.{ sep, 248069 }, eos));
+    try std.testing.expectError(bad, replyTagsFrom(qwen, &tags_ok, &.{}, eos));
     try std.testing.expectError(
         bad,
-        thinkTagsFrom(&open, &close, &.{ 248069, sep, sep, sep, sep }, eos),
+        replyTagsFrom(qwen, &tags_ok, &.{ 248069, sep, sep, sep, sep }, eos),
     );
-    try std.testing.expectError(bad, thinkTagsFrom(&open, &.{eos}, &.{eos}, eos));
-    try std.testing.expectError(bad, thinkTagsFrom(&open, &close, &.{ 248069, eos }, eos));
+    try std.testing.expectError(bad, replyTagsFrom(qwen, &tags_ok, &.{ 248069, eos }, eos));
+    try std.testing.expectError(bad, replyTagsFrom(qwen, &tags_ok, &.{ 248069, 248068 }, eos));
     // The bound itself is legal.
-    const widest = try thinkTagsFrom(&open, &close, &.{ 248069, sep, sep, sep }, eos);
+    const widest = try replyTagsFrom(qwen, &tags_ok, &.{ 248069, sep, sep, sep }, eos);
     try std.testing.expectEqual(limits.think_force_ids_max, widest.force_len);
+
+    // The Inkling ids: the close leads three forced ids, none of them end-of-sequence 200006.
+    const ink = [_][]const u32{ &.{200008}, &.{200004}, &.{200049}, &.{200010}, &.{200001} };
+    const ink_force = [_]u32{ 200010, 200001, 200004 };
+    const ink_tags = try replyTagsFrom(&chat_format.inkling, &ink, &ink_force, 200006);
+    try std.testing.expectEqual(@as(?u32, 200010), ink_tags.closeId());
+    try std.testing.expectEqual(chat_format.ThinkOpens.model, ink_tags.think_opens);
 }
 
 test "buildPieces: a control token has the empty piece, and every other token has its text" {

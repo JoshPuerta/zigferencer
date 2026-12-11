@@ -27,7 +27,7 @@ pub const RawCodec = struct {
     pieces: []const []const u8,
     eos_id: u32,
     kind: chat.Kind, // for the render of the HTTP task and the system block
-    /// The think tags of a `chatml_qwen` kind, null for every other kind.
+    /// The think open and close ids of a kind whose format has a think block, else null.
     think_ids: ?chat.ThinkIds,
     model_id: []const u8, // for response JSON + /v1/models
     max_seq: u32, // hard ceiling on a turn

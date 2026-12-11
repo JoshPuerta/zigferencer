@@ -31,7 +31,7 @@ const Family = struct { model: []const u8, kind: chat.Kind };
 
 const families = [_]Family{
     .{ .model = "SmolLM2-135M-Instruct-Q8_0", .kind = .chatml_smollm2 },
-    .{ .model = "Qwen3.5-2B-Q8_0", .kind = .{ .chatml_qwen = .on } },
+    .{ .model = "Qwen3.5-2B-Q8_0", .kind = .{ .chatml_qwen = .high } },
     .{ .model = "Meta-Llama-3.1-8B-Instruct-Q8_0", .kind = .llama3 },
 };
 
