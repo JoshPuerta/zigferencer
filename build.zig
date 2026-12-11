@@ -275,6 +275,12 @@ const study_shaders = [_]ShaderRow{
     .variant("study_gdn_precise_quarters", "study_gdn_parts", &.{ "V_PER_K=2", "PARTS=4" }),
     // The form that `gpu-selftest gated --study e0` compares with the top k.
     .{ .name = "study_topk_word", .defines = &moe_topk_defines },
+    // The indexer kernels that `gpu-selftest indexer` checks against the CPU selection.
+    studyIndex("study_index_score", &.{"KERNEL=1"}),
+    studyIndex("study_index_digit_recount", &.{"KERNEL=2"}),
+    studyIndex("study_index_digit_carry", &.{ "KERNEL=2", "CARRY" }),
+    studyIndex("study_index_list_recount", &.{"KERNEL=3"}),
+    studyIndex("study_index_list_carry", &.{ "KERNEL=3", "CARRY" }),
 };
 
 /// The quantize epilogue of the q8 input form. The mix and control blobs that write an expert
@@ -1043,6 +1049,12 @@ fn studyKq(comptime name: []const u8, comptime variant: []const u8) ShaderRow {
         .defines = &defines,
         .includes = &.{ "span_body.glsl", "study_kq_body.glsl" },
     };
+}
+
+/// One kernel of `study_index.comp` at the indexer shape of the Qwen4 card: 4 heads of 128.
+fn studyIndex(comptime name: []const u8, comptime extra: []const []const u8) ShaderRow {
+    const defines = [_][]const u8{ "HEADS=4", "KEY_WIDTH=128" } ++ extra[0..extra.len].*;
+    return .variant(name, "study_index", &defines);
 }
 
 fn addShaderImport(b: *std.Build, exe_mod: *Module, shader: ShaderRow) void {

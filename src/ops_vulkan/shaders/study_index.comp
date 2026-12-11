@@ -1,0 +1,398 @@
+// study_index: the score words and the radix selection of the Qwen4 indexer, for a study of the
+// native compiler. Each kernel gives the bits of `indexer.scoreWords` and `indexer.selectList`.
+//
+// What
+//   KERNEL 1 (score) writes the word of each candidate group and counts digit 0 of its chunk.
+//   KERNEL 2 (digit) finds the digits before `pass` and counts digit `pass` of its chunk. KERNEL 3
+//   (list) finds the threshold and writes the list. `gpu-selftest indexer` runs them, a dispatch
+//   and a barrier for each stage, in the order 1, 2 at pass 1, 2, 3, then 3. No runner binds them.
+//
+// Math
+//   score(g) = sum_h relu(dot_h), h ascending. Partial j of dot_h adds q[h][d] * key_g[d] for
+//   d = j, j + 8, ... ascending. dot_h = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7)).
+//   relu(x) = x > 0 ? x : +0. word(g) = the bits of score(g), so a word orders as its score.
+//   Digit q of a word is its byte 3 - q. bins[q][j][b] counts the words of chunk j whose digit q
+//   is b and whose digits before q equal the prefix P of the digits found so far. The sum of
+//   bins[q][j][b] over the chunks is the count of the row (`chunk_merge`). Digit q is the highest
+//   b with above(b) < open <= above(b) + total(b), above(b) the totals of the bins over b, and
+//   open the picks that are still open: picked at q = 0, then open - above(b). After digit 3 the
+//   prefix is the threshold T and open is r, the picks with the word T. Group g is picked when
+//   w > T, or when w = T and fewer than r groups below g hold T. Its slot counts the picked
+//   groups below g (`slot_bij`). The open group `n` takes slot `picked` when the row has one.
+//
+// Schedule
+//   grid       (chunk_stride, 1, rows). Workgroup (j, r) owns chunk j of row r. A chunk past the
+//              candidates of its row returns at once. Each stage is one dispatch.
+//   workgroup  64 lanes, a chunk of 256 groups. In the bin counts lane L owns bins 4L .. 4L + 3.
+//
+//   KERNEL 1  pass 1  query   the lanes copy the index query of the row to LDS
+//             pass 2  words   lane L scores groups L + 64 i, i < 4, to the words and to LDS
+//             pass 3  bins    each lane counts its 4 bins over the 256 words of LDS
+//   KERNEL 2  pass 1  digits  the digits before `pass`: a sum of the bins of each lane over the
+//                             chunks, a scan of the lanes, and the one lane that holds the digit
+//             pass 2  words   the lanes copy the words of the chunk to LDS
+//             pass 3  bins    each lane counts its 4 bins among the words that match the prefix
+//   KERNEL 3  pass 1  digits  the 4 digits: T and r
+//             pass 2  before  the words above T and at T in the chunks before this one
+//             pass 3  list    lane L owns groups 4L .. 4L + 3: two scans of the lanes give the
+//                             tie rank and the slot of each pick
+//
+//   CARRY: workgroup 0 of each digit stage writes the prefix and open to `state`, and the next
+//   stage reads them, so a stage finds one digit. Without CARRY a stage finds every digit again.
+//
+// Memory
+//   lds_query  [HEADS * KEY_WIDTH / 4] vec4  2 KiB at Qwen4  the index query of the row
+//   lds_words  [64] uvec4                    1 KiB           the words of the chunk
+//   lds_scan   [64] u32, lds_found uvec3                     the scan of the lanes, the digit
+//   lds_pair   [64] uvec2                                    the counts of pass 2 of KERNEL 3
+//
+// Hardware
+//   A lane of KERNEL 1 holds 8 vec4 partials and reads its group key as 32 vec4 loads. Every lane
+//   reads the same query vec4 at a step, so the LDS read is one broadcast. The bin counts read
+//   one LDS uvec4 for all lanes at a step too. No element has two writers, so no atomic.
+//
+// Numerics
+//   Bit-exact: every float add and multiply of KERNEL 1 is `precise`, so no step fuses and the
+//   words equal `indexer.scoreWords`. KERNEL 2 and KERNEL 3 hold integer operations only.
+//
+// Bindings
+//   0     readonly   vec4   keys[(key_base + n) * KEY_WIDTH / 4], the group keys
+//   1     readonly   vec4   queries[rows * HEADS * KEY_WIDTH / 4], the index queries
+//   2     readwrite  u32    words[rows * word_stride]
+//   3     readwrite  uvec4  bins[rows * 4 * chunk_stride * 64]: (row, digit, chunk, bin)
+//   4     writeonly  u32    list[rows * list_stride]
+//   5     readonly   uvec4  rows[rows]: n, picked, key_base, open
+//   6     readwrite  uvec2  state[rows * 4]: the prefix and open after each digit
+//   push  uint word_stride, chunk_stride, list_stride, pass
+//
+// Defines
+//   KERNEL     1 score, 2 digit, 3 list
+//   CARRY      the digit stages read the prefix of the stage before
+//   HEADS      the heads of the index query: 4, the Qwen4 card
+//   KEY_WIDTH  the width of a head and of a group key: 128, the Qwen4 card
+
+#version 450
+
+// -- configuration ----------------------------------------------------------
+#if !defined(KERNEL) || KERNEL < 1 || KERNEL > 3
+#error "KERNEL must come from the build: 1, 2, or 3"
+#endif
+#if !defined(HEADS) || HEADS != 4
+#error "HEADS must be 4: the score writes out the partials of 4 heads"
+#endif
+#if !defined(KEY_WIDTH) || KEY_WIDTH % 8 != 0
+#error "KEY_WIDTH must come from the build, a multiple of 8"
+#endif
+
+#define LANES 64u
+#define CHUNK 256u
+#define DIGITS 4u
+#define QUERY_VEC4 (HEADS * KEY_WIDTH / 4)
+#define KEY_VEC4 (KEY_WIDTH / 4)
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer KeysBuf {
+    vec4 data[];
+} keys_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer QueriesBuf {
+    vec4 data[];
+} queries_buf;
+
+layout(std430, set = 0, binding = 2) buffer WordsBuf {
+    uint data[];
+} words_buf;
+
+layout(std430, set = 0, binding = 3) buffer BinsBuf {
+    uvec4 data[];
+} bins_buf;
+
+layout(std430, set = 0, binding = 4) writeonly buffer ListBuf {
+    uint data[];
+} list_buf;
+
+layout(std430, set = 0, binding = 5) readonly buffer RowsBuf {
+    uvec4 data[];
+} rows_buf;
+
+layout(std430, set = 0, binding = 6) buffer StateBuf {
+    uvec2 data[];
+} state_buf;
+
+layout(push_constant) uniform Params {
+    uint word_stride;
+    uint chunk_stride;
+    uint list_stride;
+    uint pass;
+} params;
+
+shared vec4 lds_query[QUERY_VEC4];
+shared uvec4 lds_words[CHUNK / 4u];
+shared uint lds_scan[LANES];
+shared uvec3 lds_found;
+shared uvec2 lds_pair[LANES];
+
+// -- helpers ----------------------------------------------------------------
+
+// The ReLU of one dot product from its two vec4 partials, in the lane tree order.
+float relu(vec4 a, vec4 b) {
+    precise float d = ((a.x + a.y) + (a.z + a.w)) + ((b.x + b.y) + (b.z + b.w));
+    return d > 0.0 ? d : 0.0;
+}
+
+// The score of the group key at vec4 `at` against the index query in LDS.
+float score(uint at) {
+    precise vec4 a0 = vec4(0.0);
+    precise vec4 b0 = vec4(0.0);
+    precise vec4 a1 = vec4(0.0);
+    precise vec4 b1 = vec4(0.0);
+    precise vec4 a2 = vec4(0.0);
+    precise vec4 b2 = vec4(0.0);
+    precise vec4 a3 = vec4(0.0);
+    precise vec4 b3 = vec4(0.0);
+    for (uint s = 0u; s < KEY_VEC4; s += 2u) {
+        vec4 k0 = keys_buf.data[at + s];
+        vec4 k1 = keys_buf.data[at + s + 1u];
+        a0 = a0 + lds_query[s] * k0;
+        b0 = b0 + lds_query[s + 1u] * k1;
+        a1 = a1 + lds_query[KEY_VEC4 + s] * k0;
+        b1 = b1 + lds_query[KEY_VEC4 + s + 1u] * k1;
+        a2 = a2 + lds_query[2u * KEY_VEC4 + s] * k0;
+        b2 = b2 + lds_query[2u * KEY_VEC4 + s + 1u] * k1;
+        a3 = a3 + lds_query[3u * KEY_VEC4 + s] * k0;
+        b3 = b3 + lds_query[3u * KEY_VEC4 + s + 1u] * k1;
+    }
+
+    precise float sum = 0.0;
+    sum = sum + relu(a0, b0);
+    sum = sum + relu(a1, b1);
+    sum = sum + relu(a2, b2);
+    sum = sum + relu(a3, b3);
+    return sum;
+}
+
+// The sum of `v` over the lanes at or below `lane`. `total` gets the sum of every lane.
+uint scanLanes(uint lane, uint v, out uint total) {
+    lds_scan[lane] = v;
+    barrier();
+    for (uint off = 1u; off < LANES; off *= 2u) {
+        uint add = lane >= off ? lds_scan[lane - off] : 0u;
+        barrier();
+        lds_scan[lane] += add;
+        barrier();
+    }
+
+    uint at = lds_scan[lane];
+    total = lds_scan[LANES - 1u];
+    barrier();
+    return at;
+}
+
+// The bins of digit q of the row: lane `lane` holds the bins 4 lane .. 4 lane + 3.
+uvec4 rowBins(uint row, uint q, uint chunks) {
+    uvec4 c = uvec4(0u);
+    uint base = (row * DIGITS + q) * params.chunk_stride;
+    for (uint j = 0u; j < chunks; ++j) {
+        c += bins_buf.data[(base + j) * LANES + gl_LocalInvocationID.x];
+    }
+
+    return c;
+}
+
+// Digit q: the highest bin whose running count from the top reaches `open`. The result is the
+// digit, the count of the words in the bins above it, and the count of its own bin.
+uvec3 findDigit(uint row, uint q, uint chunks, uint open) {
+    uint lane = gl_LocalInvocationID.x;
+    uvec4 c = rowBins(row, q, chunks);
+    uint own = c.x + c.y + c.z + c.w;
+    if (lane == 0u) {
+        lds_found = uvec3(0u);
+    }
+
+    uint total;
+    uint at = scanLanes(lane, own, total);
+    uint above = total - at;
+    uint top = 4u * lane;
+    if (above < open && open <= above + c.w) {
+        lds_found = uvec3(top + 3u, above, c.w);
+    }
+
+    above += c.w;
+    if (above < open && open <= above + c.z) {
+        lds_found = uvec3(top + 2u, above, c.z);
+    }
+
+    above += c.z;
+    if (above < open && open <= above + c.y) {
+        lds_found = uvec3(top + 1u, above, c.y);
+    }
+
+    above += c.y;
+    if (above < open && open <= above + c.x) {
+        lds_found = uvec3(top, above, c.x);
+    }
+
+    barrier();
+    uvec3 found = lds_found;
+    barrier();
+    return found;
+}
+
+// Count digit q of the `valid` words of LDS that match `prefix` under `mask` into the 4 bins of
+// the lane, and write them to bins[row][q][chunk].
+void countChunk(uint row, uint q, uint chunk, uint valid, uint mask, uint prefix) {
+    uint lane = gl_LocalInvocationID.x;
+    uvec4 bins = uvec4(4u * lane) + uvec4(0u, 1u, 2u, 3u);
+    int shift = int(8u * (DIGITS - 1u - q));
+    uvec4 c = uvec4(0u);
+    for (uint i = 0u; i < CHUNK / 4u; ++i) {
+        uvec4 w = lds_words[i];
+        uvec4 ok = uvec4(lessThan(uvec4(4u * i) + uvec4(0u, 1u, 2u, 3u), uvec4(valid)));
+        ok &= uvec4(equal(w & uvec4(mask), uvec4(prefix)));
+        uvec4 d = (w >> shift) & uvec4(255u);
+        c += uvec4(equal(bins, uvec4(d.x))) * ok.x;
+        c += uvec4(equal(bins, uvec4(d.y))) * ok.y;
+        c += uvec4(equal(bins, uvec4(d.z))) * ok.z;
+        c += uvec4(equal(bins, uvec4(d.w))) * ok.w;
+    }
+
+    uint at = ((row * DIGITS + q) * params.chunk_stride + chunk) * LANES + lane;
+    bins_buf.data[at] = c;
+}
+
+// The tie of component c of the lane joins the picks while the tie rank is below open.
+#define PICK_TIE(c) \
+    pick4.c |= tie4.c & uint(tie_rank < open); \
+    tie_rank += tie4.c;
+
+#define WRITE_PICK(c) \
+    if (pick4.c != 0u) list_buf.data[row * params.list_stride + slot] = g4.c; \
+    slot += pick4.c;
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint chunk = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.z;
+    uvec4 info = rows_buf.data[row];
+    uint n = info.x;
+    uint picked = info.y;
+    uint chunks = (n + CHUNK - 1u) / CHUNK;
+    uint first = chunk * CHUNK;
+    uint valid = min(CHUNK, n - min(n, first));
+    uint words_at = row * params.word_stride;
+    if (chunk >= chunks) return;
+
+#if KERNEL == 1
+    // The index query of the row.
+    for (uint i = lane; i < QUERY_VEC4; i += LANES) {
+        lds_query[i] = queries_buf.data[row * QUERY_VEC4 + i];
+    }
+
+    barrier();
+
+    // The words of the groups of the lane. A group past the candidates gets no word.
+    for (uint i = 0u; i < CHUNK / LANES; ++i) {
+        uint at = lane + LANES * i;
+        uint word = 0u;
+        if (at < valid) {
+            word = floatBitsToUint(score((info.z + first + at) * KEY_VEC4));
+            words_buf.data[words_at + first + at] = word;
+        }
+
+        lds_words[at / 4u][at % 4u] = word;
+    }
+
+    barrier();
+
+    // Digit 0 of every word of the chunk.
+    countChunk(row, 0u, chunk, valid, 0u, 0u);
+#else
+    // The digits before the digit of this stage, and the prefix that they make.
+    uint upto = KERNEL == 2 ? params.pass : DIGITS;
+    uint prefix = 0u;
+    uint open = picked;
+    uint q = 0u;
+#ifdef CARRY
+    if (upto >= 2u) {
+        uvec2 carried = state_buf.data[row * DIGITS + upto - 2u];
+        prefix = carried.x;
+        open = carried.y;
+        q = upto - 1u;
+    }
+#endif
+
+    for (; q < upto; ++q) {
+        uvec3 found = findDigit(row, q, chunks, open);
+        prefix |= found.x << (8u * (DIGITS - 1u - q));
+        open -= found.y;
+    }
+
+    if (chunk == 0u && lane == 0u) {
+        state_buf.data[row * DIGITS + upto - 1u] = uvec2(prefix, open);
+    }
+
+#if KERNEL == 2
+    // The words of the chunk.
+    for (uint i = 0u; i < CHUNK / LANES; ++i) {
+        uint at = lane + LANES * i;
+        lds_words[at / 4u][at % 4u] = at < valid ? words_buf.data[words_at + first + at] : 0u;
+    }
+
+    barrier();
+
+    // Digit `pass` of the words that match the prefix.
+    uint mask = ~(0xFFFFFFFFu >> (8u * upto));
+    countChunk(row, upto, chunk, valid, mask, prefix);
+#else
+    // The words above T and at T in the chunks before this one.
+    uint threshold = prefix;
+    uvec2 before = uvec2(0u);
+    for (uint g = lane; g < first; g += LANES) {
+        uint w = words_buf.data[words_at + g];
+        before += uvec2(uint(w > threshold), uint(w == threshold));
+    }
+
+    lds_pair[lane] = before;
+    barrier();
+
+    before = uvec2(0u);
+    for (uint i = 0u; i < LANES; ++i) {
+        before += lds_pair[i];
+    }
+
+    // The tie rank and the slot of each group of the lane, then the list.
+    uvec4 g4 = uvec4(first + 4u * lane) + uvec4(0u, 1u, 2u, 3u);
+    uvec4 in_row = uvec4(lessThan(g4, uvec4(n)));
+    uvec4 w4 = uvec4(0u);
+    w4.x = in_row.x != 0u ? words_buf.data[words_at + g4.x] : 0u;
+    w4.y = in_row.y != 0u ? words_buf.data[words_at + g4.y] : 0u;
+    w4.z = in_row.z != 0u ? words_buf.data[words_at + g4.z] : 0u;
+    w4.w = in_row.w != 0u ? words_buf.data[words_at + g4.w] : 0u;
+
+    uvec4 above4 = uvec4(greaterThan(w4, uvec4(threshold))) * in_row;
+    uvec4 tie4 = uvec4(equal(w4, uvec4(threshold))) * in_row;
+    uint total;
+    uint ties_lane = tie4.x + tie4.y + tie4.z + tie4.w;
+    uint tie_rank = before.y + scanLanes(lane, ties_lane, total) - ties_lane;
+    uvec4 pick4 = above4;
+    PICK_TIE(x)
+    PICK_TIE(y)
+    PICK_TIE(z)
+    PICK_TIE(w)
+
+    uint picks_lane = pick4.x + pick4.y + pick4.z + pick4.w;
+    uint slot = before.x + min(before.y, open) + scanLanes(lane, picks_lane, total) - picks_lane;
+    WRITE_PICK(x)
+    WRITE_PICK(y)
+    WRITE_PICK(z)
+    WRITE_PICK(w)
+
+    if (info.w != 0u && chunk == chunks - 1u && lane == 0u) {
+        list_buf.data[row * params.list_stride + picked] = n;
+    }
+#endif
+#endif
+}

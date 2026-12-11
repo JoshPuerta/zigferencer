@@ -67,6 +67,7 @@ pub const gated_residual = @import("ops/gated_residual.zig");
 pub const gdn = @import("ops/gdn.zig");
 pub const gdn_simd = @import("ops/gdn_simd.zig");
 pub const hadamard = @import("ops/hadamard.zig");
+pub const indexer = @import("ops/indexer.zig");
 pub const inkling = @import("ops/inkling.zig");
 pub const lane_tree_simd = @import("ops/lane_tree_simd.zig");
 pub const moe = @import("ops/moe.zig");

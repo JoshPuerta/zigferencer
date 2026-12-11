@@ -43,6 +43,7 @@ that kernels include.
 | `study_gdn_hold.comp` | The GDN step of Qwen4 with the state of a value head in registers: the hold form, and with `HEAD_LANES` the lanes form. Under `PRECISE` each form gives the bits of `study_gdn_memory.comp`. Only `gpu-selftest gdn --study g1` runs them. |
 | `study_gdn_parts.comp` | The lanes form of the Qwen4 GDN step with each state column split over 2 or 4 lanes, and each sum passed from lane to lane in key order. Only `gpu-selftest gdn --study g1` runs it. |
 | `study_topk_word.comp` | The word form of the softmax top k, with the ids, the weights, and the one-row group arrays of the production blobs. Only `gpu-selftest gated --study e0` runs it. |
+| `study_index.comp` | The kernels of the Qwen4 indexer: the score words of the candidate groups, the digit counts of the radix selection, and the selection list, each with the bits of the CPU functions of `src/ops/indexer.zig`. Only `gpu-selftest indexer` runs them. |
 | `linear_q6_k_span.comp` | The Q6_K head of 1 to 8 rows over the span map. With `SOFTCAP`, the softcap of the file in the store. |
 | `moe_topk.comp` | The router top k of each row and the route weights of its picks. At one row the softmax form also writes the arrays of `moe_groups.comp`. |
 | `moe_groups.comp` | The pairs of a step sorted by expert, and the list of the used experts. |

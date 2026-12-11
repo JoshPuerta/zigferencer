@@ -32,6 +32,7 @@ const ordered_blobs = [_][]const u8{
     "gdn_decode_heads1",
     "gdn_decode_heads2",
     "gdn_decode_grouped_heads3",
+    "study_index_score",
 };
 
 /// The families of one blob per row count. A blob joins the rule when its name starts with a
@@ -990,6 +991,45 @@ pub const study_e0 = struct {
     pub const topk_word: []align(@alignOf(u32)) const u8 = &study_topk_word_spv;
 };
 
+pub const study_index_score_spv: [
+    @embedFile(
+        "study_index_score.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("study_index_score.spv").*;
+
+pub const study_index_digit_recount_spv: [
+    @embedFile(
+        "study_index_digit_recount.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("study_index_digit_recount.spv").*;
+
+pub const study_index_digit_carry_spv: [
+    @embedFile(
+        "study_index_digit_carry.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("study_index_digit_carry.spv").*;
+
+pub const study_index_list_recount_spv: [
+    @embedFile(
+        "study_index_list_recount.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("study_index_list_recount.spv").*;
+
+pub const study_index_list_carry_spv: [
+    @embedFile(
+        "study_index_list_carry.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("study_index_list_carry.spv").*;
+
+/// The kernels of the indexer study. Only the developer selftest reads them.
+pub const study_index = struct {
+    pub const score: []align(@alignOf(u32)) const u8 = &study_index_score_spv;
+    pub const digit_recount: []align(@alignOf(u32)) const u8 = &study_index_digit_recount_spv;
+    pub const digit_carry: []align(@alignOf(u32)) const u8 = &study_index_digit_carry_spv;
+    pub const list_recount: []align(@alignOf(u32)) const u8 = &study_index_list_recount_spv;
+    pub const list_carry: []align(@alignOf(u32)) const u8 = &study_index_list_carry_spv;
+};
+
 /// The blobs of the q8 input form, in a build with `-Dmatmul-input=q8` alone.
 pub const q8 = if (build_options.matmul_input == .q8) @import("spirv_q8.zig") else struct {
     pub const ordered_blobs = [_][]const u8{};
@@ -1159,6 +1199,11 @@ const base_spv_names = [_]SpvName{
     .{ .code = &study_gdn_precise_halves_spv, .name = "study_gdn_precise_halves" },
     .{ .code = &study_gdn_precise_quarters_spv, .name = "study_gdn_precise_quarters" },
     .{ .code = &study_topk_word_spv, .name = "study_topk_word" },
+    .{ .code = &study_index_score_spv, .name = "study_index_score" },
+    .{ .code = &study_index_digit_recount_spv, .name = "study_index_digit_recount" },
+    .{ .code = &study_index_digit_carry_spv, .name = "study_index_digit_carry" },
+    .{ .code = &study_index_list_recount_spv, .name = "study_index_list_recount" },
+    .{ .code = &study_index_list_carry_spv, .name = "study_index_list_carry" },
 };
 
 // -- types ------------------------------------------------------------------
