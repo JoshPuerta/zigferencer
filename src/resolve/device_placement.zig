@@ -206,6 +206,22 @@ pub const Fused = struct {
     /// The expert frames of a runner with frame needs. `plan.vram.weights` holds their device
     /// bytes. Null for every other runner.
     frames: ?Frames = null,
+    /// The frames of the same boot at the dense bound of a model with an indexer, for the trade
+    /// line. Null when the window does not pass that bound.
+    bound_frames: ?BoundFrames = null,
+};
+
+/// A window below the window of a boot at which its host frames fit their budget, with the
+/// host-visible bytes that they need there.
+pub const ShorterWindow = struct { window: u32, need: u64 };
+
+/// The frame plan of a boot at the dense bound of its model, with the selection of a row past
+/// that bound: the most positions of its picked groups, and the positions of one group.
+pub const BoundFrames = struct {
+    bound: u32,
+    budget: u32,
+    group: u32,
+    frames: Frames,
 };
 
 /// The frame plan of a fused placement, with the figures of its log line.
@@ -310,6 +326,10 @@ pub const DevicePlacement = struct {
     layer_choice: ?LayerChoice = null,
     placement: Result(Placement),
 };
+
+/// The indexer of a card: its dense bound, its budget, and its group, with the KV bytes of one
+/// position of one slot.
+const SparseKv = struct { bound: u32, budget: u32, group: u32, kv_bytes_per_token: u64 };
 
 const Budgeted = struct {
     plan: kv_budget.KvPlan,
@@ -850,7 +870,8 @@ fn serveFused(
         resources.ram_free,
     );
     if (m.experts != null) {
-        if (withFrames(&out, .serve, frames_flag, m, d, resources.ram_free)) |r| {
+        const sparse = sparseKv(card, cost);
+        if (withFrames(&out, .serve, frames_flag, m, d, resources.ram_free, sparse)) |r| {
             return .{ .refused = r };
         }
     }
@@ -1065,7 +1086,8 @@ fn sessionFused(
         ) else null,
     };
     if (m.experts != null) {
-        if (withFrames(&out, kind, input.expert_frames, m, d, resources.ram_free)) |r| {
+        const sparse = sparseKv(card, cost);
+        if (withFrames(&out, kind, input.expert_frames, m, d, resources.ram_free, sparse)) |r| {
             return .{ .refused = r };
         }
     }
@@ -1100,7 +1122,8 @@ fn fusedCaps(
 }
 
 /// Plan the expert frames of `out` beside its KV plan, or return the refusal. The plan replaces
-/// the weights of the KV plan with the resident weights, the tables, and the frames.
+/// the weights of the KV plan with the resident weights, the tables, and the frames. With a
+/// window past the dense bound of `sparse`, a second plan states the frames at that bound.
 fn withFrames(
     out: *Fused,
     kind: Kind,
@@ -1108,6 +1131,7 @@ fn withFrames(
     m: ModelNeeds,
     d: DeviceCapacity,
     ram_free: ?u64,
+    sparse: ?SparseKv,
 ) ?Refusal {
     const x = m.experts.?;
     const tables = x.tableBytes(d.buffer_limits.offset_alignment);
@@ -1118,22 +1142,109 @@ fn withFrames(
         // The RAM refusal of the placement stops the boot after the placement lines.
         .refused => return null,
     };
-    const frames = switch (framesPreflight(.{
+    const input: FramesInput = .{
         .kind = kind,
         .needs = x,
         .flag = flag,
         .fixed = m.resident +| tables +| vram.kv +| vram.logits +| vram.scratch,
         .usable = limits.vramUsable(d.driver, d.vram),
         .host = hostFramesBudget(d.driver, ram_free, ram_plan, d.host_heap),
-    })) {
+    };
+    const frames = switch (framesPreflight(input)) {
         .ok => |f| f,
-        .refused => |r| return kvShortRefusal(kind, r, out.plan) orelse r,
+        .refused => |r| return kvShortRefusal(kind, r, out.plan) orelse
+            withShorterWindow(r, input, out.plan, sparse),
     };
 
     out.frames = frames;
+    if (sparse) |sp| {
+        out.bound_frames = boundFrames(input, out.plan, sp);
+    }
     out.plan.vram.weights = m.resident + tables + frames.plan.device_bytes;
     out.caps.weights = out.plan.vram.weights;
     return null;
+}
+
+fn sparseKv(card: loader.ModelCard, cost: kv_budget.KvCostModel) ?SparseKv {
+    const q = card.qwen4 orelse return null;
+    return .{
+        .bound = q.indexer.budget + q.indexer.tail(),
+        .budget = q.indexer.budget,
+        .group = q.indexer.group,
+        .kv_bytes_per_token = cost.kv_bytes_per_token,
+    };
+}
+
+/// The preflight input of the boot of `input` with the window of `plan` cut to `window`. The
+/// shorter window frees KV bytes alone.
+fn inputAt(input: FramesInput, plan: kv_budget.KvPlan, sparse: SparseKv, window: u32) FramesInput {
+    std.debug.assert(window <= plan.window);
+    const freed = @as(u64, plan.n_slots) * (plan.window - window) * sparse.kv_bytes_per_token;
+    std.debug.assert(freed <= plan.vram.kv);
+    var out = input;
+    out.fixed -= freed;
+    return out;
+}
+
+/// The frame plan of the boot of `input` with the window of `plan` cut to the dense bound, or
+/// null when the window does not pass the bound. A plan at the window holds at the bound too.
+fn boundFrames(input: FramesInput, plan: kv_budget.KvPlan, sparse: SparseKv) ?BoundFrames {
+    if (plan.window <= sparse.bound) return null;
+
+    return switch (framesPreflight(inputAt(input, plan, sparse, sparse.bound))) {
+        .ok => |f| .{
+            .bound = sparse.bound,
+            .budget = sparse.budget,
+            .group = sparse.group,
+            .frames = f,
+        },
+        // A lower fixed figure keeps every budget of the plan above, so no boot reaches here.
+        .refused => null,
+    };
+}
+
+/// The refusal `r` of the boot of `input`, with the longest shorter window at which its host
+/// frames fit. Only a short host budget of a window past the dense bound gets one: a shorter
+/// window leaves more device frames, so fewer frames need host-visible memory.
+fn withShorterWindow(
+    r: Refusal,
+    input: FramesInput,
+    plan: kv_budget.KvPlan,
+    sparse: ?SparseKv,
+) Refusal {
+    const sp = sparse orelse return r;
+    if (plan.window <= sp.bound) return r;
+
+    var out = r;
+    switch (out) {
+        .expert_frames_short => |*short| {
+            if (short.budget != .host_short) return r;
+
+            // The frames fit at `lo` and not at `hi`. A longer window never fits where a
+            // shorter one does not, so the halving ends at the longest window that fits.
+            var lo = sp.bound;
+            var hi = plan.window;
+            var need: u64 = switch (framesPreflight(inputAt(input, plan, sp, lo))) {
+                .ok => |f| f.plan.host_bytes,
+                .refused => return r,
+            };
+            // At most 18 steps: a window is at most `limits.max_model_ctx`.
+            while (hi - lo > 1) {
+                const mid = lo + (hi - lo) / 2;
+                switch (framesPreflight(inputAt(input, plan, sp, mid))) {
+                    .ok => |f| {
+                        lo = mid;
+                        need = f.plan.host_bytes;
+                    },
+                    .refused => hi = mid,
+                }
+            }
+
+            short.shorter = .{ .window = lo, .need = need };
+            return out;
+        },
+        else => return r,
+    }
 }
 
 /// The `--expert-frames` value of a serve boot: `auto` when the flag is absent and the runner
@@ -2109,6 +2220,70 @@ fn qwen4ServePlan(n_slots: u32) kv_budget.KvPlan {
         .n_streams = n_slots,
         .window = 2051,
     };
+}
+
+test "boundFrames: a window past the dense bound states the frames that it takes" {
+    // The real file at 16384 positions: a position holds 40960 bytes of f32 KV rows and 1280
+    // bytes of group keys over its 10 attention layers.
+    const sparse: SparseKv = .{
+        .bound = 2051,
+        .budget = 2048,
+        .group = 4,
+        .kv_bytes_per_token = 42_240,
+    };
+    const window: u32 = 16_384;
+    const grown: u64 = (window - sparse.bound) * sparse.kv_bytes_per_token;
+    var plan = qwen4ServePlan(1);
+    plan.window = window;
+    plan.vram.kv += grown;
+    var input: FramesInput = .{
+        .kind = .run,
+        .needs = qwen4FrameNeeds(256),
+        .flag = .auto,
+        .fixed = qwen4_fixed + grown,
+        .usable = limits.vramUsable(.other, 16_112 << 20),
+        .host = hostFramesBudget(.other, 24 << 30, 0, null),
+    };
+    const at_window = framesPreflight(input).ok;
+    const at_bound = boundFrames(input, plan, sparse).?;
+    try std.testing.expectEqual(sparse.bound, at_bound.bound);
+
+    // The plan at the bound is the plan of a boot at 2051 positions: 143 device frames. The
+    // window takes 605 MB of the device, which is 7 frames of each layer at 83.6 MB a frame.
+    try std.testing.expectEqual(qwen4Frames(.auto, 256, .other, 16_112).ok, at_bound.frames);
+    try std.testing.expectEqual(@as(u32, 143), at_bound.frames.plan.dev);
+    try std.testing.expectEqual(@as(u32, 136), at_window.plan.dev);
+    try std.testing.expectEqual(@as(u32, 120), at_window.plan.host);
+    try std.testing.expect(at_window.plan.host_bytes > at_bound.frames.plan.host_bytes);
+
+    // A host budget that holds 118 host frames refuses the 120 of the window. The refusal names
+    // the longest window whose host frames fit: the window that leaves 138 device frames.
+    var short_host = input;
+    short_host.host = testHostBudget(118 * at_window.row_bytes);
+    const refused = framesPreflight(short_host).refused;
+    try std.testing.expect(refused.expert_frames_short.shorter == null);
+    const named = withShorterWindow(refused, short_host, plan, sparse).expert_frames_short;
+    const shorter = named.shorter.?;
+    try std.testing.expect(shorter.window > sparse.bound);
+    try std.testing.expect(shorter.window < window);
+    try std.testing.expectEqual(118 * at_window.row_bytes, shorter.need);
+    const fits = framesPreflight(inputAt(short_host, plan, sparse, shorter.window));
+    try std.testing.expectEqual(@as(u32, 118), fits.ok.plan.host);
+    const next = framesPreflight(inputAt(short_host, plan, sparse, shorter.window + 1));
+    try std.testing.expect(next == .refused);
+    // A host budget that is short at the bound too names no window.
+    short_host.host = testHostBudget(100 * at_window.row_bytes);
+    const far = framesPreflight(short_host).refused;
+    try std.testing.expectEqual(far, withShorterWindow(far, short_host, plan, sparse));
+
+    // A window at or under the bound has no second plan, and a pinned frame count keeps its
+    // frames at both windows.
+    plan.window = sparse.bound;
+    try std.testing.expectEqual(@as(?BoundFrames, null), boundFrames(input, plan, sparse));
+    plan.window = window;
+    input.flag = .{ .count = 100 };
+    const pinned = boundFrames(input, plan, sparse).?;
+    try std.testing.expectEqual(framesPreflight(input).ok, pinned.frames);
 }
 
 test "framesPreflight: a serve plan of the real Qwen4 file gives the KV of each slot first" {

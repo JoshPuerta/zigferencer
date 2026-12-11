@@ -37,6 +37,28 @@
 //!
 //! Experts. Each routed expert lives in an expert frame, so the grouped expert linears run the
 //! frame form of the K-quant of their layer for every frame count.
+//!
+//! Indexer. A window past the dense bound turns the indexer on, and an attention layer then
+//! records the steps of the CPU runner in this order:
+//!
+//!   1. The projections, with the index key of every row and the index query input of each row.
+//!   2. The appends. A run of one slot at count c holds `c % G` index keys in the open group of
+//!      its slot. A copy puts them in front of the index keys of the run in `index_group`, so
+//!      each group that the run closes is G adjacent keys there. `index_norm` writes the key of
+//!      each such group into the group key store, and the RoPE turns it there. The index keys
+//!      past the last closed group go to the open group with the KV commit.
+//!   3. The KV commit.
+//!   4. The selection of each sparse row, in passes of `limits.index_select_rows` rows: the
+//!      score words, three digit stages, and the list. Then the attention: a sparse row reads its
+//!      KV rows through its list (`AttentionSelect`), and every other row takes the dense kernels.
+//!
+//! So every group key of a step is in the store before any score of the step reads it, and a
+//! group key is written once, when its group closes. The host knows the count of every row, so it
+//! records each size and each offset with no value from the device. A row at or under the bound
+//! records the index key and the appends alone.
+//!
+//! Index marks. An index dispatch shares the barrier group of the op before it where it can. Its
+//! mark closes the interval after the mark of that op, so its line holds the time that it adds.
 
 const std = @import("std");
 const vk = @import("vulkan");
@@ -48,8 +70,10 @@ const attn_split = @import("../../core/attn_split.zig");
 const dtype = @import("../../core/dtype.zig");
 const limits = @import("../../core/limits.zig");
 const kv_index = @import("../../core/kv_index.zig");
+const layer_op = @import("../../core/layer_op.zig");
 const loader = @import("../../io/gguf/loader.zig");
 const gated_attention = @import("../../ops/gated_attention.zig");
+const indexer = @import("../../ops/indexer.zig");
 const step_row = @import("../step_row.zig");
 const layer_kernels = @import("../layer_kernels.zig");
 const attn_record = @import("../gpu/attn_record.zig");
@@ -83,12 +107,33 @@ pub const rows_max: u32 = 128;
 /// The rows of one head dispatch.
 pub const head_rows_max: u32 = kernels.LinearHead.rows_max;
 
+/// The rows of one selection pass, and the passes of the widest step.
+pub const select_rows: u32 = limits.index_select_rows;
+pub const select_passes_max: u32 = rows_max / select_rows;
+
+/// The runs of one step: a slot holds one run, and a runner holds at most `limits.max_batch`
+/// slots.
+const runs_max: u32 = limits.max_batch;
+
+/// The 4-byte elements of the row table of one selection pass. A pass binds its table at a
+/// multiple of the widest storage offset alignment of the Vulkan specification, 256 bytes.
+const select_table_elems: u32 = 64;
+
+/// The granule of the entries of a selection list, so the list of a pass starts at a multiple
+/// of 256 bytes.
+const list_granule: u32 = 64;
+
+/// The digits of a score word: the bytes of a u32.
+const index_digits: u32 = @sizeOf(u32);
+
 comptime {
     assert(rows_max <= limits.max_prefill_chunk);
     assert(rows_max <= attn_split.max_plan_rows);
     assert(rows_max * limits.moe_used_max <= limits.moe_group_pairs_max);
     // A step holds at most one logits row a slot, so one head dispatch serves every step.
     assert(limits.max_batch <= head_rows_max);
+    assert(rows_max % select_rows == 0);
+    assert(select_rows * @sizeOf(kernels.indexer.RowInfo) <= select_table_elems * 4);
 }
 
 // -- types ------------------------------------------------------------------
@@ -140,6 +185,17 @@ pub const Layout = struct {
     /// The 4-byte elements of the split records of the attention.
     attn_records: u32,
     max_splits: u32,
+    /// The indexer of the card.
+    index: indexer.Shape,
+    /// True when the device kernels take the indexer of the card. False: the scratch holds no
+    /// indexer buffer, and the runner refuses a window past the dense bound.
+    index_fits: bool,
+    /// The entries of the selection list of one row, a multiple of `list_granule`.
+    index_list: u32,
+    /// The score words of one row of a selection pass: the groups of the longest window.
+    index_words: u32,
+    /// The chunks of one row and digit in the bins of a selection pass.
+    index_chunks: u32,
 
     pub fn of(card: *const loader.ModelCard, kv_dtype: dtype.KvDtype, logit_rows: u32) Layout {
         const q = card.qwen4.?;
@@ -158,6 +214,16 @@ pub const Layout = struct {
         const bound = gated_attention.denseMaxPositions(q.indexer.budget, q.indexer.group);
         const records = attn_split.Scratch.init(card.n_heads, card.head_dim, bound);
         assert(logit_rows >= 1);
+        const index: indexer.Shape = .{
+            .heads = q.indexer.heads,
+            .key_width = q.indexer.key_width,
+            .budget = q.indexer.budget,
+            .group = q.indexer.group,
+        };
+        const index_fits = kernels.indexer.shapeFits(index);
+        const list = std.mem.alignForward(u32, index.listMax(), list_granule);
+        const words = @max(1, @min(card.context_length, limits.max_model_ctx) / index.group);
+        const chunks = std.math.divCeil(u32, words, kernels.indexer.chunk) catch unreachable;
         return .{
             .d = d,
             .streams = q.streams,
@@ -189,6 +255,11 @@ pub const Layout = struct {
             .kv_narrowed = if (kv_dtype == .f32) 0 else @intCast(kv_dtype.rowBytes(kv) / 4),
             .attn_records = @intCast(records.totalBytes() / 4),
             .max_splits = records.max_splits,
+            .index = index,
+            .index_fits = index_fits,
+            .index_list = list,
+            .index_words = words,
+            .index_chunks = chunks,
         };
     }
 
@@ -219,6 +290,22 @@ pub const Buf = enum {
     v_narrowed,
     attn,
     records,
+    /// The index key of each row: the output of `indexer.k_proj`.
+    index_key,
+    /// The index keys of each run behind the open group of its slot: run j starts at entry
+    /// `first + j * (G - 1)`.
+    index_group,
+    /// The output of `indexer.q_proj` of each row, and the index query after its norm and RoPE.
+    index_raw,
+    index_query,
+    /// The score words, the bins, and the digit state of one selection pass.
+    index_words,
+    index_bins,
+    index_state,
+    /// The row table of each selection pass, `select_table_elems` elements a pass.
+    index_rows,
+    /// The selection list of each row.
+    index_list,
     engram_key,
     engram_value,
     route_logits,
@@ -258,6 +345,17 @@ pub fn bufElems(l: Layout, b: Buf) u64 {
         .k, .v => r * l.kv,
         .k_narrowed, .v_narrowed => r * l.kv_narrowed,
         .records => l.attn_records,
+        .index_key => indexElems(l, r * l.index.key_width),
+        .index_group => indexElems(l, (r + runs_max * (l.index.group - 1)) * l.index.key_width),
+        .index_raw, .index_query => indexElems(l, r * l.index.queryLen()),
+        .index_words => indexElems(l, @as(u64, select_rows) * l.index_words),
+        .index_bins => indexElems(
+            l,
+            @as(u64, select_rows) * index_digits * l.index_chunks * indexer.digit_bins,
+        ),
+        .index_state => indexElems(l, select_rows * index_digits * 2),
+        .index_rows => indexElems(l, select_passes_max * select_table_elems),
+        .index_list => indexElems(l, r * l.index_list),
         .route_logits => r * l.router,
         .route_ids => @as(u64, l.layers) * r * k,
         .route_weights, .order => r * k,
@@ -268,6 +366,11 @@ pub fn bufElems(l: Layout, b: Buf) u64 {
         .shared_act => r * l.shared_ffn,
         .logits => @as(u64, l.head_rows) * l.vocab,
     };
+}
+
+/// The elements of an indexer buffer, zero for a card whose indexer no device kernel takes.
+fn indexElems(l: Layout, elems: u64) u64 {
+    return if (l.index_fits) elems else 0;
 }
 
 /// The device bytes of the scratch of a step, the logits buffer excluded.
@@ -332,6 +435,27 @@ pub const Needs = struct {
     down: std.EnumSet(KQuant) = .initEmpty(),
 };
 
+/// The kernels of the indexer and of the attention of a sparse row.
+pub const IndexKernels = struct {
+    select: kernels.indexer.IndexSelect,
+    norm: kernels.indexer.IndexNorm,
+    attn_select: kernels.AttentionSelect,
+
+    fn init(ctx: *const vulkan_ctx.Context, kv_dtype: dtype.KvDtype) !IndexKernels {
+        var select: kernels.indexer.IndexSelect = try .init(ctx);
+        errdefer select.deinit();
+        var norm: kernels.indexer.IndexNorm = try .init(ctx);
+        errdefer norm.deinit();
+        return .{ .select = select, .norm = norm, .attn_select = try .initKv(ctx, kv_dtype) };
+    }
+
+    fn deinit(self: *IndexKernels) void {
+        self.attn_select.deinit();
+        self.norm.deinit();
+        self.select.deinit();
+    }
+};
+
 /// The kernels of the device step.
 pub const Kernels = struct {
     epilogue: Epilogue,
@@ -362,6 +486,8 @@ pub const Kernels = struct {
     /// The k-split GEMM of the mix down matmuls, and the forms that offer it.
     split: kernels.LinearGemmSplit,
     split_forms: matmul_kernel.Forms,
+    /// Null: the window is at or under the dense bound, so no step runs the indexer.
+    index: ?IndexKernels,
 
     pub fn init(
         self: *Kernels,
@@ -372,6 +498,7 @@ pub const Kernels = struct {
         row_matvec_max: u32,
         needs: Needs,
         gdn_heads: kernels.GdnDecode.Heads,
+        index_on: bool,
     ) !void {
         self.linear = .initFill(null);
         errdefer self.deinitLinear();
@@ -417,6 +544,8 @@ pub const Kernels = struct {
         errdefer self.groups.deinit();
         self.head = try .init(ctx, .plain);
         errdefer self.head.deinit();
+        self.index = if (index_on) try .init(ctx, kv_dtype) else null;
+        errdefer if (self.index) |*ix| ix.deinit();
 
         self.gate_up = .initFill(null);
         self.down = .initFill(null);
@@ -433,6 +562,9 @@ pub const Kernels = struct {
 
     pub fn deinit(self: *Kernels) void {
         self.deinitGroups();
+        if (self.index) |*ix| {
+            ix.deinit();
+        }
         self.head.deinit();
         self.groups.deinit();
         self.topk.deinit();
@@ -509,6 +641,15 @@ pub const LayerSets = struct {
     attn_resident: vk.DescriptorSet = .null_handle,
     attn_split: vk.DescriptorSet = .null_handle,
     attn_output: vk.DescriptorSet = .null_handle,
+    /// The sets of the indexer. They stay null with the indexer off.
+    index_k: vk.DescriptorSet = .null_handle,
+    index_q: vk.DescriptorSet = .null_handle,
+    index_query_norm: vk.DescriptorSet = .null_handle,
+    index_group_norm: vk.DescriptorSet = .null_handle,
+    index_group_rope: vk.DescriptorSet = .null_handle,
+    /// The selection set of each pass: the index queries and the lists of the rows of the pass.
+    index_select: [select_passes_max]vk.DescriptorSet = @splat(.null_handle),
+    attn_select: vk.DescriptorSet = .null_handle,
     epilogue_attn: vk.DescriptorSet = .null_handle,
     router: vk.DescriptorSet = .null_handle,
     gate_up: vk.DescriptorSet = .null_handle,
@@ -528,6 +669,7 @@ pub const SharedSets = struct {
     engram_norm: vk.DescriptorSet = .null_handle,
     rope_q: vk.DescriptorSet = .null_handle,
     rope_k: vk.DescriptorSet = .null_handle,
+    index_query_rope: vk.DescriptorSet = .null_handle,
     kv_commit: vk.DescriptorSet = .null_handle,
     attn_merge: vk.DescriptorSet = .null_handle,
     gate: vk.DescriptorSet = .null_handle,
@@ -627,6 +769,72 @@ const RunIterator = struct {
     }
 };
 
+/// The appends of one run to the indexer stores of its slot. A slot at count c holds `c / G` group
+/// keys and `c % G` index keys in its open group, so the run sets each field from its positions.
+const RunGroups = struct {
+    /// The entries of the open group before the run.
+    held: u32,
+    /// The first group that the run closes, and the count of the groups that it closes.
+    first: u32,
+    closes: u32,
+    /// The entries of the open group after the run.
+    tail: u32,
+
+    fn of(run: Run, group: u32) RunGroups {
+        assert(group >= 1);
+        assert(run.len >= 1);
+        const end = run.pos + run.len;
+        const out: RunGroups = .{
+            .held = run.pos % group,
+            .first = run.pos / group,
+            .closes = end / group - run.pos / group,
+            .tail = end % group,
+        };
+        // The entries before the run and its rows fill the closed groups, and the tail is left.
+        assert(out.held + run.len == out.closes * group + out.tail);
+        if (out.closes == 0) assert(out.tail == out.held + run.len);
+        return out;
+    }
+
+    /// The rows of the run whose index keys join a group that the run closes.
+    fn closedRows(self: RunGroups, group: u32) u32 {
+        assert(self.closes >= 1);
+        return self.closes * group - self.held;
+    }
+};
+
+/// The indexer facts of one step, from the positions of its rows alone.
+const IndexStep = struct {
+    /// The count of each row that reads a selection, and 0 for every other row.
+    positions: [rows_max]u32 = @splat(0),
+    /// True when a row of the step reads a selection.
+    any_sparse: bool = false,
+    /// True when a run of the step closes a group.
+    closes: bool = false,
+
+    /// Set the facts of `rows`, and return the attention plan of the step: a row past the dense
+    /// bound reads a selection of its positions.
+    fn plan(
+        self: *IndexStep,
+        rows: []const StepRow,
+        shape: indexer.Shape,
+        max_splits: u32,
+    ) attn_split.AttnPlan {
+        const positions = self.positions[0..rows.len];
+        const out = attn_record.planSelect(rows, shape, max_splits, positions);
+        for (positions) |c| {
+            self.any_sparse = self.any_sparse or c != 0;
+        }
+
+        var runs: RunIterator = .{ .rows = rows };
+        while (runs.next()) |run| {
+            self.closes = self.closes or RunGroups.of(run, shape.group).closes > 0;
+        }
+
+        return out;
+    }
+};
+
 /// What the step program reads beside the scratch: the weights and the state. The runner owns
 /// each of them.
 pub const Program = struct {
@@ -644,6 +852,10 @@ pub const Program = struct {
     engram_layer: ?u32,
     /// Null: the card holds no attention layer.
     kv: ?*const kernels.KvStore,
+    /// The group keys and the open groups of every slot. Null: the card holds no attention layer.
+    group_keys: ?*const kernels.GroupKeyStore,
+    /// True when the window passes the dense bound, so each attention layer runs the indexer.
+    index_on: bool,
     /// The state and the conv ring of every (GDN layer, slot), at `(index * n_slots + slot) * len`.
     gdn_state: vk.Buffer,
     gdn_conv: vk.Buffer,
@@ -708,6 +920,11 @@ pub const Program = struct {
             const rope_layout = k.rope.pipeline.set_layout;
             sh.rope_q = try b.make(rope_layout, &.{ s.whole(.q), self.rope_freqs });
             sh.rope_k = try b.make(rope_layout, &.{ s.whole(.k), self.rope_freqs });
+            if (self.index_on) {
+                sh.index_query_rope = try b.make(rope_layout, &.{
+                    s.whole(.index_query), self.rope_freqs,
+                });
+            }
             if (k.kv_commit) |*commit| {
                 sh.kv_commit = try b.make(commit.pipeline.set_layout, &.{
                     s.whole(.k), s.whole(.v), s.whole(.k_narrowed), s.whole(.v_narrowed),
@@ -896,6 +1113,63 @@ pub const Program = struct {
         sets.attn_output = try b.make(matmul_layout, &.{
             s.whole(.attn), out.scales, out.quants, s.whole(.unit_out),
         });
+        if (self.index_on) {
+            try self.bindIndexer(b, sets, w, index, .{ k_region, v_region });
+        }
+    }
+
+    /// The sets of the indexer of attention layer `index`.
+    fn bindIndexer(
+        self: *const Program,
+        b: *Binder,
+        sets: *LayerSets,
+        w: *const upload.LayerWeights,
+        index: u32,
+        kv_regions: [2]View,
+    ) !void {
+        const s = self.scratch;
+        const l = self.layout;
+        const ix = &self.kernels.index.?;
+        const keys = self.group_keys.?.keysView(index);
+        const matmul_layout = self.kernels.matmulLayout();
+        const key_proj = w.matrix(.indexer_k_proj);
+        const query_proj = w.matrix(.indexer_q_proj);
+        sets.index_k = try b.make(matmul_layout, &.{
+            s.whole(.u), key_proj.scales, key_proj.quants, s.whole(.index_key),
+        });
+        sets.index_q = try b.make(matmul_layout, &.{
+            s.whole(.u), query_proj.scales, query_proj.quants, s.whole(.index_raw),
+        });
+        const norm_layout = ix.norm.core.pipeline.set_layout;
+        sets.index_query_norm = try b.make(norm_layout, &.{
+            s.whole(.index_raw), w.vector(.indexer_q_norm), s.whole(.index_query),
+        });
+        sets.index_group_norm = try b.make(norm_layout, &.{
+            s.whole(.index_group), w.vector(.indexer_k_norm), keys,
+        });
+        sets.index_group_rope = try b.make(self.kernels.rope.pipeline.set_layout, &.{
+            keys, self.rope_freqs,
+        });
+
+        // Pass p reads the index queries and writes the lists of the rows from `p * select_rows`.
+        for (&sets.index_select, 0..) |*set, pass| {
+            const first: u64 = pass * select_rows;
+            const lists = s.from(.index_list, first * l.index_list);
+            kernels.AttentionSelect.assertListBinding(lists);
+            set.* = try b.make(ix.select.setLayout(), &.{
+                keys,
+                s.from(.index_query, first * l.index.queryLen()),
+                s.whole(.index_words),
+                s.whole(.index_bins),
+                lists,
+                s.from(.index_rows, pass * select_table_elems),
+                s.whole(.index_state),
+            });
+        }
+
+        sets.attn_select = try b.make(ix.attn_select.split.set_layout, &.{
+            s.whole(.q), kv_regions[0], kv_regions[1], s.whole(.records), s.whole(.index_list),
+        });
     }
 
     /// The state or the conv ring of every slot of GDN layer `index`.
@@ -941,8 +1215,14 @@ pub const Program = struct {
         assert(n <= rows_max);
         assert(step.first_logit <= n);
 
-        self.recordInputs(cb, prof, step);
-        const plan = attn_record.planStep(step.rows, self.layout.max_splits);
+        var index_step: IndexStep = .{};
+        const max_splits = self.layout.max_splits;
+        const plan = if (self.index_on)
+            index_step.plan(step.rows, self.layout.index, max_splits)
+        else
+            attn_record.planStep(step.rows, max_splits);
+        const ix: ?*const IndexStep = if (self.index_on) &index_step else null;
+        self.recordInputs(cb, prof, step, ix);
         var layer: u32 = 0;
         while (layer < self.layout.layers) : (layer += 1) {
             if (self.engram_layer == layer) {
@@ -955,7 +1235,10 @@ pub const Program = struct {
                 pc.copyRow(self, cb, .attn_mix, layer, .u, n - 1, self.layout.d);
             }
             if (self.kv_index[layer] != null) {
-                self.recordAttention(cb, prof, step, &plan, layer);
+                self.recordAttention(cb, prof, step, &plan, ix, layer);
+                if (probe) |pc| {
+                    self.copySelections(cb, pc, ix, layer, n);
+                }
             } else {
                 self.recordGdn(cb, prof, step, layer);
             }
@@ -977,12 +1260,14 @@ pub const Program = struct {
         }
     }
 
-    /// The input rows from `stage_in`, and the embedding of each row into every stream.
+    /// The input rows from `stage_in`, the row table of the selection passes, and the embedding
+    /// of each row into every stream.
     fn recordInputs(
         self: *const Program,
         cb: vk.CommandBuffer,
         prof: *gpu_profile.GpuProfile,
         step: Step,
+        ix: ?*const IndexStep,
     ) void {
         const vkd = self.ctx.vkd;
         const s = self.scratch;
@@ -1003,6 +1288,11 @@ pub const Program = struct {
                 };
             }
             vkd.cmdCopyBuffer(cb, self.stage_in, s.buffer(.entries), regions);
+        }
+        if (ix) |x| {
+            if (x.any_sparse) {
+                self.recordSelectTable(cb, step, x);
+            }
         }
         barrierTransferToShader(vkd, cb);
         prof.mark(cb, .initOne(.stage_in), null);
@@ -1179,14 +1469,16 @@ pub const Program = struct {
         prof.mark(cb, .initOne(.gdn_out), null);
     }
 
-    /// The dense gated attention: the projections, the norm of each head of q and k, the RoPE,
-    /// the KV commit of every row, the attention, the output gate, and the output projection.
+    /// The gated attention: the projections, the norm of each head of q and k, the RoPE, the KV
+    /// commit of every row, the attention, the output gate, and the output projection. With the
+    /// indexer on (`ix`), the header states the steps that the layer adds.
     fn recordAttention(
         self: *const Program,
         cb: vk.CommandBuffer,
         prof: *gpu_profile.GpuProfile,
         step: Step,
         plan: *const attn_split.AttnPlan,
+        ix: ?*const IndexStep,
         layer: u32,
     ) void {
         const vkd = self.ctx.vkd;
@@ -1197,11 +1489,31 @@ pub const Program = struct {
         const kv = self.kv.?;
         const index = self.kv_index[layer].?;
         const n = step.n();
+        const sparse = if (ix) |x| x.any_sparse else false;
+        const closes = if (ix) |x| x.closes else false;
         self.matmul(cb, sets.attn_q, "attn_q", n, l.d, l.q_gate);
         self.matmul(cb, sets.attn_k, "attn_k", n, l.d, l.kv);
         self.matmul(cb, sets.attn_v, "attn_v", n, l.d, l.kv);
-        barrierShader(vkd, cb);
-        prof.mark(cb, .initOne(.attn_proj), null);
+        if (ix != null) {
+            // The index key of every row, and the index query input when a row is sparse.
+            prof.mark(cb, .initOne(.attn_proj), null);
+            k.reduce_f32.recordRows(cb, sets.index_k, l.d, l.index.key_width, n);
+            if (sparse) {
+                k.reduce_f32.recordRows(cb, sets.index_q, l.d, l.index.queryLen(), n);
+            }
+            barrierShader(vkd, cb);
+            prof.mark(cb, .initOne(.index_proj), null);
+        } else {
+            barrierShader(vkd, cb);
+            prof.mark(cb, .initOne(.attn_proj), null);
+        }
+
+        if (closes) {
+            barrierShaderToTransfer(vkd, cb);
+            self.copyClosingGroups(cb, step, index);
+            barrierTransferToShader(vkd, cb);
+            prof.mark(cb, .initOne(.index_key), null);
+        }
 
         // The q pass splits the query and the gate of each head. The k pass norms in place.
         var t: u32 = 0;
@@ -1232,8 +1544,18 @@ pub const Program = struct {
             );
         }
 
-        barrierShader(vkd, cb);
-        prof.mark(cb, .initOne(.qk_norm), null);
+        self.endOp(cb, prof, .qk_norm, sparse, closes);
+        if (sparse) {
+            self.recordQueryNorm(cb, sets, n);
+        }
+        if (sparse and closes) {
+            prof.mark(cb, .initOne(.index_score), null);
+        }
+        if (closes) {
+            self.recordGroupNorms(cb, step, sets);
+        }
+        self.endIndexOps(cb, prof, sparse, closes);
+
         var runs: RunIterator = .{ .rows = step.rows };
         while (runs.next()) |run| {
             const heads = [2]u32{ l.heads, l.kv_heads };
@@ -1255,15 +1577,33 @@ pub const Program = struct {
             }
         }
 
-        barrierShader(vkd, cb);
-        prof.mark(cb, .initOne(.rope), null);
+        self.endOp(cb, prof, .rope, sparse, closes);
+        if (sparse) {
+            self.recordQueryRope(cb, step);
+        }
+        if (sparse and closes) {
+            prof.mark(cb, .initOne(.index_score), null);
+        }
+        if (closes) {
+            self.recordGroupRope(cb, step, sets);
+        }
+        self.endIndexOps(cb, prof, sparse, closes);
 
-        // Every row writes its K and V rows before any row attends.
+        // Every row writes its K and V rows before any row attends. The index keys past the last
+        // closed group join the open group of their slot in the same transfer.
         const src = fused_commands.recordKvCommit(vkd, cb, self.kvCommit(), n);
         self.scatterRows(cb, step, src.k, index, .k);
         self.scatterRows(cb, step, src.v, index, .v);
+        if (ix != null) {
+            self.copyOpenGroups(cb, step, index);
+        }
         barrierTransferToShader(vkd, cb);
         prof.mark(cb, .initOne(.kv_commit), null);
+
+        // Every group key of the step is in the store, so each sparse row selects its list.
+        if (sparse) {
+            self.recordSelect(cb, prof, step, sets, ix.?);
+        }
 
         const Attn = kernels.AttnKernels;
         const attn: Attn = .{
@@ -1272,6 +1612,7 @@ pub const Program = struct {
             .passes = &k.attn_split,
             .batch = null,
             .prof = prof,
+            .select = if (k.index) |*kernel| &kernel.attn_select else null,
         };
         attn_record.record(Attn, attn, cb, plan, .{
             .shape = .{
@@ -1284,6 +1625,12 @@ pub const Program = struct {
             .resident = .{ .multi = sets.attn_resident },
             .split = sets.attn_split,
             .merge = self.shared.attn_merge,
+            .select = if (sparse) .{
+                .set = sets.attn_select,
+                .group = l.index.group,
+                .list_stride = l.index_list,
+                .positions = ix.?.positions[0..n],
+            } else null,
         });
         barrierShader(vkd, cb);
         prof.mark(cb, .initOne(.attention), if (plan.group_count > 0) .merge else null);
@@ -1294,6 +1641,326 @@ pub const Program = struct {
         self.matmul(cb, sets.attn_output, "attn_output", n, l.q, l.d);
         barrierShader(vkd, cb);
         prof.mark(cb, .initOne(.o_proj), null);
+    }
+
+    /// End the dispatches of `op`. With no index dispatch after them the barrier comes first,
+    /// as in a step with the indexer off. Else the mark comes alone, and the index dispatches
+    /// share the barrier group.
+    fn endOp(
+        self: *const Program,
+        cb: vk.CommandBuffer,
+        prof: *gpu_profile.GpuProfile,
+        op: layer_op.LayerOp,
+        sparse: bool,
+        closes: bool,
+    ) void {
+        if (!sparse and !closes) {
+            barrierShader(self.ctx.vkd, cb);
+        }
+        prof.mark(cb, .initOne(op), null);
+    }
+
+    /// The barrier after the index dispatches of a barrier group, and their mark: the group keys
+    /// when a run closes a group, else the index queries.
+    fn endIndexOps(
+        self: *const Program,
+        cb: vk.CommandBuffer,
+        prof: *gpu_profile.GpuProfile,
+        sparse: bool,
+        closes: bool,
+    ) void {
+        if (!sparse and !closes) return;
+
+        barrierShader(self.ctx.vkd, cb);
+        prof.mark(cb, .initOne(if (closes) .index_key else .index_score), null);
+    }
+
+    /// The norm of each head of the index query of every row.
+    fn recordQueryNorm(
+        self: *const Program,
+        cb: vk.CommandBuffer,
+        sets: *const LayerSets,
+        n: u32,
+    ) void {
+        const ix = &self.kernels.index.?;
+        const push = kernels.indexer.IndexNorm.pushOf(1, self.card.rms_norm_eps, 0, 0);
+        ix.norm.record(cb, sets.index_query_norm, push, n * self.layout.index.heads);
+    }
+
+    /// The RoPE of the index query of every row at the position of the row.
+    fn recordQueryRope(self: *const Program, cb: vk.CommandBuffer, step: Step) void {
+        const l = self.layout;
+        const c = self.card;
+        var runs: RunIterator = .{ .rows = step.rows };
+        while (runs.next()) |run| {
+            self.kernels.rope.recordInto(
+                cb,
+                self.shared.index_query_rope,
+                run.pos,
+                l.index.heads,
+                l.index.key_width,
+                c.rope_dim_count,
+                c.rope_freq_base,
+                run.len,
+                1,
+                run.first,
+                .neox,
+            );
+        }
+    }
+
+    /// The first entry of run `ordinal` in `index_group`: the open group, then the index keys.
+    fn groupBase(self: *const Program, run: Run, ordinal: u32) u32 {
+        assert(ordinal < runs_max);
+        return run.first + ordinal * (self.layout.index.group - 1);
+    }
+
+    /// Copy the open group of each slot and the index keys of its run into `index_group`, for
+    /// each run that closes a group. Each closed group is then G adjacent keys.
+    fn copyClosingGroups(self: *const Program, cb: vk.CommandBuffer, step: Step, index: u32) void {
+        const vkd = self.ctx.vkd;
+        const s = self.scratch;
+        const shape = self.layout.index;
+        const store = self.group_keys.?;
+        const key_bytes = 4 * @as(u64, shape.key_width);
+        var held: [runs_max]vk.BufferCopy = undefined;
+        var keys: [runs_max]vk.BufferCopy = undefined;
+        var n_held: u32 = 0;
+        var n_keys: u32 = 0;
+        var ordinal: u32 = 0;
+        var runs: RunIterator = .{ .rows = step.rows };
+        while (runs.next()) |run| : (ordinal += 1) {
+            const g: RunGroups = .of(run, shape.group);
+            if (g.closes == 0) continue;
+
+            const base = self.groupBase(run, ordinal);
+            if (g.held > 0) {
+                held[n_held] = .{
+                    .src_offset = store.openAt(index, run.slot, 0).offset,
+                    .dst_offset = base * key_bytes,
+                    .size = g.held * key_bytes,
+                };
+                n_held += 1;
+            }
+            keys[n_keys] = .{
+                .src_offset = run.first * key_bytes,
+                .dst_offset = (base + g.held) * key_bytes,
+                .size = g.closedRows(shape.group) * key_bytes,
+            };
+            n_keys += 1;
+        }
+
+        assert(n_keys >= 1);
+        if (n_held > 0) {
+            vkd.cmdCopyBuffer(cb, store.open.buffer, s.buffer(.index_group), held[0..n_held]);
+        }
+        vkd.cmdCopyBuffer(cb, s.buffer(.index_key), s.buffer(.index_group), keys[0..n_keys]);
+    }
+
+    /// The key of each group that a run closes, from its G index keys in `index_group`: the
+    /// mean and the norm, into the store. A group key is written here alone.
+    fn recordGroupNorms(
+        self: *const Program,
+        cb: vk.CommandBuffer,
+        step: Step,
+        sets: *const LayerSets,
+    ) void {
+        const shape = self.layout.index;
+        const store = self.group_keys.?;
+        const ix = &self.kernels.index.?;
+        var ordinal: u32 = 0;
+        var runs: RunIterator = .{ .rows = step.rows };
+        while (runs.next()) |run| : (ordinal += 1) {
+            const g: RunGroups = .of(run, shape.group);
+            if (g.closes == 0) continue;
+
+            const push = kernels.indexer.IndexNorm.pushOf(
+                shape.group,
+                self.card.rms_norm_eps,
+                self.groupBase(run, ordinal) * shape.key_width,
+                store.shape.keyIndex(run.slot, g.first) * shape.key_width,
+            );
+            ix.norm.record(cb, sets.index_group_norm, push, g.closes);
+        }
+    }
+
+    /// The RoPE of each group key that a run closes, in the store, at the first position of its
+    /// group.
+    fn recordGroupRope(
+        self: *const Program,
+        cb: vk.CommandBuffer,
+        step: Step,
+        sets: *const LayerSets,
+    ) void {
+        const shape = self.layout.index;
+        const store = self.group_keys.?;
+        const c = self.card;
+        var runs: RunIterator = .{ .rows = step.rows };
+        while (runs.next()) |run| {
+            const g: RunGroups = .of(run, shape.group);
+            if (g.closes == 0) continue;
+
+            self.kernels.rope.recordInto(
+                cb,
+                sets.index_group_rope,
+                shape.group * g.first,
+                1,
+                shape.key_width,
+                c.rope_dim_count,
+                c.rope_freq_base,
+                g.closes,
+                shape.group,
+                store.shape.keyIndex(run.slot, g.first),
+                .neox,
+            );
+        }
+    }
+
+    /// Copy the index keys of each run past its last closed group into the open group of its
+    /// slot, between the barriers of the KV commit.
+    fn copyOpenGroups(self: *const Program, cb: vk.CommandBuffer, step: Step, index: u32) void {
+        const shape = self.layout.index;
+        const store = self.group_keys.?;
+        const key_bytes = 4 * @as(u64, shape.key_width);
+        var regions: [runs_max]vk.BufferCopy = undefined;
+        var n: u32 = 0;
+        var runs: RunIterator = .{ .rows = step.rows };
+        while (runs.next()) |run| {
+            const g: RunGroups = .of(run, shape.group);
+            if (g.tail == 0) continue;
+
+            // With no closed group the run adds to the entries that the slot holds.
+            const rows = if (g.closes == 0) run.len else g.tail;
+            const entry = g.tail - rows;
+            assert(n < runs_max);
+            regions[n] = .{
+                .src_offset = (run.first + run.len - rows) * key_bytes,
+                .dst_offset = store.openAt(index, run.slot, entry).offset,
+                .size = rows * key_bytes,
+            };
+            n += 1;
+        }
+
+        if (n == 0) return;
+
+        const src = self.scratch.buffer(.index_key);
+        self.ctx.vkd.cmdCopyBuffer(cb, src, store.open.buffer, regions[0..n]);
+    }
+
+    /// The row table of every selection pass of the step, between the barriers of the input
+    /// copy. Every attention layer reads the same table: a row has one count, and its slot holds
+    /// its keys at one place in the store of each layer.
+    fn recordSelectTable(
+        self: *const Program,
+        cb: vk.CommandBuffer,
+        step: Step,
+        ix: *const IndexStep,
+    ) void {
+        const shape = self.layout.index;
+        const store = self.group_keys.?;
+        const Row = kernels.indexer.RowInfo;
+        const pass_rows = select_table_elems * 4 / @sizeOf(Row);
+        var table: [select_passes_max * pass_rows]Row = @splat(.{
+            .n = 0,
+            .picked = 0,
+            .key_base = 0,
+            .open = 0,
+        });
+        const n = step.n();
+        for (step.rows, ix.positions[0..n], 0..) |r, count, i| {
+            // A row that reads all of its positions has no candidate, so its lane writes no list.
+            if (count == 0) continue;
+
+            assert(count == r.pos + 1);
+            assert(shape.candidates(count) <= store.shape.slotKeys());
+            assert(shape.candidates(count) <= self.layout.index_words);
+            const at = (i / select_rows) * pass_rows + i % select_rows;
+            table[at] = .{
+                .n = shape.candidates(count),
+                .picked = shape.picked(count),
+                .key_base = store.shape.keyIndex(r.slot, 0),
+                .open = @intFromBool(count % shape.group != 0),
+            };
+        }
+
+        const passes = std.math.divCeil(u32, n, select_rows) catch unreachable;
+        const bytes = std.mem.sliceAsBytes(table[0 .. passes * pass_rows]);
+        const dst = self.scratch.buffer(.index_rows);
+        self.ctx.vkd.cmdUpdateBuffer(cb, dst, 0, bytes.len, bytes.ptr);
+    }
+
+    /// The selection of each sparse row, in passes of `select_rows` rows: the score words, the
+    /// three digit stages, and the list, each stage behind a barrier. A pass with no sparse row
+    /// records nothing.
+    fn recordSelect(
+        self: *const Program,
+        cb: vk.CommandBuffer,
+        prof: *gpu_profile.GpuProfile,
+        step: Step,
+        sets: *const LayerSets,
+        ix: *const IndexStep,
+    ) void {
+        const l = self.layout;
+        const select = &self.kernels.index.?.select;
+        const n = step.n();
+        var first: u32 = 0;
+        var pass: u32 = 0;
+        while (first < n) : ({
+            first += select_rows;
+            pass += 1;
+        }) {
+            const counts = ix.positions[first..@min(n, first + select_rows)];
+            var rows: u32 = 0;
+            var n_max: u32 = 0;
+            for (counts, 0..) |count, i| {
+                if (count == 0) continue;
+
+                rows = @intCast(i + 1);
+                n_max = @max(n_max, l.index.candidates(count));
+            }
+            if (rows == 0) continue;
+
+            const run: kernels.indexer.IndexSelect.Run = .{
+                .rows = rows,
+                .n_max = n_max,
+                .push = .{
+                    .word_stride = l.index_words,
+                    .chunk_stride = l.index_chunks,
+                    .list_stride = l.index_list,
+                },
+            };
+            const set = sets.index_select[pass];
+            select.recordStage(cb, set, run, 0);
+            select.recordBarrier(cb);
+            prof.mark(cb, .initOne(.index_score), null);
+            var stage: u32 = 1;
+            while (stage < kernels.indexer.stages) : (stage += 1) {
+                select.recordStage(cb, set, run, stage);
+                select.recordBarrier(cb);
+            }
+            prof.mark(cb, .initOne(.index_select), null);
+        }
+    }
+
+    /// Copy the selection lists of the `n` rows of the layer into the stage of a probe, when a
+    /// row of the step reads a selection.
+    fn copySelections(
+        self: *const Program,
+        cb: vk.CommandBuffer,
+        pc: *const ProbeCopies,
+        ix: ?*const IndexStep,
+        layer: u32,
+        n: u32,
+    ) void {
+        const x = ix orelse return;
+        if (!x.any_sparse) return;
+
+        const vkd = self.ctx.vkd;
+        const lists = self.scratch.buffer(.index_list);
+        const bytes = 4 * @as(u64, n) * self.layout.index_list;
+        barrierShaderToTransfer(vkd, cb);
+        pc.copyBytes(self, cb, lists, 0, pc.offsetOf(.attn_selection, layer), bytes);
+        barrierTransferToShader(vkd, cb);
     }
 
     /// The commit kernel, its set, and the two scratch pairs, for `recordKvCommit`.
@@ -1573,12 +2240,16 @@ const FrameInfos = struct {
     }
 };
 
-/// The values that a probed step copies back for the last row. Each lands at its own offset in
-/// the host stage of the probe.
+/// The values that a probed step copies back for the last row, and the selection lists of every
+/// row. Each lands at its own offset in the host stage of the probe. A selection list is ids, and
+/// every other point is floats.
 pub const ProbePoint = enum {
     engram_before,
     engram_after,
     attn_mix,
+    /// The selection list of every row of an attention layer, `index_list` entries a row, when a
+    /// row of the step reads a selection.
+    attn_selection,
     attn_output,
     mixer_residual,
     ffn_mix,
@@ -1607,6 +2278,7 @@ pub const ProbeCopies = struct {
         at.set(.engram_after, l.state);
         const widths = [_]struct { p: ProbePoint, w: u64 }{
             .{ .p = .attn_mix, .w = l.d },
+            .{ .p = .attn_selection, .w = if (l.index_fits) rows_max * l.index_list else 0 },
             .{ .p = .attn_output, .w = l.d },
             .{ .p = .mixer_residual, .w = l.state },
             .{ .p = .ffn_mix, .w = l.d },

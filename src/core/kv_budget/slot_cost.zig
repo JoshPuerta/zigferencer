@@ -47,6 +47,35 @@ pub const KvShape = struct {
     /// The visits of a looped family with window layers. Null for a family
     /// that visits each layer once. At most one of the two forms is set.
     windowed: ?Windowed = null,
+    /// The indexer stores of each layer that holds KV. Null for a family with no indexer.
+    group_keys: ?GroupKeys = null,
+
+    /// The stores of a sparse attention indexer on one layer that holds KV: one f32 key of
+    /// `key_width` values for each group of `group` positions, and the open group of a slot.
+    pub const GroupKeys = struct {
+        key_width: u32,
+        group: u32,
+
+        /// The f32 values that one position adds to the group keys, rounded up to whole values.
+        pub fn valuesPerToken(self: GroupKeys) u32 {
+            std.debug.assert(self.key_width >= 1);
+            std.debug.assert(self.group >= 1);
+            const values = std.math.divCeil(u32, self.key_width, self.group) catch unreachable;
+            std.debug.assert(values * self.group >= self.key_width);
+            return values;
+        }
+
+        /// The group key bytes that one position adds.
+        pub fn bytesPerToken(self: GroupKeys) u64 {
+            return @as(u64, self.valuesPerToken()) * @sizeOf(f32);
+        }
+
+        /// The bytes of the open group of one slot: `group - 1` index keys.
+        pub fn openBytes(self: GroupKeys) u64 {
+            std.debug.assert(self.group >= 1);
+            return @as(u64, self.group - 1) * self.key_width * @sizeOf(f32);
+        }
+    };
 
     /// Layer `i` holds KV when `(i + 1) % full_attention_interval == 0`. Every
     /// other layer holds one recurrent state and one conv ring per slot.
@@ -210,6 +239,8 @@ pub fn costModel(shape: KvShape, kv_dtype: dtype.KvDtype) KvCostModel {
     std.debug.assert(shape.n_layers <= limits.max_layers);
     std.debug.assert(shape.kv_row_elems >= 1);
     std.debug.assert(shape.recurrent == null or shape.windowed == null);
+    // Only a hybrid family holds an indexer.
+    if (shape.group_keys != null) std.debug.assert(shape.recurrent != null);
 
     const row_pair: u64 = 2 * kv_dtype.rowBytes(shape.kv_row_elems);
     const cost: KvCostModel = if (shape.windowed) |w| blk: {
@@ -236,9 +267,14 @@ pub fn costModel(shape: KvShape, kv_dtype: dtype.KvDtype) KvCostModel {
         const value_dim: u64 = @as(u64, r.time_step_rank) * r.state_size;
         const state_elems: u64 = @as(u64, r.time_step_rank) * r.state_size * r.state_size;
         const conv_elems: u64 = @as(u64, r.conv_kernel - 1) * (2 * key_dim + value_dim);
+        // The indexer stores stay f32 at every KV dtype, and they exist at every window, so the
+        // cost stays linear in the window.
+        const keys: u64 = if (shape.group_keys) |k| k.bytesPerToken() else 0;
+        const open: u64 = if (shape.group_keys) |k| k.openBytes() else 0;
         break :blk .{
-            .kv_bytes_per_token = n_full * row_pair,
-            .fixed_state_bytes_per_slot = n_recurrent * (state_elems + conv_elems) * @sizeOf(f32),
+            .kv_bytes_per_token = n_full * (row_pair + keys),
+            .fixed_state_bytes_per_slot = n_recurrent * (state_elems + conv_elems) * @sizeOf(f32) +
+                n_full * open,
         };
     } else .{ .kv_bytes_per_token = @as(u64, shape.n_layers) * row_pair };
 

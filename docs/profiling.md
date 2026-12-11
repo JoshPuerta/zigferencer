@@ -198,7 +198,7 @@ it. A thread past the thread table records nothing, and its spans count as
 holds 1,048,576 spans (`limits.spans_per_thread`) of 24 bytes each, so it reserves 24 MiB
 of address space. Memory pages fill only as spans arrive. A thread that records nothing
 costs nothing. `ZIGFERENCER_TRACE_SPANS` sets the capacity, up to 4,194,304. The GPU
-records have their own fixed capacity, 65,536 records of 337 bytes
+records have their own fixed capacity, 65,536 records of 369 bytes
 (`limits.trace_gpu_records`). A full log drops the new entry and counts it.
 
 `bench-decode-host --mode gap` reads the GPU idle time from the end stamp of one
@@ -245,7 +245,12 @@ rotation passes of a GPU step on a model with folded weights. The three transfer
 and the table words of the expert frame plans before the first dispatch). The list ends with
 the three parts of a GPU draft round outside its trunk step. `draft` is one draft step of the
 next-token block. `nextn_keys` is the block up to its KV commit, at the end of each step with
-drafting on. `commit` is the GDN replay of the matched rows, or the slab copy.
+drafting on. `commit` is the GDN replay of the matched rows, or the slab copy. The last four ops
+are the indexer of a sparse attention, in a window past the dense bound. `index_proj` is the
+two index projections. `index_key` is the appends to the open groups and the key of each group
+that closes. `index_score` is the index query and the score words of each sparse row.
+`index_select` is the selection list of each sparse row. On the CPU it holds the gather of the
+selected KV rows too.
 
 Each op has a class: `matmul`, `attention`, `recurrent`, `elementwise`, `norm`, `transfer`,
 or `drafts`. The tables of `--profile-cpu-decode`, `--profile-decode`, and

@@ -494,13 +494,15 @@ test "Qwen4Runner: the probe sees every checkpoint and changes no value" {
     }
 
     // Every checkpoint arrived: the engram at its layer, each rank of the experts, and the head.
+    // The window stays under the dense bound, so no row gives a selection.
     var seen: std.EnumSet(Qwen4Runner.Checkpoint) = .initEmpty();
     var it = map.keyIterator();
     while (it.next()) |k| {
         seen.insert(k.cp);
     }
 
-    try testing.expectEqual(std.enums.values(Qwen4Runner.Checkpoint).len, seen.count());
+    try testing.expect(!seen.contains(.attn_selection));
+    try testing.expectEqual(std.enums.values(Qwen4Runner.Checkpoint).len - 1, seen.count());
     try testing.expect(map.contains(.{ .pos = 0, .layer = 1, .cp = .engram, .part = 0 }));
     try testing.expect(!map.contains(.{ .pos = 0, .layer = 0, .cp = .engram, .part = 0 }));
     const used = loaded.card.moe.?.experts_used;

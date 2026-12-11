@@ -8,11 +8,12 @@
 //!
 //! Homes. A routed expert lives only in an expert frame: its home is `on_demand`. Every other
 //! weight is `resident` in the weight arenas. The token table and the engram table stay on the
-//! host. The indexer weights are not uploaded: the runner refuses a window past the dense bound,
-//! and inside that bound the dense attention reads every position with no indexer score.
+//! host. The indexer weights are resident at every window, so the weight bytes of a file do not
+//! depend on the window of a boot. A window at or under the dense bound never reads them.
 //!
 //! Forms. A Q8_0 matrix uploads as its scales and its quants. A BF16 or F16 tensor widens to f32
-//! at upload, the value of the half widen of the CPU runner. The shared gate and the shared up
+//! at upload, the value of the half widen of the CPU runner. The two indexer projections are F32
+//! matrices, as the engram linears are. The shared gate and the shared up
 //! stack as one Q8_0 matrix of `2 * shared_ffn` outputs, gate first. The router takes
 //! `ffn_gate_inp_shexp` as its output `experts`, after the outputs of the experts.
 //!
@@ -96,6 +97,10 @@ pub const Field = enum {
     attn_output,
     attn_q_norm,
     attn_k_norm,
+    indexer_q_proj,
+    indexer_k_proj,
+    indexer_q_norm,
+    indexer_k_norm,
     ple_key,
     ple_value,
     ple_conv1d,
@@ -115,7 +120,6 @@ pub const Field = enum {
     /// stays off the device.
     pub fn ofRole(role: Role) ?Field {
         return switch (role) {
-            .indexer_q_proj, .indexer_k_proj, .indexer_q_norm, .indexer_k_norm => null,
             .ffn_gate_inp, .ffn_gate_inp_shexp, .ffn_gate_shexp, .ffn_up_shexp => null,
             .ffn_gate_exps, .ffn_up_exps, .ffn_down_exps => null,
             inline else => |r| @field(Field, @tagName(r)),
@@ -219,7 +223,8 @@ pub const ExpertForm = struct {
 pub const Form = union(enum) {
     vector,
     q8_0,
-    /// An F32 matrix: the router and the engram linears. The reduce kernel reads it raw.
+    /// An F32 matrix: the router, the engram linears, and the indexer projections. The reduce
+    /// kernel reads it raw.
     f32_matrix,
     planes: kernels.PlaneForm,
     /// An expert tensor: its bytes go to the expert frames.
@@ -737,10 +742,15 @@ fn layerSite(index: u32, field: Field) Site {
     return .{ .layer = .{ .index = index, .field = field } };
 }
 
-/// The item of a role that uploads alone: a vector, an engram linear in f32, or a Q8_0 matrix.
+/// The item of a role that uploads alone: a vector, an engram linear or an indexer projection in
+/// f32, or a Q8_0 matrix.
 fn plainItem(role: Role, t: *const Tensor) Error!Item {
     if (role.kind() == .vector) return vectorItem(@tagName(role), t);
-    if (role != .ple_key and role != .ple_value) return q80Item(@tagName(role), t);
+    const float = switch (role) {
+        .ple_key, .ple_value, .indexer_q_proj, .indexer_k_proj => true,
+        else => false,
+    };
+    if (!float) return q80Item(@tagName(role), t);
 
     return .{
         .name = @tagName(role),
@@ -1013,7 +1023,10 @@ test "the walk over the real Qwen4 header gives the byte classes of the plan, he
 
     const homes = try homeBytes(card, loaded.tensors);
     try testing.expectEqual(@as(u64, 256) * row_bytes, homes.on_demand);
-    try testing.expectEqual(@as(u64, 2_452_982_272), homes.resident);
+    // The indexer of the 10 attention layers adds two f32 projections of 512 and 128 outputs of
+    // 2048 values, and two norm weights of 128 values.
+    const indexer: u64 = 10 * (2048 * (512 + 128) + 2 * 128) * 4;
+    try testing.expectEqual(@as(u64, 2_452_982_272) + indexer, homes.resident);
 }
 
 test "the walk sizes the device-shaped Qwen4 file by the rule of the plan" {
@@ -1042,11 +1055,11 @@ test "the walk sizes the device-shaped Qwen4 file by the rule of the plan" {
         row_bytes += shape.frameBytes();
     }
 
-    // The rule of the plan: every tensor but the experts, the indexer, and the two token tables,
-    // with each half value at 4 bytes.
+    // The rule of the plan: every tensor but the experts and the two token tables, with each half
+    // value at 4 bytes.
     var resident: u64 = 0;
     for (refs) |r| {
-        const skip = [_][]const u8{ "_exps.", "indexer.", loader.embed_tensor };
+        const skip = [_][]const u8{ "_exps.", loader.embed_tensor };
         var skipped = std.mem.eql(u8, r.name, weights_mod.engram_table_tensor);
         for (skip) |part| {
             skipped = skipped or std.mem.indexOf(u8, r.name, part) != null;

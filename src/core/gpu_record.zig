@@ -68,9 +68,9 @@ pub const GpuRecord = struct {
     backsteps: u32 = 0,
 
     comptime {
-        // The ring stores one ready flag beside each record, so an entry costs 337 bytes.
+        // The ring stores one ready flag beside each record, so an entry costs 369 bytes.
         // `docs/profiling.md` sizes the GPU ring with it.
-        assert(@sizeOf(GpuRecord) == 336);
+        assert(@sizeOf(GpuRecord) == 368);
     }
 
     pub fn gpuStartNs(self: GpuRecord) i64 {

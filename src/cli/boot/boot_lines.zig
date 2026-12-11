@@ -300,7 +300,8 @@ pub fn refuse(io: Io, name: []const u8, r: resolve_mod.Refusal) anyerror {
                     // The placement gives a short device budget as `expert_frames_kv`.
                     .device_short => unreachable,
                     .host_short => |s| {
-                        log.err("{s}: {s}", .{ name, hostFramesShortLine(&buf, s, short.host) });
+                        const line = hostFramesShortLine(&buf, s, short.host, short.shorter);
+                        log.err("{s}: {s}", .{ name, line });
                         return error.HostRamBudgetTooSmall;
                     },
                 }
@@ -384,11 +385,13 @@ pub fn framesNeededLine(
 }
 
 /// The refusal line of a host frame budget below the need of the host frames. It names the bound
-/// that holds the budget, because each bound has its own remedy.
+/// that holds the budget, because each bound has its own remedy. With `shorter`, it also names
+/// the longest window at which the host frames fit the budget.
 pub fn hostFramesShortLine(
     buf: *[frames_line_max]u8,
     short: expert_frames.Shortfall,
     host: device_placement.HostFramesBudget,
+    shorter: ?device_placement.ShorterWindow,
 ) []const u8 {
     assert(short.need > short.budget);
     assert(short.budget <= host.bytes);
@@ -421,11 +424,19 @@ pub fn hostFramesShortLine(
         ),
         .none => std.fmt.bufPrint(&bound_buf, "No bound is known", .{}),
     } catch unreachable;
+    var window_buf: [frames_line_max / 4]u8 = undefined;
+    const window = if (shorter) |w| std.fmt.bufPrint(
+        &window_buf,
+        ". A shorter window leaves more device frames: at --max-seq {d} the host frames need " ++
+            "{d} bytes",
+        .{ w.window, w.need },
+    ) catch unreachable else "";
+    if (shorter) |w| assert(w.need <= short.budget);
     return std.fmt.bufPrint(
         buf,
         "expert frames: the host frames need {d} bytes of host-visible memory, and the host " ++
-            "frame budget holds {d}. {s}",
-        .{ short.need, short.budget, bound },
+            "frame budget holds {d}. {s}{s}",
+        .{ short.need, short.budget, bound, window },
     ) catch unreachable;
 }
 
@@ -570,6 +581,9 @@ pub fn logFused(
             f.plan,
         );
         log.info("{s}", .{line});
+    }
+    if (f.bound_frames) |at_bound| {
+        logSparseDevice(f, at_bound);
     }
 
     return switch (f.ram_plan) {
@@ -966,6 +980,35 @@ pub fn logPrefixDefault() void {
 
 // -- helpers ----------------------------------------------------------------
 
+/// The two sparse attention lines of a fused placement whose window passes the dense bound: the
+/// selection of a row, and what the window takes from the expert frames.
+fn logSparseDevice(f: device_placement.Fused, at_bound: device_placement.BoundFrames) void {
+    const frames = f.frames.?;
+    assert(f.plan.window > at_bound.bound);
+    // A longer window never leaves more device frames.
+    assert(frames.plan.dev <= at_bound.frames.plan.dev);
+
+    var sparse_buf: [sparse_line_max]u8 = undefined;
+    var trade_buf: [frames_line_max]u8 = undefined;
+    log.info("{s}", .{sparseLine(&sparse_buf, .{
+        .bound = at_bound.bound,
+        .budget = at_bound.budget,
+        .group = at_bound.group,
+    })});
+    log.info("{s}", .{tradeLine(&trade_buf, .{
+        .n_slots = f.plan.n_slots,
+        .window = f.plan.window,
+        .bound = at_bound.bound,
+        .memory = .{ .device = .{
+            .bytes = f.plan.vram.kv,
+            .frames = frames.plan.dev,
+            .bound_frames = at_bound.frames.plan.dev,
+            .host_visible = frames.plan.host_bytes,
+            .bound_host_visible = at_bound.frames.plan.host_bytes,
+        } },
+    })});
+}
+
 fn refuseLayerSplitVram(io: Io, p: @FieldType(resolve_mod.Refusal, "layer_split_vram")) anyerror {
     const advice = switch (p.kind) {
         .run => "Lower --gpu-layers, or use a smaller / Q4 model",
@@ -1225,26 +1268,37 @@ test "hostFramesShortLine: the line names the need, the budget, the bound, and t
     // The RAM bound of native run B: the line names the bytes of RAM to free.
     const by_ram = device_placement.hostFramesBudget(.other, 9_400_000_000, 0, heap);
     const need: u64 = 10_194_124_800;
-    const ram_line = hostFramesShortLine(&buf, .{ .need = need, .budget = by_ram.bytes }, by_ram);
-    try std.testing.expectEqualStrings("expert frames: the host frames need 10194124800 " ++
+    const ram_short: expert_frames.Shortfall = .{ .need = need, .budget = by_ram.bytes };
+    const ram_line = hostFramesShortLine(&buf, ram_short, by_ram, null);
+    const ram_line_text = "expert frames: the host frames need 10194124800 " ++
         "bytes of host-visible memory, and the host frame budget holds 8225000000. The " ++
         "bound is 7/8 of the 9400000000 bytes of free RAM, less the 0 bytes of the RAM plan. " ++
-        "Free 2250428344 bytes of RAM, then boot again", ram_line);
+        "Free 2250428344 bytes of RAM, then boot again";
+    try std.testing.expectEqualStrings(ram_line_text, ram_line);
 
     // A need past the heap gets no RAM figure.
-    const far = hostFramesShortLine(&buf, .{ .need = heap, .budget = by_ram.bytes }, by_ram);
+    const far_short: expert_frames.Shortfall = .{ .need = heap, .budget = by_ram.bytes };
+    const far = hostFramesShortLine(&buf, far_short, by_ram, null);
     try std.testing.expect(std.mem.indexOf(u8, far, "free RAM cannot hold the need") != null);
 
     // The heap, the driver cap, and no bound each name the bound and no RAM figure.
     const by_heap = device_placement.hostFramesBudget(.other, 28 << 30, 0, heap);
     const heap_short: expert_frames.Shortfall = .{ .need = heap, .budget = by_heap.bytes };
-    const heap_line = hostFramesShortLine(&buf, heap_short, by_heap);
+    const heap_line = hostFramesShortLine(&buf, heap_short, by_heap, null);
     try std.testing.expect(std.mem.indexOf(u8, heap_line, "host-visible heap") != null);
     try std.testing.expect(std.mem.indexOf(u8, heap_line, "Free ") == null);
     const by_cap = device_placement.hostFramesBudget(.vulkan_on_d3d12, 28 << 30, 0, heap);
-    const cap_line = hostFramesShortLine(&buf, .{ .need = heap, .budget = by_cap.bytes }, by_cap);
+    const cap_short: expert_frames.Shortfall = .{ .need = heap, .budget = by_cap.bytes };
+    const cap_line = hostFramesShortLine(&buf, cap_short, by_cap, null);
     try std.testing.expect(std.mem.indexOf(u8, cap_line, "cap of the driver entry") != null);
     try std.testing.expect(std.mem.indexOf(u8, cap_line, "Free ") == null);
+
+    // A window past the dense bound also names the longest window whose host frames fit.
+    const shorter: device_placement.ShorterWindow = .{ .window = 4096, .need = 8_105_164_800 };
+    const window_line = hostFramesShortLine(&buf, ram_short, by_ram, shorter);
+    try std.testing.expect(std.mem.startsWith(u8, window_line, ram_line_text));
+    try std.testing.expect(std.mem.endsWith(u8, window_line, "then boot again. A shorter window " ++
+        "leaves more device frames: at --max-seq 4096 the host frames need 8105164800 bytes"));
 }
 
 test "sparseLine: the dense bound, the groups of the budget, and the open group" {

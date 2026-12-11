@@ -294,7 +294,14 @@ pub const Qwen4Options = struct {
     /// True: every `indexer.k_proj` value is zero, so every group key is zero and every score
     /// ties at zero. The tie rule then decides each selection.
     index_keys_zero: bool = false,
+    /// The device-shaped file takes the card of `qwen4SparseCard` with this budget, so a device
+    /// runner reaches the sparse attention. Null: the card of `qwen4DeviceCard`.
+    sparse: ?SparseBudget = null,
 };
+
+/// The indexer budget of the sparse device-shaped file. `short` is 260 positions, the least whole
+/// count of groups past one attention split. `model` is 2048 positions, the Qwen4 value.
+pub const SparseBudget = enum(u32) { short = 260, model = 2048 };
 
 /// The dtypes of the engram table of the Qwen4 file.
 pub const TableDtype = enum { iq4_nl, bf16, f32 };
@@ -831,6 +838,22 @@ pub fn qwen4DeviceCard() loader.ModelCard {
     return c;
 }
 
+/// The device-shaped card with an indexer that the device kernels take: 4 heads of 128, groups
+/// of 4, and the budget `budget`. A row past `budget + 3` positions is sparse, and its selection
+/// passes one attention split.
+pub fn qwen4SparseCard(budget: SparseBudget) loader.ModelCard {
+    var c = qwen4DeviceCard();
+    // The context holds the groups of two chunks of the device selection past the budget.
+    c.context_length = 2 * @max(1024, @intFromEnum(budget));
+    c.qwen4.?.indexer = .{
+        .heads = 4,
+        .key_width = 128,
+        .budget = @intFromEnum(budget),
+        .group = 4,
+    };
+    return c;
+}
+
 /// Write the tiny Qwen4 model of `qwen4Card`, one `Built` per shard. The arena owns every file.
 pub fn buildQwen4(arena: Allocator, options: Qwen4Options) ![]Built {
     return buildQwen4Of(arena, .tiny, options);
@@ -848,7 +871,7 @@ fn buildQwen4Of(arena: Allocator, shape: Qwen4Shape, options: Qwen4Options) ![]B
     std.debug.assert(options.shards == 1 or options.shards == 2);
     const c = switch (shape) {
         .tiny => qwen4Card(),
-        .device => qwen4DeviceCard(),
+        .device => if (options.sparse) |budget| qwen4SparseCard(budget) else qwen4DeviceCard(),
     };
     var specs: std.ArrayList(Qwen4Spec) = .empty;
     try qwen4Specs(arena, &c, shape, options, &specs);

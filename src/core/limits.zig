@@ -250,6 +250,11 @@ pub const indexer_heads_max: u32 = 8;
 /// 2048 values with `indexer_heads_max`. Qwen4 has 128.
 pub const indexer_key_width_max: u32 = 256;
 
+/// The rows of one selection pass of the device indexer. A step selects its sparse rows in passes
+/// of this many rows, so the word scratch and the bin scratch hold this many rows at every step
+/// width. One pass holds every row of a decode step.
+pub const index_select_rows: u32 = max_batch;
+
 /// Largest vocab the engine allocates token tables for. Llama-3.1 uses 128k, SmolLM2 uses 49k, and
 /// Qwen3.5 uses 248k. 262144 clears every one of them.
 pub const max_vocab: u32 = 262_144;

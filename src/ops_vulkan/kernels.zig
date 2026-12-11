@@ -74,6 +74,7 @@ pub const allocateOneSet = pipeline.allocateOneSet;
 pub const HostBuffer = memory.HostBuffer;
 pub const DeviceBuffer = memory.DeviceBuffer;
 pub const KvStore = memory.KvStore;
+pub const GroupKeyStore = memory.GroupKeyStore;
 pub const VramArena = memory.VramArena;
 pub const HostArena = memory.HostArena;
 pub const hostBufferCount = memory.hostBufferCount;

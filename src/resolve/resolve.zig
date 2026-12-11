@@ -254,6 +254,8 @@ pub const Refusal = union(enum) {
     expert_frames_short: struct {
         budget: expert_frames.FrameBudget,
         host: device_placement.HostFramesBudget,
+        /// The longest window at which the host frames fit, for a window past a dense bound.
+        shorter: ?device_placement.ShorterWindow = null,
     },
     /// A `--expert-frames` count past the experts of a layer.
     expert_frames_past_experts: struct { n: u32, experts: u32 },
@@ -2151,7 +2153,14 @@ fn qwen4Entry() Entry {
 
 test "windowOf: each placement of Qwen4 takes its own ceiling and default" {
     const Want = union(enum) { window: u32, out_of_range: u32, past_gpu: u32 };
-    const WindowCase = struct { placement: registry.Placement, kind: Kind, flag: ?u32, want: Want };
+    const WindowCase = struct {
+        placement: registry.Placement,
+        kind: Kind,
+        flag: ?u32,
+        want: Want,
+        /// True: the rule of a fused runner that holds the dense bound alone.
+        dense_gpu: bool = false,
+    };
     const cases = [_]WindowCase{
         .{ .placement = .cpu, .kind = .run, .flag = null, .want = .{ .window = 16_384 } },
         .{ .placement = .cpu, .kind = .serve, .flag = null, .want = .{ .window = 16_384 } },
@@ -2160,33 +2169,66 @@ test "windowOf: each placement of Qwen4 takes its own ceiling and default" {
         .{ .placement = .cpu, .kind = .run, .flag = 262_144, .want = .{ .window = 262_144 } },
         .{ .placement = .cpu, .kind = .run, .flag = 262_145, .want = .{ .out_of_range = 262_144 } },
         .{ .placement = .cpu, .kind = .serve, .flag = 0, .want = .{ .out_of_range = 262_144 } },
-        .{ .placement = .fused, .kind = .run, .flag = null, .want = .{ .window = 2051 } },
-        .{ .placement = .fused, .kind = .serve, .flag = null, .want = .{ .window = 2051 } },
+        .{ .placement = .fused, .kind = .run, .flag = null, .want = .{ .window = 16_384 } },
+        .{ .placement = .fused, .kind = .serve, .flag = null, .want = .{ .window = 16_384 } },
+        .{ .placement = .fused, .kind = .bench, .flag = null, .want = .{ .window = 16_384 } },
         .{ .placement = .fused, .kind = .run, .flag = 2051, .want = .{ .window = 2051 } },
-        .{ .placement = .fused, .kind = .run, .flag = 2052, .want = .{ .past_gpu = 2052 } },
-        .{ .placement = .fused, .kind = .serve, .flag = 262_144, .want = .{ .past_gpu = 262_144 } },
-        .{ .placement = .fused, .kind = .bench, .flag = 16_384, .want = .{ .past_gpu = 16_384 } },
-        .{ .placement = .fused, .kind = .run, .flag = 262_145, .want = .{ .out_of_range = 2051 } },
-        .{ .placement = .fused, .kind = .run, .flag = 0, .want = .{ .out_of_range = 2051 } },
+        .{ .placement = .fused, .kind = .run, .flag = 2052, .want = .{ .window = 2052 } },
+        .{ .placement = .fused, .kind = .serve, .flag = 262_144, .want = .{ .window = 262_144 } },
+        .{
+            .placement = .fused,
+            .kind = .run,
+            .flag = 262_145,
+            .want = .{ .out_of_range = 262_144 },
+        },
+        .{ .placement = .fused, .kind = .run, .flag = 0, .want = .{ .out_of_range = 262_144 } },
+        // A fused runner with no indexer refuses a window that only the CPU runner holds.
+        .{
+            .placement = .fused,
+            .kind = .run,
+            .flag = null,
+            .want = .{ .window = 2051 },
+            .dense_gpu = true,
+        },
+        .{
+            .placement = .fused,
+            .kind = .run,
+            .flag = 2052,
+            .want = .{ .past_gpu = 2052 },
+            .dense_gpu = true,
+        },
+        .{
+            .placement = .fused,
+            .kind = .bench,
+            .flag = 16_384,
+            .want = .{ .past_gpu = 16_384 },
+            .dense_gpu = true,
+        },
+        .{
+            .placement = .fused,
+            .kind = .run,
+            .flag = 262_145,
+            .want = .{ .out_of_range = 2051 },
+            .dense_gpu = true,
+        },
     };
     const card = qwen4FileCard();
     const ix = card.qwen4.?.indexer;
     const bound = gated_attention.denseMaxPositions(ix.budget, ix.group);
-    const rule = qwen4Entry().window;
+    try std.testing.expectEqual(@as(u32, 2051), bound);
+    const entry_rule = qwen4Entry().window;
+    var dense_rule = entry_rule;
+    dense_rule.fused = .{ .ceiling = bound, .default = bound };
     for (cases) |c| {
+        const rule = if (c.dense_gpu) dense_rule else entry_rule;
         const got = windowOf(c.kind, c.flag, rule, c.placement, card, .f32);
         switch (c.want) {
             .window => |want| {
                 const w = got.ok;
                 try std.testing.expectEqual(want, w.base);
                 try std.testing.expectEqual(c.flag, w.flag);
-                const ceiling: u32 = if (c.placement == .cpu) 262_144 else 2051;
-                try std.testing.expectEqual(ceiling, w.ceiling);
+                try std.testing.expectEqual(rule.of(c.placement).ceiling, w.ceiling);
                 try std.testing.expectEqual(rule.of(c.placement).default, w.model_default);
-                // The fused runner refuses a window past the dense bound, so its default holds.
-                if (c.placement == .fused) {
-                    try std.testing.expect(w.base <= bound);
-                }
             },
             .out_of_range => |ceiling| {
                 try std.testing.expectEqual(ceiling, got.refused.window_out_of_range);
@@ -2195,22 +2237,21 @@ test "windowOf: each placement of Qwen4 takes its own ceiling and default" {
                 const p = got.refused.window_past_gpu;
                 try std.testing.expectEqual(c.kind, p.kind);
                 try std.testing.expectEqual(window, p.window);
-                try std.testing.expectEqual(@as(u32, 2051), p.ceiling);
+                try std.testing.expectEqual(bound, p.ceiling);
                 try std.testing.expectEqual(@as(u32, 262_144), p.cpu_ceiling);
             },
         }
     }
+
+    // Both placements of the entry hold the same windows.
+    try std.testing.expectEqual(entry_rule.cpu, entry_rule.fused);
 }
 
 test "resolve: a Qwen4 boot with no flag takes the default of its placement" {
     const card = qwen4FileCard();
     const entry = qwen4Entry();
-    const want: u32 = switch (placementOf(.run, .{})) {
-        .cpu => 16_384,
-        .fused => 2051,
-    };
     const run = resolve(.run, .{}, entry, card, .{ .ram_free = null }).ok;
-    try std.testing.expectEqual(want, run.window.base);
+    try std.testing.expectEqual(@as(u32, 16_384), run.window.base);
 
     // A zero GPU layer count takes the CPU placement in every build.
     const host_in: Input = .{ .engine = .{ .gpu_layers = .{ .count = 0 } } };

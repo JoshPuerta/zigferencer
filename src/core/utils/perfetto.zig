@@ -32,7 +32,7 @@ pub const clock_monotonic: u32 = 3;
 pub const clock_boottime: u32 = 6;
 
 /// The bound of one encoded packet, without the `Trace.packet` key and length.
-pub const packet_bytes_max: usize = 1024;
+pub const packet_bytes_max: usize = 2048;
 
 /// The deepest stack of open slices that `Nest` holds on one track.
 pub const nest_depth_max: u32 = 64;

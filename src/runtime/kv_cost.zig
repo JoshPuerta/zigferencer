@@ -45,23 +45,9 @@ pub fn llamaCostVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_budge
 
 /// The Qwen3.5 vector: KV bytes on full-attention layers, fixed state bytes on GDN layers.
 pub fn qwenCostVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_budget.KvCostVector {
-    const g = card.gdn orelse return kv_budget.KvCostVector.uniform(card.n_layers, 0);
-    const key_dim: u64 = @as(u64, g.group_count) * g.state_size;
-    const value_dim: u64 = @as(u64, g.time_step_rank) * g.state_size;
-    const state_elems: u64 = @as(u64, g.time_step_rank) * g.state_size * g.state_size;
-    const conv_elems: u64 = @as(u64, g.conv_kernel - 1) * (2 * key_dim + value_dim);
-    const attn_bytes: u64 = @as(u64, 2) * kv_dtype.rowBytes(card.n_kv_heads * card.head_dim);
-    const gdn_bytes: u64 = (state_elems + conv_elems) * @sizeOf(f32);
-    var vector = kv_budget.KvCostVector.uniform(card.n_layers, 0);
-    var li: u32 = 0;
-    while (li < card.n_layers) : (li += 1) {
-        if (g.isFullAttention(li)) {
-            vector.set(li, attn_bytes, 0);
-        } else {
-            vector.set(li, 0, gdn_bytes);
-        }
-    }
+    if (card.gdn == null) return kv_budget.KvCostVector.uniform(card.n_layers, 0);
 
+    const vector = hybridVector(card, kv_dtype);
     validate(vector, card, kv_dtype);
     return vector;
 }
@@ -97,7 +83,7 @@ pub fn qwen4CostVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_budge
     const q = card.qwen4.?;
     const e = q.engram;
     const ix = q.indexer;
-    var vector = qwenCostVector(card, kv_dtype);
+    var vector = hybridVector(card, kv_dtype);
     var at: u32 = 0;
     while (at < card.n_layers) : (at += 1) {
         if (!q.isAttention(at)) continue;
@@ -110,6 +96,9 @@ pub fn qwen4CostVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_budge
         );
     }
 
+    // The scalar of `kv_budget.costModel` holds every term but the engram state, which a fused
+    // runner sizes in its scratch figure.
+    validate(vector, card, kv_dtype);
     const state: u64 = @as(u64, q.streams) * card.embedding_length;
     const conv: u64 = @as(u64, e.conv_kernel - 1) * e.convDilation() * state * @sizeOf(f32);
     const history: u64 = @as(u64, e.ngram_size - 1) * @sizeOf(u32);
@@ -126,17 +115,14 @@ pub fn qwen4CostVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_budge
 /// The group key bytes of one Qwen4 attention layer a position: one f32 key of `key_width`
 /// values for each group of `group` positions, rounded up to whole f32 values a position.
 pub fn groupKeyBytesPerToken(key_width: u32, group: u32) u64 {
-    std.debug.assert(key_width >= 1);
-    std.debug.assert(group >= 1);
-    const values: u64 = std.math.divCeil(u32, key_width, group) catch unreachable;
-    std.debug.assert(values * group >= key_width);
-    return values * @sizeOf(f32);
+    const keys: kv_budget.KvShape.GroupKeys = .{ .key_width = key_width, .group = group };
+    return keys.bytesPerToken();
 }
 
 /// The open group bytes of one Qwen4 attention layer and slot: `group - 1` f32 index keys.
 pub fn openGroupBytes(key_width: u32, group: u32) u64 {
-    std.debug.assert(group >= 1);
-    return @as(u64, group - 1) * key_width * @sizeOf(f32);
+    const keys: kv_budget.KvShape.GroupKeys = .{ .key_width = key_width, .group = group };
+    return keys.openBytes();
 }
 
 /// True when the card holds a next-token block that the CPU runner of its family runs.
@@ -193,6 +179,28 @@ pub fn draftCost(
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/// The KV rows of each full-attention layer and the slabs of each GDN layer of a hybrid card.
+fn hybridVector(card: loader.ModelCard, kv_dtype: dtype.KvDtype) kv_budget.KvCostVector {
+    const g = card.gdn.?;
+    const key_dim: u64 = @as(u64, g.group_count) * g.state_size;
+    const value_dim: u64 = @as(u64, g.time_step_rank) * g.state_size;
+    const state_elems: u64 = @as(u64, g.time_step_rank) * g.state_size * g.state_size;
+    const conv_elems: u64 = @as(u64, g.conv_kernel - 1) * (2 * key_dim + value_dim);
+    const attn_bytes: u64 = @as(u64, 2) * kv_dtype.rowBytes(card.n_kv_heads * card.head_dim);
+    const gdn_bytes: u64 = (state_elems + conv_elems) * @sizeOf(f32);
+    var vector = kv_budget.KvCostVector.uniform(card.n_layers, 0);
+    var li: u32 = 0;
+    while (li < card.n_layers) : (li += 1) {
+        if (g.isFullAttention(li)) {
+            vector.set(li, attn_bytes, 0);
+        } else {
+            vector.set(li, 0, gdn_bytes);
+        }
+    }
+
+    return vector;
+}
 
 /// A family states its size twice: as this vector and as the scalar of `kv_budget.costModel`.
 /// The two must agree, so this check catches a mistake at the source.

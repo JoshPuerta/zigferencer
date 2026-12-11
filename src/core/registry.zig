@@ -193,9 +193,9 @@ const models = [_]Model{
     // A mixture of experts with residual streams, sparse attention, and an n-gram table, in two
     // shard files. The second shard holds the n-gram table alone. The URL pins one repo commit.
     // A step reads 8 of 256 experts and 16 table entries a layer, and the file is larger than the
-    // RAM of a common host, so the load reads no page in advance. Only the CPU runner passes the
-    // dense bound of 2051 positions. A position costs KV memory, and on the device it takes
-    // expert frames, so the default windows stay low.
+    // RAM of a common host, so the load reads no page in advance. Past the dense bound of 2051
+    // positions a row attends to the positions that the indexer selects. A position costs KV
+    // memory, and on the device it takes expert frames, so the default windows stay low.
     .{
         .pub_name = "Qwen4-35B-A3B-UD-Q4_K_XL",
         .local_path = "unsloth_Qwen4-35B-A3B-GGUF",
@@ -205,7 +205,7 @@ const models = [_]Model{
         .chat_template_kind = .{ .chatml_qwen4 = .high },
         .window = .{
             .cpu = .{ .ceiling = 262_144, .default = 16_384 },
-            .fused = .{ .ceiling = 2051, .default = 2051 },
+            .fused = .{ .ceiling = 262_144, .default = 16_384 },
         },
         .prefault = false,
         // The card values, from
@@ -491,7 +491,7 @@ test "the KV and context defaults match each entry's verification record" {
             .name = "Qwen4-35B-A3B-UD-Q4_K_XL",
             .rule = .{
                 .cpu = .{ .ceiling = 262_144, .default = 16_384 },
-                .fused = .{ .ceiling = 2051, .default = 2051 },
+                .fused = .{ .ceiling = 262_144, .default = 16_384 },
             },
         },
     };

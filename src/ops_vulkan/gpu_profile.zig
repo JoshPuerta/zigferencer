@@ -55,10 +55,20 @@ const attn_groups_max: u32 = std.math.divCeil(
     limits.attn_split_rows,
 ) catch unreachable;
 
+/// The most selection passes of a sparse attention indexer in one step: the widest prefill chunk
+/// in passes of `limits.index_select_rows` rows.
+const index_passes_max: u32 = std.math.divCeil(
+    u32,
+    limits.max_prefill_chunk,
+    limits.index_select_rows,
+) catch unreachable;
+
 /// The most marks of one layer: one per op of the list, a second pass of the KV commit and of the
-/// GDN, three more rotation passes, and the split mark and the merge mark of each attention record
-/// group. A layer holds four rotating ops at most: two norms, the mixer output, and the SwiGLU.
-const layer_marks_max: u32 = layer_op.op_count + 2 + 3 + 2 * attn_groups_max;
+/// GDN, three more rotation passes (a layer holds four rotating ops at most), the split mark and
+/// the merge mark of each attention record group, and the marks of an indexer: two of its group
+/// keys and its index queries past the one of each op, and two for each selection pass.
+const layer_marks_max: u32 = layer_op.op_count + 2 + 3 + 2 * attn_groups_max +
+    2 + 2 * index_passes_max;
 
 /// The frame exchanges, the input copy, the final norm, its rotation pass, the lm_head, and the
 /// readback.

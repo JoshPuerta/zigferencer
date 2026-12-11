@@ -182,6 +182,8 @@ fn printClasses(w: *Io.Writer, p: *const CpuProfile, scale: Scale) !void {
         try printLine(w, scale, @tagName(class), 0, @floatFromInt(class_ns), kind);
         for (std.enums.values(LayerOp)) |op| {
             if (op.class() != class or !cpu_profile.usedBy(op, p.family)) continue;
+            // Only a window past the dense bound of a model with an indexer runs these ops.
+            if (op.isIndexer() and p.nsOf(op) == 0) continue;
 
             try printLine(w, scale, @tagName(op), 2, @floatFromInt(p.nsOf(op)), null);
         }

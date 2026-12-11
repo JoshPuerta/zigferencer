@@ -65,7 +65,9 @@
 //! Profile. A trace build times the ops that have a line of the qwen profile with the same meaning:
 //! the projections, the GDN step, the attention, the gate, the expert and shared-expert linears,
 //! the SwiGLU, the output mix, and the head. The engram, the unit prologues and epilogues, and the
-//! router stay outside every bracket.
+//! router stay outside every bracket. With the indexer on, four more ops have a line: the index
+//! projections, the appends, the scores of the sparse rows, and their selection with its gather.
+//! They stay outside the attention bracket, so the attention line keeps its meaning.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -865,7 +867,7 @@ pub const Qwen4Runner = struct {
             self.prologue(.attn, layer, 0, n);
             noteRows(probe, .attn_mix, layer, rows, self.scratch.u, self.widths.d);
             if (self.kv_index[layer] != null) {
-                self.attentionUnit(E, rows, layer);
+                self.attentionUnit(E, probe, rows, layer);
             } else {
                 self.gdnUnit(rows, layer);
             }
@@ -1093,7 +1095,13 @@ pub const Qwen4Runner = struct {
     /// The gated attention of the rows: the projections, the prologue of each row, the appends of
     /// the index keys, the KV commit of every row, the attention, the output gate, and the output
     /// projection. The header states the order.
-    fn attentionUnit(self: *Self, comptime E: type, rows: []const StepRow, layer: u32) void {
+    fn attentionUnit(
+        self: *Self,
+        comptime E: type,
+        probe: anytype,
+        rows: []const StepRow,
+        layer: u32,
+    ) void {
         const s = &self.scratch;
         const w = self.widths;
         const n = rows.len;
@@ -1110,7 +1118,9 @@ pub const Qwen4Runner = struct {
         var sparse_buf: [limits.step_rows_max]u32 = undefined;
         const sparse = self.sparseRows(rows, &sparse_buf);
         if (self.index_on) {
+            const sp_index = span.begin(.ofOps(.initOne(.index_proj)));
             self.indexProjections(rows, sparse, layer);
+            sp_index.end();
         }
 
         const q_norm = wt.vector(layer, .attn_q_norm);
@@ -1132,7 +1142,9 @@ pub const Qwen4Runner = struct {
 
         // Every append of the step runs before any score of the step.
         if (self.index_on) {
+            const sp_keys = span.begin(.ofOps(.initOne(.index_key)));
             self.appendIndexKeys(rows, layer, index);
+            sp_keys.end();
         }
 
         // Every row writes its K and V rows before any row attends.
@@ -1144,7 +1156,6 @@ pub const Qwen4Runner = struct {
         }
         sp_kv.end();
 
-        const sp = span.begin(.ofOps(.initOne(.attention)));
         var rows_buf: [limits.step_rows_max]parallel.AttentionRow(E) = undefined;
         var n_dense: usize = 0;
         for (rows, 0..) |r, i| {
@@ -1161,14 +1172,16 @@ pub const Qwen4Runner = struct {
             n_dense += 1;
         }
 
+        // The index spans of a sparse row stay outside the attention span.
         assert(n_dense + sparse.len == n);
         if (n_dense > 0) {
+            const sp = span.begin(.ofOps(.initOne(.attention)));
             self.attendRows(E, rows_buf[0..n_dense]);
+            sp.end();
         }
         if (sparse.len > 0) {
-            self.attendSparse(E, rows, sparse, layer, index);
+            self.attendSparse(E, probe, rows, sparse, layer, index);
         }
-        sp.end();
 
         const sp_gate = span.begin(.ofOps(.initOne(.attn_gate)));
         for (0..n) |i| {
@@ -1277,11 +1290,12 @@ pub const Qwen4Runner = struct {
         }
     }
 
-    /// The sparse rows in batches of the gather lanes. The pool selects and gathers each row of a
-    /// batch, then the dense kernels run over the gathered rows.
+    /// The sparse rows in batches of the gather lanes. The pool scores each row of a batch, then
+    /// selects and gathers each row, then the dense kernels run over the gathered rows.
     fn attendSparse(
         self: *Self,
         comptime E: type,
+        probe: anytype,
         rows: []const StepRow,
         sparse: []const u32,
         layer: u32,
@@ -1312,7 +1326,12 @@ pub const Qwen4Runner = struct {
                 .index = index,
             };
             const parts = self.policy.parts(self.pool.threads(), batch, flops);
-            self.pool.run(Ctx, &ctx, Ctx.unit, batch, parts);
+            const sp_score = span.begin(.ofOps(.initOne(.index_score)));
+            self.pool.run(Ctx, &ctx, Ctx.score, batch, parts);
+            sp_score.end();
+            const sp_select = span.begin(.ofOps(.initOne(.index_select)));
+            self.pool.run(Ctx, &ctx, Ctx.gather, batch, parts);
+            sp_select.end();
 
             const len = gatherLen(shape, w.kv);
             for (rows_buf[0..batch], 0..) |*dst, lane| {
@@ -1327,15 +1346,23 @@ pub const Qwen4Runner = struct {
                 };
             }
 
+            const sp = span.begin(.ofOps(.initOne(.attention)));
             self.attendRows(E, rows_buf[0..batch]);
+            sp.end();
+            for (0..batch) |lane| {
+                const r = rows[sparse[first + lane]];
+                const list = ix.list[lane * shape.listMax() ..][0..shape.listMax()];
+                const count = r.pos + 1;
+                const entries = shape.picked(count) + @intFromBool(count % shape.group != 0);
+                noteIds(probe, .attn_selection, layer, r, list[0..entries]);
+            }
         }
     }
 
-    /// Sparse row `j` of the step on gather lane `lane`: the index query, the selection list, and
-    /// the K and V rows of the list, in list order.
-    fn selectAndGather(
+    /// Sparse row `j` of the step on gather lane `lane`: the index query, then the score word of
+    /// each candidate group.
+    fn scoreRow(
         self: *const Self,
-        comptime E: type,
         rows: []const StepRow,
         sparse: []const u32,
         j: usize,
@@ -1366,9 +1393,32 @@ pub const Qwen4Runner = struct {
         // The appends of the step closed every group below c / G, so every candidate has a key.
         const n_words = shape.candidates(c);
         const words = ix.words[lane * shape.candidates(self.max_seq) ..][0..n_words];
-        const list = ix.list[lane * shape.listMax() ..][0..shape.listMax()];
         const keys = self.groupKeys(r.slot, index)[0 .. n_words * kw];
-        const len = indexer.selectRow(shape, c, query, keys, words, &ix.hist[lane], list);
+        indexer.scoreWords(shape, query, keys, words);
+    }
+
+    /// Sparse row `j` of the step on gather lane `lane`, after `scoreRow` on the same lane: the
+    /// selection list, and the K and V rows of the list, in list order.
+    fn selectAndGather(
+        self: *const Self,
+        comptime E: type,
+        rows: []const StepRow,
+        sparse: []const u32,
+        j: usize,
+        lane: u32,
+        index: u32,
+    ) void {
+        const ix = &self.index_scratch;
+        const shape = self.index_shape;
+        const r = rows[sparse[j]];
+        const c = r.pos + 1;
+        assert(lane < ix.lanes);
+        assert(c <= self.max_seq);
+
+        const n_words = shape.candidates(c);
+        const words = ix.words[lane * shape.candidates(self.max_seq) ..][0..n_words];
+        const list = ix.list[lane * shape.listMax() ..][0..shape.listMax()];
+        const len = indexer.selectList(shape, c, words, &ix.hist[lane], list);
 
         const kv = self.widths.kv;
         const t_len = shape.selLen(c);
@@ -1641,7 +1691,8 @@ fn refuseHash(value: u64) error{EngramHashInvalid} {
     return error.EngramHashInvalid;
 }
 
-/// The pool unit of `attendSparse`: unit `lane` selects and gathers sparse row `first + lane`.
+/// The pool units of `attendSparse`: unit `lane` scores, then selects and gathers, sparse row
+/// `first + lane`.
 fn SelectRows(comptime E: type) type {
     return struct {
         runner: *const Qwen4Runner,
@@ -1653,10 +1704,16 @@ fn SelectRows(comptime E: type) type {
 
         const Ctx = @This();
 
-        fn unit(ctx: *const Ctx, lane: u32) void {
+        fn score(ctx: *const Ctx, lane: u32) void {
             assert(ctx.first + lane < ctx.sparse.len);
             const j = ctx.first + lane;
-            ctx.runner.selectAndGather(E, ctx.rows, ctx.sparse, j, lane, ctx.layer, ctx.index);
+            ctx.runner.scoreRow(ctx.rows, ctx.sparse, j, lane, ctx.layer, ctx.index);
+        }
+
+        fn gather(ctx: *const Ctx, lane: u32) void {
+            assert(ctx.first + lane < ctx.sparse.len);
+            const j = ctx.first + lane;
+            ctx.runner.selectAndGather(E, ctx.rows, ctx.sparse, j, lane, ctx.index);
         }
     };
 }

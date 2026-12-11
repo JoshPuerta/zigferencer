@@ -1533,10 +1533,10 @@ fn expectProfilePartition(comptime Family: type) !void {
 
     try std.testing.expectEqual(@as(u64, 1), prof.steps);
     // Cover: one decode step times every op of the family, and no other op key. A runner with
-    // drafting off runs no op of the next-token block.
+    // drafting off runs no op of the next-token block, and this runner holds no indexer.
     for (std.enums.values(LayerOp)) |op| {
         const block = op == .nextn_pair or op == .nextn_proj;
-        if (cpu_profile.usedBy(op, family) and !block) {
+        if (cpu_profile.usedBy(op, family) and !block and !op.isIndexer()) {
             try std.testing.expect(prof.nsOf(op) > 0);
         } else {
             try std.testing.expectEqual(@as(u64, 0), prof.nsOf(op));

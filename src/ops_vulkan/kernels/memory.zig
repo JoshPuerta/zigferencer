@@ -1,5 +1,5 @@
 //! The buffers of the Vulkan backend: the host-visible buffer, the device-local buffer, the device
-//! KV store, the VRAM arena, and the host arena.
+//! KV store, the group key store, the VRAM arena, and the host arena.
 //!
 //! VRAM arenas. The driver sets the constraint. A Llama-8B Q8_0 model holds 225 Q8_0 weights, so
 //! one buffer and one memory object each makes 450 device allocations. That count plus a 512 MB KV
@@ -8,9 +8,15 @@
 //! backs the scales, the quants, and the KV shards. Offsets align to
 //! `minStorageBufferOffsetAlignment`. Allocation is append-only: weights live as long as the
 //! runner, and a per-session KV pool resets whole between sessions.
+//!
+//! Group keys. The group key buffer of a layer holds `valuesPerToken` f32 values for each position
+//! of each slot, the linear cost that the KV plan states. The keys of a slot take the first
+//! `window / group` whole keys of its share, so a window that is no multiple of the group leaves a
+//! tail with no key.
 
 const std = @import("std");
 const vk = @import("vulkan");
+const kv_budget = @import("../../core/kv_budget.zig");
 const kv_index = @import("../../core/kv_index.zig");
 const limits = @import("../../core/limits.zig");
 const vulkan_ctx = @import("../vulkan_ctx.zig");
@@ -375,6 +381,157 @@ pub const KvStore = struct {
         std.debug.assert(offset + self.packing.region_bytes <= segment.capacity);
         std.debug.assert(offset % self.lim.offset_alignment == 0);
         return .{ .buffer = segment.buffer, .offset = offset };
+    }
+};
+
+/// The device stores of a sparse attention indexer: the group keys and the open groups of every
+/// slot, for each layer that holds KV. A kernel binds the group keys of a layer whole and indexes
+/// a key by its number, and only copies read and write the open groups. The header states the
+/// sizes.
+pub const GroupKeyStore = struct {
+    shape: Shape,
+    /// The first `shape.n_layers` entries hold the group keys of each layer.
+    keys: [limits.max_layers]DeviceBuffer,
+    /// The open groups: `(layer * n_slots + slot)` blocks of `group - 1` index keys.
+    open: DeviceBuffer,
+
+    /// The address of one key for a copy: a buffer and a byte offset.
+    pub const Row = KvStore.Row;
+
+    pub const Shape = struct {
+        n_slots: u32,
+        window: u32,
+        n_layers: u32,
+        key_width: u32,
+        group: u32,
+
+        pub fn assertValid(self: Shape) void {
+            std.debug.assert(self.n_slots >= 1);
+            std.debug.assert(self.n_slots <= limits.max_vram_slots);
+            std.debug.assert(self.window >= 1);
+            std.debug.assert(self.window <= limits.max_model_ctx);
+            std.debug.assert(self.n_layers >= 1);
+            std.debug.assert(self.n_layers <= limits.max_layers);
+            std.debug.assert(self.key_width >= 1);
+            std.debug.assert(self.group >= 1);
+        }
+
+        fn cost(self: Shape) kv_budget.KvShape.GroupKeys {
+            return .{ .key_width = self.key_width, .group = self.group };
+        }
+
+        /// The group keys that one slot holds: the complete groups of a full window.
+        pub fn slotKeys(self: Shape) u32 {
+            return self.window / self.group;
+        }
+
+        /// The number of key `g` of `slot` in the buffer of a layer.
+        pub fn keyIndex(self: Shape, slot: u32, g: u32) u32 {
+            std.debug.assert(slot < self.n_slots);
+            std.debug.assert(g < self.slotKeys());
+            return slot * self.slotKeys() + g;
+        }
+
+        /// The f32 values of the group key buffer of one layer.
+        pub fn layerValues(self: Shape) u64 {
+            const values = @as(u64, self.n_slots) * self.window * self.cost().valuesPerToken();
+            // The keys of every slot fit, because a position holds at least `key_width / group`
+            // values.
+            std.debug.assert(@as(u64, self.n_slots) * self.slotKeys() * self.key_width <= values);
+            return values;
+        }
+
+        /// The bytes of the group key buffers of every layer: the per-token cost of the plan.
+        pub fn keysBytes(self: Shape) u64 {
+            return @as(u64, self.n_layers) * self.layerValues() * @sizeOf(f32);
+        }
+
+        /// The bytes of the open groups of every layer and slot: the fixed cost of the plan.
+        pub fn openBytes(self: Shape) u64 {
+            return @as(u64, self.n_layers) * self.n_slots * self.cost().openBytes();
+        }
+
+        /// The first device limit that the group key buffer of one layer breaks.
+        pub fn fits(self: Shape, lim: limits.BufferLimits) limits.BufferVerdict {
+            self.assertValid();
+            const values = self.cost().valuesPerToken();
+            const positions = @as(u64, self.n_slots) * self.window;
+            std.debug.assert(positions <= std.math.maxInt(u32));
+            return limits.blocksFit(@intCast(positions), values, lim);
+        }
+    };
+
+    pub const InitError = KvStore.InitError;
+
+    /// Allocate the buffers of `shape`. The caller maps a verdict of `Shape.fits` other than
+    /// `.fits` to a refusal first.
+    pub fn init(ctx: *const vulkan_ctx.Context, shape: Shape) InitError!GroupKeyStore {
+        shape.assertValid();
+        std.debug.assert(shape.fits(ctx.buffer_limits) == .fits);
+
+        var store: GroupKeyStore = .{
+            .shape = shape,
+            .keys = @splat(.{ .ctx = ctx }),
+            .open = .{ .ctx = ctx },
+        };
+        errdefer store.deinit();
+        for (store.keys[0..shape.n_layers]) |*buf| {
+            try buf.ensure(shape.layerValues() * @sizeOf(f32));
+        }
+
+        // A group of one position has no open group, and a buffer of no bytes does not exist.
+        if (shape.openBytes() > 0) {
+            try store.open.ensure(shape.openBytes());
+        }
+
+        std.debug.assert(store.deviceBytes() == shape.keysBytes() + shape.openBytes());
+        return store;
+    }
+
+    /// Free every buffer. A second call frees nothing.
+    pub fn deinit(self: *GroupKeyStore) void {
+        self.open.deinit();
+        for (&self.keys) |*buf| {
+            buf.deinit();
+        }
+    }
+
+    pub fn deviceBytes(self: *const GroupKeyStore) u64 {
+        var sum: u64 = self.open.capacity;
+        for (self.keys[0..self.shape.n_layers]) |buf| {
+            sum += buf.capacity;
+        }
+
+        return sum;
+    }
+
+    /// The binding of the group keys of `layer`: every slot.
+    pub fn keysView(self: *const GroupKeyStore, layer: u32) vk.DescriptorBufferInfo {
+        std.debug.assert(layer < self.shape.n_layers);
+        const buf = self.keys[layer];
+        std.debug.assert(buf.capacity >= 4);
+        return .{ .buffer = buf.buffer, .offset = 0, .range = buf.capacity };
+    }
+
+    /// The address of key `g` of `slot` in `layer`.
+    pub fn keyAt(self: *const GroupKeyStore, layer: u32, slot: u32, g: u32) Row {
+        std.debug.assert(layer < self.shape.n_layers);
+        const key_bytes = @as(u64, self.shape.key_width) * @sizeOf(f32);
+        const offset = self.shape.keyIndex(slot, g) * key_bytes;
+        std.debug.assert(offset + key_bytes <= self.keys[layer].capacity);
+        return .{ .buffer = self.keys[layer].buffer, .offset = offset };
+    }
+
+    /// The address of entry `entry` of the open group of `slot` in `layer`.
+    pub fn openAt(self: *const GroupKeyStore, layer: u32, slot: u32, entry: u32) Row {
+        std.debug.assert(layer < self.shape.n_layers);
+        std.debug.assert(slot < self.shape.n_slots);
+        std.debug.assert(entry + 1 < self.shape.group);
+        const key_bytes = @as(u64, self.shape.key_width) * @sizeOf(f32);
+        const block = @as(u64, layer) * self.shape.n_slots + slot;
+        const offset = (block * (self.shape.group - 1) + entry) * key_bytes;
+        std.debug.assert(offset + key_bytes <= self.open.capacity);
+        return .{ .buffer = self.open.buffer, .offset = offset };
     }
 };
 
@@ -937,6 +1094,37 @@ test "KvStore: two 2B sessions under the raised range start slot 1 at 128 MiB in
         const last = store.rowAt(c.layer, c.t, 1, 131_071);
         try std.testing.expectEqual(c.offset + 256 * mib - 1024, last.offset);
     }
+}
+
+test "GroupKeyStore.Shape: the keys of each slot are disjoint and the bytes equal the plan cost" {
+    // The Qwen4 sizes at a window that the group does not divide.
+    const shape: GroupKeyStore.Shape = .{
+        .n_slots = 3,
+        .window = 2051,
+        .n_layers = 10,
+        .key_width = 128,
+        .group = 4,
+    };
+    shape.assertValid();
+    try std.testing.expectEqual(@as(u32, 512), shape.slotKeys());
+    try std.testing.expectEqual(@as(u32, 0), shape.keyIndex(0, 0));
+    try std.testing.expectEqual(@as(u32, 511), shape.keyIndex(0, 511));
+    try std.testing.expectEqual(@as(u32, 512), shape.keyIndex(1, 0));
+    try std.testing.expectEqual(@as(u32, 3 * 512 - 1), shape.keyIndex(2, 511));
+    // 128 bytes a position and layer, and 3 index keys a slot and layer.
+    const cost: kv_budget.KvShape.GroupKeys = .{ .key_width = 128, .group = 4 };
+    try std.testing.expectEqual(@as(u64, 128), cost.bytesPerToken());
+    try std.testing.expectEqual(@as(u64, 3) * 2051 * 10 * 128, shape.keysBytes());
+    try std.testing.expectEqual(@as(u64, 3) * 10 * 3 * 128 * 4, shape.openBytes());
+    // The last key of the last slot ends inside the buffer of a layer.
+    const last = (@as(u64, shape.keyIndex(2, 511)) + 1) * shape.key_width;
+    try std.testing.expect(last <= shape.layerValues());
+
+    // A group of one position holds no open group.
+    var single = shape;
+    single.group = 1;
+    try std.testing.expectEqual(@as(u64, 0), single.openBytes());
+    try std.testing.expectEqual(shape.window, single.slotKeys());
 }
 
 test "VramArena: a plan sizes each segment to its fill and keeps every offset" {

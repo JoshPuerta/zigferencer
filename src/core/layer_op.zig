@@ -3,8 +3,8 @@
 //!
 //! Ops. `LayerOp` holds the ops of a decoder layer, then the two ops of a next-token block before
 //! its attention layer, then the ops of the runner: the embed, the final norm, the lm_head, the
-//! three transfers of a GPU step, the rotation pass of a GPU step, and the three parts of a GPU
-//! draft round outside its trunk step.
+//! three transfers of a GPU step, the rotation pass of a GPU step, the three parts of a GPU
+//! draft round outside its trunk step, and the four ops of a sparse attention indexer.
 //! A decoder layer calls each layer op at most once, so a layer op keys the binding of one call.
 //! Each op has one `OpClass`, so a profile table can group its lines.
 //!
@@ -106,18 +106,37 @@ pub const LayerOp = enum(u8) {
     nextn_keys,
     /// The commit of a GPU draft round: the GDN replay of the matched rows, or the slab copy.
     commit,
+    /// The projections of a sparse attention indexer: the index key of each row, and the input
+    /// of the index query of each sparse row.
+    index_proj,
+    /// The appends of the index keys to the open groups, and the key of each group that closes.
+    index_key,
+    /// The index query of each sparse row and the score words of its candidate groups.
+    index_score,
+    /// The selection list of each sparse row from its score words. On the CPU it holds the gather
+    /// of the selected KV rows too.
+    index_select,
 
     pub fn class(self: LayerOp) OpClass {
         return switch (self) {
             .attn_proj, .o_proj, .gdn_proj, .gdn_out => .matmul,
-            .gate_up_proj, .down_proj, .lm_head, .nextn_proj => .matmul,
-            .attention => .attention,
+            .gate_up_proj, .down_proj, .lm_head, .nextn_proj, .index_proj => .matmul,
+            .attention, .index_score, .index_select => .attention,
             .gdn => .recurrent,
             .rope, .attn_gate, .mixer_residual, .swiglu, .ffn_residual => .elementwise,
             .hadamard_rotate => .elementwise,
-            .attn_norm, .qk_norm, .ffn_norm, .final_norm, .nextn_pair => .norm,
+            .attn_norm, .qk_norm, .ffn_norm, .final_norm, .nextn_pair, .index_key => .norm,
             .kv_commit, .embed, .stage_in, .readback, .frame_exchange => .transfer,
             .draft, .nextn_keys, .commit => .drafts,
+        };
+    }
+
+    /// True for the four ops of a sparse attention indexer. Only a runner with an indexer times
+    /// them, and only in a window past its dense bound.
+    pub fn isIndexer(self: LayerOp) bool {
+        return switch (self) {
+            .index_proj, .index_key, .index_score, .index_select => true,
+            else => false,
         };
     }
 };

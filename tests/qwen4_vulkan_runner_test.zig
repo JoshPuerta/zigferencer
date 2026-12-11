@@ -22,8 +22,19 @@
 //! prefault of the table pages fails no step and changes no bit.
 //!
 //! Refusals. A bad row set, a decode step that fails after its submit, a window past the dense
-//! bound, and a short frame budget each give a typed error. The first leaves the state as it
-//! was. The second leaves the slot refusing until a reset. The last two allocate nothing.
+//! bound of a card whose indexer no device kernel takes, and a short frame budget each give a
+//! typed error. The first leaves the state as it was. The second leaves the slot refusing until a
+//! reset. The last two allocate nothing.
+//!
+//! Sparse attention. The sparse file of `test_gguf` has a dense bound of 263 positions. In a
+//! longer window a row at or under the bound keeps the bits of a dense window. Past the bound the
+//! logits stay in `logits_bound`, and the picks, the routes, and the selection list of each
+//! attention layer equal the CPU. The file has no near tie at the threshold of a selection, so a
+//! list that differs fails here. A chunked prefill across the bound gives the bits of the decode
+//! of each token. Two slots at two sequences in one batch give each row the bits of its slot
+//! alone, a clone continues as its source with its group keys and its open group, and a reset slot
+//! runs as a fresh one. Chunks of 128 rows select each row in passes, and the list and the routes
+//! of every row equal the CPU, also at the Qwen4 budget of 2048 positions past 2051 positions.
 //!
 //! The tests open their context through `vulkan_device.zig`, so the environment can select the
 //! software device. They return `error.SkipZigTest` without a Vulkan device.
@@ -991,4 +1002,438 @@ test "Qwen4FusedRunner: a probed step keeps the logits bits and gives the CPU ch
         if (got.cp == .embed or got.cp == .ffn_router_logits or got.cp == .ffn_expert_ids) continue;
         try testing.expectEqual(@as(u32, last_pos), got.pos);
     }
+}
+
+// -- sparse attention -------------------------------------------------------
+
+/// The window of the sparse runs. The dense bound of the sparse file is 263 positions, so the
+/// last rows pick 65 of 80 groups.
+const sparse_window: u32 = 320;
+
+/// The positions that a sparse run fills by chunks before its first decode step: one split.
+const sparse_lead: u32 = limits.attn_split_len;
+
+comptime {
+    assert(sparse_lead % test_rows == 0);
+    assert(sparse_window % test_rows == 0);
+}
+
+fn loadSparse(arena: Allocator) !loader.Loaded {
+    return loadSparseAt(arena, .short);
+}
+
+/// The sparse file with the indexer budget `budget`.
+fn loadSparseAt(arena: Allocator, budget: test_gguf.SparseBudget) !loader.Loaded {
+    const files = try test_gguf.buildQwen4Device(arena, .{ .shards = 1, .sparse = budget });
+    const name = "qwen4-sparse.gguf";
+    const parsed = try zigferencer.parser.parse(arena, files[0].bytes);
+    const card = try loader.cardFromParsed(parsed, name, .debug);
+    const refs = try loader.bindTensors(arena, parsed, files[0].bytes, name, .debug);
+    return .{ .shards = &.{}, .parsed = parsed, .card = card, .tensors = refs };
+}
+
+/// The indexer of the card of `loaded`.
+fn indexShape(loaded: *const loader.Loaded) zigferencer.indexer.Shape {
+    const ix = loaded.card.qwen4.?.indexer;
+    return .{
+        .heads = ix.heads,
+        .key_width = ix.key_width,
+        .budget = ix.budget,
+        .group = ix.group,
+    };
+}
+
+/// Fill `slot` of `r` with `tokens` from position 0 in chunks of `test_rows` rows, with no head.
+fn fillSlot(r: *Runner, slot: u32, tokens: []const u32) !void {
+    var rows: [test_rows]StepRow = undefined;
+    var pos: u32 = 0;
+    while (pos < tokens.len) : (pos += test_rows) {
+        const len = @min(test_rows, tokens.len - pos);
+        for (rows[0..len], tokens[pos..][0..len], pos..) |*row, token, at| {
+            row.* = .{ .slot = slot, .token = token, .pos = @intCast(at), .want_logits = false };
+        }
+        try r.stepBatch(rows[0..len]);
+    }
+}
+
+test "Qwen4FusedRunner: in a long window, a row at or under the bound keeps its dense bits" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const loaded = try loadSparse(arena_state.allocator());
+    const bound = indexShape(&loaded).denseMax();
+    const tokens = longTokens(sparse_window);
+
+    var ctx = try vulkan_device.openContext(testing.allocator);
+    defer ctx.deinit();
+    const dense = try initRunner(&ctx, &loaded, .{ .window = bound });
+    defer dense.deinit();
+    const long = try initRunner(&ctx, &loaded, .{ .window = sparse_window });
+    defer long.deinit();
+    try testing.expect(!dense.index_on);
+    try testing.expect(long.index_on);
+
+    // The long window records the index keys and the group keys beside the dense kernels.
+    var pos: u32 = 0;
+    var want: [vocab]f32 = undefined;
+    while (pos < bound) : (pos += test_rows) {
+        const len = @min(test_rows, bound - pos);
+        @memcpy(&want, try dense.prefillBatch(tokens[pos..][0..len], pos));
+        try expectSameBits(&want, try long.prefillBatch(tokens[pos..][0..len], pos));
+    }
+}
+
+test "Qwen4FusedRunner: past the bound, the logits hold and the selections equal the CPU" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const loaded = try loadSparse(arena);
+    const shape = indexShape(&loaded);
+    const tokens = longTokens(sparse_window);
+
+    var ctx = try vulkan_device.openContext(testing.allocator);
+    defer ctx.deinit();
+    const r = try initRunner(&ctx, &loaded, .{ .window = sparse_window });
+    defer r.deinit();
+    var pool: test_policy.Pool = undefined;
+    try pool.init(testing.io, 1, 0);
+    defer pool.deinit();
+    var cpu = try initCpu(arena, &loaded, &pool, sparse_window, test_rows);
+
+    try fillSlot(r, 0, tokens[0..sparse_lead]);
+    var pos: u32 = 0;
+    while (pos < sparse_lead) : (pos += test_rows) {
+        try cpu.prefillBatchNoLogits(tokens[pos..][0..test_rows], pos);
+    }
+
+    var worst: f64 = 0;
+    var lists: u32 = 0;
+    var dropped: u32 = 0;
+    while (pos < sparse_window) : (pos += 1) {
+        const token = tokens[pos];
+        const row = [1]StepRow{.{ .slot = 0, .token = token, .pos = pos, .want_logits = true }};
+        var want_list: std.ArrayList(Capture) = .empty;
+        var got_list: std.ArrayList(Capture) = .empty;
+        try cpu.stepBatchProbed(&row, CaptureProbe{ .arena = arena, .list = &want_list });
+        try r.stepBatchProbed(&row, CaptureProbe{ .arena = arena, .list = &got_list });
+
+        const count = pos + 1;
+        for (got_list.items) |got| {
+            const want = CaptureProbe.find(want_list.items, got) orelse {
+                std.debug.print("qwen4 gpu: probe value {t} with no CPU value\n", .{got.cp});
+                return error.TestUnexpectedResult;
+            };
+            switch (got.cp) {
+                .ffn_expert_ids => try testing.expectEqualSlices(u32, want.ids, got.ids),
+                .attn_selection => {
+                    // The picked groups ascend below the candidates, and the open group follows.
+                    const open = count % shape.group != 0;
+                    const picked = shape.picked(count);
+                    try testing.expectEqual(picked + @intFromBool(open), got.ids.len);
+                    for (got.ids[0..picked], 0..) |g, i| {
+                        try testing.expect(g < shape.candidates(count));
+                        if (i > 0) {
+                            try testing.expect(got.ids[i - 1] < g);
+                        }
+                    }
+                    if (open) {
+                        try testing.expectEqual(shape.candidates(count), got.ids[picked]);
+                    }
+                    try testing.expectEqualSlices(u32, want.ids, got.ids);
+                    lists += 1;
+                    dropped += shape.candidates(count) - picked;
+                },
+                .logits => {
+                    worst = @max(worst, errorShare(want.floats, got.floats));
+                    try testing.expectEqual(pick(want.floats).id, pick(got.floats).id);
+                },
+                else => {},
+            }
+        }
+
+        // A CPU selection has its GPU list too.
+        for (want_list.items) |want| {
+            if (want.cp != .attn_selection) continue;
+            try testing.expect(CaptureProbe.find(got_list.items, want) != null);
+        }
+    }
+
+    std.debug.print("qwen4 gpu: sparse rows worst error / largest logit {e:.3}, {d} lists, " ++
+        "{d} groups not picked\n", .{ worst, lists, dropped });
+    try testing.expect(worst <= logits_bound);
+    // Each row past the bound gives one list for each of the 2 attention layers.
+    const sparse_rows = sparse_window - shape.denseMax();
+    try testing.expectEqual(2 * sparse_rows, lists);
+    try testing.expect(dropped > lists);
+}
+
+test "Qwen4FusedRunner: past the bound, a chunked prefill gives the logits of each decode step" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const loaded = try loadSparse(arena);
+    const tokens = longTokens(sparse_window);
+    const tail = sparse_window - sparse_lead;
+    const decoded = try arena.alloc(f32, tail * vocab);
+
+    var ctx = try vulkan_device.openContext(testing.allocator);
+    defer ctx.deinit();
+    for ([_]dtype.KvDtype{ .f32, .f16 }) |kv_dtype| {
+        const setup: Setup = .{ .window = sparse_window, .kv_dtype = kv_dtype };
+        {
+            const r = try initRunner(&ctx, &loaded, setup);
+            defer r.deinit();
+            try fillSlot(r, 0, tokens[0..sparse_lead]);
+            for (tokens[sparse_lead..], sparse_lead..) |token, pos| {
+                const got = try r.step(token, @intCast(pos));
+                @memcpy(decoded[(pos - sparse_lead) * vocab ..][0..vocab], got);
+            }
+        }
+
+        // The chunks cross the bound inside a step, and each closes two groups.
+        const r = try initRunner(&ctx, &loaded, setup);
+        defer r.deinit();
+        try fillSlot(r, 0, tokens[0..sparse_lead]);
+        var pos: u32 = sparse_lead;
+        while (pos < sparse_window) : (pos += test_rows) {
+            const got = try r.prefillBatch(tokens[pos..][0..test_rows], pos);
+            const last = pos + test_rows - 1 - sparse_lead;
+            try expectSameBits(decoded[last * vocab ..][0..vocab], got);
+        }
+    }
+}
+
+test "Qwen4FusedRunner: past the bound, two slots, a clone, and a reset slot keep their bits" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const loaded = try loadSparse(arena);
+    const shape = indexShape(&loaded);
+    const tokens = longTokens(sparse_window);
+    const other_all = longTokens(sparse_window + 5);
+    const other = other_all[5..];
+    // Slot 0 holds an open group of two index keys past the bound, and slot 1 one of three.
+    const at: u32 = 286;
+    const other_at: u32 = at + 5;
+    // 16 mixed steps of one row a slot: each slot closes 4 groups, and the later rows score
+    // them. Then 2 mixed steps of one run of 4 rows a slot.
+    const single = 16;
+    const run_rows = 4;
+    const mixed = single + 2 * run_rows;
+    const tail = 8;
+    comptime assert(other_at + mixed <= sparse_window);
+    comptime assert(at + mixed + tail <= sparse_window);
+    comptime assert(2 * run_rows <= test_rows);
+    try testing.expect(!shape.isDense(at));
+    try testing.expect(at % shape.group == 2);
+
+    var ctx = try vulkan_device.openContext(testing.allocator);
+    defer ctx.deinit();
+    var alone: [mixed * vocab]f32 = undefined;
+    {
+        const r = try initRunner(&ctx, &loaded, .{ .window = sparse_window });
+        defer r.deinit();
+        try fillSlot(r, 0, other[0..other_at]);
+        for (other[other_at..][0..mixed], 0..) |token, i| {
+            const step: u32 = @intCast(i);
+            @memcpy(alone[i * vocab ..][0..vocab], try r.step(token, other_at + step));
+        }
+    }
+
+    const r = try initRunner(&ctx, &loaded, .{ .window = sparse_window, .n_slots = 2 });
+    defer r.deinit();
+    try fillSlot(r, 1, other[0..other_at]);
+    try fillSlot(r, 0, tokens[0..at]);
+
+    // Two slots at two sequences step in one batch. Slot 1 reads its own group keys and its own
+    // open group, so its rows give the bits of the run of its sequence alone. The replay after
+    // the reset below checks the rows of slot 0.
+    var kept: [mixed * vocab]f32 = undefined;
+    @memset(&kept, std.math.nan(f32));
+    for (0..single) |i| {
+        const step: u32 = @intCast(i);
+        const pair = [_]StepRow{
+            .{ .slot = 0, .token = tokens[at + i], .pos = at + step, .want_logits = true },
+            .{
+                .slot = 1,
+                .token = other[other_at + i],
+                .pos = other_at + step,
+                .want_logits = true,
+            },
+        };
+        try r.stepBatch(&pair);
+        try expectSameBits(alone[i * vocab ..][0..vocab], r.logits[vocab..][0..vocab]);
+        @memcpy(kept[i * vocab ..][0..vocab], r.logits[0..vocab]);
+    }
+
+    // A step of one run of 4 rows a slot, slot 0 first and then slot 1 first. Each run closes a
+    // group with the entries of the open group of its slot, and the last row of the step gives
+    // the bits of its sequence alone.
+    var rows: [2 * run_rows]StepRow = undefined;
+    for ([2][2]u32{ .{ 0, 1 }, .{ 1, 0 } }, 0..) |order, n| {
+        const done: u32 = @intCast(single + n * run_rows);
+        for (order, 0..) |slot, k| {
+            const ids = if (slot == 0) tokens[at + done ..] else other[other_at + done ..];
+            const first = (if (slot == 0) at else other_at) + done;
+            for (rows[k * run_rows ..][0..run_rows], ids[0..run_rows], first..) |*row, token, p| {
+                row.* = .{ .slot = slot, .token = token, .pos = @intCast(p), .want_logits = false };
+            }
+        }
+
+        rows[rows.len - 1].want_logits = true;
+        try r.stepBatch(&rows);
+        const last = (done + run_rows - 1) * vocab;
+        if (order[1] == 1) {
+            try expectSameBits(alone[last..][0..vocab], r.logits[0..vocab]);
+        } else {
+            @memcpy(kept[last..][0..vocab], r.logits[0..vocab]);
+        }
+    }
+
+    // The clone replaces the group keys and the open group of slot 1 with the KV rows and the
+    // states. The two slots then step the same tail, and each row gives the same bits.
+    const split_at = at + mixed;
+    try r.cloneSlotState(0, 1, split_at);
+    for (tokens[split_at..][0..tail], split_at..) |token, p| {
+        const pos: u32 = @intCast(p);
+        const pair = [_]StepRow{
+            .{ .slot = 0, .token = token, .pos = pos, .want_logits = true },
+            .{ .slot = 1, .token = token, .pos = pos, .want_logits = true },
+        };
+        try r.stepBatch(&pair);
+        try expectSameBits(r.logits[0..vocab], r.logits[vocab..][0..vocab]);
+    }
+
+    // A reset slot reads no group key and no open group entry of its old sequence. Its replay of
+    // the sequence of slot 0 gives the bits that slot 0 gave in the mixed steps.
+    try r.resetSlotState(1);
+    try fillSlot(r, 1, tokens[0..at]);
+    var replay: [mixed * vocab]f32 = undefined;
+    for (tokens[at..][0..mixed], at..) |token, p| {
+        const pos: u32 = @intCast(p);
+        const row: StepRow = .{ .slot = 1, .token = token, .pos = pos, .want_logits = true };
+        try r.stepBatch(&.{row});
+        @memcpy(replay[(pos - at) * vocab ..][0..vocab], r.logits[0..vocab]);
+    }
+    try expectSameBits(&replay, &kept);
+}
+
+/// A probe that keeps the selection lists, the expert ids, and the logits alone.
+const ListProbe = struct {
+    pub const active = true;
+
+    arena: Allocator,
+    list: *std.ArrayList(Capture),
+
+    pub fn floats(
+        self: ListProbe,
+        cp: Checkpoint,
+        layer: ?u32,
+        r: StepRow,
+        part: u32,
+        x: []const f32,
+    ) void {
+        if (cp != .logits) return;
+
+        const inner: CaptureProbe = .{ .arena = self.arena, .list = self.list };
+        inner.floats(cp, layer, r, part, x);
+    }
+
+    pub fn ids(
+        self: ListProbe,
+        cp: Checkpoint,
+        layer: ?u32,
+        r: StepRow,
+        part: u32,
+        x: []const u32,
+    ) void {
+        const inner: CaptureProbe = .{ .arena = self.arena, .list = self.list };
+        inner.ids(cp, layer, r, part, x);
+    }
+};
+
+test "Qwen4FusedRunner: wide chunks past the bound select in passes, as the CPU selects" {
+    // Nine chunks of 128 rows, then decode steps. The third chunk holds rows on both sides of
+    // the bound of 263 positions.
+    try expectWideSelections(.short, 9);
+}
+
+test "Qwen4FusedRunner: at the Qwen4 budget, rows past 2051 positions select as the CPU selects" {
+    // 17 chunks of 128 rows, then decode steps. The last chunk holds rows on both sides of the
+    // bound of 2051 positions, and a sparse row picks 512 of its groups and reads 9 splits.
+    try expectWideSelections(.model, 17);
+}
+
+/// Prefill `n_chunks` chunks of 128 rows of the sparse file at `budget`, then decode a tail, on
+/// the GPU and on the CPU. A chunk selects its rows in 16 passes, and a row past 1024 positions
+/// has the candidates of two chunks of the selection kernels. The list and the routes of every
+/// row equal the CPU, and the pick of the last row of each step equals the CPU pick.
+fn expectWideSelections(budget: test_gguf.SparseBudget, comptime n_chunks: u32) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const loaded = try loadSparseAt(arena, budget);
+    const shape = indexShape(&loaded);
+    const wide = Runner.prefill_rows_max;
+    const tail = 6;
+    const total = n_chunks * wide + tail;
+    comptime assert(wide / limits.index_select_rows == 16);
+    try testing.expect(shape.candidates(total) > zigferencer.ops_vulkan.indexer.chunk);
+    try testing.expect(!shape.isDense(total - tail));
+    const tokens = longTokens(total);
+
+    var ctx = try vulkan_device.openContext(testing.allocator);
+    defer ctx.deinit();
+    const r = try initRunner(&ctx, &loaded, .{ .max_rows = wide, .window = total });
+    defer r.deinit();
+    var pool: test_policy.Pool = undefined;
+    try pool.init(testing.io, 1, 0);
+    defer pool.deinit();
+    var cpu = try initCpu(arena, &loaded, &pool, total, 1);
+
+    var worst: f64 = 0;
+    var lists: u32 = 0;
+    var rows_buf: [wide]StepRow = undefined;
+    var pos: u32 = 0;
+    while (pos < total) {
+        // The CPU steps one row at a time. Both probes keep the list and the routes of every row.
+        const len: u32 = if (pos < n_chunks * wide) wide else 1;
+        var want_list: std.ArrayList(Capture) = .empty;
+        var got_list: std.ArrayList(Capture) = .empty;
+        for (tokens[pos..][0..len], pos..) |token, at| {
+            const p: u32 = @intCast(at);
+            const one = [1]StepRow{.{ .slot = 0, .token = token, .pos = p, .want_logits = true }};
+            try cpu.stepBatchProbed(&one, ListProbe{ .arena = arena, .list = &want_list });
+        }
+
+        const rows = step_row.chunkRows(&rows_buf, tokens[pos..][0..len], pos, .last_row);
+        try r.stepBatchProbed(rows, ListProbe{ .arena = arena, .list = &got_list });
+
+        const last = pos + len - 1;
+        for (want_list.items) |want| {
+            // The GPU step gives the logits of its last row alone.
+            if (want.cp == .logits and want.pos != last) continue;
+
+            const got = CaptureProbe.find(got_list.items, want) orelse {
+                std.debug.print("qwen4 gpu: no GPU value of {t} at {d}\n", .{ want.cp, want.pos });
+                return error.TestUnexpectedResult;
+            };
+            if (want.cp == .logits) {
+                worst = @max(worst, errorShare(want.floats, got.floats));
+                try testing.expectEqual(pick(want.floats).id, pick(got.floats).id);
+                continue;
+            }
+
+            try testing.expectEqualSlices(u32, want.ids, got.ids);
+            lists += @intFromBool(want.cp == .attn_selection);
+        }
+
+        pos += len;
+    }
+
+    // A wide step takes the GEMM, and its logits bound is the claim of the wide chunk test
+    // above. This test states the discrete values: the list and the routes of every row.
+    std.debug.print("qwen4 gpu: wide sparse chunks at budget {d}: worst error / largest logit " ++
+        "{e:.3}, {d} lists\n", .{ shape.budget, worst, lists });
+    // Each row past the bound gives one list for each of the 2 attention layers.
+    try testing.expectEqual(2 * (total - shape.denseMax()), lists);
 }

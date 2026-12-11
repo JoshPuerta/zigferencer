@@ -494,11 +494,12 @@ test "forward: the layer kinds and the block call each Qwen CPU profile line, an
         called.insert(op);
     }
 
-    // The runner owns the embed and the head, so only their ops stay outside.
+    // The runner owns the embed and the head, and only the Qwen4 runner holds an indexer, so
+    // only their ops stay outside.
     for (std.enums.values(LayerOp)) |op| {
         const runner = op == .embed or op == .final_norm or op == .lm_head;
         const used = cpu_profile.usedBy(op, profile_family);
-        try testing.expectEqual(used and !runner, called.contains(op));
+        try testing.expectEqual(used and !runner and !op.isIndexer(), called.contains(op));
     }
 }
 

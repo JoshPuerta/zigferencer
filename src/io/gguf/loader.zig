@@ -206,6 +206,10 @@ pub const ModelCard = struct {
                 .group_count = g.group_count,
                 .time_step_rank = g.time_step_rank,
             } else null,
+            .group_keys = if (self.qwen4) |q| .{
+                .key_width = q.indexer.key_width,
+                .group = q.indexer.group,
+            } else null,
         };
     }
 };

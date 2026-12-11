@@ -74,7 +74,7 @@ pub fn isParallel(op: LayerOp) bool {
 
 /// True when `family` times this op. The transfers, the rotation pass, and the draft round parts
 /// of a GPU step have no CPU form: a CPU projection rotates its own input inside its span. The
-/// ops of the next-token block take time only in a step with drafting on.
+/// ops of the next-token block and of the indexer take time only in a step that runs them.
 pub fn usedBy(op: LayerOp, family: Family) bool {
     return switch (op) {
         .embed,
@@ -102,6 +102,10 @@ pub fn usedBy(op: LayerOp, family: Family) bool {
         .attn_gate,
         .nextn_pair,
         .nextn_proj,
+        .index_proj,
+        .index_key,
+        .index_score,
+        .index_select,
         => family == .qwen,
         .stage_in, .readback, .frame_exchange, .hadamard_rotate => false,
         .draft, .nextn_keys, .commit => false,
@@ -138,13 +142,13 @@ test "cpu profile: each family times a fixed op set" {
     }
 
     try std.testing.expectEqual(@as(u32, 15), llama);
-    try std.testing.expectEqual(@as(u32, 22), qwen);
+    try std.testing.expectEqual(@as(u32, 26), qwen);
     try std.testing.expectEqual(@as(u32, 8), inkling);
 }
 
 test "cpu profile: the parallel lines are the matmul, attention, and recurrent classes" {
     for (std.enums.values(LayerOp)) |op| {
-        const pooled = op.class() == .matmul or op == .attention or op == .gdn;
+        const pooled = op.class() == .matmul or op.class() == .attention or op == .gdn;
         try std.testing.expectEqual(pooled, isParallel(op));
     }
 

@@ -9,13 +9,14 @@
 //! arenas, the shared matmul rule for the Q8_0 matrices, `KvStore` for the KV regions,
 //! `FramePlans` for the expert frames, and the plane head.
 //!
-//! Slots. A slot holds a KV region per attention layer, a recurrent state and a conv ring per GDN
-//! layer, the engram conv state, and the engram history: the raw ids of the last `n - 1`
-//! positions. The history stays on the host, because the host forms the engram entries of a row.
-//! A fresh slot starts with the history of the engram eos id and zero states. A slot steps only at
-//! its next position, and any other start returns `error.PositionNotNext`: the recurrent and
-//! engram states have no position axis. A decode step that fails after its submit leaves the host
-//! behind the device, so the slot refuses every start until `resetSlotState`.
+//! Slots. A slot holds a KV region, the group keys, and an open group per attention layer, a
+//! recurrent state and a conv ring per GDN layer, the engram conv state, and the engram history:
+//! the raw ids of the last `n - 1` positions. The history stays on the host, because the host
+//! forms the engram entries of a row. A fresh slot starts with the history of the engram eos id
+//! and zero states. A slot steps only at its next position, and any other start returns
+//! `error.PositionNotNext`: the recurrent and engram states have no position axis. A decode step
+//! that fails after its submit leaves the host behind the device, so the slot refuses every start
+//! until `resetSlotState`.
 //!
 //! Input stage. The host writes one row for each step row: the embedding of the token, then the
 //! engram entries of the row. The history of a slot advances when its step ends, so a refused or
@@ -31,8 +32,14 @@
 //! every build mode, before any record, and it changes no state.
 //!
 //! Context. The dense attention equals the sparse attention of the definition up to
-//! `gated_attention.denseMaxPositions` positions. Init refuses a window past that bound, and a
-//! plan of more than `engram_slots` slots.
+//! `gated_attention.denseMaxPositions` positions. A window past that bound turns the indexer on:
+//! each attention layer then keeps the key of each complete group of a slot (`GroupKeyStore`), and
+//! a row past the bound reads the positions that the indexer selects (`fused_layers.zig`). The
+//! count of a slot, `next_pos`, gives its closed groups `c / G` and its open entries `c % G`, so
+//! the stores carry no count, and a reset needs no scrub of them. The stores and the indexer
+//! weights exist at every window, so the plan stays linear in the window. Init refuses a window
+//! past the bound for a card whose indexer no device kernel takes, and a plan of more than
+//! `engram_slots` slots.
 //!
 //! Expert frames. Every routed expert lives in a frame of the `FrameStore`, and one
 //! `ExpertFrames` table per layer is the control unit. With no `Options.frames` each expert gets a
@@ -51,11 +58,11 @@
 //! weights with the same walk.
 //!
 //! Probe. `stepBatchProbed` with an active probe records copies of the checkpoints of the last
-//! row, and the routes of every row and layer, into a host stage. After the fence it hands them to
-//! the probe in the order of the CPU runner. Two checkpoints come from device values on the host:
-//! `engram` is the state after the engram less the state before it, and `ffn_expert_sum` is
-//! `moe.sumExperts` over the device down rows and route weights, the order of the device kernel.
-//! A product step takes `NoProbe` and records no copy.
+//! row, and the routes and the selection lists of every row and layer, into a host stage. After
+//! the fence it hands them to the probe in the order of the CPU runner. Two checkpoints come from
+//! device values on the host: `engram` is the state after the engram less the state before it,
+//! and `ffn_expert_sum` is `moe.sumExperts` over the device down rows and route weights, the
+//! order of the device kernel. A product step takes `NoProbe` and records no copy.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -80,6 +87,7 @@ const core_log = @import("../../core/utils/log.zig");
 const loader = @import("../../io/gguf/loader.zig");
 const engram = @import("../../ops/engram.zig");
 const gated_attention = @import("../../ops/gated_attention.zig");
+const indexer = @import("../../ops/indexer.zig");
 const gdn = @import("../../ops/gdn.zig");
 const moe = @import("../../ops/moe.zig");
 const step_row = @import("../step_row.zig");
@@ -159,6 +167,10 @@ pub const Qwen4FusedRunner = struct {
     head: upload.HeadWeights,
     /// Null: the card holds no attention layer.
     kv: ?kernels.KvStore,
+    /// The group keys and the open groups of the indexer, beside the KV at every window.
+    group_keys: ?kernels.GroupKeyStore,
+    /// True when the window passes the dense bound: each attention layer runs the indexer.
+    index_on: bool,
     /// The recurrent state and the conv ring of each (GDN layer, slot).
     gdn_state: kernels.DeviceBuffer,
     gdn_conv: kernels.DeviceBuffer,
@@ -365,15 +377,7 @@ pub const Qwen4FusedRunner = struct {
             return error.TooManySlots;
         }
 
-        const bound = gated_attention.denseMaxPositions(q.indexer.budget, q.indexer.group);
-        if (kv_plan.window > bound) {
-            refuse("Qwen4 attention selects {d} positions plus an open group of at most {d} " ++
-                "from the indexer. This build runs the dense form, which equals the definition " ++
-                "up to {d} positions. The request needs {d} positions.", .{
-                q.indexer.budget, q.indexer.tail(), bound, kv_plan.window,
-            });
-            return error.ContextPastDenseBound;
-        }
+        const index_on = try indexOn(&card, kv_plan.window);
 
         const self = try gpa.create(Self);
         errdefer gpa.destroy(self);
@@ -385,11 +389,12 @@ pub const Qwen4FusedRunner = struct {
         const tables = try layerTables(arena, &card);
         const logit_rows = @min(kv_plan.n_slots, kv_plan.n_streams + 1);
         const layout: Layout = .of(&card, options.kv_dtype, logit_rows);
-        const kv_layout = try checkPlan(ctx, &card, layout, options, tables.n_attn);
+        const stores = try checkPlan(ctx, &card, layout, options, tables.n_attn);
+        const kv_layout = stores.kv;
         const frames_option: FramesOption = options.frames orelse
             .{ .budget = .{ .device_frames = m.experts } };
         const frames_setup = try framesSetup(arena, ctx, loaded, frames_option);
-        const vram = try vramOf(loaded, layout, kv_plan, options.kv_dtype, kv_layout, tables.n_gdn);
+        const vram = try vramOf(loaded, layout, kv_plan, options.kv_dtype, stores, tables.n_gdn);
         try fused_commands.preflightVram(
             frames_setup.plan(kv_plan),
             frames_setup.vram(vram),
@@ -424,6 +429,8 @@ pub const Qwen4FusedRunner = struct {
             .layers = &.{},
             .head = undefined, // the upload fills it before any read
             .kv = null,
+            .group_keys = null,
+            .index_on = index_on,
             .gdn_state = .{ .ctx = ctx },
             .gdn_conv = .{ .ctx = ctx },
             .engram_conv = .{ .ctx = ctx },
@@ -462,6 +469,7 @@ pub const Qwen4FusedRunner = struct {
             row_matvec_max,
             needs,
             heads,
+            index_on,
         );
         errdefer self.kernels.deinit();
         try self.initFrames(frames_setup);
@@ -474,6 +482,10 @@ pub const Qwen4FusedRunner = struct {
             self.kv = try kernels.KvStore.init(ctx, l);
         }
         errdefer if (self.kv) |*s| s.deinit();
+        if (stores.keys) |shape| {
+            self.group_keys = try kernels.GroupKeyStore.init(ctx, shape);
+        }
+        errdefer if (self.group_keys) |*s| s.deinit();
 
         // Allocate the host stages and the host tables.
         errdefer self.freeHost();
@@ -494,10 +506,11 @@ pub const Qwen4FusedRunner = struct {
         try self.zeroStates(null);
         log.info(
             "qwen4 fused runner: {d} layers ({d} attention, {d} GDN), {d} streams, {d} slots, " ++
-                "window {d}, {d} rows, kv {t}",
+                "window {d}, {d} rows, kv {t}, sparse attention {s}",
             .{
-                card.n_layers, tables.n_attn, tables.n_gdn,  q.streams,
-                self.n_slots,  self.max_seq,  self.max_rows, self.kv_dtype,
+                card.n_layers, tables.n_attn, tables.n_gdn,
+                q.streams,     self.n_slots,  self.max_seq,
+                self.max_rows, self.kv_dtype, if (index_on) "on" else "off",
             },
         );
         log.info("qwen4 fused runner: {d} of {d} experts of each layer in device frames", .{
@@ -527,6 +540,9 @@ pub const Qwen4FusedRunner = struct {
         self.freeHost();
         self.frames.deinit(gpa);
         self.memory.deinit();
+        if (self.group_keys) |*s| {
+            s.deinit();
+        }
         if (self.kv) |*s| {
             s.deinit();
         }
@@ -765,8 +781,8 @@ pub const Qwen4FusedRunner = struct {
     // -- slot state -----------------------------------------------------
 
     /// Zero the recurrent and engram states of a slot, and refill its history with the eos id,
-    /// for a fresh conversation. The KV needs no scrub, because a row reads only positions that
-    /// its sequence wrote. No frame table changes.
+    /// for a fresh conversation. The KV and the indexer stores need no scrub, because a row reads
+    /// only positions and groups that its sequence wrote. No frame table changes.
     pub fn resetSlotState(self: *Self, slot: u32) !void {
         assert(slot < self.n_slots);
 
@@ -775,9 +791,9 @@ pub const Qwen4FusedRunner = struct {
         self.next_pos[slot] = 0;
     }
 
-    /// Copy the state of a slot for a session fork: the KV rows of positions `0..pos` and every
-    /// whole state. A clone at a position other than the next one of the source returns
-    /// `error.PositionNotNext`.
+    /// Copy the state of a slot for a session fork: the KV rows of positions `0..pos`, the group
+    /// keys below `pos / G`, the open group, and every whole state. A clone at a position other
+    /// than the next one of the source returns `error.PositionNotNext`.
     pub fn cloneSlotState(self: *Self, source: u32, target: u32, pos: u32) !void {
         assert(source < self.n_slots);
         assert(target < self.n_slots);
@@ -795,6 +811,9 @@ pub const Qwen4FusedRunner = struct {
         if (pos > 0) {
             if (self.kv) |*store| {
                 copySlotRows(vkd, cb, store, source, target, pos);
+            }
+            if (self.group_keys) |*store| {
+                copySlotGroups(vkd, cb, store, source, target, pos);
             }
         }
 
@@ -1000,6 +1019,8 @@ pub const Qwen4FusedRunner = struct {
             .gdn_index = self.gdn_index,
             .engram_layer = self.engram_layer,
             .kv = if (self.kv) |*s| s else null,
+            .group_keys = if (self.group_keys) |*s| s else null,
+            .index_on = self.index_on,
             .gdn_state = self.gdn_state.buffer,
             .gdn_conv = self.gdn_conv.buffer,
             .engram_conv = .{
@@ -1043,9 +1064,15 @@ pub const Qwen4FusedRunner = struct {
                 vkd.cmdFillBuffer(cb, self.engram_conv.buffer, s * bytes, bytes, 0);
             }
         } else {
-            for ([_]*const kernels.DeviceBuffer{
-                &self.gdn_state, &self.gdn_conv, &self.engram_conv,
-            }) |buf| {
+            // A list entry of zero names group 0, which every sparse row holds. So a list read
+            // stays inside the KV of its slot before the first selection writes the list.
+            const buffers = [_]*const kernels.DeviceBuffer{
+                &self.gdn_state,
+                &self.gdn_conv,
+                &self.engram_conv,
+                self.scratch.bufs.getPtrConst(.index_list),
+            };
+            for (buffers) |buf| {
                 if (buf.capacity == 0) continue;
                 vkd.cmdFillBuffer(cb, buf.buffer, 0, buf.capacity, 0);
             }
@@ -1116,6 +1143,9 @@ pub const Qwen4FusedRunner = struct {
                 }
             }.slice;
             probe.floats(.attn_mix, layer, last, 0, at(copies, stage, .attn_mix, layer, d));
+            if (self.index_on and self.kv_index[layer] != null) {
+                self.deliverSelections(rows, copies, layer, probe);
+            }
             probe.floats(.attn_output, layer, last, 0, at(copies, stage, .attn_output, layer, d));
             const mixer = at(copies, stage, .mixer_residual, layer, l.state);
             probe.floats(residual, layer, last, 0, mixer);
@@ -1154,6 +1184,28 @@ pub const Qwen4FusedRunner = struct {
         const vocab = self.card.vocab_size;
         for (rows[first..], 0..) |r, j| {
             probe.floats(.logits, null, r, 0, self.logits[j * vocab ..][0..vocab]);
+        }
+    }
+
+    /// Hand the selection list of each sparse row of an attention layer to `probe`: the picked
+    /// groups, then the open group.
+    fn deliverSelections(
+        self: *Self,
+        rows: []const StepRow,
+        copies: *const fused_layers.ProbeCopies,
+        layer: u32,
+        probe: anytype,
+    ) void {
+        const shape = self.layout.index;
+        const stride = self.layout.index_list;
+        const stage = self.probe_stage.sliceTyped(u32, copies.total);
+        const lists = stage[copies.offsetOf(.attn_selection, layer)..][0 .. rows.len * stride];
+        for (rows, 0..) |r, i| {
+            const count = r.pos + 1;
+            if (shape.isDense(count)) continue;
+
+            const entries = shape.picked(count) + @intFromBool(count % shape.group != 0);
+            probe.ids(.attn_selection, layer, r, 0, lists[i * stride ..][0..entries]);
         }
     }
 
@@ -1350,6 +1402,13 @@ const LayerTables = struct {
     n_gdn: u32,
 };
 
+/// The shapes of the stores that grow with the window: the KV regions, and the indexer stores.
+/// Null: the card holds no attention layer.
+const Stores = struct {
+    kv: ?kv_index.Layout = null,
+    keys: ?kernels.GroupKeyStore.Shape = null,
+};
+
 // -- helpers ----------------------------------------------------------------
 
 fn layerTables(arena: Allocator, card: *const loader.ModelCard) Allocator.Error!LayerTables {
@@ -1411,16 +1470,17 @@ fn checkCard(card: *const loader.ModelCard, kv_dtype: dtype.KvDtype) !void {
     });
 }
 
-/// Refuse a KV layout or a step buffer past the device limits, before the first allocation.
+/// Refuse a KV layout, an indexer store, or a step buffer past the device limits, before the
+/// first allocation.
 fn checkPlan(
     ctx: *const vulkan_ctx.Context,
     card: *const loader.ModelCard,
     layout: Layout,
     options: Qwen4FusedRunner.Options,
     n_attn: u32,
-) !?kv_index.Layout {
+) !Stores {
     const kv_plan = options.plan;
-    var out: ?kv_index.Layout = null;
+    var out: Stores = .{};
     if (n_attn > 0) {
         const l: kv_index.Layout = .init(
             kv_plan.n_slots,
@@ -1430,7 +1490,23 @@ fn checkPlan(
             options.kv_dtype,
         );
         try ctx.guardKvLayout(l);
-        out = l;
+        out.kv = l;
+
+        const keys: kernels.GroupKeyStore.Shape = .{
+            .n_slots = kv_plan.n_slots,
+            .window = kv_plan.window,
+            .n_layers = n_attn,
+            .key_width = layout.index.key_width,
+            .group = layout.index.group,
+        };
+        const verdict = keys.fits(ctx.buffer_limits);
+        if (verdict != .fits) {
+            const limit = kv_index.limitOf(verdict, ctx.buffer_limits);
+            refuse("the group keys of {d} slots x {d} positions pass the {s} of {d} {t}. Lower " ++
+                "--max-seq", .{ keys.n_slots, keys.window, limit.name, limit.value, limit.unit });
+            return error.KvRegionPastDeviceLimit;
+        }
+        out.keys = keys;
     }
 
     // The kernels index the scratch rows and the states with 32-bit products.
@@ -1444,6 +1520,36 @@ fn checkPlan(
     try ctx.guardStepBuffer("GDN states", kv_plan.n_slots, layout.gdn_state);
     try ctx.guardStepBuffer("engram states", Qwen4FusedRunner.engram_slots, layout.engram_conv);
     return out;
+}
+
+/// True when `window` passes the dense bound of the card, so each attention layer runs the
+/// indexer. A card whose indexer no device kernel takes holds the dense bound at most: the line
+/// names the two flags that run it.
+fn indexOn(card: *const loader.ModelCard, window: u32) error{ContextPastDenseBound}!bool {
+    const ix = card.qwen4.?.indexer;
+    const bound = gated_attention.denseMaxPositions(ix.budget, ix.group);
+    if (window <= bound) return false;
+
+    const shape: indexer.Shape = .{
+        .heads = ix.heads,
+        .key_width = ix.key_width,
+        .budget = ix.budget,
+        .group = ix.group,
+    };
+    // Only the split pass of the attention reads a selection, so the budget must pass one split.
+    const fits = kernels.indexer.shapeFits(shape) and attn_split.usesSplit(ix.budget) and
+        card.rope_dim_count <= ix.key_width;
+    if (fits) return true;
+
+    refuse("the GPU indexer takes {d} heads of {d} values and a budget past {d} positions. " ++
+        "The model has {d} heads of {d} and a budget of {d}, so the GPU runner holds at most " ++
+        "{d} positions of it, and the request needs {d}. Lower --max-seq to {d}, or add " ++
+        "--gpu-layers 0 to run on the CPU", .{
+        kernels.indexer.heads, kernels.indexer.key_width, limits.attn_split_len,
+        ix.heads,              ix.key_width,              ix.budget,
+        bound,                 window,                    bound,
+    });
+    return error.ContextPastDenseBound;
 }
 
 /// The dense bound of the card, which sizes the split records of the attention.
@@ -1493,21 +1599,25 @@ fn expertNeeds(arena: Allocator, loaded: *const loader.Loaded) !fused_layers.Nee
     return needs;
 }
 
-/// The device bytes that init allocates, for the VRAM preflight. The GDN slabs are the fixed
-/// state of a slot, and the KV regions grow with the window.
+/// The device bytes that init allocates, for the VRAM preflight. The GDN slabs and the open
+/// groups are the fixed state of a slot, and the KV regions and the group keys grow with the
+/// window.
 fn vramOf(
     loaded: *const loader.Loaded,
     layout: Layout,
     plan: kv_budget.KvPlan,
     kv_dtype: dtype.KvDtype,
-    kv: ?kv_index.Layout,
+    stores: Stores,
     n_gdn: u32,
 ) upload.Error!fused_commands.VramPreflight {
     const R = Qwen4FusedRunner;
     const card = loaded.card;
-    const kv_bytes: u64 = if (kv) |l| l.totalBytes() else 0;
+    const rows_bytes: u64 = if (stores.kv) |l| l.totalBytes() else 0;
+    const keys_bytes: u64 = if (stores.keys) |k| k.keysBytes() else 0;
+    const open_bytes: u64 = if (stores.keys) |k| k.openBytes() else 0;
+    const kv_bytes = rows_bytes + keys_bytes;
     const slab_bytes = 4 * (@as(u64, layout.gdn_state) + layout.gdn_conv);
-    const fixed = slab_bytes * n_gdn * plan.n_slots;
+    const fixed = slab_bytes * n_gdn * plan.n_slots + open_bytes;
     const cost = R.kvCostModel(card, kv_dtype);
     assert(cost.kv_bytes_per_token * plan.window * plan.n_slots == kv_bytes);
     assert(cost.fixed_state_bytes_per_slot * plan.n_slots == fixed);
@@ -1545,6 +1655,38 @@ fn copySlotRows(
             const to = store.rowAt(index, t, target, 0);
             const copy = fused_commands.copyDeviceToDevice;
             copy(vkd, cb, from.buffer, from.offset, to.buffer, to.offset, bytes);
+        }
+    }
+}
+
+/// Copy the group keys of the first `pos` positions and the entries of the open group of
+/// `source` into `target`, in every layer of `store`.
+fn copySlotGroups(
+    vkd: vk.DeviceWrapper,
+    cb: vk.CommandBuffer,
+    store: *const kernels.GroupKeyStore,
+    source: u32,
+    target: u32,
+    pos: u32,
+) void {
+    assert(pos >= 1);
+    assert(source != target);
+    const shape = store.shape;
+    const key_bytes = 4 * @as(u64, shape.key_width);
+    const closed = pos / shape.group;
+    const open = pos % shape.group;
+    const copy = fused_commands.copyDeviceToDevice;
+    var layer: u32 = 0;
+    while (layer < shape.n_layers) : (layer += 1) {
+        if (closed > 0) {
+            const from = store.keyAt(layer, source, 0);
+            const to = store.keyAt(layer, target, 0);
+            copy(vkd, cb, from.buffer, from.offset, to.buffer, to.offset, closed * key_bytes);
+        }
+        if (open > 0) {
+            const from = store.openAt(layer, source, 0);
+            const to = store.openAt(layer, target, 0);
+            copy(vkd, cb, from.buffer, from.offset, to.buffer, to.offset, open * key_bytes);
         }
     }
 }
