@@ -7,13 +7,14 @@
 //! routes, and the y axis takes `min(experts, pairs)` slots.
 //!
 //! Rows. The pairs of one expert run in chunks of R rows, with R the blob of the dispatch. An
-//! expert holds at most one pair per step row, so R is the step rows, at most `rows_max`. Each
-//! pair sums as a row alone, and the k segments come from the matrix shape and the picks per row,
-//! so a pair has the bits of a step of one row.
+//! expert holds at most one pair per step row, so R is the step rows, at most `rows_max`, except
+//! under the block unit rule below. Each pair sums as a row alone, and the k segments come from
+//! the matrix shape and the picks per row, so a pair has the bits of a step of one row.
 //!
-//! Block units. The one-row blob of a Q4_K or Q5_K quant steps the vec4s L and L + 32 of a block
-//! together. It adds in the order of the chunk blobs only when each k segment holds whole blocks.
-//! A one-row step of another shape runs the blob of 2 rows, so no segment count and no bit moves.
+//! Block units. The blobs of 1 and of `rows_max` rows of a Q4_K or Q5_K quant step the vec4s L
+//! and L + 32 of a block together. They add in the order of the other chunk blobs only when each k
+//! segment holds whole blocks. A step of another shape runs the blob of 2 rows or of
+//! `rows_max - 1` rows, so no segment count and no bit moves.
 //!
 //! Sets. A workgroup walks `Shape.sets` adjacent output sets of its slot. At decode a slot holds
 //! one pair and k is short, so a workgroup of one set spends most of its time on the slot, the
@@ -456,7 +457,7 @@ pub const LinearGroup = struct {
         n: u32,
         /// The experts of the weight tensor.
         experts: u32,
-        /// The rows of the step. The chunk blob takes `min(rows, rows_max)` rows.
+        /// The rows of the step. The chunk blob takes the rows of `blobRowsOf`.
         rows: u32,
         /// The picks of each row. Pair p is `row * used + rank`.
         used: u32,
@@ -584,7 +585,7 @@ pub const LinearGroup = struct {
         std.debug.assert(@as(u64, workgroups) * sets >= groups);
 
         const rows = blobRowsOf(self.quant, shape, segments);
-        std.debug.assert(rows >= @min(shape.rows, rows_max));
+        std.debug.assert(rows >= 1);
         std.debug.assert(rows <= rows_max);
         const pc: PushConsts = .{
             .k = shape.k,
@@ -749,18 +750,21 @@ pub fn segmentsOf(quant: LinearGroup.Quant, shape: LinearGroup.Shape) u32 {
     return shape.segments();
 }
 
-/// The rows of the blob of a dispatch: the step rows, at most `rows_max`. A one-row step of a block
-/// unit quant whose segments split a block takes the blob of 2 rows, which keeps the vec4 order.
+/// The rows of the blob of a dispatch: the step rows, at most `rows_max`. When the segments split
+/// a block, a block unit quant takes the blob of 2 rows for one row, and the blob of
+/// `rows_max - 1` rows from `rows_max` rows. Both keep the vec4 order, so no bit moves.
 pub fn blobRowsOf(quant: LinearGroup.Quant, shape: LinearGroup.Shape, segments: u32) u32 {
     std.debug.assert(shape.rows >= 1);
     std.debug.assert(segments >= 1);
 
     const rows = @min(shape.rows, LinearGroup.rows_max);
-    if (rows > 1 or !quant.stepsBlockUnits()) return rows;
+    if (!quant.stepsBlockUnits()) return rows;
+    if (rows > 1 and rows < LinearGroup.rows_max) return rows;
 
     std.debug.assert(shape.k % quant.blockValues() == 0);
     const whole_blocks = (shape.k / quant.blockValues()) % segments == 0;
-    return if (whole_blocks) 1 else 2;
+    if (whole_blocks) return rows;
+    return if (rows == 1) 2 else LinearGroup.rows_max - 1;
 }
 
 // -- helpers ----------------------------------------------------------------
@@ -851,7 +855,7 @@ fn uploadWords(ctx: *const vulkan_ctx.Context, words: []const u32, table: *Devic
 
 // -- tests ------------------------------------------------------------------
 
-test "blobRowsOf: whole blocks take the one-row blob, part blocks the blob of 2 rows" {
+test "blobRowsOf: whole blocks take the block unit blobs, part blocks the blobs beside them" {
     const Q = LinearGroup.Quant;
     const decode: LinearGroup.Shape = .{
         .k = 2048,
@@ -877,10 +881,19 @@ test "blobRowsOf: whole blocks take the one-row blob, part blocks the blob of 2 
     try std.testing.expectEqual(2, blobRowsOf(Q.q5_k_swiglu_frames, picks3, 4));
     try std.testing.expectEqual(1, blobRowsOf(Q.q6_k_frames, picks3, picks3.segments()));
 
-    // A step of more rows takes its own chunk blob.
+    // A step of 2 to 7 rows takes its own chunk blob.
     var chunk = picks3;
     chunk.rows = 5;
     try std.testing.expectEqual(5, blobRowsOf(Q.q5_k_frames, chunk, chunk.segments()));
+
+    // A prefill step takes the blob of 8 rows at whole blocks, and the blob of 7 rows when the
+    // segments split a block. The Q6_K blob of 8 rows steps vec4s at any segment count.
+    var prefill = down;
+    prefill.rows = 128;
+    try std.testing.expectEqual(8, blobRowsOf(Q.q5_k_frames, prefill, prefill.segments()));
     chunk.rows = 12;
-    try std.testing.expectEqual(LinearGroup.rows_max, blobRowsOf(Q.q4_k_swiglu_frames, chunk, 4));
+    try std.testing.expectEqual(7, blobRowsOf(Q.q5_k_frames, chunk, chunk.segments()));
+    try std.testing.expectEqual(8, blobRowsOf(Q.q4_k_swiglu_frames, chunk, 2));
+    try std.testing.expectEqual(7, blobRowsOf(Q.q5_k_swiglu_frames, chunk, 4));
+    try std.testing.expectEqual(8, blobRowsOf(Q.q6_k_frames, chunk, chunk.segments()));
 }

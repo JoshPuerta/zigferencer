@@ -266,7 +266,7 @@ test "spv_names holds an entry for every SPIR-V blob of this file" {
     try spirv.checkNames(@This(), &spv_name_list);
 }
 
-test "no one-row block unit blob reads a local at a run-time index, and a chunk blob does" {
+test "no block unit blob reads a local at a run-time index in pass 1, a vec4 chunk blob does" {
     const spirv_local = @import("spirv_local.zig");
     const gpa = std.testing.allocator;
     const unit_blobs = [_][]align(@alignOf(u32)) const u8{
@@ -278,6 +278,18 @@ test "no one-row block unit blob reads a local at a run-time index, and a chunk 
         const words = std.mem.bytesAsSlice(u32, blob);
         const none: spirv_local.LocalReads = .{ .reads = 0, .open = 0 };
         try std.testing.expectEqual(none, try spirv_local.localReads(gpa, words));
+    }
+
+    // The blob of 8 rows keeps `partial` for the store of pass 2, and its macros index it with
+    // constants in pass 1.
+    const chunk_unit_blobs = [_][]align(@alignOf(u32)) const u8{
+        &linear_q4_k_swiglu_frames_rows8_spv,
+        &linear_q5_k_swiglu_frames_rows8_spv,
+        &linear_q5_k_frames_rows8_spv,
+    };
+    for (chunk_unit_blobs) |blob| {
+        const words = std.mem.bytesAsSlice(u32, blob);
+        try std.testing.expectEqual(0, (try spirv_local.localReads(gpa, words)).open);
     }
 
     // The chunk blobs keep the row and output loops of the span body, so the count sees them.

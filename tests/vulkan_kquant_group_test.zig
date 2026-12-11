@@ -9,12 +9,14 @@
 //! `|silu'| < 1.1`, so that product scales the error of the sums whatever the outputs of a pair.
 //! The largest act does not: a pair of few acts can hold a large gate times an up near zero.
 //!
-//! Block units. The one-row blob of a Q4_K or Q5_K kernel steps the vec4s L and L + 32 of a block
-//! together, and its chunk blobs step one vec4 a lane in the order of the kernel before the block
-//! unit. A row of a step of 2 to 9 rows runs a chunk blob, and that row alone runs the one-row
-//! blob, so the bits of a row alone prove the one-row blob equal to the vec4 order. A one-row step
-//! whose k segments split a block runs the blob of 2 rows (`blobRowsOf`), and the same test holds
-//! it to the bits of the chunk blobs. The pattern
+//! Block units. The blobs of 1 and 8 rows of a Q4_K or Q5_K kernel step the vec4s L and L + 32 of
+//! a block together, and the chunk blobs of 2 to 7 rows step one vec4 a lane in the order of the
+//! kernel before the block unit. A row of a step of 2 to 7 rows runs a vec4 chunk blob, and that
+//! row alone runs the one-row blob, so the bits of a row alone prove the one-row blob equal to the
+//! vec4 order. A row of a step of 8 or more rows runs the blob of 8 rows, so the same test proves
+//! that blob equal to the one-row blob, also for the chunks of fewer than 8 pairs. When the k
+//! segments split a block, a one-row step runs the blob of 2 rows and a longer step the blob of 7
+//! rows (`blobRowsOf`), and the same test holds them to the bits of the vec4 blobs. The pattern
 //! fill gives each sub-block of a block its own scale and a min above 15, and the qh bytes of 8
 //! adjacent blocks take each of the 256 values, so each field of the decode moves an output.
 //!
@@ -515,6 +517,15 @@ fn qwen4Case(quant: Quant, k: u32, n: u32) Case {
     return .{ .quant = quant, .k = k, .n = n, .experts = 12, .rows = 9, .used = 8 };
 }
 
+/// A prefill step at the Qwen4 widths: 8 picks over 12 experts and 24 rows, so the slots hold
+/// chunks of 8 pairs and shorter chunks. Block unit quants take the pattern fill.
+fn prefillCase(quant: Quant, k: u32, n: u32) Case {
+    var case = qwen4Case(quant, k, n);
+    case.rows = 24;
+    case.fill = if (quant.stepsBlockUnits()) .patterns else .random;
+    return case;
+}
+
 /// A step of one row at the Qwen4 widths: the decode step, with the pattern fill for a block unit
 /// quant.
 fn decodeCase(quant: Quant, k: u32, n: u32, used: u32) Case {
@@ -646,11 +657,12 @@ test "K-quant frames: the f64 bound, equal bits at D = E, E / 2, 0, and the bits
     const gpa = testing.allocator;
     const Q = Quant;
     // The Qwen4 widths: gate-up 2048 to 2 x 512, down 512 to 2048, 8 picks over 12 experts, and
-    // 9 rows, so the expert of each row runs a chunk of 8 rows and a chunk of 1. Then the decode
-    // step at 8 and 3 picks: at 3 picks the rule gives the down 4 segments over 2 blocks, so the
-    // step runs the blob of 2 rows. Then the short shapes at k = 256: n = 4100 at 8 picks gives 1
-    // segment and leaves an output tail, and 3 picks give 4 segments over 1 block. The down at
-    // n = 2052 leaves an output tail at 2 segments in the one-row blob.
+    // 9 rows, so the expert of each row runs a chunk of 8 rows and a chunk of 1. Then a prefill
+    // step of 24 rows for each block unit quant. Then the decode step at 8 and 3 picks: at 3
+    // picks the rule gives the down 4 segments over 2 blocks, so the step runs the blob of 2 rows.
+    // Then the short shapes at k = 256: n = 4100 at 8 picks gives 1 segment and leaves an output
+    // tail, and 3 picks give 4 segments over 1 block. The down at n = 2052 leaves an output tail
+    // at 2 segments in the one-row blob.
     const short: Case = .{
         .quant = Q.q4_k_swiglu_frames,
         .k = 256,
@@ -666,6 +678,9 @@ test "K-quant frames: the f64 bound, equal bits at D = E, E / 2, 0, and the bits
         qwen4Case(Q.q5_k_swiglu_frames, 2048, 1024),
         qwen4Case(Q.q5_k_frames, 512, 2048),
         qwen4Case(Q.q6_k_frames, 512, 2048),
+        prefillCase(Q.q4_k_swiglu_frames, 2048, 1024),
+        prefillCase(Q.q5_k_swiglu_frames, 2048, 1024),
+        prefillCase(Q.q5_k_frames, 512, 2048),
         decodeCase(Q.q4_k_swiglu_frames, 2048, 1024, 8),
         decodeCase(Q.q5_k_swiglu_frames, 2048, 1024, 8),
         decodeCase(Q.q5_k_frames, 512, 2048, 8),
@@ -712,7 +727,8 @@ test "K-quant frames: each row count from 1 to rows_max + 1 keeps the bound and 
         var worst: f64 = 0;
         var rows: u32 = 1;
         while (rows <= LinearGroup.rows_max + 1) : (rows += 1) {
-            // Few experts and 3 picks, so an expert holds pairs of many rows.
+            // Few experts and 3 picks, so an expert holds pairs of many rows. The 4 segments split
+            // the 2 blocks, so a block unit quant runs the blob of 7 rows from 8 rows.
             const case: Case = .{
                 .quant = quant,
                 .k = 512,

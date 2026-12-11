@@ -32,8 +32,11 @@
 //
 //   The one-row blob steps block units with the main of `block_unit_body.glsl`: lane L owns the
 //   units L, L + 32, ... of its segment, and unit u holds vec4 64 (u / 32) + u % 32 and the vec4
-//   32 after it. The host runs this blob only when each segment holds whole blocks
-//   (`blobRowsOf`), so the lane adds the same vec4s in the same order as the chunk blobs.
+//   32 after it. The blob of 8 rows steps the same units with the main of
+//   `block_unit_chunk_body.glsl`. For each unit it decodes each output, then runs the 8 chunk
+//   rows for vec4 L, then the 8 chunk rows for vec4 L + 32. A guard skips the row trips past the
+//   pairs of the chunk. The host runs these two blobs only when each segment holds whole blocks
+//   (`blobRowsOf`), so the lane adds the same vec4s in the same order as the other chunk blobs.
 //
 // Memory
 //   LDS: the lines of `span_body.glsl` and the pairs of a chunk.
@@ -46,9 +49,9 @@
 //   reads 16 adjacent qs words (each for 2 lanes), the head word, and the scale words of 4
 //   sub-blocks. Eight adjacent lanes share one scale and one min.
 //   Tails: an output past n reads the codes of output n - 1 and writes nothing.
-//   The one-row blob loads the head word and the 3 scale words once for the two vec4s of a block
-//   unit. Byte L / 8 of each scale word gives the scales and the mins of both sub-blocks, so the
-//   decode has no branch and no local vector at a run-time index.
+//   The blobs of 1 and 8 rows load the head word and the 3 scale words once for the two vec4s of a
+//   block unit. Byte L / 8 of each scale word gives the scales and the mins of both sub-blocks, so
+//   the decode has no branch and no local vector at a run-time index.
 //
 // Numerics
 //   Tolerance: `LinearGroup.Quant.q4_k_swiglu_frames` declares `.relative = 1e-6` against SwiGLU
@@ -70,7 +73,8 @@
 //
 // Defines
 //   GRID_X, OUTPUTS, ROWS, INPUT_F32  as `linear_q2_0_span.comp`, OUTPUTS must be 4. ROWS = 1
-//              includes `block_unit_body.glsl`, and ROWS > 1 includes `span_body.glsl`.
+//              includes `block_unit_body.glsl`, ROWS = 8 includes `block_unit_chunk_body.glsl`,
+//              and ROWS 2 to 7 include `span_body.glsl`.
 //   SWIGLU     the store applies SwiGLU to the gate and up pair of each output
 //   FRAMES     the frame form of `span_body.glsl`, the only form of the build
 
@@ -141,7 +145,7 @@ uint paired_row(uint j) {
     return o < 2u ? 2u * w + o : params.n / 2u + 2u * w + (o - 2u);
 }
 
-#if ROWS == 1
+#if ROWS == 1 || ROWS == 8
 // The scale and the min of sub-blocks j and j + 4 from byte j of the scale words s1, s2, s3, at
 // shift = 8 j: (sc(j), m(j), sc(j + 4), m(j + 4)).
 uvec4 column_fields(uint s1, uint s2, uint s3, int shift) {
@@ -270,6 +274,79 @@ float swiglu(float gate, float up) {
     UNIT_OUTPUT(1, TIER) \
     UNIT_OUTPUT(2, TIER) \
     UNIT_OUTPUT(3, TIER)
+#elif ROWS == 8
+// A block unit is the pair of vec4 L and vec4 L + 32 of one block.
+#define SPAN_UNITS (vecs / 2u)
+
+// The block row of output o of the group. An output past n reads the row of output n - 1.
+#define WEIGHT_ROW(o) (SPAN_FRAME * params.n + paired_row(min(j0 + uint(o), params.n - 1u)))
+
+// The head and the scale column of block unit u for output o.
+#define UNIT_HEAD(o, TIER) \
+    uint base_##o = (WEIGHT_ROW(o) * blocks + unit_block) * BLOCK_WORDS; \
+    vec2 head_##o = unpackHalf2x16(gate_up_##TIER.data[base_##o]); \
+    uvec4 fields_##o = column_fields( \
+        gate_up_##TIER.data[base_##o + 1u], \
+        gate_up_##TIER.data[base_##o + 2u], \
+        gate_up_##TIER.data[base_##o + 3u], \
+        8 * unit_sub); \
+    float scale_lo_##o = exact_product(head_##o.x, fields_##o.x); \
+    float offset_lo_##o = exact_product(head_##o.y, fields_##o.y); \
+    float scale_hi_##o = exact_product(head_##o.x, fields_##o.z); \
+    float offset_hi_##o = exact_product(head_##o.y, fields_##o.w);
+
+// The codes of output o for one vec4 of the unit: qs word `unit_qs + QS_OFF`.
+#define UNIT_CODES(o, QS_OFF, TIER) \
+    vec4 codes_##o = codes_at(gate_up_##TIER.data[base_##o + unit_qs + QS_OFF], unit_nib);
+
+// The term of output o in chunk row r for the vec4 HALF of the unit.
+#define UNIT_TERM(r, o, HALF) \
+    partial[r][o] = add_term(partial[r][o], scale_##HALF##_##o, code_dot4(codes_##o, a), \
+        offset_##HALF##_##o, a_sum);
+
+// Chunk row r of the vec4 VEC: its input, then the term of each output. A row past the pairs of
+// the slot holds no pair, so the guard skips it.
+#define UNIT_ROW(r, HALF, VEC) \
+    if (uint(r) < chunk_rows) { \
+        vec4 a = input_buf.data[SPAN_ROW(r) + VEC]; \
+        float a_sum = input_sum4(a); \
+        UNIT_TERM(r, 0, HALF) \
+        UNIT_TERM(r, 1, HALF) \
+        UNIT_TERM(r, 2, HALF) \
+        UNIT_TERM(r, 3, HALF) \
+    }
+
+// One vec4 of the unit: the codes of each output, then the 8 chunk rows.
+#define UNIT_HALF(HALF, VEC, QS_OFF, TIER) \
+    { \
+        UNIT_CODES(0, QS_OFF, TIER) \
+        UNIT_CODES(1, QS_OFF, TIER) \
+        UNIT_CODES(2, QS_OFF, TIER) \
+        UNIT_CODES(3, QS_OFF, TIER) \
+        UNIT_ROW(0, HALF, VEC) \
+        UNIT_ROW(1, HALF, VEC) \
+        UNIT_ROW(2, HALF, VEC) \
+        UNIT_ROW(3, HALF, VEC) \
+        UNIT_ROW(4, HALF, VEC) \
+        UNIT_ROW(5, HALF, VEC) \
+        UNIT_ROW(6, HALF, VEC) \
+        UNIT_ROW(7, HALF, VEC) \
+    }
+
+// Block unit u: the decode of each output, then vec4 L, then vec4 L + 32.
+#define SPAN_UNIT(u, TIER) \
+    uint unit_block = u / 32u; \
+    uint unit_lane = u % 32u; \
+    uint unit_vec = 64u * unit_block + unit_lane; \
+    uint unit_qs = 4u + 8u * (unit_lane / 16u) + unit_lane % 8u; \
+    int unit_sub = int(unit_lane / 8u); \
+    int unit_nib = unit_sub % 2; \
+    UNIT_HEAD(0, TIER) \
+    UNIT_HEAD(1, TIER) \
+    UNIT_HEAD(2, TIER) \
+    UNIT_HEAD(3, TIER) \
+    UNIT_HALF(lo, unit_vec, 0u, TIER) \
+    UNIT_HALF(hi, unit_vec + 32u, 16u, TIER)
 #else
 #define SPAN_UNITS vecs
 
@@ -317,6 +394,8 @@ float swiglu(float gate, float up) {
 
 #if ROWS == 1
 #include "block_unit_body.glsl"
+#elif ROWS == 8
+#include "block_unit_chunk_body.glsl"
 #else
 #include "span_body.glsl"
 #endif

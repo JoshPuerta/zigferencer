@@ -4,7 +4,7 @@
 // What
 //   A K-quant kernel declares its bindings, its push constants, and the four hooks of
 //   `span_body.glsl`, then includes this file in its one-row blob. SPAN_UNIT decodes one block
-//   unit: the input vec4s L and L + 32 of one block, L < 32. The chunk blobs of 2 to 8 rows
+//   unit: the input vec4s L and L + 32 of one block, L < 32. The chunk blobs of 2 to 7 rows
 //   include `span_body.glsl` and step one vec4 a lane.
 //
 // Math

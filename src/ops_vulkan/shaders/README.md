@@ -33,6 +33,7 @@ that kernels include.
 | `linear_q2_0_span.comp` | The Q2_0 matvec of 1 to 8 rows in one dispatch: each wave owns 4 outputs over a span of code words. |
 | `span_body.glsl` | The include file with the shared main of the span kernels: the lane map, the k segments, the rows, and the tree. With `GROUPED`, the group slots of a step. With `FRAMES`, the frame lookup of a group slot and one pass 1 loop for each tier. |
 | `block_unit_body.glsl` | The include file with the main of the one-row blob of `linear_q4_k_group` and `linear_q5_k_group`. Its decode steps a block unit, the vec4s `L` and `L + 32` of one block, and macros write out each output, so the blob holds no local array. A row has the bits of the chunk blobs, which include `span_body.glsl`. The host runs it only when each k segment holds whole blocks. |
+| `block_unit_chunk_body.glsl` | The include file with the main of the blob of 8 rows of `linear_q4_k_group` and `linear_q5_k_group`. Its decode steps block units as `block_unit_body.glsl` does, and a guard skips the row trips past the pairs of a chunk. The chunk loads the input row of each chunk row once. A row has the bits of the one-row blob. The host runs it only when each k segment holds whole blocks. |
 | `linear_iq2_xxs_group.comp` | The IQ2_XXS expert gate-up over the pairs of a step, grouped by expert. With `SITU`, SiTU in the store. |
 | `linear_iq2_xxs_q8.comp` | The expert gate-up of `-Dmatmul-input=q8`: the input of each row as 8-bit values with one scale per 32, and two packed 4 x 8-bit dot products for each grid entry. Its raw outputs equal `linearIq2XxsQ8` of `src/ops/q8_input.zig` bit for bit. With `SITU`, SiTU in the store. |
 | `q8_quantize.glsl` | The include file with the q8 epilogue: a kernel copies its output row to shared memory, and the file writes the 8-bit values and the scale of each block of 32. `inkling_mix` and `inkling_control` include it with `Q8` in a q8 build. |
@@ -151,8 +152,8 @@ rows share one cache and differ by causal `t_len`. In `attention_multi_stream` t
   block, so one source fixes the order of its operations. `span_body.glsl` is the span skeleton of
   the Q2_0, Q6_K, and grouped linears. A kernel gives it four hooks, `SPAN_SETUP`, `SPAN_UNITS`,
   `SPAN_UNIT(u)`, and `SPAN_STORE(g, r, o)`, as macros, so the kernel keeps the token stream of its
-  own `main`. `block_unit_body.glsl` takes the same hooks for the one-row blob of the Q4_K and Q5_K
-  kernels. `attention_split_body.glsl` is the main of the split pass. The `includes` column of the
+  own `main`. `block_unit_body.glsl` and `block_unit_chunk_body.glsl` take the same hooks for the blobs
+  of one row and of 8 rows of the Q4_K and Q5_K kernels. `attention_split_body.glsl` is the main of the split pass. The `includes` column of the
   `vulkan_shaders` table names the files that an entry includes, and the build compiles the entry
   again when one of them changes. `tools/shader_lint.zig` reads a `.glsl` file with the rules of a
   kernel.

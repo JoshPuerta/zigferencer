@@ -66,6 +66,7 @@ const naive = zigferencer.ops;
 const rate_mod = @import("gpu_selftest_rate.zig");
 const gpu_selftest_roof = @import("gpu_selftest_roof.zig");
 const gpu_selftest_kq = @import("gpu_selftest_kq.zig");
+const gpu_selftest_kq_chunk = @import("gpu_selftest_kq_chunk.zig");
 // These imports resolve to `void` on a CPU build, so the file still compiles there.
 const vk = if (build_options.use_vulkan) @import("vulkan") else void;
 const vulkan_ctx = if (build_options.use_vulkan) zigferencer.vulkan_ctx else void;
@@ -183,7 +184,7 @@ comptime {
 pub const Options = struct {
     repeat: u32,
     seed: u64,
-    /// The study that runs in place of the check: `q2down` or `kq`.
+    /// The study that runs in place of the check: `q2down`, `kq`, or `kqchunk`.
     study: ?[]const u8 = null,
     /// Write the ISA of the study blobs to this directory, and run no dispatch. With no study,
     /// write the ISA of the production blobs.
@@ -746,9 +747,11 @@ pub fn moeCheck(ctx: context.Context, opts: Options) !void {
     }
 
     const kq = if (opts.study) |name| std.mem.eql(u8, name, "kq") else false;
+    const kq_chunk = if (opts.study) |name| std.mem.eql(u8, name, "kqchunk") else false;
     if (opts.study) |name| {
-        if (!kq and !std.mem.eql(u8, name, "q2down")) {
-            return args.fail(ctx.io, "unknown study '{s}' (expected q2down or kq)", .{name});
+        if (!kq and !kq_chunk and !std.mem.eql(u8, name, "q2down")) {
+            const text = "unknown study '{s}' (expected q2down, kq, or kqchunk)";
+            return args.fail(ctx.io, text, .{name});
         }
     }
     if (opts.chain > rate_mod.chain_max) {
@@ -767,6 +770,7 @@ pub fn moeCheck(ctx: context.Context, opts: Options) !void {
     if (opts.dump_isa) |dir_path| {
         if (opts.study == null) return dumpProduction(ctx, ctxp, dir_path);
         if (kq) return gpu_selftest_kq.dump(ctx, ctxp, dir_path);
+        if (kq_chunk) return gpu_selftest_kq_chunk.dump(ctx, ctxp, dir_path);
         return dumpQ2Down(ctx, ctxp, dir_path);
     }
 
@@ -786,6 +790,8 @@ pub fn moeCheck(ctx: context.Context, opts: Options) !void {
     var bad: u32 = 0;
     if (kq) {
         bad += try gpu_selftest_kq.run(ctx, ctxp, rate, opts);
+    } else if (kq_chunk) {
+        bad += try gpu_selftest_kq_chunk.run(ctx, ctxp, rate, opts);
     } else if (opts.study != null) {
         bad += try runQ2Down(ctx, ctxp, rate, opts);
     } else {
@@ -881,7 +887,9 @@ pub fn pickMargin(keys: []const f32, k: u32, scratch: []f32) f32 {
     return scratch[k - 1] - scratch[k];
 }
 
-/// The largest error of the checked outputs of `pairs` pairs against their f64 sums.
+/// The largest error of the checked outputs of `pairs` pairs against their f64 sums. Past the
+/// first `alone_rows` rows, a SwiGLU output counts only its error past the floor of
+/// `swigluPastFloor`.
 pub fn exactError(
     linear: Linear,
     host: []const u8,
@@ -895,6 +903,9 @@ pub fn exactError(
     std.debug.assert(pairs >= 1);
     std.debug.assert(pairs <= ids.len);
     std.debug.assert(words.len >= @as(usize, pairs) * pw);
+    const swiglu = linear.kind == .q4_k_swiglu or linear.kind == .q5_k_swiglu;
+    // More rows reach more gates far below 0, where the f32 `exp` overflows and the result is 0.
+    const floored = swiglu and pairs > alone_rows * used;
     var rel_max: f64 = 0;
     for (0..pairs) |p| {
         const in_row = if (linear.gateUp()) p / used else p;
@@ -909,7 +920,8 @@ pub fn exactError(
             const want = if (linear.gateUp()) activationExact(linear.kind, sum, up) else sum;
             const got: f32 = @bitCast(words[p * pw + c]);
             scale_max = @max(scale_max, @abs(want));
-            err_max = @max(err_max, @abs(@as(f64, got) - want));
+            const err = if (floored) swigluPastFloor(sum, up, got) else @abs(@as(f64, got) - want);
+            err_max = @max(err_max, err);
         }
         if (scale_max > 0) {
             rel_max = @max(rel_max, err_max / scale_max);
@@ -1062,6 +1074,18 @@ fn quantOf(kind: Kind) kernels.LinearGroup.Quant {
 /// The activation of a gate and up pair of `kind` in f64.
 fn activationExact(kind: Kind, gate: f64, up: f64) f64 {
     return if (kind == .iq2_xxs_situ) situExact(gate, up) else swigluExact(gate, up);
+}
+
+/// The error of `got` against the exact SwiGLU of `gate` and `up`, less the error of the f32
+/// SwiGLU of the rounded gate and up. No f32 result can be nearer than that floor. The f32 steps
+/// follow the order of `swiglu` of the blobs.
+fn swigluPastFloor(gate: f64, up: f64, got: f32) f64 {
+    const want = swigluExact(gate, up);
+    const g: f32 = @floatCast(gate);
+    const u: f32 = @floatCast(up);
+    const act = g / (1 + @exp(-g)) * u;
+    const floor = @abs(@as(f64, act) - want);
+    return @max(0, @abs(@as(f64, got) - want) - floor);
 }
 
 /// The f64 sum of output row j of expert e over one input row.
@@ -1804,6 +1828,26 @@ fn runTopK(ctx: context.Context, ctxp: *const vulkan_ctx.Context, seed: u64) !u3
 }
 
 // -- tests ------------------------------------------------------------------
+
+test "swigluPastFloor: an f32 exp overflow counts no error, an error past the rounding counts" {
+    // A gate and up of a 128-row Q4_K step: the exact value is near 6e-37, and the f32 SwiGLU is
+    // 0 because exp(92.9) overflows f32.
+    const deep_gate: f64 = -92.89768;
+    const deep_up: f64 = -148.7486;
+    const deep_want = swigluExact(deep_gate, deep_up);
+    try std.testing.expect(deep_want > 1e-37 and deep_want < 1e-36);
+    try std.testing.expectEqual(@as(f64, 0), swigluPastFloor(deep_gate, deep_up, 0));
+    try std.testing.expectEqual(@as(f64, 0), swigluPastFloor(deep_gate, deep_up, -0.0));
+
+    // A gate near 1 rounds well in f32, so an error of 4e-3 stays.
+    const gate: f64 = 0.9745283;
+    const up: f64 = -136.4702;
+    const want = swigluExact(gate, up);
+    const got: f32 = @floatCast(want + 4e-3);
+    const past = swigluPastFloor(gate, up, got);
+    try std.testing.expectApproxEqAbs(@as(f64, 4e-3), past, 1e-4);
+    try std.testing.expect(past <= @abs(@as(f64, got) - want));
+}
 
 test "pickMargin: the gap between pick k and pick k + 1 of the sorted keys" {
     const keys = [_]f32{ 0.5, 0.9, 0.1, 0.7, 0.75 };

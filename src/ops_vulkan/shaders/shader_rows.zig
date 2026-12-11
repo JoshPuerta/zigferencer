@@ -20,9 +20,13 @@ pub const frames_define = "FRAMES";
 /// The shared main of the span kernels. Each span kernel includes it.
 pub const span_includes = [_][]const u8{"span_body.glsl"};
 
-/// The mains of a block unit kernel: its one-row blob includes the block unit body, and its chunk
-/// blobs include the span body.
-pub const block_unit_includes = [_][]const u8{ "span_body.glsl", "block_unit_body.glsl" };
+/// The mains of a block unit kernel: its blob of one row includes the block unit body, its blob of
+/// 8 rows the block unit chunk body, and its other chunk blobs the span body.
+pub const block_unit_includes = [_][]const u8{
+    "span_body.glsl",
+    "block_unit_body.glsl",
+    "block_unit_chunk_body.glsl",
+};
 
 /// The router bounds of the MoE kernels. They size the LDS arrays, and the wrappers refuse a
 /// larger router or step.

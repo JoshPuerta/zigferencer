@@ -57,9 +57,11 @@ const Flags = struct {
         \\the K-quant expert linears of Qwen4-35B-A3B at a decode step and a
         \\prefill chunk, the router forms, and the router picks, and prints their
         \\rates. moe --study q2down runs the study forms of the grouped Q2_0 down
-        \\in place of the check, and moe --study kq the study forms of the Q4_K
-        \\gate-up of Qwen4-35B-A3B. gated times chains of the gated residual epilogues
-        \\of Qwen4-35B-A3B and checks them against the CPU epilogue, and gated
+        \\in place of the check, moe --study kq the study forms of the Q4_K
+        \\gate-up of Qwen4-35B-A3B, and moe --study kqchunk the production 8-row
+        \\chunk blobs of its K-quant expert linears. gated times chains of
+        \\the gated residual epilogues of Qwen4-35B-A3B and checks them against the
+        \\CPU epilogue, and gated
         \\--study e0 runs the study forms of the epilogues and of the top k. attn
         \\and matmul read no flag, and gdn reads --chain and --repeat. gdn --study
         \\g1 runs the study forms of the Qwen4 GDN step in place of the check.
@@ -82,7 +84,8 @@ const Flags = struct {
         .dump_isa = args.Doc{
             .text = "roof, moe, gdn, gated: write the statistics and the driver ISA of\n" ++
                 "each kernel to DIR/roof-<kernel>.txt, DIR/q2down-<form>.txt with\n" ++
-                "--study q2down, DIR/kq-<form>.txt with --study kq, or\n" ++
+                "--study q2down, DIR/kq-<form>.txt with --study kq,\n" ++
+                "DIR/kqchunk-<kernel>-prod.txt with --study kqchunk, or\n" ++
                 "DIR/prod-<blob>.txt with no study, and run no dispatch. gdn:\n" ++
                 "DIR/gdn-<blob>.txt with no study, DIR/g1-<form>.txt with --study g1.\n" ++
                 "gated: with --study e0,\n" ++
@@ -91,7 +94,7 @@ const Flags = struct {
         },
         .study = args.Doc{
             .text = "moe, gdn, gated: run the study NAME in place of the check\n" ++
-                "(moe: q2down, kq. gdn: g1. gated: e0)",
+                "(moe: q2down, kq, kqchunk. gdn: g1. gated: e0)",
             .value = "NAME",
         },
         .chain = args.Doc{

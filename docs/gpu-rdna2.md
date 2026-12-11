@@ -309,8 +309,13 @@ How the kernels use this:
   with macros, so the blob holds no local array. On the native driver, the chain line of
   `gpu-selftest moe --study kq` measured this form of the Q4_K gate-up at 30.1 us against
   185.3 us for the vec4 form, with 112 VGPRs against 232 and no scratch memory against 976
-  bytes. The chunk blobs of 2 to 8 rows keep the vec4 step, and a row has the same bits in
-  each blob. A one-row step whose k segments split a block runs the blob of 2 rows. A Q6_K block splits into its planes, as for the head. `linear_q4_k_group` and
+  bytes. The chunk blob of 8 rows steps block units too, and a guard skips the row trips past
+  the pairs of a chunk (`block_unit_chunk_body.glsl`). On the native driver, a chain of the Q4_K
+  gate-up at a 128-row step measured this form at 2454.3 us against 4468.4 us for the vec4 form.
+  The chunk blobs of 2 to 7 rows keep the vec4
+  step, and a row has the same bits in each blob. When the k segments split a block, a one-row
+  step runs the blob of 2 rows, and a step of 8 or more rows runs the blob of 7 rows. A Q6_K
+  block splits into its planes, as for the head. `linear_q4_k_group` and
   `linear_q5_k_group` read the gate rows and then the up rows of an expert as one matrix and
   store `silu(gate) * up`, so the routed experts need no SwiGLU dispatch.
 - `linear_iq2_xxs_q8`, the gate-up of `-Dmatmul-input=q8`, gives lane `L` the grid entries `L`,
