@@ -239,6 +239,19 @@ const vulkan_shaders = [_]ShaderRow{
         .includes = &attention_split_includes,
     },
     .variant("attention_merge_rel", "attention_merge", &attention_merge_rel_defines),
+    // The sparse attention form reads the KV through a selection list.
+    .{
+        .name = "attention_split_select",
+        .source = "attention_split",
+        .defines = &(attention_split_defines ++ [_][]const u8{"SELECT"}),
+        .includes = &attention_split_includes,
+    },
+    .{
+        .name = "attention_split_select_f16",
+        .source = "attention_split",
+        .defines = &(attention_split_f16_defines ++ [_][]const u8{"SELECT"}),
+        .includes = &attention_split_includes,
+    },
 } ++ spanFamily("linear_q2_0_group", "linear_q2_0_span", &.{"GROUPED"}) ++
     spanFamily("linear_iq4_nl_group", "linear_iq4_nl_group", &.{}) ++
     spanFamily("linear_iq2_xxs_group", "linear_iq2_xxs_group", &.{}) ++

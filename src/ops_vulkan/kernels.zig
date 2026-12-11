@@ -124,6 +124,7 @@ pub const RopeMultiBatch = rope.RopeMultiBatch;
 // The attention kernels, the attention kernel set, and the KV commit.
 pub const Attention = attention.Attention;
 pub const AttentionSplit = attention.AttentionSplit;
+pub const AttentionSelect = attention.AttentionSelect;
 pub const AttnOrderClass = attention.AttnOrderClass;
 pub const AttnShape = attention.AttnShape;
 pub const SplitAttnKernels = attention.SplitAttnKernels;

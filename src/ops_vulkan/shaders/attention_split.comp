@@ -20,6 +20,9 @@
 //   rounding, and the merge fixes the order. REL_BIAS moves the positions, the splits, and the
 //   scores, as the header of `attention_split_body.glsl` states.
 //
+//   SELECT: walk entry t reads KV row G * list[list_base + t / G] + t % G, with G = group. The
+//   full list 0, 1, 2, ... reads the dense rows in the dense order, and gives the dense bits.
+//
 // Schedule
 //   grid       (n_kv_heads * qgroups, n_splits, 1). Under REL_BIAS: (.., max splits, n_rows).
 //   workgroup  64 lanes. Workgroup (x, j) serves split j and one run of n_q query heads.
@@ -73,6 +76,7 @@
 //   2     readonly   KV_ELEM  v_cache[N_STREAMS * stream_stride_elems]
 //   3     writeonly  f32      partials[rows * n_heads * max_splits * (head_dim + 2)]
 //   4     readonly   uvec4    rows[n_rows]    REL_BIAS only: slot, position, tau, 0
+//   4     readonly   uint     list[]          SELECT only: the lists. Push: group, list_base
 //   5     readonly   f32      r[]             REL_BIAS only: rank row of head h at h * rank
 //   6     readonly   f32      sink[]          REL_BIAS only: sink logit of head h at h
 //   7     readonly   f32      rel[extent * rank]   REL_BIAS only
@@ -90,9 +94,9 @@
 //   ATTN_QUERIES  query heads of one workgroup, from `limits.attn_split_queries`, 1 to 8
 //   KV_F16        set for the f16 blob. Only the K and V storage type moves, and the loads widen
 //                 to float at the read. A uvec4 wide load holds 8 halves, a vec4 holds 4 floats.
-//   REL_BIAS      the Inkling form, with REL_SPLITS_MAX and REL_SPLIT_MIN from
-//                 `limits.attn_rel_splits_max` and `attn_rel_split_min`, and REL_RANK_MAX from
-//                 `limits.rel_bias_rank_max`
+//   REL_BIAS      the Inkling form, with REL_SPLITS_MAX, REL_SPLIT_MIN, and REL_RANK_MAX from
+//                 `limits.attn_rel_splits_max`, `attn_rel_split_min`, and `rel_bias_rank_max`
+//   SELECT        the sparse form. Only the KV row of a walk entry moves, no float operation
 
 #version 450
 
@@ -199,7 +203,11 @@
     uint r = rec0 + (i) * rec_stride + d0; \
     part_buf.data[r] = x0; part_buf.data[r + 1u] = x1; }
 #define W1(i, x0) if (n_q > (i)) { part_buf.data[rec0 + (i) * rec_stride + d0] = x0; }
+#ifdef SELECT
+#define KV_ROW(t) selectRow(t0 + (t))
+#else
 #define KV_ROW(t) (t0 + (t))
+#endif
 #define SPLIT_PAST_ROW (t0 >= params.t_len)
 #endif
 
@@ -217,6 +225,9 @@
 #endif
 #if (ATTN_QUERIES < 1) || (ATTN_QUERIES > 8)
 #error "ATTN_QUERIES must be 1 to 8, one named register set per query"
+#endif
+#if defined(SELECT) && defined(REL_BIAS)
+#error "SELECT and REL_BIAS are two forms of the pass, so a blob takes one of them"
 #endif
 #ifdef REL_BIAS
 #if !defined(REL_SPLITS_MAX) || !defined(REL_SPLIT_MIN) || !defined(REL_RANK_MAX)
@@ -242,6 +253,12 @@ layout(std430, set = 0, binding = 2) readonly buffer VBuf {
 layout(std430, set = 0, binding = 3) writeonly buffer PartBuf {
     float data[];
 } part_buf;
+
+#ifdef SELECT
+layout(std430, set = 0, binding = 4) readonly buffer ListBuf {
+    uint data[];
+} list_buf;
+#endif
 
 #ifdef REL_BIAS
 layout(std430, set = 0, binding = 4) readonly buffer RowsBuf {
@@ -289,6 +306,10 @@ layout(push_constant) uniform Params {
     uint kv_stream_base;
     uint scratch_row;
     uint max_splits;
+#ifdef SELECT
+    uint group;
+    uint list_base;
+#endif
 } params;
 #endif
 
@@ -331,6 +352,13 @@ float relBias(uint qi, uint dist) {
 
     precise float entry = acc - t_lds[qi];
     return entry;
+}
+#endif
+
+#ifdef SELECT
+// `indexer.position` on the host computes the same row.
+uint selectRow(uint t) {
+    return params.group * list_buf.data[params.list_base + t / params.group] + t % params.group;
 }
 #endif
 

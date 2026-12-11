@@ -27,6 +27,7 @@
 
 const std = @import("std");
 const attn_split = @import("../../core/attn_split.zig");
+const indexer = @import("../../ops/indexer.zig");
 const limits = @import("../../core/limits.zig");
 const layer_op = @import("../../core/layer_op.zig");
 const prop = @import("../../core/utils/prop.zig");
@@ -46,6 +47,36 @@ pub fn planStep(rows: []const step_row.StepRow, max_splits: u32) attn_split.Attn
     var sites: [attn_split.max_plan_rows]attn_split.RowSite = undefined;
     for (rows, sites[0..rows.len]) |r, *site| {
         site.* = .{ .slot = r.slot, .t_len = r.pos + 1 };
+    }
+
+    const plan = attn_split.planRows(sites[0..rows.len], max_splits);
+    assert(plan.resident_count + plan.split_count == rows.len);
+    return plan;
+}
+
+/// The plan of a step with the sparse attention of `shape`. Row `i` at count `c = pos + 1` past the
+/// dense bound reads `shape.selLen(c)` positions through its list, and `select[i]` receives c.
+/// Every other row reads its c positions, and `select[i]` receives 0.
+pub fn planSelect(
+    rows: []const step_row.StepRow,
+    shape: indexer.Shape,
+    max_splits: u32,
+    select: []u32,
+) attn_split.AttnPlan {
+    shape.assertValid();
+    assert(rows.len >= 1);
+    assert(rows.len <= attn_split.max_plan_rows);
+    assert(select.len == rows.len);
+
+    var sites: [attn_split.max_plan_rows]attn_split.RowSite = undefined;
+    for (rows, sites[0..rows.len], select) |r, *site, *positions| {
+        const c = r.pos + 1;
+        const sparse = !shape.isDense(c);
+        positions.* = if (sparse) c else 0;
+        site.* = .{ .slot = r.slot, .t_len = if (sparse) shape.selLen(c) else c };
+        // A selection holds a budget of positions, more than one split, so a row that reads a
+        // list never takes a resident kernel.
+        if (sparse) assert(attn_split.usesSplit(site.t_len));
     }
 
     const plan = attn_split.planRows(sites[0..rows.len], max_splits);
@@ -454,6 +485,35 @@ test "recordPrefill: one resident run for the prefix, then the split groups, eve
         prop.genTrial(void),
         checkRecordPrefill,
     );
+}
+
+test "planSelect: a row past the dense bound reads its selected length, every other row its count" {
+    const shape: indexer.Shape = .{ .heads = 4, .key_width = 128, .budget = 2 * S, .group = 4 };
+    const bound = shape.denseMax();
+    const counts = [_]u32{ 1, S, S + 1, bound, bound + 1, bound + 2, 3 * bound, 4 * bound + 4 };
+    var rows: [counts.len]step_row.StepRow = undefined;
+    for (&rows, counts, 0..) |*r, c, i| {
+        r.* = .{ .slot = @intCast(i), .token = 0, .pos = c - 1, .want_logits = false };
+    }
+
+    var select: [counts.len]u32 = undefined;
+    const plan = planSelect(&rows, shape, attn_split.splitCount(4 * bound + 4), &select);
+    for (counts, select) |c, positions| {
+        try testing.expectEqual(if (c > bound) c else 0, positions);
+    }
+
+    for (plan.residentRows()) |r| {
+        try testing.expectEqual(counts[r.row], r.t_len);
+        try testing.expectEqual(@as(u32, 0), select[r.row]);
+    }
+
+    for (plan.splitRows()) |r| {
+        const c = counts[r.row];
+        try testing.expectEqual(r.row, r.slot);
+        try testing.expectEqual(if (c > bound) shape.selLen(c) else c, r.t_len);
+    }
+
+    try testing.expectEqual(@as(u32, 2), plan.resident_count);
 }
 
 test "record: a decode row past one split records its split, a barrier, a mark, its merge" {

@@ -33,6 +33,8 @@ const ordered_blobs = [_][]const u8{
     "gdn_decode_heads2",
     "gdn_decode_grouped_heads3",
     "study_index_score",
+    "attention_split_select",
+    "attention_split_select_f16",
 };
 
 /// The families of one blob per row count. A blob joins the rule when its name starts with a
@@ -867,6 +869,18 @@ pub const attention_merge_rel_spv: [
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("attention_merge_rel.spv").*;
 
+pub const attention_split_select_spv: [
+    @embedFile(
+        "attention_split_select.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("attention_split_select.spv").*;
+
+pub const attention_split_select_f16_spv: [
+    @embedFile(
+        "attention_split_select_f16.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("attention_split_select_f16.spv").*;
+
 pub const study_q2_down_rows_named_spv: [
     @embedFile(
         "study_q2_down_rows_named.spv",
@@ -1184,6 +1198,8 @@ const base_spv_names = [_]SpvName{
     .{ .code = &attention_split_rel_spv, .name = "attention_split_rel" },
     .{ .code = &attention_split_rel_f16_spv, .name = "attention_split_rel_f16" },
     .{ .code = &attention_merge_rel_spv, .name = "attention_merge_rel" },
+    .{ .code = &attention_split_select_spv, .name = "attention_split_select" },
+    .{ .code = &attention_split_select_f16_spv, .name = "attention_split_select_f16" },
     .{ .code = &study_q2_down_rows_named_spv, .name = "study_q2_down_rows_named" },
     .{ .code = &study_q2_down_all_named_spv, .name = "study_q2_down_all_named" },
     .{ .code = &study_q2_down_late_levels_spv, .name = "study_q2_down_late_levels" },

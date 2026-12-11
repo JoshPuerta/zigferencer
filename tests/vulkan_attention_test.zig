@@ -1749,6 +1749,457 @@ fn runMultiStreamChecks() !void {
     }
 }
 
+// -- selection fixtures -----------------------------------------------------
+
+const indexer = zigferencer.indexer;
+const AttentionSelect = zigferencer.ops_vulkan.AttentionSelect;
+
+/// The positions of one group, the group of the Qwen4 card.
+const select_group: u32 = 4;
+
+/// The list entries of one step row: the full list of the deepest stream.
+const list_stride: u32 = stream_window / select_group;
+
+/// The indexer of the sparse rows. Its budget holds two splits, so a sparse row takes the split
+/// passes, and its dense bound sits past one split.
+const select_shape: indexer.Shape = .{
+    .heads = 4,
+    .key_width = 128,
+    .budget = 2 * split_len,
+    .group = select_group,
+};
+
+/// The counts of the full-list rows: each remainder modulo the group, one split and past it.
+const full_counts = [_]u32{ split_len + 1, split_len + 3, 2 * split_len + 4, deep_depth };
+
+/// The counts of the four step rows of the sparse case: a row at the dense bound plus one with
+/// no open group, a row with an open group, a resident dense row, and the deepest row.
+const sparse_counts = [n_streams]u32{ 2 * split_len + 4, 1203, 100, deep_depth };
+
+comptime {
+    std.debug.assert(stream_window % select_group == 0);
+    std.debug.assert(select_shape.denseMax() < sparse_counts[0]);
+    std.debug.assert(!zigferencer.attn_split.usesSplit(sparse_counts[2]));
+    for (full_counts) |c| {
+        std.debug.assert(c < stream_window);
+    }
+}
+
+/// The split passes of both forms on the streams of `StreamRig`, with the select set and the list
+/// buffer that it binds.
+const SelectRig = struct {
+    base: StreamRig,
+    select: AttentionSelect,
+    select_set: OneShot,
+    list: HostBuffer,
+
+    fn init(ctx: *const Context, kv: zigferencer.dtype.KvDtype) !SelectRig {
+        var base: StreamRig = try .init(ctx, kv);
+        errdefer base.deinit();
+
+        var select = try AttentionSelect.initKv(ctx, kv);
+        errdefer select.deinit();
+
+        const select_set = try OneShot.init(
+            ctx,
+            select.split.set_layout,
+            AttentionSelect.split_bindings,
+        );
+        return .{
+            .base = base,
+            .select = select,
+            .select_set = select_set,
+            .list = .{ .ctx = ctx },
+        };
+    }
+
+    fn deinit(self: *SelectRig) void {
+        self.list.deinit();
+        self.select_set.deinit(self.base.ctx);
+        self.select.deinit();
+        self.base.deinit();
+    }
+
+    /// Stage the queries as `StreamRig.stage` does, upload the lists of the four rows, and bind
+    /// the select set.
+    fn stage(self: *SelectRig, q: []const f32, g: Geometry, lists: []const u32) !void {
+        std.debug.assert(lists.len == n_streams * list_stride);
+
+        try self.base.stage(q, g);
+        const list_bytes: u64 = lists.len * @sizeOf(u32);
+        try self.list.ensure(list_bytes);
+        @memcpy(self.list.sliceTyped(u32, lists.len), lists);
+        const scratch = zigferencer.attn_split.Scratch.init(g.n_heads, g.head_dim, deep_depth);
+        const list_info: DescriptorBufferInfo = .{
+            .buffer = self.list.buffer,
+            .offset = 0,
+            .range = list_bytes,
+        };
+        AttentionSelect.assertListBinding(list_info);
+        zigferencer.ops_vulkan.updateStorageBindings(self.base.ctx, self.select_set.desc_set, &.{
+            .{ .buffer = self.base.q.buffer, .offset = 0, .range = q.len * @sizeOf(f32) },
+            .{ .buffer = self.base.k.buffer, .offset = 0, .range = self.base.kv_bytes },
+            .{ .buffer = self.base.v.buffer, .offset = 0, .range = self.base.kv_bytes },
+            .{ .buffer = self.base.scratch.buffer, .offset = 0, .range = scratch.totalBytes() },
+            list_info,
+        });
+    }
+
+    /// Submit the recorded rows, then copy the output rows out.
+    fn finish(self: *SelectRig, g: Geometry, got: []f32) !void {
+        std.debug.assert(got.len == out_rows * g.rowElems());
+
+        try submitAndWait(self.base.ctx, self.base.multi_set.cmd_buffer);
+        @memcpy(got, self.base.out.sliceTyped(f32, got.len));
+    }
+};
+
+/// Expect the bits of `want` in the first `rows` output rows of `got`.
+fn expectSameRows(
+    want: []const f32,
+    got: []const f32,
+    g: Geometry,
+    rows: u32,
+    comptime fmt: []const u8,
+    args: anytype,
+) !void {
+    const n = rows * g.rowElems();
+    const a: []const u32 = @ptrCast(want[0..n]);
+    const b: []const u32 = @ptrCast(got[0..n]);
+    for (a, b, 0..) |x, y, i| {
+        if (x != y) {
+            std.debug.print(fmt, args);
+            std.debug.print(
+                " row {d} h={d} d={d}: want 0x{x:0>8} got 0x{x:0>8}\n",
+                .{ i / g.rowElems(), i % g.rowElems() / g.head_dim, i % g.head_dim, x, y },
+            );
+            return error.SelectBitsDiffer;
+        }
+    }
+}
+
+/// The full list gives the bits of the dense split pass: four rows at each count of
+/// `full_counts`, each row on its own stream with its own list.
+fn runFullLists(
+    comptime T: type,
+    rig: *SelectRig,
+    allocator: std.mem.Allocator,
+    g: Geometry,
+    streams: Streams,
+) !void {
+    const ctx = rig.base.ctx;
+    const cb = rig.base.multi_set.cmd_buffer;
+    try rig.base.uploadStreams(T, streams);
+    const q = try allocator.alloc(f32, n_streams * g.rowElems());
+    defer allocator.free(q);
+
+    const dense = try allocator.alloc(f32, out_rows * g.rowElems());
+    defer allocator.free(dense);
+
+    const got = try allocator.alloc(f32, out_rows * g.rowElems());
+    defer allocator.free(got);
+
+    const lists = try allocator.alloc(u32, n_streams * list_stride);
+    defer allocator.free(lists);
+
+    const max_splits = zigferencer.attn_split.Scratch.init(
+        g.n_heads,
+        g.head_dim,
+        deep_depth,
+    ).max_splits;
+    for (full_counts) |c| {
+        for (0..n_streams) |j| {
+            for (lists[j * list_stride ..][0..list_stride], 0..) |*e, i| {
+                e.* = @intCast(i);
+            }
+        }
+
+        fillStreamQueries(q, g, streams, c, .{ 0, 1, 2, 3 });
+        for ([_]bool{ false, true }) |selected| {
+            try rig.stage(q, g, lists);
+            try begin(ctx, cb);
+            for (0..n_streams) |j| {
+                const row: u32 = @intCast(j);
+                if (selected) {
+                    rig.select.recordSplit(
+                        cb,
+                        rig.select_set.desc_set,
+                        g.n_heads,
+                        g.n_kv_heads,
+                        g.head_dim,
+                        c,
+                        streams.stride,
+                        row,
+                        row,
+                        row,
+                        max_splits,
+                        .{ .group = select_group, .base = row * list_stride, .positions = c },
+                    );
+                } else {
+                    rig.base.split.recordSplit(
+                        cb,
+                        rig.base.split_set.desc_set,
+                        g.n_heads,
+                        g.n_kv_heads,
+                        g.head_dim,
+                        c,
+                        streams.stride,
+                        row,
+                        row,
+                        row,
+                        max_splits,
+                    );
+                }
+            }
+
+            barrierShader(ctx, cb);
+            for (0..n_streams) |j| {
+                const row: u32 = @intCast(j);
+                rig.base.split.recordMerge(
+                    cb,
+                    rig.base.merge_set.desc_set,
+                    g.n_heads,
+                    g.head_dim,
+                    c,
+                    row,
+                    max_splits,
+                    row,
+                );
+            }
+
+            try rig.finish(g, if (selected) got else dense);
+        }
+
+        try expectSameRows(dense, got, g, n_streams, "full list {s} kv={s} count {d}", .{
+            g.label,
+            @typeName(T),
+            c,
+        });
+    }
+}
+
+/// The step rows of the sparse case: row j reads stream j + 1 modulo the stream count, so the q
+/// row and the stream differ.
+fn sparseRows() [n_streams]zigferencer.step_row.StepRow {
+    var rows: [n_streams]zigferencer.step_row.StepRow = undefined;
+    for (&rows, sparse_counts, 0..) |*r, c, j| {
+        r.* = .{
+            .slot = @intCast((j + 1) % n_streams),
+            .token = 0,
+            .pos = c - 1,
+            .want_logits = false,
+        };
+    }
+
+    return rows;
+}
+
+/// The selection list of a sparse row at count c through `indexer.selectList`. The words are the
+/// bits of scores in [0, 1) from `seed`, so the list is a function of the seed alone.
+fn sparseList(c: u32, seed: u64, words: []u32, list: []u32) u32 {
+    std.debug.assert(list.len == list_stride);
+
+    const n = select_shape.candidates(c);
+    for (words[0..n], 0..) |*w, i| {
+        w.* = @bitCast(@abs(unit(seed, i)));
+    }
+
+    var hist: [indexer.digit_bins]u32 = undefined;
+    const len = indexer.selectList(select_shape, c, words[0..n], &hist, list);
+    std.debug.assert(len * select_group >= select_shape.selLen(c));
+    return len;
+}
+
+/// Copy the selected K and V rows of the row that reads stream s into stream s of `into`, in list
+/// order. A dense row copies its positions `[0, c)`. Returns the length of the row.
+fn gatherRow(streams: Streams, into: Streams, g: Geometry, s: u32, c: u32, list: []const u32) u32 {
+    const kv_row = g.kvElems();
+    const len = if (select_shape.isDense(c)) c else select_shape.selLen(c);
+    for (0..len) |i| {
+        const p = if (select_shape.isDense(c)) i else indexer.position(
+            select_shape,
+            list,
+            @intCast(i),
+        );
+        std.debug.assert(p < c);
+        const at = s * into.stride + i * kv_row;
+        @memcpy(into.k[at..][0..kv_row], streams.kOf(s)[p * kv_row ..][0..kv_row]);
+        @memcpy(into.v[at..][0..kv_row], streams.vOf(s)[p * kv_row ..][0..kv_row]);
+    }
+
+    return len;
+}
+
+/// Four step rows of three kinds in one plan through `attn_record`: rows past the dense bound
+/// read their own lists, and a dense row reads its positions. Each row gives the bits of the dense
+/// split pass over its gathered rows, and it stays within 2e-3 of the CPU attention over them.
+fn runSparseRows(
+    comptime T: type,
+    rig: *SelectRig,
+    runner: *zigferencer.vulkan_runner.Runner,
+    allocator: std.mem.Allocator,
+    g: Geometry,
+    streams: Streams,
+) !void {
+    const ctx = rig.base.ctx;
+    const cb = rig.base.multi_set.cmd_buffer;
+    const kv = @typeName(T);
+    const q = try allocator.alloc(f32, n_streams * g.rowElems());
+    defer allocator.free(q);
+
+    const ref = try allocator.alloc(f32, out_rows * g.rowElems());
+    defer allocator.free(ref);
+
+    const dense = try allocator.alloc(f32, out_rows * g.rowElems());
+    defer allocator.free(dense);
+
+    const got = try allocator.alloc(f32, out_rows * g.rowElems());
+    defer allocator.free(got);
+
+    const lists = try allocator.alloc(u32, n_streams * list_stride);
+    defer allocator.free(lists);
+    @memset(lists, 0);
+
+    const words = try allocator.alloc(u32, list_stride);
+    defer allocator.free(words);
+
+    const parts = try allocator.alloc(f32, zigferencer.attn_cpu.partialLen(g.n_heads, g.head_dim));
+    defer allocator.free(parts);
+
+    // The gathered streams hold the rows of each row in list order, so the dense pass over them
+    // adds its terms in the order of the selection.
+    const gathered: Streams = .{
+        .k = try allocator.alloc(f32, streams.k.len),
+        .v = try allocator.alloc(f32, streams.v.len),
+        .stride = streams.stride,
+    };
+    defer gathered.deinit(allocator);
+    @memset(gathered.k, 0);
+    @memset(gathered.v, 0);
+
+    // Build the lists, gather the rows, and put a needle at the last gathered rows of each row.
+    const rows = sparseRows();
+    var lens: [n_streams]u32 = undefined;
+    for (rows, 0..) |r, j| {
+        const c = r.pos + 1;
+        const list = lists[j * list_stride ..][0..list_stride];
+        if (!select_shape.isDense(c)) {
+            _ = sparseList(c, 500 + j, words, list);
+        }
+
+        lens[j] = gatherRow(streams, gathered, g, r.slot, c, list);
+        fillNeedleRow(
+            q[j * g.rowElems() ..][0..g.rowElems()],
+            g,
+            gathered.kOf(r.slot),
+            lens[j] - 2,
+            600 + j,
+        );
+        const kv_len = @as(usize, lens[j]) * g.kvElems();
+        zigferencer.ops.attentionRowTyped(
+            f32,
+            q[j * g.rowElems() ..][0..g.rowElems()],
+            g.n_heads,
+            g.head_dim,
+            gathered.kOf(r.slot)[0..kv_len],
+            gathered.vOf(r.slot)[0..kv_len],
+            g.n_kv_heads,
+            lens[j],
+            parts,
+            ref[j * g.rowElems() ..][0..g.rowElems()],
+        );
+    }
+
+    const max_splits = zigferencer.attn_split.Scratch.init(
+        g.n_heads,
+        g.head_dim,
+        deep_depth,
+    ).max_splits;
+    var select: [n_streams]u32 = undefined;
+    const plan = zigferencer.attn_record.planSelect(&rows, select_shape, max_splits, &select);
+    var kernels: zigferencer.ops_vulkan.SplitAttnKernels = .{
+        .single = &runner.attention,
+        .multi = &rig.base.multi,
+        .passes = &rig.base.split,
+        .select = &rig.select,
+    };
+    var binding: zigferencer.ops_vulkan.SplitAttnKernels.Binding = .{
+        .shape = .{
+            .n_heads = g.n_heads,
+            .n_kv_heads = g.n_kv_heads,
+            .head_dim = g.head_dim,
+            .stream_stride_elems = streams.stride,
+            .max_splits = max_splits,
+        },
+        .resident = .{ .multi = rig.base.multi_set.desc_set },
+        .split = rig.base.split_set.desc_set,
+        .merge = rig.base.merge_set.desc_set,
+        .select = .{
+            .set = rig.select_set.desc_set,
+            .group = select_group,
+            .list_stride = list_stride,
+            .positions = &select,
+        },
+    };
+
+    // The selection form over the streams.
+    try rig.base.uploadStreams(T, streams);
+    try rig.stage(q, g, lists);
+    try begin(ctx, cb);
+    zigferencer.attn_record.record(@TypeOf(kernels), kernels, cb, &plan, binding);
+    try rig.finish(g, got);
+
+    // The dense form over the gathered streams, with the plan of the same lengths.
+    var sites: [n_streams]zigferencer.attn_split.RowSite = undefined;
+    for (&sites, rows, lens) |*site, r, len| {
+        site.* = .{ .slot = r.slot, .t_len = len };
+    }
+    const dense_plan = zigferencer.attn_split.planRows(&sites, max_splits);
+    kernels.select = null;
+    binding.select = null;
+    try rig.base.uploadStreams(T, gathered);
+    try rig.stage(q, g, lists);
+    try begin(ctx, cb);
+    zigferencer.attn_record.record(@TypeOf(kernels), kernels, cb, &dense_plan, binding);
+    try rig.finish(g, dense);
+
+    try expectSameRows(dense, got, g, n_streams, "sparse {s} kv={s}", .{ g.label, kv });
+    try expectRows(
+        ref[0 .. n_streams * g.rowElems()],
+        got[0 .. n_streams * g.rowElems()],
+        g,
+        0,
+        n_streams,
+        "sparse {s} kv={s} against the CPU",
+        .{ g.label, kv },
+    );
+}
+
+fn runSelectChecks(comptime full: bool) !void {
+    const allocator = std.testing.allocator;
+    const runner = try openRunner(allocator);
+    defer runner.deinit();
+
+    var rig32: SelectRig = try .init(&runner.ctx, .f32);
+    defer rig32.deinit();
+
+    var rig16: SelectRig = try .init(&runner.ctx, .f16);
+    defer rig16.deinit();
+
+    for ([_]Geometry{ smollm2, qwen35 }) |g| {
+        const streams: Streams = try .init(allocator, g);
+        defer streams.deinit(allocator);
+
+        if (full) {
+            try runFullLists(f32, &rig32, allocator, g, streams);
+            try runFullLists(f16, &rig16, allocator, g, streams);
+        } else {
+            try runSparseRows(f32, &rig32, runner, allocator, g, streams);
+            try runSparseRows(f16, &rig16, runner, allocator, g, streams);
+        }
+    }
+}
+
 // -- tests ------------------------------------------------------------------
 
 test "attention: SmolLM2 shape (9h,3kv,d64,t128) within 2e-3" {
@@ -1827,4 +2278,12 @@ test "attention prefill: a resident batch row equals the attention.comp row at b
 
 test "attention: multi-stream rows read their own streams within 2e-3 at both KV types" {
     try runMultiStreamChecks();
+}
+
+test "attention select: the full list gives the bits of the dense split pass at both KV types" {
+    try runSelectChecks(true);
+}
+
+test "attention select: sparse rows give the bits of the dense pass over their gathered rows" {
+    try runSelectChecks(false);
 }

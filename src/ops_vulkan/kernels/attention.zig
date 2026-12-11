@@ -499,51 +499,7 @@ pub const AttentionSplit = struct {
         scratch_row: u32,
         stride: u32,
     ) void {
-        // Check the row and the grid.
-        std.debug.assert(attn_split.usesSplit(t_len));
-
-        const n_splits = attn_split.splitCount(t_len);
-        std.debug.assert(n_splits >= 2);
-        std.debug.assert(n_splits <= stride);
-        std.debug.assert(n_heads >= 1);
-        std.debug.assert(n_heads <= max_workgroups_x);
-        std.debug.assert(n_kv_heads >= 1);
-        std.debug.assert(n_heads % n_kv_heads == 0);
-        std.debug.assert(head_dim >= 1);
-
-        // The shader stages q in LDS of `attn_max_head_dim` floats, and it reads K in whole 16-byte
-        // loads. `guardHeadDim` refuses a model that breaks either rule at boot.
-        std.debug.assert(head_dim <= limits.attn_max_head_dim);
-        std.debug.assert(head_dim % limits.attn_head_dim_granule == 0);
-        // With a 16-byte K binding offset (`assertKBinding`), every K row then
-        // starts on a 16-byte boundary.
-        std.debug.assert(stream_stride_elems % limits.attn_head_dim_granule == 0);
-        // A stream holds its `t_len` rows, so no row reads into the next stream.
-        std.debug.assert(@as(u64, t_len) * n_kv_heads * head_dim <= stream_stride_elems);
-        // The shader forms the stream base and the q row as 32-bit products,
-        // so the end of each must stay inside the 31-bit index.
-        std.debug.assert(
-            (@as(u64, kv_stream_base) + 1) * stream_stride_elems <= limits.max_kv_index_elems,
-        );
-        std.debug.assert(
-            (@as(u64, q_row_base) + 1) * n_heads * head_dim <= limits.max_kv_index_elems,
-        );
-        assertRecordsIndexable(n_heads, head_dim, scratch_row, stride);
-
-        // Bind the split pipeline and the descriptor set.
-        self.ctx.vkd.cmdBindPipeline(cb, .compute, self.split.handle);
-        const desc_sets = [_]vk.DescriptorSet{set};
-        self.ctx.vkd.cmdBindDescriptorSets(
-            cb,
-            .compute,
-            self.split.pipeline_layout,
-            0,
-            &desc_sets,
-            null,
-        );
-
-        // Push the row geometry.
-        const pc: SplitPush = .{
+        const pc = splitPush(.{
             .n_heads = n_heads,
             .n_kv_heads = n_kv_heads,
             .head_dim = head_dim,
@@ -553,23 +509,8 @@ pub const AttentionSplit = struct {
             .kv_stream_base = kv_stream_base,
             .scratch_row = scratch_row,
             .max_splits = stride,
-        };
-        self.ctx.vkd.cmdPushConstants(
-            cb,
-            self.split.pipeline_layout,
-            .{ .compute_bit = true },
-            0,
-            @sizeOf(SplitPush),
-            @ptrCast(&pc),
-        );
-
-        // One workgroup serves up to `attn_split_queries` heads of one GQA
-        // group, so each workgroup reads its K and V rows once for them.
-        const groups_x = n_kv_heads * attn_split.queryGroups(n_heads / n_kv_heads);
-        std.debug.assert(groups_x >= n_kv_heads);
-        std.debug.assert(groups_x <= n_heads);
-        std.debug.assert(n_splits <= max_workgroups_x);
-        self.ctx.vkd.cmdDispatch(cb, groups_x, n_splits, 1);
+        }, t_len);
+        dispatchSplit(self.ctx, &self.split, cb, set, std.mem.asBytes(&pc), pc);
     }
 
     /// Record the merge pass of one row. The caller binds `set` with the scratch and the output,
@@ -667,6 +608,84 @@ pub const AttentionSplit = struct {
         return error.AttentionHeadDimUnsupported;
     }
 
+    /// Check the geometry of one split row and return it as the push block. The row reads
+    /// stream positions below `positions`. A dense row reads `t_len` positions, and a row of
+    /// the selection form reads `t_len` of `positions` positions through its list.
+    fn splitPush(pc: SplitPush, positions: u32) SplitPush {
+        // Check the row and the grid.
+        std.debug.assert(attn_split.usesSplit(pc.t_len));
+        std.debug.assert(pc.t_len <= positions);
+
+        const n_splits = attn_split.splitCount(pc.t_len);
+        std.debug.assert(n_splits >= 2);
+        std.debug.assert(n_splits <= pc.max_splits);
+        std.debug.assert(pc.n_heads >= 1);
+        std.debug.assert(pc.n_heads <= max_workgroups_x);
+        std.debug.assert(pc.n_kv_heads >= 1);
+        std.debug.assert(pc.n_heads % pc.n_kv_heads == 0);
+        std.debug.assert(pc.head_dim >= 1);
+
+        // The shader stages q in LDS of `attn_max_head_dim` floats, and it reads K in whole 16-byte
+        // loads. `guardHeadDim` refuses a model that breaks either rule at boot.
+        std.debug.assert(pc.head_dim <= limits.attn_max_head_dim);
+        std.debug.assert(pc.head_dim % limits.attn_head_dim_granule == 0);
+        // With a 16-byte K binding offset (`assertKBinding`), every K row then
+        // starts on a 16-byte boundary.
+        std.debug.assert(pc.stream_stride_elems % limits.attn_head_dim_granule == 0);
+        // The stream holds every position of the row, so no read leaves the stream.
+        std.debug.assert(
+            @as(u64, positions) * pc.n_kv_heads * pc.head_dim <= pc.stream_stride_elems,
+        );
+        // The shader forms the stream base and the q row as 32-bit products,
+        // so the end of each must stay inside the 31-bit index.
+        std.debug.assert(
+            (@as(u64, pc.kv_stream_base) + 1) * pc.stream_stride_elems <=
+                limits.max_kv_index_elems,
+        );
+        std.debug.assert(
+            (@as(u64, pc.q_row_base) + 1) * pc.n_heads * pc.head_dim <= limits.max_kv_index_elems,
+        );
+        assertRecordsIndexable(pc.n_heads, pc.head_dim, pc.scratch_row, pc.max_splits);
+        return pc;
+    }
+
+    /// Bind `pipeline` and `set`, push `push`, and dispatch the split grid of the row `pc`.
+    fn dispatchSplit(
+        ctx: *const vulkan_ctx.Context,
+        pipeline: *const Pipeline,
+        cb: vk.CommandBuffer,
+        set: vk.DescriptorSet,
+        push: []const u8,
+        pc: SplitPush,
+    ) void {
+        std.debug.assert(push.len >= @sizeOf(SplitPush));
+        std.debug.assert(push.len % 4 == 0);
+
+        // Bind the split pipeline and the descriptor set.
+        ctx.vkd.cmdBindPipeline(cb, .compute, pipeline.handle);
+        const desc_sets = [_]vk.DescriptorSet{set};
+        ctx.vkd.cmdBindDescriptorSets(cb, .compute, pipeline.pipeline_layout, 0, &desc_sets, null);
+
+        // Push the row geometry.
+        ctx.vkd.cmdPushConstants(
+            cb,
+            pipeline.pipeline_layout,
+            .{ .compute_bit = true },
+            0,
+            @intCast(push.len),
+            push.ptr,
+        );
+
+        // One workgroup serves up to `attn_split_queries` heads of one GQA
+        // group, so each workgroup reads its K and V rows once for them.
+        const n_splits = attn_split.splitCount(pc.t_len);
+        const groups_x = pc.n_kv_heads * attn_split.queryGroups(pc.n_heads / pc.n_kv_heads);
+        std.debug.assert(groups_x >= pc.n_kv_heads);
+        std.debug.assert(groups_x <= pc.n_heads);
+        std.debug.assert(n_splits <= max_workgroups_x);
+        ctx.vkd.cmdDispatch(cb, groups_x, n_splits, 1);
+    }
+
     /// The shaders form each record offset as a 32-bit product, so the last
     /// element of group row `scratch_row` at `stride` splits per head must
     /// stay inside the 31-bit index.
@@ -675,6 +694,105 @@ pub const AttentionSplit = struct {
 
         const end = (@as(u64, scratch_row) + 1) * n_heads * stride * (@as(u64, head_dim) + 2);
         std.debug.assert(end <= limits.max_kv_index_elems);
+    }
+};
+
+/// The split pass of the sparse attention: a row reads its KV through a selection list. The merge
+/// of `AttentionSplit` combines its records, because a record has the dense form. With the full
+/// list `0, 1, 2, ...` a row gets the bits of the dense split pass at the same `t_len`.
+pub const AttentionSelect = struct {
+    ctx: *const vulkan_ctx.Context,
+    split: Pipeline,
+
+    /// Bindings of a select set: the bindings of a split set, then the selection lists.
+    pub const split_bindings: u32 = AttentionSplit.split_bindings + 1;
+
+    /// The selection list of one row. Entry `i` of the walk reads stream position
+    /// `group * list[base + i / group] + i % group`, as `indexer.position` computes it.
+    pub const List = struct {
+        /// The positions of one group.
+        group: u32,
+        /// The element of the list buffer at which the list of the row starts.
+        base: u32,
+        /// The count of the row: the positions of its stream, the selected ones and the others.
+        positions: u32,
+    };
+
+    /// `AttentionSplit.SplitPush`, then the list fields of the SELECT `Params` block.
+    const SelectPush = extern struct {
+        base: AttentionSplit.SplitPush,
+        group: u32,
+        list_base: u32,
+    };
+
+    pub const InitError = Pipeline.InitError;
+
+    /// Build the pass for the KV-cache element type, as `AttentionSplit.initKv` does.
+    pub fn initKv(ctx: *const vulkan_ctx.Context, kv: dtype.KvDtype) InitError!AttentionSelect {
+        const spv: []align(@alignOf(u32)) const u8 = switch (kv) {
+            .f32 => &spirv.attention_split_select_spv,
+            .f16 => &spirv.attention_split_select_f16_spv,
+        };
+
+        const split = try Pipeline.init(ctx, spv, split_bindings, @sizeOf(SelectPush));
+        return .{ .ctx = ctx, .split = split };
+    }
+
+    pub fn deinit(self: *AttentionSelect) void {
+        self.split.deinit(self.ctx);
+    }
+
+    /// Record the split pass of one row over its `sel_len` selected positions, with the arguments
+    /// of `AttentionSplit.recordSplit` and the list. `set` adds the list buffer to a split set.
+    /// `AttentionSplit.recordMerge` then takes `sel_len` as its `t_len`.
+    pub fn recordSplit(
+        self: *const AttentionSelect,
+        cb: vk.CommandBuffer,
+        set: vk.DescriptorSet,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        sel_len: u32,
+        stream_stride_elems: u32,
+        q_row_base: u32,
+        kv_stream_base: u32,
+        scratch_row: u32,
+        stride: u32,
+        list: List,
+    ) void {
+        // A selection holds whole groups, then the open group of the row.
+        std.debug.assert(list.group >= 1);
+        std.debug.assert(list.positions <= limits.max_model_ctx);
+        std.debug.assert(sel_len <= list.positions);
+        std.debug.assert(sel_len % list.group == list.positions % list.group);
+        // The shader forms the list index as a 32-bit sum.
+        const entries = std.math.divCeil(u32, sel_len, list.group) catch unreachable;
+        std.debug.assert(@as(u64, list.base) + entries <= limits.max_kv_index_elems);
+
+        const pc: SelectPush = .{
+            .base = AttentionSplit.splitPush(.{
+                .n_heads = n_heads,
+                .n_kv_heads = n_kv_heads,
+                .head_dim = head_dim,
+                .t_len = sel_len,
+                .stream_stride_elems = stream_stride_elems,
+                .q_row_base = q_row_base,
+                .kv_stream_base = kv_stream_base,
+                .scratch_row = scratch_row,
+                .max_splits = stride,
+            }, list.positions),
+            .group = list.group,
+            .list_base = list.base,
+        };
+        AttentionSplit.dispatchSplit(self.ctx, &self.split, cb, set, std.mem.asBytes(&pc), pc.base);
+    }
+
+    /// Assert the list binding of a select set at the site that writes it. The pass reads the
+    /// lists in 32-bit words.
+    pub fn assertListBinding(list: vk.DescriptorBufferInfo) void {
+        std.debug.assert(list.offset % 4 == 0);
+        std.debug.assert(list.range % 4 == 0);
+        std.debug.assert(list.range >= 4);
     }
 };
 
@@ -709,6 +827,9 @@ pub const SplitAttnKernels = struct {
     batch: ?*AttentionBatch = null,
     /// The profile of the command buffer, which takes the pass marks. Null: no marks.
     prof: ?*gpu_profile.GpuProfile = null,
+    /// The split pass of the rows that read a selection. A runner with no sparse attention
+    /// leaves it null.
+    select: ?*const AttentionSelect = null,
 
     pub const order: AttnOrderClass = .split_ascending;
     pub const tolerance: op_requires.Tolerance = AttentionSplit.requires.tolerance;
@@ -729,6 +850,32 @@ pub const SplitAttnKernels = struct {
         resident: ResidentSet,
         split: vk.DescriptorSet,
         merge: vk.DescriptorSet,
+        /// The selection of the step rows. Null: every row reads all of its positions.
+        select: ?SelectBinding = null,
+    };
+
+    /// The selection lists of the rows of one step. The list of plan row r starts at element
+    /// `r * list_stride` of the list buffer. `attn_record.planSelect` fills `positions`.
+    pub const SelectBinding = struct {
+        set: vk.DescriptorSet,
+        group: u32,
+        list_stride: u32,
+        /// The count of each plan row that reads a selection, and 0 for a row that reads all of
+        /// its positions.
+        positions: []const u32,
+
+        fn listOf(self: SelectBinding, r: attn_split.PlanRow) ?AttentionSelect.List {
+            std.debug.assert(r.row < self.positions.len);
+
+            const positions = self.positions[r.row];
+            if (positions == 0) return null;
+            std.debug.assert(r.t_len <= positions);
+            return .{
+                .group = self.group,
+                .base = r.row * self.list_stride,
+                .positions = positions,
+            };
+        }
     };
 
     comptime {
@@ -739,6 +886,8 @@ pub const SplitAttnKernels = struct {
 
     pub fn recordResident(self: SplitAttnKernels, cb: Cmd, b: Binding, r: attn_split.PlanRow) void {
         std.debug.assert(!attn_split.usesSplit(r.t_len));
+        // A row that reads a selection takes the split passes, so no resident kernel reads a list.
+        if (b.select) |sel| std.debug.assert(sel.listOf(r) == null);
 
         const s = b.shape;
         switch (b.resident) {
@@ -801,6 +950,26 @@ pub const SplitAttnKernels = struct {
 
         const s = b.shape;
         assertGroupRecords(s, scratch_row, stride);
+        if (b.select) |sel| {
+            if (sel.listOf(r)) |list| {
+                self.select.?.recordSplit(
+                    cb,
+                    sel.set,
+                    s.n_heads,
+                    s.n_kv_heads,
+                    s.head_dim,
+                    r.t_len,
+                    s.stream_stride_elems,
+                    r.row,
+                    r.slot,
+                    scratch_row,
+                    stride,
+                    list,
+                );
+                return;
+            }
+        }
+
         self.passes.recordSplit(
             cb,
             b.split,
