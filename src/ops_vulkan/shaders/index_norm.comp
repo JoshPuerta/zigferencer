@@ -1,0 +1,104 @@
+// index_norm: the RMS norm of the index queries and of the closing group keys of the Qwen4
+// indexer, before the RoPE.
+//
+// What
+//   Item i reads `group` adjacent vectors of KEY_WIDTH values. With group 1 an item is one head
+//   of an index query, as `indexer.indexQuery` norms it. With group G an item is one closing
+//   group, the mean of its G index keys, as `indexer.groupKey` forms it. The host runs the RoPE
+//   after this kernel.
+//
+// Math
+//   For item i, lane d, and x_k = in_buf[in_off + (i * group + k) * KEY_WIDTH + d]:
+//
+//     v_d          = (((x_0 + x_1) + x_2) + ...) * inv_group      k ascending
+//     out_buf[i, d] = (v_d * inversesqrt(sum_e v_e^2 / KEY_WIDTH + eps)) * norm_w[d]
+//
+//   inv_group is the f32 nearest to 1 / group, which the host computes. 1 / 1 is exact, so a
+//   group of 1 keeps the value as it is.
+//
+// Schedule
+//   grid       (items, 1, 1). Workgroup i owns item i.
+//   workgroup  KEY_WIDTH lanes. Lane d owns element d.
+//
+//     pass 1  mean  each lane sums its element over the group, then writes v * v to `sq`
+//     pass 2  norm  each lane sums `sq` with e ascending, then writes its output element
+//
+// Memory
+//   sq  [KEY_WIDTH] f32  512 B at Qwen4  the squares of the item
+//
+// Hardware
+//   The lanes of a wave read adjacent elements, so the loads coalesce. Every lane runs the same
+//   sum over LDS, redundant work chosen in place of a tree reduce so that the order holds.
+//
+// Numerics
+//   Tolerance: `IndexNorm` declares `.relative = 1e-6`. Every add and multiply is `precise`, and
+//   the sums take the order of the CPU ops. Only `inversesqrt` differs from the CPU form.
+//
+// Bindings
+//   0     readonly   f32  in_buf[in_off + items * group * KEY_WIDTH]
+//   1     readonly   f32  norm_w[KEY_WIDTH]
+//   2     writeonly  f32  out_buf[out_off + items * KEY_WIDTH]
+//   push  uint in_off, out_off, group, float inv_group, eps
+//
+// Defines
+//   KEY_WIDTH  the width of a head and of a group key: 128, the Qwen4 card
+
+#version 450
+
+// -- configuration ----------------------------------------------------------
+#if !defined(KEY_WIDTH) || KEY_WIDTH % 8 != 0
+#error "KEY_WIDTH must come from the build, a multiple of 8"
+#endif
+
+layout(local_size_x = KEY_WIDTH, local_size_y = 1, local_size_z = 1) in;
+
+// -- bindings ---------------------------------------------------------------
+layout(std430, set = 0, binding = 0) readonly buffer InBuf {
+    float data[];
+} in_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer NormBuf {
+    float data[];
+} norm_buf;
+
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf {
+    float data[];
+} out_buf;
+
+layout(push_constant) uniform Params {
+    uint in_off;
+    uint out_off;
+    uint group;
+    float inv_group;
+    float eps;
+} params;
+
+shared float sq[KEY_WIDTH];
+
+// -- main -------------------------------------------------------------------
+void main() {
+    uint item = gl_WorkGroupID.x;
+    uint d = gl_LocalInvocationID.x;
+    uint at = params.in_off + item * params.group * KEY_WIDTH + d;
+
+    // Pass 1: the mean of the group, then the square in LDS.
+    precise float v = in_buf.data[at];
+    for (uint k = 1u; k < params.group; ++k) {
+        v = v + in_buf.data[at + k * KEY_WIDTH];
+    }
+
+    v = v * params.inv_group;
+    precise float v2 = v * v;
+    sq[d] = v2;
+    barrier();
+
+    // Pass 2: the sum of the squares with `e` ascending, then this output element.
+    precise float ss = 0.0;
+    for (uint e = 0u; e < KEY_WIDTH; ++e) {
+        ss = ss + sq[e];
+    }
+
+    precise float inv = inversesqrt(ss / float(KEY_WIDTH) + params.eps);
+    precise float y = (v * inv) * norm_buf.data[d];
+    out_buf.data[params.out_off + item * KEY_WIDTH + d] = y;
+}

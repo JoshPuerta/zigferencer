@@ -1,5 +1,5 @@
-//! The SPIR-V blobs of the gated residual kernels, the engram gate, the Qwen4 GDN step, and the
-//! k-split mix down GEMM.
+//! The SPIR-V blobs of the gated residual kernels, the engram gate, the Qwen4 GDN step, the
+//! k-split mix down GEMM, and the Qwen4 indexer.
 //! `build.zig` compiles each row of `shaders/table_gated.zig`, and this file embeds each blob in
 //! the form that "SPIR-V embeds" of `spirv.zig` states. The two tests of `spirv.zig` run over the
 //! blobs of this file.
@@ -25,6 +25,8 @@ const ordered_blobs = [_][]const u8{
     "gdn_decode_fused_sigmoid_heads2",
     "linear_q8_0_gemm_split",
     "linear_gemm_split_sum",
+    "index_score",
+    "index_norm",
 };
 
 /// The families of one blob per row count under the same rule, as `ordered_prefixes` of
@@ -98,6 +100,30 @@ pub const linear_gemm_split_sum_spv: [
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("linear_gemm_split_sum.spv").*;
 
+pub const index_score_spv: [
+    @embedFile(
+        "index_score.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("index_score.spv").*;
+
+pub const index_digit_spv: [
+    @embedFile(
+        "index_digit.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("index_digit.spv").*;
+
+pub const index_list_spv: [
+    @embedFile(
+        "index_list.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("index_list.spv").*;
+
+pub const index_norm_spv: [
+    @embedFile(
+        "index_norm.spv",
+    ).len
+]u8 align(@alignOf(u32)) = @embedFile("index_norm.spv").*;
+
 /// The name of each blob of this file. `spirv.spv_names` holds them in a trace build.
 pub const spv_name_list = [_]SpvName{
     .{ .code = &gated_residual_epilogue_spv, .name = "gated_residual_epilogue" },
@@ -114,6 +140,10 @@ pub const spv_name_list = [_]SpvName{
     .{ .code = &gdn_decode_fused_sigmoid_heads2_spv, .name = "gdn_decode_fused_sigmoid_heads2" },
     .{ .code = &linear_q8_0_gemm_split_spv, .name = "linear_q8_0_gemm_split" },
     .{ .code = &linear_gemm_split_sum_spv, .name = "linear_gemm_split_sum" },
+    .{ .code = &index_score_spv, .name = "index_score" },
+    .{ .code = &index_digit_spv, .name = "index_digit" },
+    .{ .code = &index_list_spv, .name = "index_list" },
+    .{ .code = &index_norm_spv, .name = "index_norm" },
 };
 
 // -- tests ------------------------------------------------------------------

@@ -1,6 +1,6 @@
-//! The shader rows of the gated residual kernels, the engram gate, the GDN step, and the k-split
-//! mix down GEMM of the Qwen4 family. `build.zig` compiles each row under `-Druntime=vulkan`, and
-//! `kernels/spirv_gated.zig` embeds each blob.
+//! The shader rows of the gated residual kernels, the engram gate, the GDN step, the k-split mix
+//! down GEMM, and the indexer of the Qwen4 family. `build.zig` compiles each row under
+//! `-Druntime=vulkan`, and `kernels/spirv_gated.zig` embeds each blob.
 
 const std = @import("std");
 const limits = @import("../../core/limits.zig");
@@ -27,6 +27,20 @@ pub const rows = [_]ShaderRow{
     gdnLanes("gdn_decode_fused_sigmoid_heads2", &.{ "FUSED_PROJ", "SIGMOID_GATE" }, 2),
     .variant("linear_q8_0_gemm_split", "linear_q8_0_gemm", &(gemm_tile_defines ++ split_defines)),
     .{ .name = "linear_gemm_split_sum", .defines = &split_defines },
+    .variant("index_score", "index_select", &(index_defines ++ [_][]const u8{"KERNEL=1"})),
+    .variant("index_digit", "index_select", &(index_defines ++ [_][]const u8{"KERNEL=2"})),
+    .variant("index_list", "index_select", &(index_defines ++ [_][]const u8{"KERNEL=3"})),
+    .{ .name = "index_norm", .defines = &index_defines },
+};
+
+/// The indexer shape of the Qwen4 card. The score kernel writes out the partials of 4 heads, and
+/// `kernels/indexer.zig` refuses another shape.
+pub const index_heads: u32 = 4;
+pub const index_key_width: u32 = 128;
+
+const index_defines = [_][]const u8{
+    print("HEADS={d}", .{index_heads}),
+    print("KEY_WIDTH={d}", .{index_key_width}),
 };
 
 /// The tile defines of `linear_q8_0_gemm.comp`, as the plain GEMM row of `build.zig` gives them.

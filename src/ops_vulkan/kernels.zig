@@ -37,6 +37,7 @@ const memory_roof = @import("kernels/memory_roof.zig");
 const pipeline_stats_mod = @import("kernels/pipeline_stats.zig");
 const gated_residual_mod = @import("kernels/gated_residual.zig");
 const engram_mod = @import("kernels/engram.zig");
+const indexer_mod = @import("kernels/indexer.zig");
 
 comptime {
     if (!build_options.use_vulkan) {
@@ -181,6 +182,9 @@ pub const guardInklingHeads = inkling_attn.guardHeads;
 pub const gated_residual = gated_residual_mod;
 pub const engram = engram_mod;
 
+// The indexer kernels of the Qwen4 sparse attention.
+pub const indexer = indexer_mod;
+
 // The device timestamps, the memory roof probe, and the pipeline statistics.
 pub const GpuProfile = @import("gpu_profile.zig").GpuProfile;
 pub const MemoryRoof = memory_roof.MemoryRoof;
@@ -211,4 +215,5 @@ test {
     _ = spirv_gated;
     _ = gated_residual_mod;
     _ = engram_mod;
+    _ = indexer_mod;
 }

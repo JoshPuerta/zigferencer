@@ -63,6 +63,10 @@ const op_fadd: u32 = 129;
 const op_fsub: u32 = 131;
 const op_fmul: u32 = 133;
 const decoration_no_contraction: u32 = 42;
+const op_ext_inst_import: u32 = 11;
+const op_ext_inst: u32 = 12;
+/// The instruction number of `Fma` in the GLSL.std.450 set.
+const glsl_fma: u32 = 50;
 
 // One blob per shader, in the form that "SPIR-V embeds" in the header states.
 pub const vec_add_spv: [
@@ -1227,9 +1231,9 @@ const base_spv_names = [_]SpvName{
 /// One entry of `spv_names`.
 pub const SpvName = struct { code: *const anyopaque, name: []const u8 };
 
-/// The float adds, subtracts, and multiplies of a blob, and the count of them without the
-/// NoContraction mark.
-pub const FloatOps = struct { ops: u32, open: u32 };
+/// The float adds, subtracts, and multiplies of a blob, the count of them without the
+/// NoContraction mark, and the count of the fused multiply-adds of the GLSL.std.450 set.
+pub const FloatOps = struct { ops: u32, open: u32, fma: u32 = 0 };
 
 // -- api --------------------------------------------------------------------
 
@@ -1245,6 +1249,7 @@ pub fn floatOps(gpa: Allocator, words: []const u32) (Allocator.Error || error{In
     // The first pass reads the marks and the second reads the operations, so the order of the
     // module sections does not matter.
     var counts: FloatOps = .{ .ops = 0, .open = 0 };
+    var glsl_set: ?u32 = null;
     for (0..2) |pass| {
         var at: usize = header_words;
         // Each step moves past one instruction of at least one word.
@@ -1259,6 +1264,15 @@ pub fn floatOps(gpa: Allocator, words: []const u32) (Allocator.Error || error{In
             if (pass == 0 and marks) {
                 if (words[at + 1] >= bound) return error.Invalid;
                 pinned.set(words[at + 1]);
+            } else if (pass == 0 and opcode == op_ext_inst_import and count >= 3) {
+                const name = std.mem.sliceAsBytes(words[at + 2 .. at + count]);
+                if (std.mem.startsWith(u8, name, "GLSL.std.450\x00")) {
+                    glsl_set = words[at + 1];
+                }
+            } else if (pass == 1 and opcode == op_ext_inst) {
+                if (count < 5) return error.Invalid;
+                const set = words[at + 3];
+                counts.fma += @intFromBool(set == glsl_set and words[at + 4] == glsl_fma);
             } else if (pass == 1 and float_op) {
                 if (count < 5 or words[at + 2] >= bound) return error.Invalid;
                 counts.ops += 1;
@@ -1391,6 +1405,10 @@ pub fn checkOrdered(
         }
 
         try std.testing.expect(counts.ops > 0);
+        if (counts.fma != 0) {
+            std.log.err("{s}: {d} fused multiply-adds round once", .{ name, counts.fma });
+            return error.TestExpectedEqual;
+        }
         if (counts.open != 0) {
             std.log.err("{s}: {d} of {d} float ops lack NoContraction", .{
                 name,
@@ -1437,7 +1455,7 @@ pub fn checkNames(comptime namespace: type, list: []const SpvName) !void {
     try std.testing.expectEqual(declared, list.len);
 }
 
-test "floatOps counts the float operations that lack the mark, and refuses a cut module" {
+test "floatOps counts the unmarked float operations and each Fma, and refuses a cut module" {
     const gpa = std.testing.allocator;
     // Ids: 1 the float type, 2 an operand, 3 to 6 results. Only result 3 carries the mark.
     const words = [_]u32{ spirv_magic, 0x00010500, 0, 7, 0 } ++
@@ -1448,6 +1466,14 @@ test "floatOps counts the float operations that lack the mark, and refuses a cut
         // OpIAdd: an integer add is not a float operation.
         [_]u32{ 5 << 16 | 128, 1, 6, 2, 2 };
     try std.testing.expectEqual(FloatOps{ .ops = 3, .open = 2 }, try floatOps(gpa, &words));
+    // Id 7 imports GLSL.std.450, and result 8 is its Fma of three operands.
+    const glsl = [_]u32{ 6 << 16 | op_ext_inst_import, 7 } ++
+        @as([4]u32, @bitCast(@as([16]u8, "GLSL.std.450\x00\x00\x00\x00".*)));
+    const fma = [_]u32{ 8 << 16 | op_ext_inst, 1, 8, 7, glsl_fma, 2, 2, 2 };
+    var with_fma = words ++ glsl ++ fma;
+    with_fma[3] = 9;
+    const want: FloatOps = .{ .ops = 3, .open = 2, .fma = 1 };
+    try std.testing.expectEqual(want, try floatOps(gpa, &with_fma));
     try std.testing.expectError(error.Invalid, floatOps(gpa, words[0 .. words.len - 1]));
     try std.testing.expectError(error.Invalid, floatOps(gpa, words[1..]));
 }

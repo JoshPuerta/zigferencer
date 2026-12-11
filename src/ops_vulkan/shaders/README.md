@@ -66,6 +66,8 @@ that kernels include.
 | `gdn_chunk_conv.comp` | The conv and norm frontend of chunked GDN prefill. |
 | `gdn_chunk_scan.comp` | The chunked delta-rule scan. |
 | `gdn_chunk_norm.comp` | The gated RMSNorm of chunked GDN prefill. |
+| `index_select.comp` | The radix selection of the Qwen4 indexer: the score words of the candidate groups (`index_score`), one digit of the threshold a stage (`index_digit`), and the selection list (`index_list`), each with the bits of the CPU functions of `src/ops/indexer.zig`. |
+| `index_norm.comp` | The RMS norm of the index query heads and of the mean of each closing group of index keys, before the RoPE. |
 | `memory_roof_read.comp` | The read roof: a read of a whole buffer, one word per lane per step. |
 | `hadamard_rotate.comp` | The Hadamard rotation of a matmul input, into a second buffer or in place. |
 | `hadamard_block.glsl` | The include file with the rotation of one block of 1024 values. |

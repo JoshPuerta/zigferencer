@@ -365,6 +365,7 @@ const vulkan_integration_tests = [_][]const u8{
     "tests/vulkan_inkling_attention_test.zig",
     "tests/vulkan_kquant_group_test.zig",
     "tests/vulkan_gated_residual_test.zig",
+    "tests/vulkan_indexer_test.zig",
 };
 
 /// The tests that reach a fused or a hybrid runner. `src/main.zig` re-exports those runners under

@@ -1,11 +1,12 @@
-//! `gpu-selftest indexer`: the study kernels of the indexer of the Qwen4 sparse attention against
+//! `gpu-selftest indexer`: the indexer kernels of the Qwen4 sparse attention against
 //! `indexer.scoreWords` and `indexer.selectList`, at the Qwen4 card shape (4 heads of 128, a budget
-//! of 2048 positions, groups of 4). No runner binds the kernels.
+//! of 2048 positions, groups of 4).
 //!
 //! One step of a row is 5 dispatches with a barrier after each: the score, the digit stage at
-//! pass 1, 2, and 3, then the list. The digit and the list kernels have two forms. `recount`
+//! pass 1, 2, and 3, then the list. The study digit and list kernels have two forms. `recount`
 //! finds every digit before its own again from the bins, and `carry` reads the prefix that the
-//! stage before wrote. Both forms give one list.
+//! stage before wrote. The form `production` records the production blobs through
+//! `kernels.indexer.IndexSelect`. Every form gives one list.
 //!
 //! Case lines. Each case runs one step and compares the words of every row and the list of every
 //! row with the CPU functions, bit for bit, in both forms. The cases hold random values, exact
@@ -15,6 +16,9 @@
 //! Chain lines. Each line records N units of one kernel in one submit at 1024, 4096, and 16384
 //! groups. A unit of `digit` is the 3 digit stages, and a unit of `select` is the whole step. The
 //! line prints the time of one unit, and the bits of the words and the list after the chain.
+//!
+//! Norm lines. `IndexNorm` norms random query heads (group 1) and group keys (group 4). The line
+//! prints the normwise error against the CPU norm and the tolerance of the wrapper.
 //!
 //! Comptime. The `use_vulkan` build option turns the Vulkan imports into `void` on a CPU build, so
 //! the file still compiles there.
@@ -27,6 +31,7 @@ const zigferencer = @import("zigferencer");
 
 const context = zigferencer.cli.context;
 const indexer = zigferencer.indexer;
+const naive = zigferencer.ops;
 const rate_mod = @import("gpu_selftest_rate.zig");
 const gpu_selftest_roof = @import("gpu_selftest_roof.zig");
 // These imports resolve to `void` on a CPU build, so the file still compiles there.
@@ -87,7 +92,7 @@ const Push = extern struct {
     pass: u32,
 };
 
-const Form = enum { recount, carry };
+const Form = enum { recount, carry, production };
 
 const Kernel = enum { score, digit, list, select };
 
@@ -183,6 +188,10 @@ const Study = struct {
     b: Buffers,
     /// The clear words that the words buffer takes before a compared run.
     fill: []const u32,
+    /// The production kernels and their set over the same buffers.
+    production: kernels.indexer.IndexSelect,
+    production_pool: vk.DescriptorPool,
+    production_set: vk.DescriptorSet,
 
     fn deinit(self: *Study) void {
         if (!kernels.drainStaging(self.ctx)) return;
@@ -190,6 +199,8 @@ const Study = struct {
         for (self.pools) |pool| {
             self.ctx.vkd.destroyDescriptorPool(self.ctx.device, pool, null);
         }
+        self.ctx.vkd.destroyDescriptorPool(self.ctx.device, self.production_pool, null);
+        self.production.deinit();
         for (self.pipelines) |p| {
             p.deinit(self.ctx);
         }
@@ -200,6 +211,8 @@ const Study = struct {
 const Blob = struct {
     label: []const u8,
     spv: []align(@alignOf(u32)) const u8,
+    bindings: u32 = bindings,
+    push: u32 = @sizeOf(Push),
 };
 
 /// The blobs in the order of `Study.pipelines`: the score, then the digit and the list of each
@@ -212,6 +225,20 @@ const blobs = if (build_options.use_vulkan) [_]Blob{
     .{ .label = "list_carry", .spv = kernels.study_index.list_carry },
 } else [_]Blob{};
 
+/// The blobs of `--dump-isa`: the study blobs, then the production blobs. The production
+/// selection blobs are byte-equal to the score blob and the carry blobs of the study.
+const isa_blobs = if (build_options.use_vulkan) blobs ++ [_]Blob{
+    .{ .label = "index_score", .spv = &kernels.spirv_gated.index_score_spv },
+    .{ .label = "index_digit", .spv = &kernels.spirv_gated.index_digit_spv },
+    .{ .label = "index_list", .spv = &kernels.spirv_gated.index_list_spv },
+    .{
+        .label = "index_norm",
+        .spv = &kernels.spirv_gated.index_norm_spv,
+        .bindings = kernels.indexer.IndexNorm.bindings,
+        .push = @sizeOf(kernels.indexer.IndexNorm.Push),
+    },
+} else [_]Blob{};
+
 /// A chain of `units` units of one kernel over `rows` rows, a barrier after each dispatch.
 const IndexChain = struct {
     study: *const Study,
@@ -220,9 +247,13 @@ const IndexChain = struct {
     rows: u32,
     /// The chunks of the row with the most candidates: the grid width.
     grid: u32,
+    /// The most candidates of a row.
+    n_max: u32,
     units: u32,
 
     pub fn recordChain(self: IndexChain, cb: vk.CommandBuffer) void {
+        if (self.form == .production) return self.recordProduction(cb);
+
         for (0..self.units) |_| {
             switch (self.kernel) {
                 .score => self.stage(cb, 0, 0),
@@ -233,6 +264,34 @@ const IndexChain = struct {
                     self.digitStages(cb);
                     self.stage(cb, self.formAt(2), 0);
                 },
+            }
+        }
+    }
+
+    /// The chain through `IndexSelect.recordStage`: stage 0 the score, 1 to 3 the digit passes,
+    /// 4 the list.
+    fn recordProduction(self: IndexChain, cb: vk.CommandBuffer) void {
+        const s = self.study;
+        const run: kernels.indexer.IndexSelect.Run = .{
+            .rows = self.rows,
+            .n_max = self.n_max,
+            .push = .{
+                .word_stride = groups_max,
+                .chunk_stride = chunks_max,
+                .list_stride = list_stride,
+            },
+        };
+        assert(run.grid() == self.grid);
+        const first: u32, const end: u32 = switch (self.kernel) {
+            .score => .{ 0, 1 },
+            .digit => .{ 1, 4 },
+            .list => .{ 4, 5 },
+            .select => .{ 0, 5 },
+        };
+        for (0..self.units) |_| {
+            for (first..end) |at| {
+                s.production.recordStage(cb, s.production_set, run, @intCast(at));
+                s.production.recordBarrier(cb);
             }
         }
     }
@@ -331,7 +390,7 @@ pub fn indexerCheck(ctx: context.Context, opts: Options) !void {
     for (cases) |case| {
         const host = try hostCase(ctx.arena, prng.random(), case);
         try uploadCase(rate, study, host);
-        for ([_]Form{ .recount, .carry }) |form| {
+        for ([_]Form{ .recount, .carry, .production }) |form| {
             const chain = chainOf(study, form, .select, case.rows, 1);
             const diff = try checkRun(rate, study, chain, case, host);
             const ok = diff.words == 0 and diff.lists == 0;
@@ -357,6 +416,8 @@ pub fn indexerCheck(ctx: context.Context, opts: Options) !void {
         try uploadCase(rate, study, host);
         bad += try chainLines(ctx, rate, study, case, host, opts);
     }
+
+    bad += try normLines(ctx, ctxp, prng.random());
 
     try w.print("indexer RESULT: {s} (lines that fail the check: {d})\n", .{
         if (bad == 0) "PASS" else "FAIL",
@@ -400,6 +461,18 @@ fn initStudy(study: *Study, ctxp: *const vulkan_ctx.Context, arena: Allocator) !
         }
         kernels.updateStorageBindings(ctxp, study.sets[i], &infos);
     }
+
+    study.production = try kernels.indexer.IndexSelect.init(ctxp);
+    errdefer study.production.deinit();
+    study.production_pool = try kernels.createSingleSetPool(ctxp, bindings);
+    errdefer ctxp.vkd.destroyDescriptorPool(ctxp.device, study.production_pool, null);
+    const layout = study.production.setLayout();
+    study.production_set = try kernels.allocateOneSet(ctxp, study.production_pool, layout);
+    var infos: [bindings]vk.DescriptorBufferInfo = undefined;
+    for (&infos, &study.b.bufs) |*info, *buf| {
+        info.* = .{ .buffer = buf.buffer, .offset = 0, .range = buf.capacity };
+    }
+    kernels.updateStorageBindings(ctxp, study.production_set, &infos);
 }
 
 fn chainOf(
@@ -422,6 +495,7 @@ fn chainOf(
         .kernel = kernel,
         .rows = @intCast(rows.len),
         .grid = std.math.divCeil(u32, n_max, chunk) catch unreachable,
+        .n_max = n_max,
         .units = units,
     };
 }
@@ -580,6 +654,10 @@ fn chainLines(
         .{ .kernel = .digit, .form = .carry },
         .{ .kernel = .list, .form = .carry },
         .{ .kernel = .select, .form = .carry },
+        .{ .kernel = .score, .form = .production },
+        .{ .kernel = .digit, .form = .production },
+        .{ .kernel = .list, .form = .production },
+        .{ .kernel = .select, .form = .production },
     };
     var bad: u32 = 0;
     for (lines) |line| {
@@ -591,7 +669,8 @@ fn chainLines(
         const lists = try listDiffs(rate, study, host);
         const ok = words == 0 and lists == 0;
         bad += @intFromBool(!ok);
-        const form = if (line.kernel == .score) "-" else @tagName(line.form);
+        const study_score = line.kernel == .score and line.form != .production;
+        const form = if (study_score) "-" else @tagName(line.form);
         try w.print("indexer kernel={t} form={s} groups={d} rows=1 chain={d} " ++
             "unit_us_min={d:.2} unit_us_med={d:.2} unit_us_max={d:.2} words_vs_cpu={d} " ++
             "lists_vs_cpu={d} check={s}\n", .{
@@ -606,6 +685,74 @@ fn chainLines(
             lists,
             if (ok) "ok" else "FAIL",
         });
+        try w.flush();
+    }
+
+    return bad;
+}
+
+/// The norm lines: random query heads (group 1) and group keys (group 4) through `IndexNorm`
+/// against the CPU norm of `indexer.indexQuery` and `indexer.groupKey`, before the RoPE. Returns
+/// the count of the lines that fail.
+fn normLines(ctx: context.Context, ctxp: *const vulkan_ctx.Context, r: std.Random) !u32 {
+    const w = &ctx.stdout.interface;
+    const IndexNorm = kernels.indexer.IndexNorm;
+    const kw = shape.key_width;
+    const items: u32 = 256;
+    const eps: f32 = 1e-6;
+    const tol = IndexNorm.requires.tolerance.relative;
+    var norm = try IndexNorm.init(ctxp);
+    defer norm.deinit();
+
+    const weight = try ctx.arena.alloc(f32, kw);
+    for (weight) |*x| {
+        x.* = 0.5 + r.float(f32);
+    }
+
+    var bad: u32 = 0;
+    for ([_]u32{ 1, shape.group }) |group| {
+        const input = try ctx.arena.alloc(f32, items * group * kw);
+        for (input) |*x| {
+            x.* = (r.float(f32) * 2 - 1) * 3;
+        }
+        const out = try ctx.arena.alloc(f32, items * kw);
+        var bufs = [IndexNorm.bindings]kernels.indexer.Stage{
+            .{ .bytes = std.mem.sliceAsBytes(input), .read_back = false },
+            .{ .bytes = std.mem.sliceAsBytes(weight), .read_back = false },
+            .{ .bytes = std.mem.sliceAsBytes(out), .read_back = true },
+        };
+        try norm.run(&bufs, IndexNorm.pushOf(group, eps, 0, 0), items);
+
+        var err_max: f32 = 0;
+        var mean: [shape.key_width]f32 = undefined;
+        var want: [shape.key_width]f32 = undefined;
+        for (0..items) |i| {
+            const keys = input[i * group * kw ..][0 .. group * kw];
+            @memcpy(&mean, keys[0..kw]);
+            for (1..group) |k| {
+                for (&mean, keys[k * kw ..][0..kw]) |*m, x| {
+                    m.* += x;
+                }
+            }
+            const inv_group: f32 = 1.0 / @as(f32, @floatFromInt(group));
+            for (&mean) |*m| {
+                m.* *= inv_group;
+            }
+
+            naive.rmsnorm(&mean, weight, eps, &want);
+            var err: f32 = 0;
+            var top: f32 = 0;
+            for (want, out[i * kw ..][0..kw]) |a, b| {
+                err = @max(err, @abs(a - b));
+                top = @max(top, @abs(a));
+            }
+            err_max = @max(err_max, err / top);
+        }
+
+        const ok = err_max <= tol;
+        bad += @intFromBool(!ok);
+        try w.print("indexer norm group={d} items={d} rel_err_max={e:.3} tolerance={e:.1} " ++
+            "check={s}\n", .{ group, items, err_max, tol, if (ok) "ok" else "FAIL" });
         try w.flush();
     }
 
@@ -634,14 +781,14 @@ fn dumpBlobs(ctx: context.Context, ctxp: *const vulkan_ctx.Context, dir_path: []
     defer dir.close(io);
 
     const flags = kernels.pipeline_stats.captureFlags(ctxp, true);
-    for (blobs) |blob| {
-        const push = @sizeOf(Push);
-        const pipeline = try kernels.Pipeline.initFlags(ctxp, blob.spv, bindings, push, flags);
+    for (isa_blobs) |blob| {
+        const spv = blob.spv;
+        const pipeline = try kernels.Pipeline.initFlags(ctxp, spv, blob.bindings, blob.push, flags);
         defer pipeline.deinit(ctxp);
         const handle = pipeline.handle;
         try gpu_selftest_roof.dumpKernel(ctx, ctxp, dir, dir_path, "indexer", blob.label, handle);
     }
 
-    try w.print("indexer isa blobs={d} dir={s}\n", .{ blobs.len, dir_path });
+    try w.print("indexer isa blobs={d} dir={s}\n", .{ isa_blobs.len, dir_path });
     try w.flush();
 }

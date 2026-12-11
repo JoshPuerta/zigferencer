@@ -7,8 +7,8 @@
 //! and against a one-row dispatch, and it measures its rate. `moe` checks the grouped expert
 //! linears of Inkling-2-Mini and of Qwen4-35B-A3B, the router, and the picks, and it measures the
 //! rates. `gated` times chains of the gated residual epilogues of Qwen4-35B-A3B and checks them
-//! against the CPU epilogue. `indexer` checks the study kernels of the Qwen4 indexer against the
-//! CPU selection, and it times them.
+//! against the CPU epilogue. `indexer` checks the study and the production kernels of the Qwen4
+//! indexer against the CPU selection and the CPU norm, and it times them.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -63,9 +63,9 @@ const Flags = struct {
         \\--study e0 runs the study forms of the epilogues and of the top k. attn
         \\and matmul read no flag, and gdn reads --chain and --repeat. gdn --study
         \\g1 runs the study forms of the Qwen4 GDN step in place of the check.
-        \\indexer checks the study kernels of the Qwen4 indexer against the CPU
-        \\selection and times chains of them. It reads --chain, --repeat, --seed,
-        \\and --dump-isa.
+        \\indexer checks the study and the production kernels of the Qwen4 indexer
+        \\against the CPU selection and times chains of them. It reads --chain,
+        \\--repeat, --seed, and --dump-isa.
         \\
         ,
     };
