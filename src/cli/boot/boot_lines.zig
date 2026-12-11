@@ -275,7 +275,11 @@ pub fn refuse(io: Io, name: []const u8, r: resolve_mod.Refusal) anyerror {
             return error.WindowExceedsCeiling;
         },
         .kv_vram_small => |k| {
-            logKvVramSmall(k);
+            if (k.clamp) |c| {
+                logClamp(c);
+            }
+            var buf: [frames_line_max]u8 = undefined;
+            log.err("{s}", .{kvVramSmallLine(&buf, k)});
             return error.KvVramBudgetTooSmall;
         },
 
@@ -332,6 +336,30 @@ pub fn windowPastGpuLine(
             "CPU runner holds up to {d} positions. {s} to run on the CPU, or lower --max-seq " ++
             "to {d}",
         .{ p.window, p.ceiling, p.cpu_ceiling, remedy, p.ceiling },
+    ) catch unreachable;
+}
+
+/// The refusal line of a KV VRAM budget below its slots. A runner that cannot swap needs a slot
+/// for each session, and a lower `--vram-slots` meets the `slots_no_swap` refusal there.
+pub fn kvVramSmallLine(
+    buf: *[frames_line_max]u8,
+    k: @FieldType(resolve_mod.Refusal, "kv_vram_small"),
+) []const u8 {
+    assert(k.rows >= 1);
+    assert(k.per_slot >= 1);
+    const lower = if (k.evicts) "--vram-slots" else "--max-sessions";
+    return std.fmt.bufPrint(
+        buf,
+        "kv budget: {d} MiB of KV cannot hold {d} slot(s). One slot costs {d:.1} MiB at " ++
+            "window {d}, so raise --kv-vram to {d} MiB or more, or lower --max-seq / {s}",
+        .{
+            k.x_bytes / mib,
+            k.rows,
+            @as(f64, @floatFromInt(k.per_slot)) / mib,
+            k.window,
+            (k.per_slot * k.rows + mib - 1) / mib,
+            lower,
+        },
     ) catch unreachable;
 }
 
@@ -965,22 +993,6 @@ fn gibOf(bytes: u64) f64 {
     return @as(f64, @floatFromInt(bytes)) / gib;
 }
 
-fn logKvVramSmall(k: @FieldType(resolve_mod.Refusal, "kv_vram_small")) void {
-    if (k.clamp) |c| {
-        logClamp(c);
-    }
-
-    log.err("kv budget: {d} MiB of KV cannot hold {d} slot(s). " ++
-        "One slot costs {d:.1} MiB at window {d}, so raise --kv-vram to {d} MiB or more, " ++
-        "or lower --max-seq / --vram-slots", .{
-        k.x_bytes / mib,
-        k.rows,
-        @as(f64, @floatFromInt(k.per_slot)) / mib,
-        k.window,
-        (k.per_slot * k.rows + mib - 1) / mib,
-    });
-}
-
 /// The line of a placement that holds the whole model on the device. A null `pin` is auto.
 fn logFusedPlacement(pin: ?u32) void {
     const whole_model_text = "the budget holds the whole model, so the fused runner serves it";
@@ -1072,6 +1084,38 @@ test "draftChoice: the CPU runner drafts, and every plain boot with asked drafts
     try std.testing.expectEqual(DraftChoice.plain_device, draftChoice(cached, .device));
     inline for (std.meta.fields(DraftPlace)) |f| {
         try std.testing.expectEqual(DraftChoice.off, draftChoice(off, @enumFromInt(f.value)));
+    }
+}
+
+test "kvVramSmallLine: a runner that cannot swap names no --vram-slots advice" {
+    const slot: u64 = 2051 * 40_960 + 30 * 2_195_456;
+    const cases = [_]struct { evicts: bool, rows: u64, want: []const u8 }{
+        .{
+            .evicts = false,
+            .rows = 4,
+            .want = "kv budget: 256 MiB of KV cannot hold 4 slot(s). One slot costs 142.9 MiB " ++
+                "at window 2051, so raise --kv-vram to 572 MiB or more, or lower --max-seq / " ++
+                "--max-sessions",
+        },
+        .{
+            .evicts = true,
+            .rows = 2,
+            .want = "kv budget: 256 MiB of KV cannot hold 2 slot(s). One slot costs 142.9 MiB " ++
+                "at window 2051, so raise --kv-vram to 286 MiB or more, or lower --max-seq / " ++
+                "--vram-slots",
+        },
+    };
+    var buf: [frames_line_max]u8 = undefined;
+    for (cases) |case| {
+        const line = kvVramSmallLine(&buf, .{
+            .x_bytes = 256 * mib,
+            .rows = case.rows,
+            .evicts = case.evicts,
+            .per_slot = slot,
+            .window = 2051,
+            .clamp = null,
+        });
+        try std.testing.expectEqualStrings(case.want, line);
     }
 }
 

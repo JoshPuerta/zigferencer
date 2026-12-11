@@ -236,9 +236,12 @@ pub const Refusal = union(enum) {
     /// rotation, so such a model runs on the device alone or on the host alone.
     rotation_split: struct { kind: Kind, host_layers: u32, n_layers: u32 },
     kv_vram_ceiling: struct { window: u32, ceiling: u32 },
+    /// A KV VRAM budget below the slots that `rows` counts. `evicts` is false for a fused
+    /// runner that cannot swap a session to RAM. Then `rows` counts each session.
     kv_vram_small: struct {
         x_bytes: u64,
         rows: u64,
+        evicts: bool,
         per_slot: u64,
         window: u32,
         clamp: ?device_placement.Clamp,
@@ -2073,6 +2076,17 @@ test "serve: a fused runner that cannot evict refuses fewer slots than sessions"
     const named = placeInkling(gpu4(.{ .kv_ram_bytes = 64 * mib })).placement.ok.fused;
     try std.testing.expectEqual(PrefixCache.off, named.prefix);
     try std.testing.expectEqual(@as(u64, 0), named.ram_plan.ok.ram.prefix);
+}
+
+test "serve: a small --kv-vram counts every session when the fused runner cannot evict" {
+    // Each row: a runner that cannot evict, then one that can. Both boot two decode rows.
+    const no_swap = placeInkling(kv_vram1).placement.refused.kv_vram_small;
+    try std.testing.expect(!no_swap.evicts);
+    try std.testing.expectEqual(@as(u64, 4), no_swap.rows);
+
+    const swap = (try placeSmollm2(.serve, kv_vram1, false)).placement.refused.kv_vram_small;
+    try std.testing.expect(swap.evicts);
+    try std.testing.expectEqual(@as(u64, 2), swap.rows);
 }
 
 test "serve: a CPU runner refuses slots past max_batch, and one that cannot evict keeps no cache" {

@@ -107,6 +107,13 @@ const EntryValues = struct {
     fused_evicts: bool,
 };
 
+/// The sessions that a KV VRAM budget serves.
+const Sessions = struct {
+    n_logical: u32,
+    /// The fused runner can copy a session out of its slot. Without it, each session needs a slot.
+    evicts: bool,
+};
+
 /// The reservations the fused runners make for one model. The CLI measures each field with the
 /// function the runner calls. A build without the fused ops states zero past the weight census.
 pub const ModelNeeds = struct {
@@ -766,7 +773,10 @@ fn serveFused(
             .window = input.engine.max_seq,
             .slots = slots,
             .batch = req_batch,
-        }, shape.max_sessions, kv_row_elems, kv_dtype, d.buffer_limits)) {
+        }, .{
+            .n_logical = shape.max_sessions,
+            .evicts = entry.fused_evicts,
+        }, kv_row_elems, kv_dtype, d.buffer_limits)) {
             .ok => |b| b,
             .refused => |r| return .{ .refused = r },
         };
@@ -1243,9 +1253,10 @@ fn planBudget(
     caps_in: kv_budget.Caps,
     cost: kv_budget.KvCostModel,
     req: kv_budget.Request,
-    n_logical: u32,
+    sessions: Sessions,
     clamp: ?Clamp,
 ) Result(Budgeted) {
+    const n_logical = sessions.n_logical;
     std.debug.assert(req.x_bytes != null);
     std.debug.assert(n_logical >= 1);
     std.debug.assert(req.n_logical == null);
@@ -1269,9 +1280,12 @@ fn planBudget(
         error.KvVramBudgetTooSmall => {
             // The window resolved before the refusal, so the RAM plan resolves the same one.
             const q = kv_budget.slotSize(c, cost, r) catch unreachable;
+            // A runner that cannot evict boots only with a slot for each session.
+            const rows: u32 = @max(r.batch, r.slots orelse 0);
             return .{ .refused = .{ .kv_vram_small = .{
                 .x_bytes = r.x_bytes.?,
-                .rows = @max(r.batch, r.slots orelse 0),
+                .rows = if (sessions.evicts) rows else @max(rows, n_logical),
+                .evicts = sessions.evicts,
                 .per_slot = q.per_slot_bytes,
                 .window = q.window,
                 .clamp = clamp,
@@ -1297,14 +1311,14 @@ fn planBudgetOnDevice(
     caps_in: kv_budget.Caps,
     cost: kv_budget.KvCostModel,
     req: kv_budget.Request,
-    n_logical: u32,
+    sessions: Sessions,
     kv_row_elems: u32,
     kv_dtype: dtype.KvDtype,
     lim: limits.BufferLimits,
 ) Result(Budgeted) {
     // Pinned slots: the budget holds the window, so the clamp runs on the plan.
     if (req.slots != null) {
-        const first = switch (planBudget(caps_in, cost, req, n_logical, null)) {
+        const first = switch (planBudget(caps_in, cost, req, sessions, null)) {
             .ok => |b| b,
             .refused => |r| return .{ .refused = r },
         };
@@ -1325,7 +1339,7 @@ fn planBudgetOnDevice(
         std.debug.assert(clamped.window < first.plan.window);
         var pinned = req;
         pinned.window = clamped.window;
-        const second = switch (planBudget(caps_in, cost, pinned, n_logical, clamped.clamp)) {
+        const second = switch (planBudget(caps_in, cost, pinned, sessions, clamped.clamp)) {
             .ok => |b| b,
             .refused => |r| return .{ .refused = r },
         };
@@ -1348,10 +1362,10 @@ fn planBudgetOnDevice(
     const window = @min(req.window orelse c.serve_default, kv_budget.windowCeil(c));
     const device_slots = kv_index.maxSlotsForLimits(window, kv_row_elems, kv_dtype, lim);
     // Fewer slots than decode rows leaves a row with no slot, so the runner refuses the shape.
-    if (device_slots < req.batch) return planBudget(c, cost, req, n_logical, clamp);
+    if (device_slots < req.batch) return planBudget(c, cost, req, sessions, clamp);
 
     c.max_vram_slots = @min(c.max_vram_slots, device_slots);
-    var out = switch (planBudget(c, cost, req, n_logical, clamp)) {
+    var out = switch (planBudget(c, cost, req, sessions, clamp)) {
         .ok => |b| b,
         .refused => |r| return .{ .refused = r },
     };
@@ -1640,7 +1654,7 @@ test "planBudgetOnDevice: pinned slots cut the window, and budget slots stop at 
         c,
         cost,
         .{ .x_bytes = 4 << 30, .slots = 1, .batch = 1 },
-        1,
+        .{ .n_logical = 1, .evicts = true },
         512,
         .f16,
         lim,
@@ -1655,7 +1669,7 @@ test "planBudgetOnDevice: pinned slots cut the window, and budget slots stop at 
         c,
         cost,
         .{ .x_bytes = 16 << 30, .batch = 1 },
-        limits.max_logical_sessions,
+        .{ .n_logical = limits.max_logical_sessions, .evicts = true },
         512,
         .f16,
         lim,
@@ -1675,7 +1689,7 @@ test "planBudgetOnDevice: pinned slots cut the window, and budget slots stop at 
         c,
         cost,
         .{ .x_bytes = 1 << 30, .batch = 1 },
-        limits.max_logical_sessions,
+        .{ .n_logical = limits.max_logical_sessions, .evicts = true },
         512,
         .f16,
         lim,
@@ -1687,7 +1701,7 @@ test "planBudgetOnDevice: pinned slots cut the window, and budget slots stop at 
         c,
         cost,
         .{ .x_bytes = 4 << 30, .slots = 1, .batch = 1, .window = 174_592 },
-        1,
+        .{ .n_logical = 1, .evicts = true },
         512,
         .f16,
         lim,
@@ -1697,7 +1711,7 @@ test "planBudgetOnDevice: pinned slots cut the window, and budget slots stop at 
         c,
         cost,
         .{ .x_bytes = 16 << 30, .batch = 1, .window = 32_768 },
-        limits.max_logical_sessions,
+        .{ .n_logical = limits.max_logical_sessions, .evicts = true },
         512,
         .f16,
         lim,
@@ -1710,7 +1724,7 @@ test "planBudgetOnDevice: pinned slots cut the window, and budget slots stop at 
         c,
         cost,
         .{ .x_bytes = 16 << 30, .batch = 1, .window = 262_144 },
-        1,
+        .{ .n_logical = 1, .evicts = true },
         512,
         .f16,
         lim,
