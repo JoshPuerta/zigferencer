@@ -23,14 +23,11 @@ const bpe = @import("tokenizer/bpe.zig");
 const chat_format = @import("chat_format.zig");
 const limits = @import("limits.zig");
 const prop = @import("utils/prop.zig");
+const tool_form = @import("tool_form.zig");
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.run);
 
 // -- constants --------------------------------------------------------------
-
-/// The most plain ranges in one prompt. Each message adds at most two ranges: a past reasoning
-/// and a content.
-pub const max_plain_ranges = 2 * limits.max_chat_messages;
 
 /// The system prompt SmolLM2-Instruct was trained with. `promptMessagesAlloc` injects it when a
 /// conversation has no system message, so a bare user turn equals the `promptAlloc` text.
@@ -72,6 +69,10 @@ const llama3 =
     \\
     \\
 ;
+
+// With tools, the Llama template writes the tool environment and its default date lines.
+const llama3_tools_system = "<|start_header_id|>system<|end_header_id|>\n\n" ++
+    "Environment: ipython\nCutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n";
 
 // A follow-up turn leads with the turn-end token, because the KV never decoded the terminating
 // token of the previous assistant reply.
@@ -137,11 +138,18 @@ const qwen_think_closed = "<think>\n\n</think>\n\n";
 // The Qwen4 template opens with an effort line in a system block of its own. A caller system
 // message follows it as a second block. The generation prompt opens the think block with no
 // newline, and the closed block holds nothing.
-const qwen4_effort_blocks = blk: {
+const qwen4_effort_heads = blk: {
     var out: std.EnumArray(Effort, []const u8) = undefined;
     for (std.enums.values(Effort)) |e| {
         out.set(e, "<|im_start|>system\nReasoning effort is set to " ++
-            chat_format.qwen4.efforts.get(e).text.? ++ ".<|im_end|>\n");
+            chat_format.qwen4.efforts.get(e).text.? ++ ".");
+    }
+    break :blk out;
+};
+const qwen4_effort_blocks = blk: {
+    var out: std.EnumArray(Effort, []const u8) = undefined;
+    for (std.enums.values(Effort)) |e| {
+        out.set(e, qwen4_effort_heads.get(e) ++ "<|im_end|>\n");
     }
     break :blk out;
 };
@@ -194,14 +202,22 @@ pub const Role = enum {
     system,
     user,
     assistant,
+    tool,
 
     fn str(self: Role) []const u8 {
         return switch (self) {
             .system => "system",
             .user => "user",
             .assistant => "assistant",
+            .tool => "tool",
         };
     }
+};
+
+/// One past call of an assistant message. A tool message names the call it answers by `id`.
+pub const PastCall = struct {
+    id: ?[]const u8 = null,
+    call: tool_form.ToolCall,
 };
 
 /// One message in a conversation, the value the OpenAI connector passes to
@@ -211,6 +227,28 @@ pub const Message = struct {
     role: Role,
     content: []const u8,
     reasoning: ?[]const u8 = null,
+    /// The past calls of an assistant message.
+    tool_calls: []const PastCall = &.{},
+    /// The id of the call that a tool message answers.
+    tool_call_id: ?[]const u8 = null,
+    /// The tool of a tool message, or the assistant name of a message with calls.
+    name: ?[]const u8 = null,
+};
+
+/// The render input of `promptConversationAlloc`. `tools` holds the tool values of the request,
+/// in the OpenAI form or bare. An empty list renders no tool section.
+pub const Conversation = struct {
+    messages: []const Message,
+    tools: []const std.json.Value = &.{},
+};
+
+pub const RenderError = tool_form.RenderError || error{
+    /// The family has no call syntax, and the conversation holds tools or a past call.
+    ToolsUnsupported,
+    /// The Llama template puts the tools into the first message after the system message.
+    NoFirstMessage,
+    /// The Inkling template refuses a call that another assistant name writes.
+    CallNameMismatch,
 };
 
 /// Where a kept (user, assistant) pair sits in a conversation. It names the
@@ -222,29 +260,29 @@ pub const PlainRange = bpe.PlainRange;
 /// The reasoning and the reply of a past assistant message, as a template splits them.
 const Past = struct { reasoning: []const u8, content: []const u8 };
 
-/// A rendered prompt. The render allocates `text` at its exact size from the allocator it takes,
-/// and the caller frees it with that allocator. The plain ranges are sorted, disjoint, not empty,
-/// and each holds the text of one request field as rendered.
+/// A rendered prompt and the byte ranges of it that came from a request. The ranges are sorted,
+/// disjoint, and not empty. A turn form holds at most one range, a conversation holds a list.
 pub const Prompt = struct {
+    /// The render allocates the text at its exact size from the allocator it takes.
     text: []u8,
-    plain_len: u32 = 0,
-    /// Only the first `plain_len` entries hold ranges. `addPlain` writes each one before a read.
-    plain_buf: [max_plain_ranges]PlainRange = undefined,
+    /// The one range of a turn form. An empty range stands for none.
+    turn_plain: PlainRange = .{ .start = 0, .end = 0 },
+    /// The ranges of a conversation, from the allocator of the text. Null for a turn form.
+    conversation_plain: ?[]PlainRange = null,
 
     pub fn plain(self: *const Prompt) []const PlainRange {
-        return self.plain_buf[0..self.plain_len];
+        if (self.conversation_plain) |ranges| return ranges;
+        if (self.turn_plain.start == self.turn_plain.end) return &.{};
+        return (&self.turn_plain)[0..1];
     }
 
-    fn addPlain(self: *Prompt, start: usize, len: usize) void {
-        if (len == 0) return;
-
-        std.debug.assert(self.plain_len < max_plain_ranges);
-        if (self.plain_len > 0) {
-            std.debug.assert(self.plain_buf[self.plain_len - 1].end <= start);
+    /// Free the text and the ranges with the allocator of the render.
+    pub fn deinit(self: *Prompt, gpa: Allocator) void {
+        gpa.free(self.text);
+        if (self.conversation_plain) |ranges| {
+            gpa.free(ranges);
         }
-
-        self.plain_buf[self.plain_len] = .{ .start = start, .end = start + len };
-        self.plain_len += 1;
+        self.* = undefined;
     }
 };
 
@@ -453,178 +491,71 @@ pub fn promptPairUserAlloc(
 }
 
 /// Render a whole conversation for `kind`, ending with the open assistant turn. `[user]` equals
-/// `promptAlloc(user)`. A past reasoning renders where the template of the family keeps it, and
-/// its plain range comes before the range of the content.
+/// `promptAlloc(user)`. The conversation holds no call, so only an allocation can fail.
 pub fn promptMessagesAlloc(
     gpa: Allocator,
     kind: Kind,
     messages: []const Message,
 ) Allocator.Error!Prompt {
+    for (messages) |m| {
+        std.debug.assert(m.tool_calls.len == 0);
+    }
+
+    return promptConversationAlloc(gpa, kind, .{ .messages = messages }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        // Each other error needs a tool or a past call.
+        else => unreachable,
+    };
+}
+
+/// Render a whole conversation and its tools for `kind`, ending with the open assistant turn.
+/// The tool section, a past reasoning, a past call, and a tool result render where the template
+/// of the family writes them. Each request text is one plain range, in the order of the text.
+pub fn promptConversationAlloc(
+    gpa: Allocator,
+    kind: Kind,
+    conversation: Conversation,
+) RenderError!Prompt {
+    const messages = conversation.messages;
     std.debug.assert(messages.len >= 1);
     std.debug.assert(messages.len <= limits.max_chat_messages);
+    if (conversation.tools.len > limits.openai_max_tools) return error.TooManyTools;
+    if (toolFormOf(kind) == .none) {
+        if (conversation.tools.len > 0) return error.ToolsUnsupported;
+        for (messages) |m| {
+            if (m.tool_calls.len > 0) return error.ToolsUnsupported;
+        }
+    }
 
     // Render the messages in the format of the family.
-    var prompt: Prompt = .{ .text = &.{} };
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-
+    var out: tool_form.Out = .init(gpa);
+    errdefer out.deinit();
     switch (kind) {
         .none => for (messages, 0..) |m, i| {
             if (i > 0) {
-                try out.append(gpa, '\n');
+                try out.writeTemplate("\n");
             }
-
-            prompt.addPlain(out.items.len, m.content.len);
-            try out.appendSlice(gpa, m.content);
+            try out.writeRequest(m.content);
         },
-        .chatml_smollm2, .chatml_qwen => {
-            // Inject the SmolLM2 system block when the caller sent none. Qwen injects nothing.
-            if (kind == .chatml_smollm2 and !hasSystem(messages)) {
-                try out.appendSlice(gpa, "<|im_start|>system\n");
-                try out.appendSlice(gpa, smollm2_default_system);
-                try out.appendSlice(gpa, "<|im_end|>\n");
-            }
-
-            const last_query = lastQueryIndex(messages);
-            for (messages, 0..) |m, i| {
-                try out.appendSlice(gpa, "<|im_start|>");
-                try out.appendSlice(gpa, m.role.str());
-                try out.append(gpa, '\n');
-                if (kind == .chatml_qwen and m.role == .assistant) {
-                    // The Qwen3.5 template keeps a past reasoning only after the last user query.
-                    const past = qwen35Past(m);
-                    if (i > last_query) {
-                        try out.appendSlice(gpa, "<think>\n");
-                        try appendPlain(gpa, &out, &prompt, past.reasoning);
-                        try out.appendSlice(gpa, "\n</think>\n\n");
-                    }
-                    try appendPlain(gpa, &out, &prompt, past.content);
-                } else {
-                    try appendPlain(gpa, &out, &prompt, m.content);
-                }
-                try out.appendSlice(gpa, "<|im_end|>\n");
-            }
-
-            try out.appendSlice(gpa, "<|im_start|>assistant\n");
-            if (kind == .chatml_qwen) {
-                try out.appendSlice(gpa, qwenThinkTail(kind.chatml_qwen));
-            }
-        },
-        .chatml_bonsai => |e| {
-            // The effort sentence leads the first system block, or forms a block of its own.
-            const instruction = chat_format.bonsai.efforts.get(e).text;
-            if (messages[0].role != .system) {
-                try out.appendSlice(gpa, bonsaiEffortBlock(e));
-            }
-
-            for (messages, 0..) |m, i| {
-                try out.appendSlice(gpa, "<|im_start|>");
-                try out.appendSlice(gpa, m.role.str());
-                try out.append(gpa, '\n');
-                if (i == 0 and m.role == .system) {
-                    if (instruction) |t| {
-                        try out.appendSlice(gpa, t);
-                        try out.appendSlice(gpa, "\n\n");
-                    }
-                }
-
-                // The template keeps every past reasoning by default, an empty one too.
-                if (m.role == .assistant) {
-                    try out.appendSlice(gpa, "<think>\n");
-                    try appendPlain(gpa, &out, &prompt, trimSpace(m.reasoning orelse ""));
-                    try out.appendSlice(gpa, "\n</think>\n\n");
-                }
-                try appendPlain(gpa, &out, &prompt, m.content);
-                try out.appendSlice(gpa, "<|im_end|>\n");
-            }
-
-            try out.appendSlice(gpa, "<|im_start|>assistant\n");
-            try out.appendSlice(gpa, qwenThinkTail(e));
-        },
-        .chatml_qwen4 => |e| {
-            try out.appendSlice(gpa, qwen4_effort_blocks.get(e));
-            for (messages) |m| {
-                try out.appendSlice(gpa, "<|im_start|>");
-                try out.appendSlice(gpa, m.role.str());
-                try out.append(gpa, '\n');
-                // The template trims a reply and opens it with its reasoning block.
-                if (m.role == .assistant) {
-                    try out.appendSlice(gpa, "<think>");
-                    try appendPlain(gpa, &out, &prompt, trimSpace(m.reasoning orelse ""));
-                    try out.appendSlice(gpa, "</think>");
-                    try appendPlain(gpa, &out, &prompt, trimSpace(m.content));
-                } else {
-                    try appendPlain(gpa, &out, &prompt, m.content);
-                }
-                try out.appendSlice(gpa, "<|im_end|>\n");
-            }
-
-            try out.appendSlice(gpa, "<|im_start|>assistant\n");
-            try out.appendSlice(gpa, qwen4ThinkTail(e));
-        },
-        .llama3 => {
-            for (messages) |m| {
-                try out.appendSlice(gpa, "<|start_header_id|>");
-                try out.appendSlice(gpa, m.role.str());
-                try out.appendSlice(gpa, "<|end_header_id|>\n\n");
-                try appendPlain(gpa, &out, &prompt, m.content);
-                try out.appendSlice(gpa, "<|eot_id|>");
-            }
-
-            try out.appendSlice(gpa, "<|start_header_id|>assistant<|end_header_id|>\n\n");
-        },
-        .inkling => |e| {
-            var effort_done = false;
-            for (messages) |m| {
-                if (!effort_done and m.role != .system) {
-                    try out.appendSlice(gpa, inkling_effort_blocks.get(e));
-                    effort_done = true;
-                }
-
-                const header = switch (m.role) {
-                    .system => "<|message_system|>",
-                    .user => "<|message_user|>",
-                    .assistant => "<|message_model|>",
-                };
-                // A past reasoning is a thinking block of its own before the text block.
-                const reasoning = if (m.role == .assistant) m.reasoning orelse "" else "";
-                if (reasoning.len > 0) {
-                    try out.appendSlice(gpa, header);
-                    try out.appendSlice(gpa, "<|content_thinking|>");
-                    try appendPlain(gpa, &out, &prompt, reasoning);
-                    try out.appendSlice(gpa, "<|end_message|>");
-                }
-
-                if (m.content.len > 0 or reasoning.len == 0) {
-                    try out.appendSlice(gpa, header);
-                    try out.appendSlice(gpa, "<|content_text|>");
-                    try appendPlain(gpa, &out, &prompt, m.content);
-                    try out.appendSlice(gpa, "<|end_message|>");
-                }
-
-                if (m.role == .assistant) {
-                    try out.appendSlice(gpa, inkling_reply_end);
-                }
-            }
-
-            if (!effort_done) {
-                try out.appendSlice(gpa, inkling_effort_blocks.get(e));
-            }
-        },
+        .chatml_smollm2, .chatml_qwen, .chatml_bonsai => try renderChatml(&out, kind, conversation),
+        .chatml_qwen4 => |e| try renderQwen4(&out, e, conversation),
+        .llama3 => try renderLlama(&out, conversation),
+        .inkling => |e| try renderInkling(&out, e, conversation),
     }
 
-    // Log the result.
-    std.debug.assert(out.items.len > 0);
-    prompt.text = try out.toOwnedSlice(gpa);
-    if (prompt.plain_len > 0) {
-        std.debug.assert(prompt.plain_buf[prompt.plain_len - 1].end <= prompt.text.len);
-    }
+    // Hand the text and the ranges over at their exact sizes.
+    std.debug.assert(out.text.items.len > 0);
+    const text = try out.text.toOwnedSlice(gpa);
+    errdefer gpa.free(text);
+    const ranges = try out.plain.toOwnedSlice(gpa);
+    std.debug.assert(ranges.len <= limits.max_prompt_plain_ranges);
+    if (ranges.len > 0) std.debug.assert(ranges[ranges.len - 1].end <= text.len);
 
     log.debug(
-        "chat template: {t}, think open {}, {d} messages, {d} chars",
-        .{ kind, thinkOpen(kind), messages.len, prompt.text.len },
+        "chat template: {t}, think open {}, {d} messages, {d} tools, {d} chars",
+        .{ kind, thinkOpen(kind), messages.len, conversation.tools.len, text.len },
     );
-    return prompt;
+    return .{ .text = text, .conversation_plain = ranges };
 }
 
 // -- helpers ----------------------------------------------------------------
@@ -637,15 +568,338 @@ fn hasSystem(messages: []const Message) bool {
     return false;
 }
 
-/// Append `text` and mark it plain.
-fn appendPlain(
-    gpa: Allocator,
-    out: *std.ArrayList(u8),
-    prompt: *Prompt,
-    text: []const u8,
-) Allocator.Error!void {
-    prompt.addPlain(out.items.len, text.len);
-    try out.appendSlice(gpa, text);
+/// The call syntax of `kind`, in the type of the tool forms.
+fn toolFormOf(kind: Kind) tool_form.ToolForm {
+    return switch (chat_format.formatOf(kind).tools) {
+        inline else => |form| @field(tool_form.ToolForm, @tagName(form)),
+    };
+}
+
+/// The ChatML families: SmolLM2, Qwen3.5, and Bonsai. With tools, the Qwen3.5 and Bonsai
+/// templates fold the first system message into the system block of the tool section.
+fn renderChatml(out: *tool_form.Out, kind: Kind, conversation: Conversation) RenderError!void {
+    const messages = conversation.messages;
+    const tools = conversation.tools;
+    const folded = tools.len > 0 and messages[0].role == .system;
+    std.debug.assert(kind != .chatml_smollm2 or tools.len == 0);
+
+    switch (kind) {
+        // Inject the SmolLM2 system block when the caller sent none. Qwen injects nothing.
+        .chatml_smollm2 => if (!hasSystem(messages)) {
+            try out.writeTemplate("<|im_start|>system\n" ++ smollm2_default_system ++
+                "<|im_end|>\n");
+        },
+        .chatml_qwen => if (tools.len > 0) {
+            try writeQwen35Tools(out, .qwen35_xml, null, tools, messages[0], folded);
+        },
+        // The effort sentence leads the first system block, or forms a block of its own.
+        .chatml_bonsai => |e| if (tools.len > 0) {
+            const instruction = chat_format.bonsai.efforts.get(e).text;
+            try writeQwen35Tools(out, .bonsai_xml, instruction, tools, messages[0], folded);
+        } else if (messages[0].role != .system) {
+            try out.writeTemplate(bonsaiEffortBlock(e));
+        },
+        else => unreachable,
+    }
+
+    const last_query = lastQueryIndex(messages);
+    for (messages, 0..) |m, i| {
+        if (folded and i == 0) continue;
+        if (m.role == .tool and kind != .chatml_smollm2) {
+            try writeQwen35Result(out, messages, i);
+            continue;
+        }
+
+        try out.writeTemplate("<|im_start|>");
+        try out.writeTemplate(m.role.str());
+        try out.writeTemplate("\n");
+        if (kind == .chatml_bonsai and i == 0 and m.role == .system) {
+            if (chat_format.bonsai.efforts.get(kind.chatml_bonsai).text) |t| {
+                try out.writeTemplate(t);
+                try out.writeTemplate("\n\n");
+            }
+        }
+
+        const content = if (m.role == .assistant) switch (kind) {
+            .chatml_qwen => try writeQwen35Past(out, m, i > last_query),
+            // The template keeps every past reasoning by default, an empty one too.
+            .chatml_bonsai => blk: {
+                try out.writeTemplate("<think>\n");
+                try out.writeRequest(trimSpace(m.reasoning orelse ""));
+                try out.writeTemplate("\n</think>\n\n");
+                try out.writeRequest(m.content);
+                break :blk m.content;
+            },
+            else => blk: {
+                try out.writeRequest(m.content);
+                break :blk m.content;
+            },
+        } else blk: {
+            try out.writeRequest(m.content);
+            break :blk m.content;
+        };
+        if (m.tool_calls.len > 0) {
+            try writeCalls(out, toolFormOf(kind), m, trimSpace(content).len > 0);
+        }
+        try out.writeTemplate("<|im_end|>\n");
+    }
+
+    try out.writeTemplate("<|im_start|>assistant\n");
+    switch (kind) {
+        .chatml_qwen, .chatml_bonsai => |e| try out.writeTemplate(qwenThinkTail(e)),
+        else => {},
+    }
+}
+
+/// The system block of the Qwen3.5 tool section: the effort sentence, the tools, then the text of
+/// a folded system message after a blank line. The template trims that text.
+fn writeQwen35Tools(
+    out: *tool_form.Out,
+    form: tool_form.ToolForm,
+    instruction: ?[]const u8,
+    tools: []const std.json.Value,
+    first: Message,
+    folded: bool,
+) RenderError!void {
+    std.debug.assert(tools.len > 0);
+    std.debug.assert(!folded or first.role == .system);
+
+    try out.writeTemplate("<|im_start|>system\n");
+    if (instruction) |t| {
+        try out.writeTemplate(t);
+        try out.writeTemplate("\n\n");
+    }
+    try tool_form.renderTools(form, out, tools);
+    const system = if (folded) trimSpace(first.content) else "";
+    if (system.len > 0) {
+        try out.writeTemplate("\n\n");
+        try out.writeRequest(system);
+    }
+    try out.writeTemplate("<|im_end|>\n");
+}
+
+/// A Qwen3.5 tool result. A run of results shares one `user` turn, and each result is a
+/// response block of its own.
+fn writeQwen35Result(out: *tool_form.Out, messages: []const Message, i: usize) RenderError!void {
+    std.debug.assert(messages[i].role == .tool);
+
+    if (i > 0 and messages[i - 1].role != .tool) {
+        try out.writeTemplate("<|im_start|>user");
+    }
+    try out.writeTemplate("\n<tool_response>\n");
+    try out.writeRequest(trimSpace(messages[i].content));
+    try out.writeTemplate("\n</tool_response>");
+    if (i + 1 == messages.len or messages[i + 1].role != .tool) {
+        try out.writeTemplate("<|im_end|>\n");
+    }
+}
+
+/// The reasoning and the reply of a Qwen3.5 assistant message. The template keeps a past
+/// reasoning only after the last user query. Returns the reply that the calls follow.
+fn writeQwen35Past(out: *tool_form.Out, m: Message, keep: bool) RenderError![]const u8 {
+    const past = qwen35Past(m);
+    if (keep) {
+        try out.writeTemplate("<think>\n");
+        try out.writeRequest(past.reasoning);
+        try out.writeTemplate("\n</think>\n\n");
+    }
+    try out.writeRequest(past.content);
+    return past.content;
+}
+
+/// The calls of one assistant message in `form`, at most `limits.openai_max_tool_calls`.
+fn writeCalls(
+    out: *tool_form.Out,
+    form: tool_form.ToolForm,
+    m: Message,
+    after_content: bool,
+) RenderError!void {
+    std.debug.assert(form != .none);
+    std.debug.assert(m.tool_calls.len > 0);
+    if (m.tool_calls.len > limits.openai_max_tool_calls) return error.TooManyCalls;
+
+    var calls: [limits.openai_max_tool_calls]tool_form.ToolCall = undefined;
+    for (m.tool_calls, calls[0..m.tool_calls.len]) |past, *call| {
+        call.* = past.call;
+    }
+    try tool_form.renderCalls(form, out, calls[0..m.tool_calls.len], after_content);
+}
+
+fn renderQwen4(out: *tool_form.Out, effort: Effort, conversation: Conversation) RenderError!void {
+    // The tool section shares the system block of the effort line.
+    if (conversation.tools.len > 0) {
+        try out.writeTemplate(qwen4_effort_heads.get(effort));
+        try out.writeTemplate("\n\n");
+        try tool_form.renderTools(.qwen4_xml, out, conversation.tools);
+        try out.writeTemplate("<|im_end|>\n");
+    } else {
+        try out.writeTemplate(qwen4_effort_blocks.get(effort));
+    }
+
+    for (conversation.messages) |m| {
+        try out.writeTemplate("<|im_start|>");
+        try out.writeTemplate(m.role.str());
+        try out.writeTemplate("\n");
+        switch (m.role) {
+            // The template trims a reply and opens it with its reasoning block. The calls follow
+            // the reply with no separator.
+            .assistant => {
+                try out.writeTemplate("<think>");
+                try out.writeRequest(trimSpace(m.reasoning orelse ""));
+                try out.writeTemplate("</think>");
+                try out.writeRequest(trimSpace(m.content));
+                if (m.tool_calls.len > 0) {
+                    try writeCalls(out, .qwen4_xml, m, false);
+                }
+            },
+            .tool => {
+                try out.writeRequest(m.content);
+                try out.writeTemplate("\n");
+            },
+            .system, .user => try out.writeRequest(m.content),
+        }
+        try out.writeTemplate("<|im_end|>\n");
+    }
+
+    try out.writeTemplate("<|im_start|>assistant\n");
+    try out.writeTemplate(qwen4ThinkTail(effort));
+}
+
+/// With tools, the Llama template writes the system header with the date lines, and the tool
+/// list leads the first message after it. With none, the system header stays out, as before.
+fn renderLlama(out: *tool_form.Out, conversation: Conversation) RenderError!void {
+    const messages = conversation.messages;
+    if (conversation.tools.len == 0) {
+        for (messages) |m| {
+            try writeLlamaMessage(out, m, false);
+        }
+        try out.writeTemplate("<|start_header_id|>assistant<|end_header_id|>\n\n");
+        return;
+    }
+
+    const has_system = messages[0].role == .system;
+    try out.writeTemplate(llama3_tools_system);
+    if (has_system) {
+        try out.writeRequest(trimSpace(messages[0].content));
+    }
+    try out.writeTemplate("<|eot_id|>");
+
+    const rest = messages[@intFromBool(has_system)..];
+    if (rest.len == 0) return error.NoFirstMessage;
+    try out.writeTemplate("<|start_header_id|>user<|end_header_id|>\n\n");
+    try tool_form.renderTools(.llama_json, out, conversation.tools);
+    try out.writeRequest(trimSpace(rest[0].content));
+    try out.writeTemplate("<|eot_id|>");
+    for (rest[1..]) |m| {
+        try writeLlamaMessage(out, m, true);
+    }
+
+    try out.writeTemplate("<|start_header_id|>assistant<|end_header_id|>\n\n");
+}
+
+/// One Llama message. A call is the whole assistant text. A tool result renders under the
+/// `ipython` header as a JSON text, because the template applies `tojson` to every iterable.
+fn writeLlamaMessage(out: *tool_form.Out, m: Message, trim: bool) RenderError!void {
+    if (m.tool_calls.len > 0) {
+        try out.writeTemplate("<|start_header_id|>assistant<|end_header_id|>\n\n");
+        try writeCalls(out, .llama_json, m, false);
+    } else if (m.role == .tool) {
+        try out.writeTemplate("<|start_header_id|>ipython<|end_header_id|>\n\n");
+        try out.writeJson(.{ .string = m.content }, .python);
+    } else {
+        try out.writeTemplate("<|start_header_id|>");
+        try out.writeTemplate(m.role.str());
+        try out.writeTemplate("<|end_header_id|>\n\n");
+        try out.writeRequest(if (trim) trimSpace(m.content) else m.content);
+    }
+    try out.writeTemplate("<|eot_id|>");
+}
+
+/// Every Inkling block repeats its role header, with the name of a tool or of an assistant. The
+/// tool section is a block of its own before every message.
+fn renderInkling(out: *tool_form.Out, effort: Effort, conversation: Conversation) RenderError!void {
+    const messages = conversation.messages;
+    if (conversation.tools.len > 0) {
+        try tool_form.renderTools(.inkling_json, out, conversation.tools);
+    }
+
+    var effort_done = false;
+    for (messages) |m| {
+        if (!effort_done and m.role != .system) {
+            try out.writeTemplate(inkling_effort_blocks.get(effort));
+            effort_done = true;
+        }
+
+        const reasoning = if (m.role == .assistant) m.reasoning orelse "" else "";
+        const calls = m.role == .assistant and m.tool_calls.len > 0;
+        // A past reasoning is a thinking block of its own before the text block.
+        if (reasoning.len > 0) {
+            try writeInklingHeader(out, messages, m);
+            try out.writeTemplate("<|content_thinking|>");
+            try out.writeRequest(reasoning);
+            try out.writeTemplate("<|end_message|>");
+        }
+
+        if (m.content.len > 0 or !(calls or reasoning.len > 0)) {
+            try writeInklingHeader(out, messages, m);
+            try out.writeTemplate("<|content_text|>");
+            try out.writeRequest(m.content);
+            try out.writeTemplate("<|end_message|>");
+        }
+
+        if (calls) {
+            if (nonEmpty(m.name)) |name| {
+                for (m.tool_calls) |past| {
+                    if (!std.mem.eql(u8, name, past.call.name)) return error.CallNameMismatch;
+                }
+            }
+            try writeCalls(out, .inkling_json, m, false);
+        }
+
+        if (m.role == .assistant) {
+            try out.writeTemplate(inkling_reply_end);
+        }
+    }
+
+    if (!effort_done) {
+        try out.writeTemplate(inkling_effort_blocks.get(effort));
+    }
+}
+
+/// The role header of an Inkling block. A tool header takes the name of the message, else the
+/// name of each call of the conversation with the same id, as the template appends each match.
+fn writeInklingHeader(out: *tool_form.Out, messages: []const Message, m: Message) RenderError!void {
+    try out.writeTemplate(switch (m.role) {
+        .system => "<|message_system|>",
+        .user => "<|message_user|>",
+        .assistant => "<|message_model|>",
+        .tool => "<|message_tool|>",
+    });
+
+    switch (m.role) {
+        .assistant => if (nonEmpty(m.name)) |name| {
+            try out.writeRequest(name);
+        },
+        .tool => if (nonEmpty(m.name)) |name| {
+            try out.writeRequest(name);
+        } else if (nonEmpty(m.tool_call_id)) |id| {
+            for (messages) |prev| {
+                if (prev.role != .assistant) continue;
+                for (prev.tool_calls) |past| {
+                    const past_id = past.id orelse continue;
+                    if (std.mem.eql(u8, past_id, id)) {
+                        try out.writeRequest(past.call.name);
+                    }
+                }
+            }
+        },
+        .system, .user => {},
+    }
+}
+
+fn nonEmpty(text: ?[]const u8) ?[]const u8 {
+    const t = text orelse return null;
+    return if (t.len > 0) t else null;
 }
 
 /// The white space that the Jinja `trim` filter drops at both ends.
@@ -738,9 +992,11 @@ fn fillAlloc(
     @memcpy(text[lead + content.len ..][0..rest.len], rest);
     @memcpy(text[lead + content.len + rest.len ..], tail);
 
-    var prompt: Prompt = .{ .text = text };
-    prompt.addPlain(lead, content.len);
-    std.debug.assert(prompt.plain_len <= 1);
+    const prompt: Prompt = .{
+        .text = text,
+        .turn_plain = .{ .start = lead, .end = lead + content.len },
+    };
+    std.debug.assert(prompt.plain().len == @intFromBool(content.len > 0));
     return prompt;
 }
 
@@ -755,6 +1011,10 @@ fn qwenThinkTail(effort: Effort) []const u8 {
 }
 
 // -- tests ------------------------------------------------------------------
+
+test {
+    _ = @import("chat_tools_test.zig");
+}
 
 const templated_kinds = [_]Kind{
     .chatml_smollm2,
@@ -1219,7 +1479,7 @@ test "every prompt form allocates its text at the exact size, so a general alloc
         .{ .role = .user, .content = "Q" },
     };
     for (all_kinds) |kind| {
-        const prompts = [_]Prompt{
+        var prompts = [_]Prompt{
             try promptAlloc(gpa, kind, "Q"),
             try promptContinuationAlloc(gpa, kind, "Q"),
             try promptSystemAlloc(gpa, kind, "S"),
@@ -1228,7 +1488,7 @@ test "every prompt form allocates its text at the exact size, so a general alloc
             try promptMessagesAlloc(gpa, kind, &msgs),
         };
         for (&prompts) |*p| {
-            gpa.free(p.text);
+            p.deinit(gpa);
         }
     }
 }

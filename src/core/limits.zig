@@ -417,8 +417,7 @@ pub const close_linger_ms: u32 = 5_000;
 /// input drops the unread refusal. The value is a project choice, not a measurement. A refused
 /// client that keeps its socket open holds the acceptor for at most this time.
 pub const refuse_linger_ms: u32 = 250;
-/// The most messages in one rendered conversation. A render holds at most two plain ranges per
-/// message: a past reasoning and a content.
+/// The most messages in one rendered conversation.
 pub const max_chat_messages: usize = 64;
 /// The most messages in one OpenAI request, equal to the render bound.
 pub const openai_max_messages: usize = max_chat_messages;
@@ -447,6 +446,10 @@ pub const tool_call_body_max_bytes: usize = openai_max_request_bytes;
 /// The deepest JSON nesting of a tool value. The JSON writers recurse once per level, so the bound
 /// keeps the stack bounded. The value is a project choice.
 pub const tool_json_depth_max: u32 = 32;
+/// The most plain ranges in one rendered conversation. A message holds at most four ranges of
+/// text and names, and each call a name, a block, or a key and a value per argument.
+pub const max_prompt_plain_ranges: usize = max_chat_messages *
+    (4 + openai_max_tool_calls * (2 + 2 * openai_max_tool_args)) + openai_max_tools;
 
 // The TCP keepalive of an accepted socket. A peer that vanishes with no close is found after the
 // idle time plus `keepalive_probes` unanswered probes, `keepalive_interval_s` apart: 60 + 6 * 10
