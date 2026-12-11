@@ -409,6 +409,22 @@ pub const openai_max_stops: usize = 4;
 /// is a short marker, such as the end tag of a chat format, so the cap passes the usual markers
 /// and keeps the holdback below `max_token_text_bytes`.
 pub const openai_max_stop_bytes: usize = 64;
+/// The most tools in one request. It bounds the tool section of a render and the name search of a
+/// call parse. The value is a project choice.
+pub const openai_max_tools: usize = 64;
+/// The most calls in one assistant message. It bounds the call loop of a render. A project choice.
+pub const openai_max_tool_calls: usize = 16;
+/// The most arguments in one call. It bounds the argument loop of a render and of a parse. The
+/// value is a project choice.
+pub const openai_max_tool_args: usize = 64;
+/// The longest tool name in bytes, the limit of the OpenAI API for a function name.
+pub const openai_max_tool_name_bytes: usize = 64;
+/// The longest call body that a parse reads. A client sends a parsed call back in a later request,
+/// so a body past the request cap cannot come back.
+pub const tool_call_body_max_bytes: usize = openai_max_request_bytes;
+/// The deepest JSON nesting of a tool value. The JSON writers recurse once per level, so the bound
+/// keeps the stack bounded. The value is a project choice.
+pub const tool_json_depth_max: u32 = 32;
 
 // The TCP keepalive of an accepted socket. A peer that vanishes with no close is found after the
 // idle time plus `keepalive_probes` unanswered probes, `keepalive_interval_s` apart: 60 + 6 * 10

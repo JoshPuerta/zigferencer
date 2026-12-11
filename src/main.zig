@@ -418,6 +418,7 @@ test {
     _ = test_fixtures;
     _ = vocab;
     _ = chat;
+    _ = @import("core/tool_form.zig");
     _ = @import("ops/engram.zig");
     _ = @import("ops/gated_attention.zig");
     _ = @import("ops/gated_residual.zig");
