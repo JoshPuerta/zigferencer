@@ -3,8 +3,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
 const vk = @import("vulkan");
 const limits = @import("../../core/limits.zig");
+const gdn = @import("../../ops/gdn.zig");
 const op_requires = @import("../../core/op_requires.zig");
 const vulkan_ctx = @import("../vulkan_ctx.zig");
 
@@ -20,7 +22,68 @@ const OneShot = @import("submit.zig").OneShot;
 
 const log = std.log.scoped(.gpu);
 
+// -- constants --------------------------------------------------------------
+
+/// Two tokens make the run loop of a lanes blob take its back edge.
+const boot_tokens: u32 = 2;
+const boot_eps: f32 = 1e-6;
+const boot_seed: u64 = 0x6744_6e42_6f6f_7431;
+
 // -- types ------------------------------------------------------------------
+
+/// The inputs of the boot check in the split layout, one row for each token.
+const BootInputs = struct {
+    qkv: []f32,
+    z: []f32,
+    alpha: []f32,
+    beta: []f32,
+    conv_w: []f32,
+    ssm_a: []f32,
+    dt_bias: []f32,
+    ssm_norm: []f32,
+    state: []f32,
+    conv: []f32,
+
+    /// Values from a fixed seed. A rate of -0.5 to -1.5 and a softplus input of at least -0.5
+    /// hold the decay under 0.8, so a state word that the step skips moves the state by 20
+    /// percent or more. A small tap keeps the conv output near its input.
+    fn init(arena: Allocator, d: gdn.Dims) Allocator.Error!BootInputs {
+        assert(d.n_k_heads == 1);
+        assert(d.conv_kernel == limits.gdn_conv_taps);
+        var prng: std.Random.DefaultPrng = .init(boot_seed);
+        const r = prng.random();
+        const t: usize = boot_tokens;
+        const self: BootInputs = .{
+            .qkv = try uniform(arena, r, t * d.convDim()),
+            .z = try uniform(arena, r, t * d.valueDim()),
+            .alpha = try uniform(arena, r, t * d.n_v_heads),
+            .beta = try uniform(arena, r, t * d.n_v_heads),
+            .conv_w = try uniform(arena, r, d.conv_kernel * d.convDim()),
+            .ssm_a = try uniform(arena, r, d.n_v_heads),
+            .dt_bias = try uniform(arena, r, d.n_v_heads),
+            .ssm_norm = try uniform(arena, r, d.head_dim),
+            .state = try uniform(arena, r, d.stateLen()),
+            .conv = try uniform(arena, r, d.convStateLen()),
+        };
+        for (self.conv_w) |*v| {
+            v.* *= 0.25;
+        }
+        for (self.ssm_a) |*v| {
+            v.* = -(r.float(f32) + 0.5);
+        }
+        for (self.dt_bias) |*v| {
+            v.* = 0.5 + r.float(f32) * 0.5;
+        }
+        return self;
+    }
+};
+
+/// The readout of every token, and the state and the conv ring after the last one.
+const BootOutputs = struct {
+    o: []f32,
+    state: []f32,
+    conv: []f32,
+};
 
 /// The order of the value heads in the output of a GDN kernel. The tiled order holds head
 /// `k + n_k * r`, and the grouped order holds head `v_per_k * k + r`, for key head `k` and repeat
@@ -696,6 +759,238 @@ pub const GdnDecode = struct {
         @memcpy(conv_state, self.bufs[7].sliceTyped(f32, conv_state.len));
         @memcpy(o_out, self.bufs[8].sliceTyped(f32, o_out.len));
     }
+
+    /// What the boot check measured against `gdn.step`: the relative error of the readout and of
+    /// the state, and whether the conv ring kept the bits of the reference.
+    pub const BootCheck = struct {
+        o_err: f64,
+        state_err: f64,
+        ring_equal: bool,
+
+        /// The tolerance of `requires` on the readout and the state, and the ring bit for bit.
+        pub fn passed(self: BootCheck) bool {
+            const tolerance = requires.tolerance.relative;
+            if (!self.ring_equal) return false;
+            return self.o_err <= tolerance and self.state_err <= tolerance;
+        }
+    };
+
+    /// A wrong input on the device side of the boot check. A test names `state_word`, so that it
+    /// can see the fall back on a device that computes right. Every runner names `none`.
+    pub const BootFault = enum { none, state_word };
+
+    pub const CheckError = RunError || Allocator.Error;
+
+    /// The kernel of `form` and `order` that `pick` chooses for a card of `heads`, after the boot
+    /// check of a lanes blob. A device compiler can miscompile a blob that holds many registers.
+    /// So a lanes blob that fails the check gives its place to the memory form, with the same bits.
+    pub fn initChecked(
+        ctx: *const vulkan_ctx.Context,
+        gpa: Allocator,
+        form: Form,
+        order: GdnHeadOrder,
+        heads: Heads,
+    ) (InitError || CheckError)!GdnDecode {
+        return initCheckedFault(.none, ctx, gpa, form, order, heads);
+    }
+
+    /// `initChecked` with the wrong input `fault`. The line of a fall back goes to the error level
+    /// in a runner alone, because the test runner fails a test that logs an error.
+    pub fn initCheckedFault(
+        comptime fault: BootFault,
+        ctx: *const vulkan_ctx.Context,
+        gpa: Allocator,
+        form: Form,
+        order: GdnHeadOrder,
+        heads: Heads,
+    ) (InitError || CheckError)!GdnDecode {
+        var kernel = try initBlob(ctx, form, order, pick(ctx, form, order, heads));
+        if (kernel.schedule == .memory) return kernel;
+
+        const check = kernel.checkBoot(fault, gpa) catch |err| {
+            kernel.deinit();
+            return err;
+        };
+        const v_per_k = kernel.schedule.lanes;
+        if (check.passed()) {
+            log.debug("GDN boot check: the lanes blob of form {t}, order {t}, and {d} value " ++
+                "heads a key head passes: readout error {e}, state error {e}", .{
+                form,
+                order,
+                v_per_k,
+                check.o_err,
+                check.state_err,
+            });
+            return kernel;
+        }
+
+        kernel.deinit();
+        const props = &ctx.physical_device_props;
+        const line = "GDN boot check: the lanes blob of form {t}, order {t}, and {d} value " ++
+            "heads a key head fails on {s} (driver {t}, version 0x{x}): readout error {e}, " ++
+            "state error {e}, conv ring equal {}. The GDN step runs the memory form.";
+        const args = .{
+            form,
+            order,
+            v_per_k,
+            std.mem.sliceTo(&props.device_name, 0),
+            ctx.driver,
+            props.driver_version,
+            check.o_err,
+            check.state_err,
+            check.ring_equal,
+        };
+        if (fault == .none) {
+            log.err(line, args);
+        } else {
+            log.info(line, args);
+        }
+        const memory = try initBlob(ctx, form, order, .memory);
+        assert(memory.schedule == .memory);
+        return memory;
+    }
+
+    /// Run the lanes blob on one key head and two tokens against two `gdn.step` calls, and free
+    /// the host buffers. The ISA of a pipeline does not depend on the push constants, so one key
+    /// head runs the code of every key head count.
+    pub fn checkBoot(
+        self: *GdnDecode,
+        comptime fault: BootFault,
+        gpa: Allocator,
+    ) CheckError!BootCheck {
+        assert(self.schedule == .lanes);
+        assert(self.schedule.lanes <= limits.gdn_max_v_per_k);
+        defer for (&self.bufs) |*b| {
+            b.deinit();
+        };
+
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const d: gdn.Dims = .{
+            .n_k_heads = 1,
+            .n_v_heads = self.schedule.lanes,
+            .head_dim = limits.gdn_head_dim,
+            .conv_kernel = limits.gdn_conv_taps,
+            .output_gate = switch (self.form) {
+                .split_silu => .silu,
+                .fused_sigmoid => .sigmoid,
+            },
+        };
+        const in = try BootInputs.init(arena, d);
+
+        // One key head puts the tiled and the grouped order on the same heads.
+        const device: BootOutputs = .{
+            .o = try arena.alloc(f32, boot_tokens * d.valueDim()),
+            .state = try arena.dupe(f32, in.state),
+            .conv = try arena.dupe(f32, in.conv),
+        };
+        if (fault == .state_word) {
+            device.state[0] += 1;
+        }
+        try self.runBoot(arena, d, &in, device);
+
+        const host: BootOutputs = .{
+            .o = try arena.alloc(f32, boot_tokens * d.valueDim()),
+            .state = try arena.dupe(f32, in.state),
+            .conv = try arena.dupe(f32, in.conv),
+        };
+        const vd = d.valueDim();
+        const cd = d.convDim();
+        const nv = d.n_v_heads;
+        for (0..boot_tokens) |t| {
+            const qkv = try arena.dupe(f32, in.qkv[t * cd ..][0..cd]);
+            gdn.step(
+                d,
+                qkv,
+                in.z[t * vd ..][0..vd],
+                in.alpha[t * nv ..][0..nv],
+                in.beta[t * nv ..][0..nv],
+                in.conv_w,
+                in.ssm_a,
+                in.dt_bias,
+                in.ssm_norm,
+                boot_eps,
+                host.state,
+                host.conv,
+                host.o[t * vd ..][0..vd],
+            );
+        }
+
+        const bytes = std.mem.sliceAsBytes;
+        return .{
+            .o_err = relErr(device.o, host.o),
+            .state_err = relErr(device.state, host.state),
+            .ring_equal = std.mem.eql(u8, bytes(device.conv), bytes(host.conv)),
+        };
+    }
+
+    /// The device run of the boot check, in the input layout of the bound form.
+    fn runBoot(
+        self: *GdnDecode,
+        arena: Allocator,
+        d: gdn.Dims,
+        in: *const BootInputs,
+        out: BootOutputs,
+    ) CheckError!void {
+        const nv: u32 = @intCast(d.n_v_heads);
+        const hd: u32 = @intCast(d.head_dim);
+        const taps: u32 = @intCast(d.conv_kernel);
+        switch (self.form) {
+            .split_silu => try self.runChunk(
+                boot_tokens,
+                1,
+                nv,
+                hd,
+                taps,
+                in.qkv,
+                in.z,
+                in.alpha,
+                in.beta,
+                in.conv_w,
+                in.ssm_a,
+                in.dt_bias,
+                in.ssm_norm,
+                boot_eps,
+                out.state,
+                out.conv,
+                out.o,
+            ),
+            .fused_sigmoid => {
+                // Pack the rows as the fused linears write them: q|k|v then z, and beta then
+                // alpha.
+                const cd = d.convDim();
+                const vd = d.valueDim();
+                const qkv_gate = try arena.alloc(f32, boot_tokens * (cd + vd));
+                const beta_alpha = try arena.alloc(f32, boot_tokens * 2 * nv);
+                for (0..boot_tokens) |t| {
+                    const row = qkv_gate[t * (cd + vd) ..][0 .. cd + vd];
+                    @memcpy(row[0..cd], in.qkv[t * cd ..][0..cd]);
+                    @memcpy(row[cd..], in.z[t * vd ..][0..vd]);
+                    const ba = beta_alpha[t * 2 * nv ..][0 .. 2 * nv];
+                    @memcpy(ba[0..nv], in.beta[t * nv ..][0..nv]);
+                    @memcpy(ba[nv..], in.alpha[t * nv ..][0..nv]);
+                }
+                try self.runFused(
+                    boot_tokens,
+                    1,
+                    nv,
+                    hd,
+                    taps,
+                    qkv_gate,
+                    beta_alpha,
+                    in.conv_w,
+                    in.ssm_a,
+                    in.dt_bias,
+                    in.ssm_norm,
+                    boot_eps,
+                    out.state,
+                    out.conv,
+                    out.o,
+                );
+            },
+        }
+    }
 };
 
 /// Chunked-parallel GDN prefill in three passes: conv, scan, and norm. `head_dim` must be
@@ -1134,3 +1429,28 @@ pub const GdnChunkParallel = struct {
         @memcpy(o_out, self.bufs[13].sliceTyped(f32, o_out.len));
     }
 };
+
+// -- helpers ----------------------------------------------------------------
+
+fn uniform(arena: Allocator, r: std.Random, len: usize) Allocator.Error![]f32 {
+    const values = try arena.alloc(f32, len);
+    for (values) |*v| {
+        v.* = r.float(f32) * 2 - 1;
+    }
+    return values;
+}
+
+/// The largest error over `got` against the largest magnitude of `want`. A value that is not
+/// finite gives an infinite error, because `@max` drops a NaN operand.
+fn relErr(got: []const f32, want: []const f32) f64 {
+    assert(got.len == want.len);
+    assert(got.len >= 1);
+    var err: f64 = 0;
+    var top: f64 = 0;
+    for (got, want) |g, w| {
+        if (!std.math.isFinite(g)) return std.math.inf(f64);
+        err = @max(err, @abs(@as(f64, g) - w));
+        top = @max(top, @abs(@as(f64, w)));
+    }
+    return if (top > 0) err / top else err;
+}

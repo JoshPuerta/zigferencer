@@ -454,7 +454,15 @@ pub const Qwen4FusedRunner = struct {
         const row_matvec_max = limits.rowMatvecMax(ctx.driver);
         const needs = try expertNeeds(arena, loaded);
         const heads = fused_layers.gdnHeads(&card);
-        try self.kernels.init(ctx, layout.shape(), options.kv_dtype, row_matvec_max, needs, heads);
+        try self.kernels.init(
+            gpa,
+            ctx,
+            layout.shape(),
+            options.kv_dtype,
+            row_matvec_max,
+            needs,
+            heads,
+        );
         errdefer self.kernels.deinit();
         try self.initFrames(frames_setup);
         errdefer if (kernels.drainStaging(ctx)) self.frames.deinit(gpa);

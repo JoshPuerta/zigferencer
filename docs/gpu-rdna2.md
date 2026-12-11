@@ -255,7 +255,8 @@ How the kernels use this:
   memory in each pass.
 - The lanes form of the GDN step (`gdn_decode.comp` with `HEAD_LANES`) holds the 128 state words
   of one column in each lane for a whole run, with the same macro lists. The memory form serves
-  the other shapes: it stores each state word before it loads the next one.
+  the other shapes, and a shape whose lanes blob fails the GDN check at boot: it stores each
+  state word before it loads the next one.
 - The Hadamard rotation runs 10 butterfly passes on a block of 1024 values in 5
   register stages of 2 passes. In each stage, the 4 values of a lane are the 4 values
   that the 2 passes pair, so a stage needs no other lane. Between two stages the block

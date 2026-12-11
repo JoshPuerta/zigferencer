@@ -702,7 +702,7 @@ pub fn FusedRunner(comptime Family: type) type {
             const rows_max = self.prefill_batch_max;
             const block = self.n_blocks > 0;
             const card = &self.card;
-            self.op_resources = try .init(Family, ctx, card, rows_max, self.range_plan, block);
+            self.op_resources = try .init(Family, gpa, ctx, card, rows_max, self.range_plan, block);
             errdefer self.op_resources.deinit();
 
             errdefer self.buffers.deinit();

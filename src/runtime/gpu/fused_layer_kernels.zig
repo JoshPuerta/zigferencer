@@ -842,6 +842,7 @@ pub const OpResources = struct {
         kernels.NextnPair.InitError ||
         kernels.SigmoidGate.InitError ||
         kernels.GdnDecode.InitError ||
+        kernels.GdnDecode.CheckError ||
         kernels.GdnChunkParallel.InitError ||
         kernels.HadamardRotate.InitError ||
         error{NoSuitableMemoryType} ||
@@ -854,6 +855,7 @@ pub const OpResources = struct {
     /// asks for the rotation kernel. `block` asks for the pair kernel of a next-token block.
     pub fn init(
         comptime DecoderLayer: type,
+        gpa: std.mem.Allocator,
         ctx: *const vulkan_ctx.Context,
         card: *const loader.ModelCard,
         rows: u32,
@@ -889,7 +891,7 @@ pub const OpResources = struct {
             // heads.
             const g = card.gdn.?;
             assert(g.group_count >= 1);
-            self.gdn = try kernels.GdnDecode.initWith(ctx, order, .{
+            self.gdn = try kernels.GdnDecode.initChecked(ctx, gpa, .split_silu, order, .{
                 .v_per_k = g.time_step_rank / g.group_count,
                 .conv_taps = g.conv_kernel,
             });

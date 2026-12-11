@@ -360,6 +360,7 @@ pub const Kernels = struct {
 
     pub fn init(
         self: *Kernels,
+        gpa: std.mem.Allocator,
         ctx: *const vulkan_ctx.Context,
         shape: kernels.gated_residual.Shape,
         kv_dtype: dtype.KvDtype,
@@ -384,7 +385,7 @@ pub const Kernels = struct {
         errdefer self.mix.deinit();
         self.engram_gate = try .init(ctx, shape);
         errdefer self.engram_gate.deinit();
-        self.gdn = try .initForm(ctx, .fused_sigmoid, gdn_heads);
+        self.gdn = try .initChecked(ctx, gpa, .fused_sigmoid, .tiled, gdn_heads);
         errdefer self.gdn.deinit();
         self.qk_norm = try .init(ctx);
         errdefer self.qk_norm.deinit();

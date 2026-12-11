@@ -11,6 +11,8 @@
 //! runs of 1, 2, 17, and 128 rows of one slot, steps that hold one row of each slot, and a step
 //! after a reset of one slot. A barrier ends each step. Region 0 belongs to no slot, so it must
 //! keep its first values. The choice tests read the workgroup that the bound SPIR-V declares.
+//! The boot check tests bind each lanes blob through `GdnDecode.initChecked`. A wrong state word on
+//! the device side of the check makes it fail, and the memory form must then take its place.
 //!
 //! Device. `vulkan_device.zig` opens the context, on the software device when the environment
 //! asks for it, and it skips the test when Vulkan cannot start.
@@ -483,4 +485,76 @@ test "GdnDecode.pickFor: a device that cannot fit the lanes workgroup takes the 
     const two: GdnDecode.Heads = .{ .v_per_k = 2, .conv_taps = taps };
     try std.testing.expectEqual(Schedule.memory, pick(.fused_sigmoid, .tiled, two, minimum));
     try std.testing.expect(minimum.holds(.memory));
+}
+
+test "GdnDecode.initChecked: each lanes blob passes its boot check and stays bound" {
+    var ctx = try vulkan_device.openContext(std.testing.allocator);
+    defer ctx.deinit();
+
+    for (lanes_cases) |case| {
+        const heads: GdnDecode.Heads = .{ .v_per_k = case.v_per_k, .conv_taps = taps };
+        var kernel = try GdnDecode.initChecked(
+            &ctx,
+            std.testing.allocator,
+            case.form,
+            case.order,
+            heads,
+        );
+        defer kernel.deinit();
+        try std.testing.expectEqual(Schedule{ .lanes = case.v_per_k }, kernel.schedule);
+        // The check frees the host buffers that its run took.
+        for (kernel.bufs) |buf| {
+            try std.testing.expectEqual(0, buf.capacity);
+        }
+
+        const check = try kernel.checkBoot(.none, std.testing.allocator);
+        try std.testing.expect(check.passed());
+        try std.testing.expect(check.ring_equal);
+    }
+}
+
+test "GdnDecode.initChecked: a lanes blob that fails its boot check gives its place to memory" {
+    var ctx = try vulkan_device.openContext(std.testing.allocator);
+    defer ctx.deinit();
+
+    for (lanes_cases, 0..) |case, i| {
+        const heads: GdnDecode.Heads = .{ .v_per_k = case.v_per_k, .conv_taps = taps };
+        var lanes = try GdnDecode.initBlob(&ctx, case.form, case.order, .{
+            .lanes = case.v_per_k,
+        });
+        defer lanes.deinit();
+        // The wrong state word leaves the ring right, so the tolerance alone refuses the blob.
+        const check = try lanes.checkBoot(.state_word, std.testing.allocator);
+        try std.testing.expect(check.ring_equal);
+        try std.testing.expect(check.state_err > GdnDecode.requires.tolerance.relative);
+        try std.testing.expect(!check.passed());
+
+        var kernel = try GdnDecode.initCheckedFault(
+            .state_word,
+            &ctx,
+            std.testing.allocator,
+            case.form,
+            case.order,
+            heads,
+        );
+        defer kernel.deinit();
+        try std.testing.expectEqual(Schedule.memory, kernel.schedule);
+        const memory_spv = GdnDecode.blobSpv(case.form, case.order, .memory).?;
+        try std.testing.expectEqual(memory_spv.ptr, kernel.code.ptr);
+        const memory: Schedule = .memory;
+        try std.testing.expectEqual(memory.workgroupLanes(), localSizeX(kernel.code));
+
+        // The step on the memory form gives the bits of the lanes blob.
+        if (case.form != .fused_sigmoid) continue;
+        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var prng: std.Random.DefaultPrng = .init(0x6D4F_0101 + i);
+        const in = try Inputs.init(arena, prng.random(), case);
+        const want = try runPlan(arena, &lanes, &in);
+        const got = try runPlan(arena, &kernel, &in);
+        try expectSameBytes(want.o, got.o);
+        try expectSameBytes(want.state, got.state);
+        try expectSameBytes(want.conv, got.conv);
+    }
 }
