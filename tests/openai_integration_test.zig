@@ -1794,11 +1794,20 @@ test "openai churn: a new connection per request at one allowed connection is ne
     try fx.setUpWith(.{ .max_connections = 1 });
     defer fx.tearDown();
 
-    // Each exchange reads until the server closes, so the last connection has gone through its
-    // task exit when the next one connects. The engine can still hold its slot.
-    const exchanges = 200;
+    // The table holds two slots, and a slot frees only when the engine handles the close of its
+    // connection. The close goes into the request queue before the socket closes. The chat of the
+    // next connection follows it in that queue, so the reply comes after the free. An error reply
+    // gives no such order, because the task shuts its send side while its slot is live.
+    const body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]," ++
+        "\"max_tokens\":1,\"temperature\":0}";
+    const chat_close = std.fmt.comptimePrint(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nConnection: close\r\n" ++
+            "Content-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ body.len, body },
+    );
+    const exchanges = 32;
     for (0..exchanges) |_| {
-        try std.testing.expectEqual(@as(u16, 200), try rawExchange(&fx, get_models_close));
+        try std.testing.expectEqual(@as(u16, 200), try rawExchange(&fx, chat_close));
     }
 }
 
