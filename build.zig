@@ -1121,6 +1121,24 @@ fn createLintModule(
 /// `-Druntime=vulkan` it also compiles each shader with `glslc -Werror` and runs `spirv-val`.
 /// The step names its inputs, so `--watch` runs it again on a save. `test` depends on the style
 /// rules alone, so a default `zig build test` stays free of a Vulkan SDK.
+/// Add each file of the directory `path` as an input of `run`. The cache key of a directory
+/// argument holds its path alone, so an edit of a file there leaves the step cached.
+fn addDirectoryInputs(b: *std.Build, run: *Step.Run, path: []const u8) void {
+    const io = b.graph.io;
+    var dir = b.build_root.handle.openDir(io, path, .{ .iterate = true }) catch |err| {
+        std.debug.panic("cannot open {s}: {s}", .{ path, @errorName(err) });
+    };
+    defer dir.close(io);
+
+    var it = dir.iterate();
+    while (it.next(io) catch |err| {
+        std.debug.panic("cannot read {s}: {s}", .{ path, @errorName(err) });
+    }) |entry| {
+        if (entry.kind != .file) continue;
+        run.addFileInput(b.path(b.fmt("{s}/{s}", .{ path, entry.name })));
+    }
+}
+
 fn addShaderLint(b: *std.Build, config: Config, test_step: *Step) void {
     const lint_step = b.step(
         "lint-shaders",
@@ -1132,8 +1150,11 @@ fn addShaderLint(b: *std.Build, config: Config, test_step: *Step) void {
     });
 
     const run_lint = b.addRunArtifact(lint_exe);
-    run_lint.addDirectoryArg(b.path(shader_dir));
-    run_lint.addDirectoryArg(b.path("src/ops_vulkan/kernels"));
+    const lint_dirs = [_][]const u8{ shader_dir, "src/ops_vulkan/kernels" };
+    for (lint_dirs) |dir| {
+        run_lint.addDirectoryArg(b.path(dir));
+        addDirectoryInputs(b, run_lint, dir);
+    }
     run_lint.expectExitCode(0);
     lint_step.dependOn(&run_lint.step);
     test_step.dependOn(&run_lint.step);
