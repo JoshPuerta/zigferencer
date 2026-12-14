@@ -1,4 +1,4 @@
-//! The kqchunk lines of `gpu-selftest moe`: the production chunk blob of 8 rows of each K-quant
+//! The lines of `gpu-selftest kqchunk`: the production chunk blob of 8 rows of each K-quant
 //! expert linear of Qwen4-35B-A3B at a prefill step. The Q4_K and Q5_K blobs step block units,
 //! and the Q6_K blob steps one vec4 a lane. A step of 8 or more rows runs the blob of 8 rows.
 //!
@@ -122,7 +122,7 @@ const Line = struct {
 
 // -- api --------------------------------------------------------------------
 
-/// The lines of `--study kqchunk`. Returns the count of the lines that fail the check.
+/// The lines of `gpu-selftest kqchunk`. Returns the count of the lines that fail the check.
 pub fn run(
     ctx: context.Context,
     ctxp: *const vulkan_ctx.Context,

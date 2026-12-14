@@ -32,7 +32,6 @@ const ordered_blobs = [_][]const u8{
     "gdn_decode_heads1",
     "gdn_decode_heads2",
     "gdn_decode_grouped_heads3",
-    "study_index_score",
     "attention_split_select",
     "attention_split_select_f16",
 };
@@ -50,10 +49,6 @@ const ordered_prefixes = [_][]const u8{
     "linear_iq2_xxs_group_rows",
     "linear_iq2_xxs_situ_rows",
     "linear_iq2_xxs_situ_frames_rows",
-    "study_q2_down_",
-    "study_kq_",
-    "study_gdn_precise_",
-    "study_topk_",
 };
 
 const spirv_magic: u32 = 0x07230203;
@@ -885,169 +880,6 @@ pub const attention_split_select_f16_spv: [
     ).len
 ]u8 align(@alignOf(u32)) = @embedFile("attention_split_select_f16.spv").*;
 
-pub const study_q2_down_rows_named_spv: [
-    @embedFile(
-        "study_q2_down_rows_named.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_q2_down_rows_named.spv").*;
-
-pub const study_q2_down_all_named_spv: [
-    @embedFile(
-        "study_q2_down_all_named.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_q2_down_all_named.spv").*;
-
-pub const study_q2_down_late_levels_spv: [
-    @embedFile(
-        "study_q2_down_late_levels.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_q2_down_late_levels.spv").*;
-
-pub const study_q2_down_outer_outputs_spv: [
-    @embedFile(
-        "study_q2_down_outer_outputs.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_q2_down_outer_outputs.spv").*;
-
-/// The study forms of the grouped Q2_0 down at 8 rows, in the order of their VARIANT. Only the
-/// developer selftest reads them.
-pub const study_q2_down_spvs = [_][]align(@alignOf(u32)) const u8{
-    &study_q2_down_rows_named_spv,
-    &study_q2_down_all_named_spv,
-    &study_q2_down_late_levels_spv,
-    &study_q2_down_outer_outputs_spv,
-};
-
-pub const study_kq_column_spv: [
-    @embedFile(
-        "study_kq_column.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_kq_column.spv").*;
-
-pub const study_kq_unit_spv: [
-    @embedFile(
-        "study_kq_unit.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_kq_unit.spv").*;
-
-pub const study_kq_walk_spv: [
-    @embedFile(
-        "study_kq_walk.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_kq_walk.spv").*;
-
-pub const study_kq_walk_unit_spv: [
-    @embedFile(
-        "study_kq_walk_unit.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_kq_walk_unit.spv").*;
-
-/// The study forms of the Q4_K expert gate-up at one row, in the order of their VARIANT. Only the
-/// developer selftest reads them.
-pub const study_kq_spvs = [_][]align(@alignOf(u32)) const u8{
-    &study_kq_column_spv,
-    &study_kq_unit_spv,
-    &study_kq_walk_spv,
-    &study_kq_walk_unit_spv,
-};
-
-pub const study_gdn_precise_prod_spv: [
-    @embedFile(
-        "study_gdn_precise_prod.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_gdn_precise_prod.spv").*;
-
-pub const study_gdn_open_hold_spv: [
-    @embedFile(
-        "study_gdn_open_hold.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_gdn_open_hold.spv").*;
-
-pub const study_gdn_precise_hold_spv: [
-    @embedFile(
-        "study_gdn_precise_hold.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_gdn_precise_hold.spv").*;
-
-pub const study_gdn_precise_lanes_spv: [
-    @embedFile(
-        "study_gdn_precise_lanes.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_gdn_precise_lanes.spv").*;
-
-pub const study_gdn_precise_halves_spv: [
-    @embedFile(
-        "study_gdn_precise_halves.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_gdn_precise_halves.spv").*;
-
-pub const study_gdn_precise_quarters_spv: [
-    @embedFile(
-        "study_gdn_precise_quarters.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_gdn_precise_quarters.spv").*;
-
-/// The study forms of the Qwen4 GDN step: `prod_precise`, `hold`, `hold_precise`, and
-/// `lanes_precise`, in this order. Only the developer selftest reads them.
-pub const study_gdn_spvs = [_][]align(@alignOf(u32)) const u8{
-    &study_gdn_precise_prod_spv,
-    &study_gdn_open_hold_spv,
-    &study_gdn_precise_hold_spv,
-    &study_gdn_precise_lanes_spv,
-    &study_gdn_precise_halves_spv,
-    &study_gdn_precise_quarters_spv,
-};
-
-pub const study_topk_word_spv: [
-    @embedFile(
-        "study_topk_word.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_topk_word.spv").*;
-
-/// The form of the top k study. Only the developer selftest reads it.
-pub const study_e0 = struct {
-    pub const topk_word: []align(@alignOf(u32)) const u8 = &study_topk_word_spv;
-};
-
-pub const study_index_score_spv: [
-    @embedFile(
-        "study_index_score.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_index_score.spv").*;
-
-pub const study_index_digit_recount_spv: [
-    @embedFile(
-        "study_index_digit_recount.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_index_digit_recount.spv").*;
-
-pub const study_index_digit_carry_spv: [
-    @embedFile(
-        "study_index_digit_carry.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_index_digit_carry.spv").*;
-
-pub const study_index_list_recount_spv: [
-    @embedFile(
-        "study_index_list_recount.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_index_list_recount.spv").*;
-
-pub const study_index_list_carry_spv: [
-    @embedFile(
-        "study_index_list_carry.spv",
-    ).len
-]u8 align(@alignOf(u32)) = @embedFile("study_index_list_carry.spv").*;
-
-/// The kernels of the indexer study. Only the developer selftest reads them.
-pub const study_index = struct {
-    pub const score: []align(@alignOf(u32)) const u8 = &study_index_score_spv;
-    pub const digit_recount: []align(@alignOf(u32)) const u8 = &study_index_digit_recount_spv;
-    pub const digit_carry: []align(@alignOf(u32)) const u8 = &study_index_digit_carry_spv;
-    pub const list_recount: []align(@alignOf(u32)) const u8 = &study_index_list_recount_spv;
-    pub const list_carry: []align(@alignOf(u32)) const u8 = &study_index_list_carry_spv;
-};
-
 /// The blobs of the q8 input form, in a build with `-Dmatmul-input=q8` alone.
 pub const q8 = if (build_options.matmul_input == .q8) @import("spirv_q8.zig") else struct {
     pub const ordered_blobs = [_][]const u8{};
@@ -1204,26 +1036,6 @@ const base_spv_names = [_]SpvName{
     .{ .code = &attention_merge_rel_spv, .name = "attention_merge_rel" },
     .{ .code = &attention_split_select_spv, .name = "attention_split_select" },
     .{ .code = &attention_split_select_f16_spv, .name = "attention_split_select_f16" },
-    .{ .code = &study_q2_down_rows_named_spv, .name = "study_q2_down_rows_named" },
-    .{ .code = &study_q2_down_all_named_spv, .name = "study_q2_down_all_named" },
-    .{ .code = &study_q2_down_late_levels_spv, .name = "study_q2_down_late_levels" },
-    .{ .code = &study_q2_down_outer_outputs_spv, .name = "study_q2_down_outer_outputs" },
-    .{ .code = &study_kq_column_spv, .name = "study_kq_column" },
-    .{ .code = &study_kq_unit_spv, .name = "study_kq_unit" },
-    .{ .code = &study_kq_walk_spv, .name = "study_kq_walk" },
-    .{ .code = &study_kq_walk_unit_spv, .name = "study_kq_walk_unit" },
-    .{ .code = &study_gdn_precise_prod_spv, .name = "study_gdn_precise_prod" },
-    .{ .code = &study_gdn_open_hold_spv, .name = "study_gdn_open_hold" },
-    .{ .code = &study_gdn_precise_hold_spv, .name = "study_gdn_precise_hold" },
-    .{ .code = &study_gdn_precise_lanes_spv, .name = "study_gdn_precise_lanes" },
-    .{ .code = &study_gdn_precise_halves_spv, .name = "study_gdn_precise_halves" },
-    .{ .code = &study_gdn_precise_quarters_spv, .name = "study_gdn_precise_quarters" },
-    .{ .code = &study_topk_word_spv, .name = "study_topk_word" },
-    .{ .code = &study_index_score_spv, .name = "study_index_score" },
-    .{ .code = &study_index_digit_recount_spv, .name = "study_index_digit_recount" },
-    .{ .code = &study_index_digit_carry_spv, .name = "study_index_digit_carry" },
-    .{ .code = &study_index_list_recount_spv, .name = "study_index_list_recount" },
-    .{ .code = &study_index_list_carry_spv, .name = "study_index_list_carry" },
 };
 
 // -- types ------------------------------------------------------------------

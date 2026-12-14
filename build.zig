@@ -261,40 +261,7 @@ const vulkan_shaders = [_]ShaderRow{
     spanFamily("linear_q2_0_frames", "linear_q2_0_span", &.{ "GROUPED", frames_define }) ++
     spanFamily("linear_iq4_nl_frames", "linear_iq4_nl_group", &.{frames_define}) ++
     spanFamily("linear_iq2_xxs_situ_frames", "linear_iq2_xxs_group", &.{ "SITU", frames_define }) ++
-    table_experts.rows ++ table_gated.rows ++ study_shaders;
-
-/// The study forms that `gpu-selftest moe --study q2down` and `--study kq`, `gdn --study g1`, and
-/// `gated --study e0` compare with the production blobs. No runner binds them.
-const study_shaders = [_]ShaderRow{
-    studyQ2Down("study_q2_down_rows_named", "VARIANT=1"),
-    studyQ2Down("study_q2_down_all_named", "VARIANT=2"),
-    studyQ2Down("study_q2_down_late_levels", "VARIANT=3"),
-    studyQ2Down("study_q2_down_outer_outputs", "VARIANT=4"),
-    studyKq("study_kq_column", "VARIANT=1"),
-    studyKq("study_kq_unit", "VARIANT=2"),
-    studyKq("study_kq_walk", "VARIANT=3"),
-    studyKq("study_kq_walk_unit", "VARIANT=4"),
-    // The forms of the Qwen4 GDN step that `gpu-selftest gdn --study g1` compares with the
-    // production blob. The pinned forms share the prefix of their `ordered_blobs` entry.
-    .variant("study_gdn_precise_prod", "study_gdn_memory", &.{"PRECISE"}),
-    .variant("study_gdn_open_hold", "study_gdn_hold", &.{}),
-    .variant("study_gdn_precise_hold", "study_gdn_hold", &.{"PRECISE"}),
-    .variant("study_gdn_precise_lanes", "study_gdn_hold", &.{
-        "PRECISE",
-        "HEAD_LANES",
-        "V_PER_K=2",
-    }),
-    .variant("study_gdn_precise_halves", "study_gdn_parts", &.{ "V_PER_K=2", "PARTS=2" }),
-    .variant("study_gdn_precise_quarters", "study_gdn_parts", &.{ "V_PER_K=2", "PARTS=4" }),
-    // The form that `gpu-selftest gated --study e0` compares with the top k.
-    .{ .name = "study_topk_word", .defines = &moe_topk_defines },
-    // The indexer kernels that `gpu-selftest indexer` checks against the CPU selection.
-    studyIndex("study_index_score", &.{"KERNEL=1"}),
-    studyIndex("study_index_digit_recount", &.{"KERNEL=2"}),
-    studyIndex("study_index_digit_carry", &.{ "KERNEL=2", "CARRY" }),
-    studyIndex("study_index_list_recount", &.{"KERNEL=3"}),
-    studyIndex("study_index_list_carry", &.{ "KERNEL=3", "CARRY" }),
-};
+    table_experts.rows ++ table_gated.rows;
 
 /// The quantize epilogue of the q8 input form. The mix and control blobs that write an expert
 /// input include it.
@@ -1046,30 +1013,6 @@ fn wireVulkan(b: *std.Build, config: Config, modules: Modules) void {
             addShaderImport(b, exe_mod, shader);
         }
     }
-}
-
-/// One study form of `study_q2_down.comp`: the grouped span defines at 8 rows and its variant.
-fn studyQ2Down(comptime name: []const u8, comptime variant: []const u8) ShaderRow {
-    const defines = spanDefines(limits.span_rows_max) ++ [_][]const u8{ "GROUPED", variant };
-    return spanVariant(name, "study_q2_down", &defines);
-}
-
-/// One study form of `study_kq.comp`: the defines of the Q4_K gate-up frame blob at one row and its
-/// variant. The column form includes the production body, and the others include the study body.
-fn studyKq(comptime name: []const u8, comptime variant: []const u8) ShaderRow {
-    const defines = spanDefines(1) ++ [_][]const u8{ "SWIGLU", frames_define, variant };
-    return .{
-        .name = name,
-        .source = "study_kq",
-        .defines = &defines,
-        .includes = &.{ "span_body.glsl", "study_kq_body.glsl" },
-    };
-}
-
-/// One kernel of `study_index.comp` at the indexer shape of the Qwen4 card: 4 heads of 128.
-fn studyIndex(comptime name: []const u8, comptime extra: []const []const u8) ShaderRow {
-    const defines = [_][]const u8{ "HEADS=4", "KEY_WIDTH=128" } ++ extra[0..extra.len].*;
-    return .variant(name, "study_index", &defines);
 }
 
 fn addShaderImport(b: *std.Build, exe_mod: *Module, shader: ShaderRow) void {

@@ -3,13 +3,10 @@
 //! of 2048 positions, groups of 4).
 //!
 //! One step of a row is 5 dispatches with a barrier after each: the score, the digit stage at
-//! pass 1, 2, and 3, then the list. The study digit and list kernels have two forms. `recount`
-//! finds every digit before its own again from the bins, and `carry` reads the prefix that the
-//! stage before wrote. The form `production` records the production blobs through
-//! `kernels.indexer.IndexSelect`. Every form gives one list.
+//! pass 1, 2, and 3, then the list. `kernels.indexer.IndexSelect` records them.
 //!
 //! Case lines. Each case runs one step and compares the words of every row and the list of every
-//! row with the CPU functions, bit for bit, in both forms. The cases hold random values, exact
+//! row with the CPU functions, bit for bit. The cases hold random values, exact
 //! ties, exact zero scores, a tie that crosses a chunk edge at the threshold, a candidate count
 //! that is not a whole count of chunks, and rows of different counts in one dispatch.
 //!
@@ -43,10 +40,10 @@ const assert = std.debug.assert;
 
 // -- constants --------------------------------------------------------------
 
-/// The indexer of the Qwen4 card. The study blobs take the heads and the width as defines.
+/// The indexer of the Qwen4 card.
 const shape: indexer.Shape = .{ .heads = 4, .key_width = 128, .budget = 2048, .group = 4 };
 
-/// The groups of one chunk and the lanes of one workgroup, as `study_index.comp`.
+/// The groups of one chunk and the lanes of one workgroup, as `index_select.comp`.
 const chunk: u32 = 256;
 const lanes: u32 = 64;
 const digits: u32 = 4;
@@ -84,15 +81,6 @@ pub const Options = struct {
     /// Write the ISA of every kernel to this directory, and run no dispatch.
     dump_isa: ?[]const u8,
 };
-
-const Push = extern struct {
-    word_stride: u32,
-    chunk_stride: u32,
-    list_stride: u32,
-    pass: u32,
-};
-
-const Form = enum { recount, carry, production };
 
 const Kernel = enum { score, digit, list, select };
 
@@ -147,7 +135,7 @@ const cases = [_]Case{
     } },
 };
 
-/// The buffers of the study, in the order of the bindings.
+/// The buffers of the check, in the order of the bindings.
 const Buffers = struct {
     bufs: [bindings]kernels.DeviceBuffer,
 
@@ -179,31 +167,21 @@ const Buffers = struct {
 
 const list_stride: u32 = shape.budget / shape.group + 1;
 
-/// The pipelines and the sets of the study.
-const Study = struct {
+/// The kernels of the check and their set over the buffers.
+const Select = struct {
     ctx: *const vulkan_ctx.Context,
-    pipelines: [blobs.len]kernels.Pipeline,
-    pools: [blobs.len]vk.DescriptorPool,
-    sets: [blobs.len]vk.DescriptorSet,
     b: Buffers,
     /// The clear words that the words buffer takes before a compared run.
     fill: []const u32,
-    /// The production kernels and their set over the same buffers.
-    production: kernels.indexer.IndexSelect,
-    production_pool: vk.DescriptorPool,
-    production_set: vk.DescriptorSet,
+    kernel: kernels.indexer.IndexSelect,
+    pool: vk.DescriptorPool,
+    set: vk.DescriptorSet,
 
-    fn deinit(self: *Study) void {
+    fn deinit(self: *Select) void {
         if (!kernels.drainStaging(self.ctx)) return;
 
-        for (self.pools) |pool| {
-            self.ctx.vkd.destroyDescriptorPool(self.ctx.device, pool, null);
-        }
-        self.ctx.vkd.destroyDescriptorPool(self.ctx.device, self.production_pool, null);
-        self.production.deinit();
-        for (self.pipelines) |p| {
-            p.deinit(self.ctx);
-        }
+        self.ctx.vkd.destroyDescriptorPool(self.ctx.device, self.pool, null);
+        self.kernel.deinit();
         self.b.deinit();
     }
 };
@@ -212,25 +190,14 @@ const Blob = struct {
     label: []const u8,
     spv: []align(@alignOf(u32)) const u8,
     bindings: u32 = bindings,
-    push: u32 = @sizeOf(Push),
+    push: u32,
 };
 
-/// The blobs in the order of `Study.pipelines`: the score, then the digit and the list of each
-/// form.
-const blobs = if (build_options.use_vulkan) [_]Blob{
-    .{ .label = "score", .spv = kernels.study_index.score },
-    .{ .label = "digit_recount", .spv = kernels.study_index.digit_recount },
-    .{ .label = "list_recount", .spv = kernels.study_index.list_recount },
-    .{ .label = "digit_carry", .spv = kernels.study_index.digit_carry },
-    .{ .label = "list_carry", .spv = kernels.study_index.list_carry },
-} else [_]Blob{};
-
-/// The blobs of `--dump-isa`: the study blobs, then the production blobs. The production
-/// selection blobs are byte-equal to the score blob and the carry blobs of the study.
-const isa_blobs = if (build_options.use_vulkan) blobs ++ [_]Blob{
-    .{ .label = "index_score", .spv = &kernels.spirv_gated.index_score_spv },
-    .{ .label = "index_digit", .spv = &kernels.spirv_gated.index_digit_spv },
-    .{ .label = "index_list", .spv = &kernels.spirv_gated.index_list_spv },
+/// The blobs of `--dump-isa`.
+const isa_blobs = if (build_options.use_vulkan) [_]Blob{
+    selectBlob("index_score", &kernels.spirv_gated.index_score_spv),
+    selectBlob("index_digit", &kernels.spirv_gated.index_digit_spv),
+    selectBlob("index_list", &kernels.spirv_gated.index_list_spv),
     .{
         .label = "index_norm",
         .spv = &kernels.spirv_gated.index_norm_spv,
@@ -241,8 +208,7 @@ const isa_blobs = if (build_options.use_vulkan) blobs ++ [_]Blob{
 
 /// A chain of `units` units of one kernel over `rows` rows, a barrier after each dispatch.
 const IndexChain = struct {
-    study: *const Study,
-    form: Form,
+    select: *const Select,
     kernel: Kernel,
     rows: u32,
     /// The chunks of the row with the most candidates: the grid width.
@@ -251,27 +217,10 @@ const IndexChain = struct {
     n_max: u32,
     units: u32,
 
-    pub fn recordChain(self: IndexChain, cb: vk.CommandBuffer) void {
-        if (self.form == .production) return self.recordProduction(cb);
-
-        for (0..self.units) |_| {
-            switch (self.kernel) {
-                .score => self.stage(cb, 0, 0),
-                .digit => self.digitStages(cb),
-                .list => self.stage(cb, self.formAt(2), 0),
-                .select => {
-                    self.stage(cb, 0, 0);
-                    self.digitStages(cb);
-                    self.stage(cb, self.formAt(2), 0);
-                },
-            }
-        }
-    }
-
     /// The chain through `IndexSelect.recordStage`: stage 0 the score, 1 to 3 the digit passes,
     /// 4 the list.
-    fn recordProduction(self: IndexChain, cb: vk.CommandBuffer) void {
-        const s = self.study;
+    pub fn recordChain(self: IndexChain, cb: vk.CommandBuffer) void {
+        const s = self.select;
         const run: kernels.indexer.IndexSelect.Run = .{
             .rows = self.rows,
             .n_max = self.n_max,
@@ -290,40 +239,10 @@ const IndexChain = struct {
         };
         for (0..self.units) |_| {
             for (first..end) |at| {
-                s.production.recordStage(cb, s.production_set, run, @intCast(at));
-                s.production.recordBarrier(cb);
+                s.kernel.recordStage(cb, s.set, run, @intCast(at));
+                s.kernel.recordBarrier(cb);
             }
         }
-    }
-
-    fn digitStages(self: IndexChain, cb: vk.CommandBuffer) void {
-        for (1..digits) |pass| {
-            self.stage(cb, self.formAt(1), @intCast(pass));
-        }
-    }
-
-    /// The pipeline index of the digit (1) or the list (2) kernel of the form.
-    fn formAt(self: IndexChain, kernel: u32) u32 {
-        return kernel + @as(u32, if (self.form == .carry) 2 else 0);
-    }
-
-    fn stage(self: IndexChain, cb: vk.CommandBuffer, at: u32, pass: u32) void {
-        const s = self.study;
-        const vkd = s.ctx.vkd;
-        const p = &s.pipelines[at];
-        const push: Push = .{
-            .word_stride = groups_max,
-            .chunk_stride = chunks_max,
-            .list_stride = list_stride,
-            .pass = pass,
-        };
-        vkd.cmdBindPipeline(cb, .compute, p.handle);
-        const sets = [_]vk.DescriptorSet{s.sets[at]};
-        vkd.cmdBindDescriptorSets(cb, .compute, p.pipeline_layout, 0, &sets, null);
-        const bytes = std.mem.asBytes(&push);
-        vkd.cmdPushConstants(cb, p.pipeline_layout, .{ .compute_bit = true }, 0, bytes.len, bytes);
-        vkd.cmdDispatch(cb, self.grid, 1, self.rows);
-        rate_mod.barrierShader(s.ctx, cb);
     }
 };
 
@@ -368,9 +287,9 @@ pub fn indexerCheck(ctx: context.Context, opts: Options) !void {
     rate.* = try rate_mod.Rate.init(ctxp);
     defer rate.deinit();
 
-    const study = try ctx.arena.create(Study);
-    try initStudy(study, ctxp, ctx.arena);
-    defer study.deinit();
+    const select = try ctx.arena.create(Select);
+    try initSelect(select, ctxp, ctx.arena);
+    defer select.deinit();
 
     try w.print("indexer seed={d} repeat={d} chain={d} heads={d} key_width={d} budget={d} " ++
         "group={d} chunk={d}\n", .{
@@ -389,32 +308,29 @@ pub fn indexerCheck(ctx: context.Context, opts: Options) !void {
     var prng = std.Random.DefaultPrng.init(opts.seed);
     for (cases) |case| {
         const host = try hostCase(ctx.arena, prng.random(), case);
-        try uploadCase(rate, study, host);
-        for ([_]Form{ .recount, .carry, .production }) |form| {
-            const chain = chainOf(study, form, .select, case.rows, 1);
-            const diff = try checkRun(rate, study, chain, case, host);
-            const ok = diff.words == 0 and diff.lists == 0;
-            bad += @intFromBool(!ok);
-            try w.print("indexer case={s} form={t} rows={d} groups={s} words_vs_cpu={d} " ++
-                "lists_vs_cpu={d} check={s}\n", .{
-                case.name,
-                form,
-                case.rows.len,
-                try groupsText(ctx.arena, case.rows),
-                diff.words,
-                diff.lists,
-                if (ok) "ok" else "FAIL",
-            });
-            try w.flush();
-        }
+        try uploadCase(rate, select, host);
+        const chain = chainOf(select, .select, case.rows, 1);
+        const diff = try checkRun(rate, select, chain, case, host);
+        const ok = diff.words == 0 and diff.lists == 0;
+        bad += @intFromBool(!ok);
+        try w.print("indexer case={s} form=production rows={d} groups={s} words_vs_cpu={d} " ++
+            "lists_vs_cpu={d} check={s}\n", .{
+            case.name,
+            case.rows.len,
+            try groupsText(ctx.arena, case.rows),
+            diff.words,
+            diff.lists,
+            if (ok) "ok" else "FAIL",
+        });
+        try w.flush();
     }
 
     for (line_groups) |n| {
         const rows = [_]RowSpec{.{ .n = n, .open = 1, .key_base = 0 }};
         const case: Case = .{ .name = "chain", .fill = .random, .rows = &rows };
         const host = try hostCase(ctx.arena, prng.random(), case);
-        try uploadCase(rate, study, host);
-        bad += try chainLines(ctx, rate, study, case, host, opts);
+        try uploadCase(rate, select, host);
+        bad += try chainLines(ctx, rate, select, case, host, opts);
     }
 
     bad += try normLines(ctx, ctxp, prng.random());
@@ -429,55 +345,37 @@ pub fn indexerCheck(ctx: context.Context, opts: Options) !void {
 
 // -- helpers ----------------------------------------------------------------
 
-fn initStudy(study: *Study, ctxp: *const vulkan_ctx.Context, arena: Allocator) !void {
+/// A blob of `index_select.comp` with the bindings and the push range of `IndexSelect`.
+fn selectBlob(label: []const u8, spv: []align(@alignOf(u32)) const u8) Blob {
+    return .{ .label = label, .spv = spv, .push = @sizeOf(kernels.indexer.IndexSelect.Push) };
+}
+
+fn initSelect(select: *Select, ctxp: *const vulkan_ctx.Context, arena: Allocator) !void {
     const fill = try arena.alloc(u32, @as(usize, rows_max) * groups_max);
     @memset(fill, clear_word);
-    study.fill = fill;
-    study.ctx = ctxp;
-    study.b = .{ .bufs = @splat(.{ .ctx = ctxp }) };
-    errdefer study.b.deinit();
-    for (&study.b.bufs, Buffers.bytes) |*buf, bytes| {
+    select.fill = fill;
+    select.ctx = ctxp;
+    select.b = .{ .bufs = @splat(.{ .ctx = ctxp }) };
+    errdefer select.b.deinit();
+    for (&select.b.bufs, Buffers.bytes) |*buf, bytes| {
         try buf.ensure(bytes);
     }
 
-    var made: usize = 0;
-    errdefer for (study.pipelines[0..made]) |p| {
-        p.deinit(ctxp);
-    };
-    var pooled: usize = 0;
-    errdefer for (study.pools[0..pooled]) |pool| {
-        ctxp.vkd.destroyDescriptorPool(ctxp.device, pool, null);
-    };
-    for (blobs, 0..) |blob, i| {
-        study.pipelines[i] = try kernels.Pipeline.init(ctxp, blob.spv, bindings, @sizeOf(Push));
-        made += 1;
-        study.pools[i] = try kernels.createSingleSetPool(ctxp, bindings);
-        pooled += 1;
-        const layout = study.pipelines[i].set_layout;
-        study.sets[i] = try kernels.allocateOneSet(ctxp, study.pools[i], layout);
-        var infos: [bindings]vk.DescriptorBufferInfo = undefined;
-        for (&infos, &study.b.bufs) |*info, *buf| {
-            info.* = .{ .buffer = buf.buffer, .offset = 0, .range = buf.capacity };
-        }
-        kernels.updateStorageBindings(ctxp, study.sets[i], &infos);
-    }
-
-    study.production = try kernels.indexer.IndexSelect.init(ctxp);
-    errdefer study.production.deinit();
-    study.production_pool = try kernels.createSingleSetPool(ctxp, bindings);
-    errdefer ctxp.vkd.destroyDescriptorPool(ctxp.device, study.production_pool, null);
-    const layout = study.production.setLayout();
-    study.production_set = try kernels.allocateOneSet(ctxp, study.production_pool, layout);
+    select.kernel = try kernels.indexer.IndexSelect.init(ctxp);
+    errdefer select.kernel.deinit();
+    select.pool = try kernels.createSingleSetPool(ctxp, bindings);
+    errdefer ctxp.vkd.destroyDescriptorPool(ctxp.device, select.pool, null);
+    const layout = select.kernel.setLayout();
+    select.set = try kernels.allocateOneSet(ctxp, select.pool, layout);
     var infos: [bindings]vk.DescriptorBufferInfo = undefined;
-    for (&infos, &study.b.bufs) |*info, *buf| {
+    for (&infos, &select.b.bufs) |*info, *buf| {
         info.* = .{ .buffer = buf.buffer, .offset = 0, .range = buf.capacity };
     }
-    kernels.updateStorageBindings(ctxp, study.production_set, &infos);
+    kernels.updateStorageBindings(ctxp, select.set, &infos);
 }
 
 fn chainOf(
-    study: *const Study,
-    form: Form,
+    select: *const Select,
     kernel: Kernel,
     rows: []const RowSpec,
     units: u32,
@@ -490,8 +388,7 @@ fn chainOf(
     assert(rows.len >= 1 and rows.len <= rows_max);
     assert(n_max >= 1 and n_max <= groups_max);
     return .{
-        .study = study,
-        .form = form,
+        .select = select,
         .kernel = kernel,
         .rows = @intCast(rows.len),
         .grid = std.math.divCeil(u32, n_max, chunk) catch unreachable,
@@ -585,8 +482,8 @@ fn splitTie(r: std.Random, keys: []f32, queries: []f32) void {
     assert(strong == 490);
 }
 
-fn uploadCase(rate: *rate_mod.Rate, study: *const Study, host: Host) !void {
-    const b = &study.b.bufs;
+fn uploadCase(rate: *rate_mod.Rate, select: *const Select, host: Host) !void {
+    const b = &select.b.bufs;
     try rate.upload(&b[Buffers.keys_at], @ptrCast(host.keys));
     try rate.upload(&b[Buffers.queries_at], @ptrCast(host.queries));
     try rate.upload(&b[Buffers.rows_at], host.rows);
@@ -596,23 +493,23 @@ fn uploadCase(rate: *rate_mod.Rate, study: *const Study, host: Host) !void {
 /// the lists that differ from the CPU.
 fn checkRun(
     rate: *rate_mod.Rate,
-    study: *const Study,
+    select: *const Select,
     chain: IndexChain,
     case: Case,
     host: Host,
 ) !Diff {
-    const b = &study.b.bufs;
-    try rate.upload(&b[Buffers.words_at], study.fill[0 .. case.rows.len * groups_max]);
+    const b = &select.b.bufs;
+    try rate.upload(&b[Buffers.words_at], select.fill[0 .. case.rows.len * groups_max]);
 
     // `checkChain` fills the list with the clear word before the run.
     _ = try rate.checkChain(chain, &b[Buffers.list_at], case.rows.len * list_stride);
-    const words = try wordDiffs(rate, study, host);
-    return .{ .words = words, .lists = try listDiffs(rate, study, host) };
+    const words = try wordDiffs(rate, select, host);
+    return .{ .words = words, .lists = try listDiffs(rate, select, host) };
 }
 
 /// The rows whose words differ from the CPU, read with no run.
-fn wordDiffs(rate: *rate_mod.Rate, study: *const Study, host: Host) !u32 {
-    const words = try rate.read(&study.b.bufs[Buffers.words_at], host.words.len * groups_max);
+fn wordDiffs(rate: *rate_mod.Rate, select: *const Select, host: Host) !u32 {
+    const words = try rate.read(&select.b.bufs[Buffers.words_at], host.words.len * groups_max);
     var rows: u32 = 0;
     for (host.words, 0..) |want, i| {
         const got = words[i * groups_max ..][0..want.len];
@@ -623,8 +520,8 @@ fn wordDiffs(rate: *rate_mod.Rate, study: *const Study, host: Host) !u32 {
 }
 
 /// The rows whose lists differ from the CPU, read with no run.
-fn listDiffs(rate: *rate_mod.Rate, study: *const Study, host: Host) !u32 {
-    const lists = try rate.read(&study.b.bufs[Buffers.list_at], host.lists.len * list_stride);
+fn listDiffs(rate: *rate_mod.Rate, select: *const Select, host: Host) !u32 {
+    const lists = try rate.read(&select.b.bufs[Buffers.list_at], host.lists.len * list_stride);
     var rows: u32 = 0;
     for (host.lists, 0..) |want, i| {
         const got = lists[i * list_stride ..][0..want.len];
@@ -635,47 +532,30 @@ fn listDiffs(rate: *rate_mod.Rate, study: *const Study, host: Host) !u32 {
 }
 
 /// The chain lines of one candidate count: the score, then the digit stages, the list, and the
-/// whole step of each form. Returns the count of the lines that fail.
+/// whole step. Returns the count of the lines that fail.
 fn chainLines(
     ctx: context.Context,
     rate: *rate_mod.Rate,
-    study: *const Study,
+    select: *const Select,
     case: Case,
     host: Host,
     opts: Options,
 ) !u32 {
     const w = &ctx.stdout.interface;
-    const Line = struct { kernel: Kernel, form: Form };
-    const lines = [_]Line{
-        .{ .kernel = .score, .form = .recount },
-        .{ .kernel = .digit, .form = .recount },
-        .{ .kernel = .list, .form = .recount },
-        .{ .kernel = .select, .form = .recount },
-        .{ .kernel = .digit, .form = .carry },
-        .{ .kernel = .list, .form = .carry },
-        .{ .kernel = .select, .form = .carry },
-        .{ .kernel = .score, .form = .production },
-        .{ .kernel = .digit, .form = .production },
-        .{ .kernel = .list, .form = .production },
-        .{ .kernel = .select, .form = .production },
-    };
     var bad: u32 = 0;
-    for (lines) |line| {
-        // A full step first, so a chain of one stage reads the bins and the state of its form.
-        _ = try checkRun(rate, study, chainOf(study, line.form, .select, case.rows, 1), case, host);
-        const chain = chainOf(study, line.form, line.kernel, case.rows, opts.chain);
+    for ([_]Kernel{ .score, .digit, .list, .select }) |kernel| {
+        // A full step first, so a chain of one stage reads the bins and the state of the step.
+        _ = try checkRun(rate, select, chainOf(select, .select, case.rows, 1), case, host);
+        const chain = chainOf(select, kernel, case.rows, opts.chain);
         const spread = try rate.timeChain(chain, opts.chain, opts.repeat);
-        const words = try wordDiffs(rate, study, host);
-        const lists = try listDiffs(rate, study, host);
+        const words = try wordDiffs(rate, select, host);
+        const lists = try listDiffs(rate, select, host);
         const ok = words == 0 and lists == 0;
         bad += @intFromBool(!ok);
-        const study_score = line.kernel == .score and line.form != .production;
-        const form = if (study_score) "-" else @tagName(line.form);
-        try w.print("indexer kernel={t} form={s} groups={d} rows=1 chain={d} " ++
+        try w.print("indexer kernel={t} form=production groups={d} rows=1 chain={d} " ++
             "unit_us_min={d:.2} unit_us_med={d:.2} unit_us_max={d:.2} words_vs_cpu={d} " ++
             "lists_vs_cpu={d} check={s}\n", .{
-            line.kernel,
-            form,
+            kernel,
             case.rows[0].n,
             opts.chain,
             spread.min_ns / 1000,

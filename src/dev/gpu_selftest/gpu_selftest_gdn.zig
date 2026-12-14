@@ -121,25 +121,6 @@ const isa_blobs = [_]IsaBlob{
     },
 };
 
-/// The parts of the fused sigmoid lines that the GDN study reads, so that its lines run the same
-/// inputs against the same reference.
-pub const fused_parts = struct {
-    pub const dims = qwen4_dims;
-    pub const eps = gdn_eps;
-    pub const rows = chain_rows;
-    pub const run_rows = run_tokens;
-    pub const bindings = fused_bindings;
-    pub const Inputs = FusedInputs;
-    pub const Outputs = GdnOutputs;
-    pub const Chain = FusedChain;
-    pub const inputs = fusedInputs;
-    pub const cpuReference = fusedCpuReference;
-    pub const relError = relErr;
-    pub const gdn_layers = qwen4_gdn_layers;
-    pub const regionCopies = fusedRegionCopies;
-    pub const regionsText = fusedRegionsText;
-};
-
 // -- types ------------------------------------------------------------------
 
 /// The flags of `gpu-selftest gdn`.

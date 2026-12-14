@@ -245,8 +245,8 @@ How the kernels use this:
   `partial[ROWS][OUTPUTS]` across a row loop of 16 dot products a row. At 8 rows that blob used
   768 bytes of scratch and took 8163 us natively against 2853 us on Dozen. Macros now write out
   the row, output, and slot loops of pass 1, so pass 1 indexes no array at run time. That form
-  took 2869 us natively and 2853 us on Dozen, with the same bits and no scratch
-  (`gpu-selftest moe --study q2down`, 128 rows). A unit test of `spirv.zig` holds the rule for
+  took 2869 us natively and 2853 us on Dozen, with the same bits and no scratch, at a step of
+  128 rows. A unit test of `spirv.zig` holds the rule for
   every Q2_0 span blob.
 - The epilogue of a Qwen4 unit (`gated_residual_epilogue`) loads each value of a lane once,
   before its first store: the state of 4 streams and 8 trips, the unit output or the downs of 8
@@ -306,8 +306,8 @@ How the kernels use this:
   `L + 32` of one block, which share the head word, the 3 scale words, and the Q5_K qh word.
   Their scales and mins come from byte `L / 8` of each scale word, with no branch and no local
   vector at a run-time index. `block_unit_body.glsl` writes out each output and the one row
-  with macros, so the blob holds no local array. On the native driver, the chain line of
-  `gpu-selftest moe --study kq` measured this form of the Q4_K gate-up at 30.1 us against
+  with macros, so the blob holds no local array. On the native driver, a chain of one-row steps
+  measured this form of the Q4_K gate-up at 30.1 us against
   185.3 us for the vec4 form, with 112 VGPRs against 232 and no scratch memory against 976
   bytes. The chunk blob of 8 rows steps block units too, and a guard skips the row trips past
   the pairs of a chunk (`block_unit_chunk_body.glsl`). On the native driver, a chain of the Q4_K

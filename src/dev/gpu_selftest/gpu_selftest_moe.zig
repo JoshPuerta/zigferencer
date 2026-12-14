@@ -35,17 +35,10 @@
 //! differ from `routeTopK` must have a margin between pick k and pick k + 1 under
 //! `pick_margin_bound`. The line prints the smallest margin and the rows under the bound.
 //!
-//! Study. `--study q2down` runs the grouped Q2_0 down of Inkling-2-Mini in place of the check:
-//! the production blob of 8 rows, the four forms of `study_q2_down.comp`, and the production blob
-//! of each row count R as the blob of 8 rows (`rows_blob=R`), at a chunk of 128 rows and of 16
-//! rows. A line at k = 1024 has no tail unit, and the IQ4_NL down of 8 rows is the anchor.
-//! `bits_vs_prod` counts the outputs whose bits differ from the production line of the same step,
-//! and `bits_vs_one_row` those of the first rows that differ from a step of that row alone. Both
-//! must be 0. `rel_max_vs_exact` reads every pair of the step, so each row of a chunk has a
-//! reference outside the blob. `--dump-isa DIR` writes the statistics and the ISA of each blob as
-//! `q2down-<form>.txt`, and it runs no dispatch.
+//! Chunk lines. `gpu-selftest kqchunk` runs the lines of `gpu_selftest_kq_chunk.zig` in place of
+//! the check: the chunk blob of 8 rows of each K-quant expert linear of Qwen4.
 //!
-//! Production dump. `--dump-isa DIR` with no study writes the statistics and the ISA of the
+//! Production dump. `--dump-isa DIR` writes the statistics and the ISA of the
 //! production blobs that the K-quant design reads, as `prod-<blob>.txt`. Each blob takes the
 //! bindings and the push range of its kernel, and no specialization, as its kernel creates it.
 //! The capture flags are the one difference. It runs no dispatch.
@@ -65,7 +58,6 @@ const quant_decode = zigferencer.quant_decode;
 const naive = zigferencer.ops;
 const rate_mod = @import("gpu_selftest_rate.zig");
 const gpu_selftest_roof = @import("gpu_selftest_roof.zig");
-const gpu_selftest_kq = @import("gpu_selftest_kq.zig");
 const gpu_selftest_kq_chunk = @import("gpu_selftest_kq_chunk.zig");
 // These imports resolve to `void` on a CPU build, so the file still compiles there.
 const vk = if (build_options.use_vulkan) @import("vulkan") else void;
@@ -140,17 +132,6 @@ pub const bytes_per_mib: f64 = 1 << 20;
 /// The bindings of the widest grouped kernel, the Q6_K frame form.
 pub const bindings_max = 14;
 
-/// The steps of the study: one prefill chunk, and a chunk of 16 rows, about one pair for each
-/// group slot.
-const study_steps = [_]u32{ prefill_rows, 16 };
-
-/// The width of the study line with no tail unit: 64 code words, so each lane of the 2 segments
-/// of the down shape takes one.
-const study_k_even: u32 = 1024;
-
-/// The study forms, in the order of `kernels.study_q2_down_spvs`.
-const study_forms = [_][]const u8{ "rows_named", "all_named", "late_levels", "outer_outputs" };
-
 /// The push range of `LinearGroup`: the seven words of its push constants.
 pub const group_push_bytes: u32 = 7 * @sizeOf(u32);
 
@@ -184,10 +165,9 @@ comptime {
 pub const Options = struct {
     repeat: u32,
     seed: u64,
-    /// The study that runs in place of the check: `q2down`, `kq`, or `kqchunk`.
-    study: ?[]const u8 = null,
-    /// Write the ISA of the study blobs to this directory, and run no dispatch. With no study,
-    /// write the ISA of the production blobs.
+    /// Run the chunk lines of the K-quant linears in place of the check.
+    chunk: bool = false,
+    /// Write the ISA of the production blobs to this directory, and run no dispatch.
     dump_isa: ?[]const u8 = null,
     /// The dispatches of a chain line, 1 to `rate_mod.chain_max`. 0 prints no chain fields.
     chain: u32 = 0,
@@ -406,37 +386,6 @@ pub const Setup = struct {
     }
 };
 
-/// One form of the study: its label in the lines, its quant, and the rows of the blob that runs a
-/// chunk of 8 or more rows. A form with `short` also runs the steps under `prefill_rows` rows.
-const StudyForm = struct {
-    label: []const u8,
-    quant: kernels.LinearGroup.Quant,
-    blob_rows: u32,
-    short: bool,
-};
-
-/// The values of one study line.
-const StudyLine = struct {
-    label: []const u8,
-    shape: kernels.LinearGroup.Shape,
-    blob_rows: u32,
-    bytes: u64,
-    copies: u32,
-    rates: rate_mod.Rates,
-    err: f64,
-    /// Null on the line of the reference form.
-    prod_diffs: ?u32,
-    one_diffs: u32,
-    ok: bool,
-};
-
-/// One blob of the study dump: its label, its SPIR-V, and its bindings.
-const IsaBlob = struct {
-    label: []const u8,
-    spv: []align(@alignOf(u32)) const u8,
-    bindings: u32,
-};
-
 /// The bit compare of one line: its name and the outputs that differ.
 const Bits = struct {
     name: []const u8,
@@ -559,14 +508,14 @@ const ChainPlan = struct {
 
 /// What a chain reads: the dispatches that read an expert matrix that the dispatch before read,
 /// and the distinct expert matrices of the whole chain.
-pub const ChainReads = struct {
+const ChainReads = struct {
     reuse: u32,
     distinct: u32,
 };
 
 /// The device side of the chain lines of one linear: the picks and the group arrays of each pick
 /// group, and one descriptor set for each dispatch of the plan.
-pub const ChainBench = struct {
+const ChainBench = struct {
     ctxp: *const vulkan_ctx.Context,
     /// A permutation of the experts. Group g picks the `used` experts at `g * used`.
     picks: [experts_max]u32,
@@ -718,7 +667,7 @@ const GroupChain = struct {
 };
 
 /// The chain fields of one line.
-pub const ChainLine = struct {
+const ChainLine = struct {
     len: u32,
     spread: rate_mod.Spread,
     bytes: u64,
@@ -746,14 +695,6 @@ pub fn moeCheck(ctx: context.Context, opts: Options) !void {
         return args.fail(ctx.io, "--repeat must be 1..{d}", .{rate_mod.repeat_max});
     }
 
-    const kq = if (opts.study) |name| std.mem.eql(u8, name, "kq") else false;
-    const kq_chunk = if (opts.study) |name| std.mem.eql(u8, name, "kqchunk") else false;
-    if (opts.study) |name| {
-        if (!kq and !kq_chunk and !std.mem.eql(u8, name, "q2down")) {
-            const text = "unknown study '{s}' (expected q2down, kq, or kqchunk)";
-            return args.fail(ctx.io, text, .{name});
-        }
-    }
     if (opts.chain > rate_mod.chain_max) {
         return args.fail(ctx.io, "--chain must be 0..{d}", .{rate_mod.chain_max});
     }
@@ -768,10 +709,8 @@ pub fn moeCheck(ctx: context.Context, opts: Options) !void {
 
     _ = try gpu_selftest_roof.printDevice(ctx, ctxp);
     if (opts.dump_isa) |dir_path| {
-        if (opts.study == null) return dumpProduction(ctx, ctxp, dir_path);
-        if (kq) return gpu_selftest_kq.dump(ctx, ctxp, dir_path);
-        if (kq_chunk) return gpu_selftest_kq_chunk.dump(ctx, ctxp, dir_path);
-        return dumpQ2Down(ctx, ctxp, dir_path);
+        if (opts.chunk) return gpu_selftest_kq_chunk.dump(ctx, ctxp, dir_path);
+        return dumpProduction(ctx, ctxp, dir_path);
     }
 
     const rate = try ctx.arena.create(rate_mod.Rate);
@@ -788,12 +727,8 @@ pub fn moeCheck(ctx: context.Context, opts: Options) !void {
     });
     try w.flush();
     var bad: u32 = 0;
-    if (kq) {
-        bad += try gpu_selftest_kq.run(ctx, ctxp, rate, opts);
-    } else if (kq_chunk) {
+    if (opts.chunk) {
         bad += try gpu_selftest_kq_chunk.run(ctx, ctxp, rate, opts);
-    } else if (opts.study != null) {
-        bad += try runQ2Down(ctx, ctxp, rate, opts);
     } else {
         for (linears, 0..) |linear, i| {
             bad += try runLinear(ctx, ctxp, rate, linear, opts.seed +% i, opts);
@@ -1288,217 +1223,6 @@ fn oneRowWords(
         @memcpy(alone[row * used * pw ..][0 .. used * pw], one.words);
     }
     try rate.upload(&b.input, @ptrCast(setup.input));
-}
-
-/// The lines of `--study q2down`. Returns the count of the lines that fail the check.
-fn runQ2Down(
-    ctx: context.Context,
-    ctxp: *const vulkan_ctx.Context,
-    rate: *rate_mod.Rate,
-    opts: Options,
-) !u32 {
-    const rows_max = kernels.LinearGroup.rows_max;
-    const prod = kernels.LinearGroup.Quant.q2_0;
-    var forms: [1 + study_forms.len + rows_max]StudyForm = undefined;
-    forms[0] = .{ .label = "form=prod", .quant = prod, .blob_rows = rows_max, .short = true };
-    for (study_forms, kernels.study_q2_down_spvs, 1..) |name, spv, i| {
-        var quant = prod;
-        quant.spvs[rows_max - 1] = spv;
-        const label = try std.fmt.allocPrint(ctx.arena, "form={s}", .{name});
-        forms[i] = .{ .label = label, .quant = quant, .blob_rows = rows_max, .short = true };
-    }
-    // The blob of R rows takes the place of the blob of 8, so a chunk of 128 rows runs it.
-    for (forms[1 + study_forms.len ..], 1..) |*form, rows| {
-        var quant = prod;
-        quant.spvs[rows_max - 1] = prod.spvs[rows - 1];
-        const label = try std.fmt.allocPrint(ctx.arena, "rows_blob={d}", .{rows});
-        form.* = .{ .label = label, .quant = quant, .blob_rows = @intCast(rows), .short = false };
-    }
-
-    // The down linears of `linears` keep their seeds, so the prod line reads the weights of the
-    // q2_0 line of the check.
-    const down = linears[2];
-    const anchor = linears[1];
-    comptime std.debug.assert(linears[2].kind == .q2_0);
-    comptime std.debug.assert(linears[1].kind == .iq4_nl);
-    const even: Linear = .{ .name = "down", .kind = .q2_0, .k = study_k_even, .n = width };
-    const anchor_form: StudyForm = .{
-        .label = "form=iq4_nl_rows8",
-        .quant = kernels.LinearGroup.Quant.iq4_nl,
-        .blob_rows = rows_max,
-        .short = false,
-    };
-    const one_step = [_]u32{prefill_rows};
-    const even_seed = opts.seed +% linears.len +% reduce_shapes.len +% 1;
-    const anchor_forms = [_]StudyForm{anchor_form};
-    const steps = &study_steps;
-    const once = &one_step;
-    const repeat = opts.repeat;
-
-    var bad: u32 = 0;
-    bad += try studyLinear(ctx, ctxp, rate, down, opts.seed +% 2, &forms, steps, repeat);
-    bad += try studyLinear(ctx, ctxp, rate, even, even_seed, forms[0..1], once, repeat);
-    bad += try studyLinear(ctx, ctxp, rate, anchor, opts.seed +% 1, &anchor_forms, once, repeat);
-    return bad;
-}
-
-/// The study lines of one linear: each form at each step that it runs. The first form is the
-/// reference of `bits_vs_prod`, and it must run every step. Returns the count of the bad lines.
-fn studyLinear(
-    ctx: context.Context,
-    ctxp: *const vulkan_ctx.Context,
-    rate: *rate_mod.Rate,
-    linear: Linear,
-    seed: u64,
-    forms: []const StudyForm,
-    steps: []const u32,
-    repeat: u32,
-) !u32 {
-    std.debug.assert(forms.len >= 1);
-    std.debug.assert(forms[0].short or steps.len == 1);
-    const w = &ctx.stdout.interface;
-    const pw = linear.pairWidth();
-    var setup: Setup = try .init(ctx, ctxp, rate, linear, seed);
-    defer setup.deinit(ctx.gpa);
-    const words_len = @as(usize, prefill_rows) * used * pw;
-    const refs = try ctx.gpa.alloc(u32, steps.len * words_len);
-    defer ctx.gpa.free(refs);
-    const no_want = try ctx.gpa.alloc(u32, words_len);
-    defer ctx.gpa.free(no_want);
-    @memset(no_want, 0);
-    const alone = try ctx.gpa.alloc(u32, alone_rows * used * pw);
-    defer ctx.gpa.free(alone);
-
-    var bad: u32 = 0;
-    for (forms, 0..) |form, f| {
-        var kernel = try kernels.LinearGroup.init(ctxp, form.quant);
-        defer kernel.deinit();
-        const oneshot = try kernels.OneShot.init(ctxp, kernel.setLayout(), form.quant.bindings());
-        defer oneshot.deinit(ctxp);
-        const set = oneshot.desc_set;
-        var info_store: [copies_max][bindings_max]vk.DescriptorBufferInfo = undefined;
-        var info_slices: [copies_max][]const vk.DescriptorBufferInfo = undefined;
-        const all = setup.copyInfos(&kernel, &info_store, &info_slices);
-        var recorder: GroupRecorder = .{ .kernel = &kernel };
-        if (f == 0) {
-            try oneRowWords(rate, &setup, &recorder, set, all[0], alone, no_want);
-        }
-
-        for (steps, 0..) |rows, t| {
-            if (rows != prefill_rows and !form.short) continue;
-
-            const pairs = rows * used;
-            const out = refs[t * words_len ..][0 .. pairs * pw];
-            const groups: Groups = .init(setup.ids[0..pairs], linear.experts);
-            try setup.b.upload(rate, &groups);
-            const shape = shapeOf(linear, rows, null);
-            const chunk = @min(rows, form.blob_rows);
-            const bytes = groups.readBytes(linear.rowBytes(), linear.n, chunk);
-            const rates = try rate.time(&recorder, .{shape}, set, all, bytes, repeat);
-            const want = if (f == 0) no_want[0..out.len] else out;
-            const run = try rate.check(&recorder, .{shape}, set, all[0], &setup.b.output, want);
-            if (f == 0) {
-                @memcpy(out, run.words);
-            }
-            const one_diffs = rate_mod.bitDiff(alone, run.words[0..alone.len]).count;
-            const err = exactError(linear, setup.host, setup.ids, setup.input, run.words, pairs);
-            const prod_diffs: ?u32 = if (f == 0) null else run.diff.count;
-            const ok = (prod_diffs orelse 0) == 0 and one_diffs == 0 and
-                err <= form.quant.tolerance.relative;
-            bad += @intFromBool(!ok);
-            try printStudyLine(w, .{
-                .label = form.label,
-                .shape = shape,
-                .blob_rows = form.blob_rows,
-                .bytes = bytes,
-                .copies = setup.copies,
-                .rates = rates,
-                .err = err,
-                .prod_diffs = prod_diffs,
-                .one_diffs = one_diffs,
-                .ok = ok,
-            });
-        }
-    }
-    return bad;
-}
-
-fn printStudyLine(w: *std.Io.Writer, line: StudyLine) !void {
-    var prod_buffer: [16]u8 = undefined;
-    const prod_text = if (line.prod_diffs) |d|
-        try std.fmt.bufPrint(&prod_buffer, "{d}", .{d})
-    else
-        "-";
-    try w.print(
-        "q2down {s} k={d} n={d} rows={d} slots={d} segments={d} sets={d} blob_rows={d} " ++
-            "weight_MiB={d:.1} copies={d} us={d:.1} GBps={d:.1} hot_GBps={d:.1} " ++
-            "rel_max_vs_exact={e:.2} bits_vs_prod={s} bits_vs_one_row={d} check={s}\n",
-        .{
-            line.label,
-            line.shape.k,
-            line.shape.n,
-            line.shape.rows,
-            line.shape.slots(),
-            line.shape.segments(),
-            line.shape.sets(),
-            line.blob_rows,
-            @as(f64, @floatFromInt(line.bytes)) / bytes_per_mib,
-            line.copies,
-            line.rates.median_ns / 1000.0,
-            line.rates.median_gbps,
-            line.rates.hot_gbps,
-            line.err,
-            prod_text,
-            line.one_diffs,
-            if (line.ok) "ok" else "BAD",
-        },
-    );
-    try w.flush();
-}
-
-/// Write the statistics and the driver ISA of each study blob to `dir_path` as
-/// `q2down-<label>.txt`. It runs no dispatch.
-fn dumpQ2Down(ctx: context.Context, ctxp: *const vulkan_ctx.Context, dir_path: []const u8) !void {
-    const w = &ctx.stdout.interface;
-    const io = ctx.io;
-    try std.Io.Dir.cwd().createDirPath(io, dir_path);
-    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
-    defer dir.close(io);
-
-    const last = kernels.LinearGroup.rows_max - 1;
-    const q2 = kernels.LinearGroup.Quant.q2_0;
-    const iq4 = kernels.LinearGroup.Quant.iq4_nl;
-    var blobs: [3 + study_forms.len]IsaBlob = undefined;
-    blobs[0] = .{ .label = "prod_rows8", .spv = q2.spvs[last], .bindings = q2.bindings() };
-    for (study_forms, kernels.study_q2_down_spvs, 1..) |name, spv, i| {
-        blobs[i] = .{ .label = name, .spv = spv, .bindings = q2.bindings() };
-    }
-    blobs[1 + study_forms.len] = .{
-        .label = "prod_rows1",
-        .spv = q2.spvs[0],
-        .bindings = q2.bindings(),
-    };
-    blobs[2 + study_forms.len] = .{
-        .label = "iq4_nl_rows8",
-        .spv = iq4.spvs[last],
-        .bindings = iq4.bindings(),
-    };
-
-    const flags = kernels.pipeline_stats.captureFlags(ctxp, true);
-    for (blobs) |blob| {
-        const pipeline = try kernels.Pipeline.initFlags(
-            ctxp,
-            blob.spv,
-            blob.bindings,
-            group_push_bytes,
-            flags,
-        );
-        defer pipeline.deinit(ctxp);
-        const handle = pipeline.handle;
-        try gpu_selftest_roof.dumpKernel(ctx, ctxp, dir, dir_path, "q2down", blob.label, handle);
-    }
-    try w.print("q2down isa blobs={d} dir={s}\n", .{ blobs.len, dir_path });
-    try w.flush();
 }
 
 /// Write the statistics and the driver ISA of the production blobs that the K-quant design reads

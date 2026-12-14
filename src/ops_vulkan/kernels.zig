@@ -55,12 +55,7 @@ pub const SpvName = spirv.SpvName;
 pub const spirv_experts = spirv.experts;
 pub const spirv_gated = spirv.gated;
 pub const gdn_decode_spv: []align(@alignOf(u32)) const u8 = &spirv.gdn_decode_spv;
-pub const study_q2_down_spvs = spirv.study_q2_down_spvs;
 pub const moe_groups_spv: []align(@alignOf(u32)) const u8 = &spirv.moe_groups_spv;
-pub const study_kq_spvs = spirv.study_kq_spvs;
-pub const study_gdn_spvs = spirv.study_gdn_spvs;
-pub const study_e0 = spirv.study_e0;
-pub const study_index = spirv.study_index;
 
 // The pipeline chain and the descriptor helpers.
 pub const Pipeline = pipeline.Pipeline;
