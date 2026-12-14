@@ -42,6 +42,7 @@ pub const KvStructure = slot_cost.KvStructure;
 pub const costModel = slot_cost.costModel;
 pub const slotSpanBytes = slot_cost.slotSpanBytes;
 pub const perSlotBytes = slot_cost.perSlotBytes;
+pub const max_kv_bytes_per_token = slot_cost.max_kv_bytes_per_token;
 
 // The slot plan, its caps, its request, and its windows.
 pub const Caps = kv_plan.Caps;

@@ -7,6 +7,7 @@
 //! format names that the loader and the card files both read.
 
 const std = @import("std");
+const limits = @import("../../core/limits.zig");
 const parser = @import("parser.zig");
 
 const log = std.log.scoped(.gguf);
@@ -287,6 +288,44 @@ pub fn cardProduct(
         );
         return error.BadKeyValue;
     };
+}
+
+/// The bytes of each layer at or under `layer_max` and their sum at or under `total_max`, or a
+/// refusal. `what` names the bytes in the refusal line.
+pub fn checkLayerBytes(
+    file: []const u8,
+    comptime refusal_level: std.log.Level,
+    comptime what: []const u8,
+    layer_bytes: []const u64,
+    layer_max: u64,
+    total_max: u64,
+) Error!void {
+    assert(layer_bytes.len <= limits.max_layers);
+    assert(layer_max <= total_max);
+    assert(layer_max <= std.math.maxInt(u64) / @as(u64, limits.max_layers));
+
+    // Each term is at or under `layer_max` when it joins, so the sum fits 64 bits.
+    var sum: u64 = 0;
+    for (layer_bytes, 0..) |bytes, layer| {
+        if (bytes > layer_max) {
+            refuse(
+                refusal_level,
+                "{s}: layer {d} holds {d} bytes of " ++ what ++ ", past the limit of {d} bytes " ++
+                    "a layer",
+                .{ file, layer, bytes, layer_max },
+            );
+            return error.BadKeyValue;
+        }
+        sum += bytes;
+    }
+    if (sum > total_max) {
+        refuse(
+            refusal_level,
+            "{s}: the layers hold {d} bytes of " ++ what ++ " in all, past the limit of {d} bytes",
+            .{ file, sum, total_max },
+        );
+        return error.BadKeyValue;
+    }
 }
 
 // -- tests ------------------------------------------------------------------

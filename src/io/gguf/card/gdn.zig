@@ -129,7 +129,8 @@ pub fn check(
     });
 
     // The planner sizes the GDN state of one slot under the two ceilings of `limits.zig`.
-    const layer_bytes = (@as(u64, state) + conv) * @sizeOf(f32);
+    const layer_bytes = slotStateBytes(g);
+    std.debug.assert(layer_bytes == (@as(u64, state) + conv) * @sizeOf(f32));
     const n_gdn: u64 = card.n_layers - card.n_layers / g.full_attention_interval;
     if (layer_bytes > limits.max_fixed_state_bytes_per_layer or
         n_gdn * layer_bytes > limits.max_fixed_state_bytes)
@@ -148,4 +149,17 @@ pub fn check(
         );
         return error.BadKeyValue;
     }
+}
+
+/// The f32 bytes of the recurrent state and the conv ring of one GDN layer and slot. `check`
+/// refuses a card with a term past 32 bits first, so the sum fits 64 bits.
+pub fn slotStateBytes(g: GdnParams) u64 {
+    std.debug.assert(g.conv_kernel >= 1);
+    std.debug.assert(g.state_size <= limits.gdn_head_dim);
+
+    const key_dim: u64 = @as(u64, g.group_count) * g.state_size;
+    const value_dim: u64 = @as(u64, g.time_step_rank) * g.state_size;
+    const state: u64 = value_dim * g.state_size;
+    const conv: u64 = @as(u64, g.conv_kernel - 1) * (2 * key_dim + value_dim);
+    return (state + conv) * @sizeOf(f32);
 }

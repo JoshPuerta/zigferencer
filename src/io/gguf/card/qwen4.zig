@@ -14,6 +14,8 @@
 //! `ngram_size`, with `heads_per_ngram` heads each.
 
 const std = @import("std");
+const dtype = @import("../../../core/dtype.zig");
+const kv_budget = @import("../../../core/kv_budget.zig");
 const limits = @import("../../../core/limits.zig");
 const metadata = @import("../metadata.zig");
 const card_gdn = @import("gdn.zig");
@@ -25,6 +27,7 @@ const GdnParams = card_gdn.GdnParams;
 const MetadataReader = metadata.MetadataReader;
 const MoeParams = card_moe.MoeParams;
 const cardProduct = metadata.cardProduct;
+const checkLayerBytes = metadata.checkLayerBytes;
 const pk = metadata.pk;
 const refuse = metadata.refuse;
 const assert = std.debug.assert;
@@ -214,7 +217,7 @@ pub fn read(
 
 /// The Qwen4 rules: the attention layers follow the GDN interval, the RoPE sections cover the
 /// rotated lanes, the stream mix and the indexer have whole widths, the engram hash addresses its
-/// table, and the experts fit the stack bounds of the router.
+/// table, the state of a slot fits the planner, and the experts fit the stack bounds of the router.
 pub fn check(
     card: CardDims,
     q: Qwen4Params,
@@ -261,6 +264,7 @@ pub fn check(
     try checkStreams(card, q, file, refusal_level);
     try checkIndexer(card, q.indexer, file, refusal_level);
     try checkEngram(card, q.engram, gdn, file, refusal_level);
+    try checkState(card, q, gdn, file, refusal_level);
     try card_moe.check(moe, file, refusal_level);
 }
 
@@ -375,7 +379,7 @@ fn checkStreams(
 }
 
 /// The indexer rules: whole widths, a key head as wide as the rotated lanes, and a budget of
-/// whole groups.
+/// whole groups inside the context limit.
 fn checkIndexer(
     card: CardDims,
     x: Indexer,
@@ -398,6 +402,13 @@ fn checkIndexer(
     if (x.budget == 0 or x.budget % x.group != 0) {
         refuse(refusal_level, "{s}: the indexer budget {d} is not a positive count of groups " ++
             "of {d} tokens", .{ file, x.budget, x.group });
+        return error.BadKeyValue;
+    }
+    // A runner adds the open group to the budget as a u32 position count.
+    if (x.budget > limits.max_model_ctx) {
+        refuse(refusal_level, "{s}: the indexer budget {d} passes the context limit of {d}", .{
+            file, x.budget, limits.max_model_ctx,
+        });
         return error.BadKeyValue;
     }
 
@@ -484,4 +495,68 @@ fn checkEngram(
             "only to a GDN layer", .{ file, layer });
         return error.BadKeyValue;
     }
+}
+
+/// The planner sizes one slot at f32 KV under the ceilings of `limits.zig` and `kv_budget`. An
+/// attention layer adds KV rows and group keys a token and an open group. A GDN layer holds its
+/// recurrent state, and an engram layer adds the conv state and the n-gram history.
+fn checkState(
+    card: CardDims,
+    q: Qwen4Params,
+    gdn: GdnParams,
+    file: []const u8,
+    comptime refusal_level: std.log.Level,
+) Error!void {
+    assert(card.n_layers <= limits.max_layers);
+    assert(q.indexer.group >= 1);
+
+    const e = q.engram;
+    const keys: kv_budget.KvShape.GroupKeys = .{
+        .key_width = q.indexer.key_width,
+        .group = q.indexer.group,
+    };
+    // The stream and engram checks keep both factors inside 32 bits, so only the f32 width can
+    // pass 64 bits. A saturated product passes the layer limit.
+    const taps: u64 = @as(u64, e.conv_kernel - 1) * e.convDilation();
+    const state: u64 = @as(u64, q.streams) * card.embedding_length;
+    assert(taps <= std.math.maxInt(u32));
+    assert(state <= std.math.maxInt(u32));
+    const history: u64 = @as(u64, e.ngram_size - 1) * @sizeOf(u32);
+    const engram_bytes = (taps * state *| @sizeOf(f32)) +| history;
+
+    var fixed: [limits.max_layers]u64 = undefined;
+    for (fixed[0..card.n_layers], 0..) |*bytes, li| {
+        const layer: u32 = @intCast(li);
+        if (q.isAttention(layer)) {
+            bytes.* = keys.openBytes();
+        } else {
+            const engram: u64 = if (e.layers.isSet(layer)) engram_bytes else 0;
+            bytes.* = card_gdn.slotStateBytes(gdn) +| engram;
+        }
+    }
+    try checkLayerBytes(
+        file,
+        refusal_level,
+        "recurrent, engram, and open group state a slot",
+        fixed[0..card.n_layers],
+        limits.max_fixed_state_bytes_per_layer,
+        limits.max_fixed_state_bytes,
+    );
+
+    // The open group check above keeps the key width under 2^28 for a group of 2 or more, so the
+    // group key count of a position fits 32 bits.
+    const row_pair: u64 = 2 * dtype.KvDtype.f32.rowBytes(card.n_kv_heads * card.head_dim);
+    var per_token: [limits.max_layers]u64 = undefined;
+    for (per_token[0..card.n_layers], 0..) |*bytes, li| {
+        const layer: u32 = @intCast(li);
+        bytes.* = if (q.isAttention(layer)) row_pair + keys.bytesPerToken() else 0;
+    }
+    try checkLayerBytes(
+        file,
+        refusal_level,
+        "KV rows and group keys a token",
+        per_token[0..card.n_layers],
+        kv_budget.max_kv_bytes_per_token,
+        kv_budget.max_kv_bytes_per_token,
+    );
 }

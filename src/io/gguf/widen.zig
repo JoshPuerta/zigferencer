@@ -48,6 +48,8 @@ pub fn widenHalfTensors(arena: Allocator, refs: []loader.TensorRef) Allocator.Er
 
         const numel = t.numel();
         assert(t.data.len == 2 * numel);
+        // The loader refuses a half tensor whose f32 stride passes 32 bits.
+        assert(t.shape[0] <= std.math.maxInt(u32) / @sizeOf(f32));
         const values = try arena.alloc(f32, numel);
         if (t.dtype == .bf16) {
             widenBf16(t.data, values);

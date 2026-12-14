@@ -590,6 +590,21 @@ pub fn bindTensors(
         const stride_bytes = dtype.bytesForNumelChecked(ti.dtype, shape32[0]).?;
         std.debug.assert(stride_bytes <= total_bytes);
 
+        // The load widens a BF16 or F16 tensor to f32, so its f32 stride fits 32 bits too.
+        const wide_stride: u64 = if (ti.dtype == .bf16 or ti.dtype == .f16)
+            @as(u64, shape32[0]) * @sizeOf(f32)
+        else
+            stride_bytes;
+        if (wide_stride > std.math.maxInt(u32)) {
+            refuse(
+                refusal_level,
+                "{s}: tensor {s} has an f32 stride of {d} bytes, which passes the 32-bit " ++
+                    "stride limit",
+                .{ file, ti.name, wide_stride },
+            );
+            return error.TensorSizeOverflow;
+        }
+
         // Check that the byte range lies inside the file.
         const start = std.math.add(u64, parsed.data_offset, ti.offset_in_data) catch {
             refuse(
@@ -1811,7 +1826,7 @@ test "cardFromParsed: each card rule refuses a file value that breaks it" {
 }
 
 /// One case for each Inkling-2 card rule, and the bounds that a rule keeps.
-fn inklingCardCases() [68]CardCase {
+fn inklingCardCases() [70]CardCase {
     const E = struct {
         fn ropeEight(c: *ModelCard) void {
             c.rope_dim_count = 8;
@@ -2046,6 +2061,19 @@ fn inklingCardCases() [68]CardCase {
         fn tablePast32Bits(c: *ModelCard) void {
             tableOfHeads(c, 65_536);
         }
+        fn biasProjectionAt32Bits(c: *ModelCard) void {
+            // 64 values a head over 2^26 - 1 heads: 2^32 - 64 values.
+            biasProjectionOfHeads(c, (1 << 26) - 1);
+        }
+        fn biasProjectionPast32Bits(c: *ModelCard) void {
+            biasProjectionOfHeads(c, 1 << 26);
+        }
+        /// `heads` heads over one KV head, each with a relative bias rank of 64.
+        fn biasProjectionOfHeads(c: *ModelCard, heads: u32) void {
+            c.n_heads = heads;
+            c.n_kv_heads = 1;
+            c.inkling.?.rel_rank = limits.rel_bias_rank_max;
+        }
         /// `heads` heads of width 16 over one KV head, at a relative extent of 65536.
         fn tableOfHeads(c: *ModelCard, heads: u32) void {
             c.n_heads = heads;
@@ -2129,11 +2157,13 @@ fn inklingCardCases() [68]CardCase {
         .{ .arch = ink, .edit = &E.windowVisitsPastLimit, .want = bad },
         .{ .arch = ink, .edit = &E.tableAt32Bits, .want = null },
         .{ .arch = ink, .edit = &E.tablePast32Bits, .want = bad },
+        .{ .arch = ink, .edit = &E.biasProjectionAt32Bits, .want = null },
+        .{ .arch = ink, .edit = &E.biasProjectionPast32Bits, .want = bad },
     };
 }
 
 /// One case for each Qwen4 card rule, and the bounds that a rule keeps.
-fn qwen4CardCases() [43]CardCase {
+fn qwen4CardCases() [48]CardCase {
     const E = struct {
         const gap_offsets = [_]u64{ 0, 3, 9, 15 };
         const zero_rows = [_]u64{ 3, 0, 7, 11 };
@@ -2178,6 +2208,28 @@ fn qwen4CardCases() [43]CardCase {
         }
         fn groupOne(c: *ModelCard) void {
             c.qwen4.?.indexer.group = 1;
+        }
+        fn budgetAtContext(c: *ModelCard) void {
+            c.qwen4.?.indexer.budget = limits.max_model_ctx;
+        }
+        fn budgetPastContext(c: *ModelCard) void {
+            c.qwen4.?.indexer.budget = limits.max_model_ctx + c.qwen4.?.indexer.group;
+        }
+        fn engramStatePastLayerLimit(c: *ModelCard) void {
+            // A conv of 2^22 taps at dilation 3 over 64 state values holds more than 2^30 bytes.
+            c.qwen4.?.engram.conv_kernel = 1 << 22;
+        }
+        fn openGroupsPastModelLimit(c: *ModelCard) void {
+            // Each of 16 attention layers holds an open group of 1023 keys of 2^17 values.
+            layersAtLimit(c);
+            c.qwen4.?.indexer.group = 1 << 10;
+            c.qwen4.?.indexer.budget = 1 << 10;
+            c.qwen4.?.indexer.key_width = 1 << 17;
+        }
+        fn groupKeysPastTokenLimit(c: *ModelCard) void {
+            // With a group of 1, each position adds a key of 2^28 values, so 2^30 bytes and more.
+            c.qwen4.?.indexer.group = 1;
+            c.qwen4.?.indexer.key_width = 1 << 28;
         }
         fn ngramOne(c: *ModelCard) void {
             c.qwen4.?.engram.ngram_size = 1;
@@ -2324,6 +2376,11 @@ fn qwen4CardCases() [43]CardCase {
         .{ .arch = q, .edit = &E.kvHeadsOffGroups, .want = bad },
         .{ .arch = q, .edit = &E.ropeOddQwen4, .want = bad },
         .{ .arch = q, .edit = &E.ropePastIndexer, .want = bad },
+        .{ .arch = q, .edit = &E.budgetAtContext, .want = null },
+        .{ .arch = q, .edit = &E.budgetPastContext, .want = bad },
+        .{ .arch = q, .edit = &E.engramStatePastLayerLimit, .want = bad },
+        .{ .arch = q, .edit = &E.openGroupsPastModelLimit, .want = bad },
+        .{ .arch = q, .edit = &E.groupKeysPastTokenLimit, .want = bad },
     };
 }
 
@@ -2721,6 +2778,9 @@ test "bindTensors: a descriptor binds inside the file at its stride, or fails ty
         .{ .shape = &.{ 1 << 31, 1 << 31, 4 }, .want = overflow },
         .{ .shape = &.{ 1 << 31, 1 << 31, 3 }, .want = overflow },
         .{ .shape = &.{ max_u32, max_u32, max_u32 }, .want = overflow },
+        // The 2-byte stride fits 32 bits, and the f32 stride of the widened copy does not.
+        .{ .dtype = .bf16, .shape = &.{1 << 30}, .want = overflow },
+        .{ .dtype = .f16, .shape = &.{1 << 30}, .want = overflow },
         .{ .shape = &.{4}, .data_offset = 16, .offset_in_data = max_u64 - 7, .want = overflow },
         .{ .shape = &.{4}, .offset_in_data = max_u64 - 7, .want = overflow },
         .{ .shape = &.{ 4, 0 }, .want = error.BadTensorShape },

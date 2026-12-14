@@ -19,6 +19,7 @@ const Error = metadata.Error;
 const MetadataReader = metadata.MetadataReader;
 const MoeParams = card_moe.MoeParams;
 const cardProduct = metadata.cardProduct;
+const checkLayerBytes = metadata.checkLayerBytes;
 const pk = metadata.pk;
 const refuse = metadata.refuse;
 const assert = std.debug.assert;
@@ -294,31 +295,19 @@ fn checkInklingState(
 
     const shape = windowedShape(card, k);
     const row_pair: u64 = 2 * dtype.KvDtype.f32.rowBytes(card.n_kv_heads * card.head_dim);
-    var sum: u64 = 0;
-    var layer: u32 = 0;
-    while (layer < card.n_layers) : (layer += 1) {
-        const visit = shape.visitCost(row_pair, k.isGlobal(layer));
-        const bytes = @as(u64, k.loop.layerVisits(layer)) * visit.fixed_state_bytes_per_slot;
-        if (bytes > limits.max_fixed_state_bytes_per_layer) {
-            refuse(
-                refusal_level,
-                "{s}: the window rings and conv states of layer {d} hold {d} bytes a slot, " ++
-                    "past the limit of {d} bytes a layer",
-                .{ file, layer, bytes, limits.max_fixed_state_bytes_per_layer },
-            );
-            return error.BadKeyValue;
-        }
-        sum += bytes;
+    var layer_bytes: [limits.max_layers]u64 = undefined;
+    for (layer_bytes[0..card.n_layers], 0..) |*bytes, layer| {
+        const visit = shape.visitCost(row_pair, k.isGlobal(@intCast(layer)));
+        bytes.* = @as(u64, k.loop.layerVisits(@intCast(layer))) * visit.fixed_state_bytes_per_slot;
     }
-    if (sum > limits.max_fixed_state_bytes) {
-        refuse(
-            refusal_level,
-            "{s}: the window rings and conv states of all layers hold {d} bytes a slot, " ++
-                "past the limit of {d} bytes in all",
-            .{ file, sum, limits.max_fixed_state_bytes },
-        );
-        return error.BadKeyValue;
-    }
+    try checkLayerBytes(
+        file,
+        refusal_level,
+        "window rings and conv states a slot",
+        layer_bytes[0..card.n_layers],
+        limits.max_fixed_state_bytes_per_layer,
+        limits.max_fixed_state_bytes,
+    );
 }
 
 /// The Inkling-2 table rules: the embedding rows, the window, the bias table, the conv taps, and
@@ -394,6 +383,11 @@ fn checkInklingTables(
         });
         return error.BadKeyValue;
     }
+
+    // A runner sizes the relative bias projection at `relative_length` values a head, a u32 width.
+    _ = try cardProduct(file, refusal_level, "attention.relative_length * head_count", .{
+        k.rel_rank, card.n_heads,
+    });
 
     if (k.conv_taps != limits.inkling_conv_taps) {
         refuse(
