@@ -574,6 +574,16 @@ test "parseCall returns an error for a malformed body" {
         },
         .{
             .form = xml,
+            .body = "<function=add>\n<parameter=\xff>\n1\n</parameter>\n</function>",
+            .want = error.BadKey,
+        },
+        .{
+            .form = xml,
+            .body = "<function=add>\n<parameter=a>\nx\xffy\n</parameter>\n</function>",
+            .want = error.BadParameter,
+        },
+        .{
+            .form = xml,
             .body = "<function=add>\n<parameter=a>\n1\n</parameter>\n<parameter=a>\n2\n" ++
                 "</parameter>\n</function>",
             .want = error.DuplicateArg,

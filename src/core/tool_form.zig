@@ -474,6 +474,7 @@ fn writeInklingCall(out: *Out, call: ToolCall) RenderError!void {
 /// The XML forms read a key up to the first `>` and refuse a newline in it.
 fn keyValid(key: []const u8) bool {
     if (key.len == 0) return false;
+    if (!std.unicode.utf8ValidateSlice(key)) return false;
     if (std.mem.findScalar(u8, key, '>') != null) return false;
     return std.mem.findScalar(u8, key, '\n') == null;
 }
@@ -739,6 +740,8 @@ fn parseXml(arena: Allocator, body: []const u8, tools: []const Value) ParseError
         if (raw.len > 0 and raw[raw.len - 1] == '\n') {
             raw = raw[0 .. raw.len - 1];
         }
+        // The JSON writer writes a text that is not UTF-8 as an array of numbers.
+        if (!std.unicode.utf8ValidateSlice(raw)) return error.BadParameter;
 
         const entry = try args.getOrPut(arena, key);
         if (entry.found_existing) return error.DuplicateArg;

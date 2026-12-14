@@ -413,14 +413,15 @@ pub fn toolPromptAlloc(
     };
     std.debug.assert(span.start < span.end);
 
-    // Copy the part and the plain ranges inside it. No range crosses a cut, because template
-    // text lies on both sides of each cut.
+    // Copy the part and the plain ranges inside it. A template that writes no end text after the
+    // reply puts the cut at the first end text of a result, so a range that crosses the cut ends
+    // the request.
     var plain: std.ArrayList(chat.PlainRange) = .empty;
     errdefer plain.deinit(gpa);
     for (ranges) |range| {
         if (range.end <= span.start or range.start >= span.end) continue;
-        std.debug.assert(range.start >= span.start);
-        std.debug.assert(range.end <= span.end);
+        if (range.start < span.start) return error.ToolsUnsupported;
+        if (range.end > span.end) return error.ToolsUnsupported;
         try plain.append(gpa, .{
             .start = range.start - span.start,
             .end = range.end - span.start,
@@ -665,6 +666,20 @@ test "toolPromptAlloc refuses a family that cannot cut, and a tool list that is 
         const bad: ToolText = .{ .open = .{ .system_prompt = "", .tools_json = json } };
         const got = toolPromptAlloc(gpa, qwen, bad, "<|im_end|>");
         try std.testing.expectError(error.ToolsUnusable, got);
+    }
+}
+
+test "toolPromptAlloc refuses results when the first end text after the reply is in a result" {
+    const gpa = std.testing.allocator;
+    var buf: [64]u8 = undefined;
+    // The Qwen template ends the reply with its turn end, so a model end text of another form
+    // first appears inside the result.
+    const results = [_]protocol.ToolResult{.{ .name = "f", .content = "a<|endoftext|>b" }};
+    const records = try protocol.toolResultsOf(protocol.encodeToolResults(&results, &buf));
+    const text: ToolText = .{ .results = records };
+    for ([_]chat.Kind{ .{ .chatml_qwen = .none }, .{ .chatml_qwen4 = .none } }) |kind| {
+        const got = toolPromptAlloc(gpa, kind, text, "<|endoftext|>");
+        try std.testing.expectError(error.ToolsUnsupported, got);
     }
 }
 

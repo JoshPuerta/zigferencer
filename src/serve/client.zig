@@ -115,7 +115,8 @@ pub const CallCollector = struct {
         switch (channel) {
             .markup => try self.markup.appendSlice(self.arena, text),
             .call => {
-                std.debug.assert(self.in_call);
+                // The frames come from the server, so a call body with no open call drops.
+                if (!self.in_call) return;
                 try self.body.appendSlice(self.arena, text);
             },
             .call_tag => if (self.in_call) {
@@ -1222,6 +1223,7 @@ test "CallCollector gathers each call body, with the Inkling name as its header"
         .{ .channel = .call, .text = qwen_body[0..9] },
         .{ .channel = .call, .text = qwen_body[9..] },
         .{ .channel = .call_tag, .text = "</tool_call>" },
+        .{ .channel = .call, .text = "a body with no open call" },
         .{ .channel = .markup, .text = "<think>" },
     };
     var collector: CallCollector = .{ .arena = arena, .form = .qwen35_xml };
