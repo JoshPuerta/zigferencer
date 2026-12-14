@@ -51,7 +51,6 @@ const plain: Format = .{
     .tools = .none,
     .calls_max = 0,
     .call_ends_at_eos = false,
-    .keep_past_reasoning = false,
 };
 
 const llama3: Format = blk: {
@@ -74,7 +73,6 @@ pub const qwen35: Format = .{
     .tools = .qwen35_xml,
     .calls_max = limits.openai_max_tool_calls,
     .call_ends_at_eos = false,
-    .keep_past_reasoning = false,
 };
 
 // The template sentences of the efforts xhigh and low. Medium writes no line.
@@ -98,7 +96,6 @@ pub const bonsai: Format = blk: {
     // The registry renders medium, which writes no line, so the token hashes stay.
     f.on_effort = .medium;
     f.tools = .bonsai_xml;
-    f.keep_past_reasoning = true;
     break :blk f;
 };
 
@@ -116,7 +113,6 @@ pub const qwen4: Format = blk: {
         .max = "xhigh",
     }));
     f.tools = .qwen4_xml;
-    f.keep_past_reasoning = true;
     break :blk f;
 };
 
@@ -140,7 +136,6 @@ pub const inkling: Format = .{
     .tools = .inkling_json,
     .calls_max = limits.openai_max_tool_calls,
     .call_ends_at_eos = false,
-    .keep_past_reasoning = true,
 };
 
 comptime {
@@ -204,9 +199,6 @@ pub const Format = struct {
     calls_max: u8,
     /// End-of-sequence inside a call closes the call.
     call_ends_at_eos: bool,
-    /// The template default of `preserve_thinking`. False keeps a past reasoning only after the
-    /// last user query.
-    keep_past_reasoning: bool,
 
     /// The text of the tag with `action`, or null.
     pub fn tagText(self: *const Format, action: TagAction) ?[]const u8 {

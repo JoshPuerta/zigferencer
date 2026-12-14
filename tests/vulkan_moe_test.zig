@@ -1336,7 +1336,7 @@ test "LinearGroup: the output sets of a workgroup move no bit, at decode and ove
     }
 }
 
-test "LinearGroup: checkGroupArrays refuses arrays that would leave a buffer" {
+test "LinearGroup: checkGroupArrays refuses arrays that leave a buffer" {
     const shape: kernels.LinearGroup.Shape = .{
         .k = 64,
         .n = 4,

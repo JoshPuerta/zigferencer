@@ -40,7 +40,7 @@ const used = moe_check.used;
 
 // -- constants --------------------------------------------------------------
 
-/// The rows of the blob that the forms replace, and of the ladder step.
+/// The rows of the chunk blob, and of the ladder step.
 const chunk_rows_max: u32 = 8;
 
 /// The rows of the random step: one prefill chunk of the fused runner.

@@ -13,7 +13,7 @@
 //! position p sits at row `ringPos(p) = p mod ring_rows`. The conv state of a visit holds 4
 //! streams (K, V, the attention output, the MoE output), each the 3 inputs before the current
 //! token, lag-major. Nothing else persists between steps: the depth buffers, the messages, and the
-//! router values live inside one step. A slot steps only at its next position. A rewind would find
+//! router values live inside one step. A slot steps only at its next position. A rewind finds
 //! ring rows that later positions overwrote, because the ring is indexed by `pos mod ring_rows`,
 //! and conv states that already advanced. A step that starts a slot anywhere else, a rewind
 //! included, returns `error.PositionNotNext`. `resetSlotState` sets the next position to 0.

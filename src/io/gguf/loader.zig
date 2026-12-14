@@ -154,7 +154,7 @@ pub const ModelCard = struct {
     /// reads this count.
     n_layers: u32,
     /// The next-token prediction blocks after the trunk, from `nextn_predict_layers`. The loader
-    /// binds their tensors, and no runner reads them.
+    /// binds their tensors, and the CPU runner reads them when drafting is on.
     nextn_layers: u32 = 0,
     n_heads: u32,
     n_kv_heads: u32,

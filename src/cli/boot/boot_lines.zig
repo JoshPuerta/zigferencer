@@ -1265,7 +1265,7 @@ test "hostFramesShortLine: the line names the need, the budget, the bound, and t
     var buf: [frames_line_max]u8 = undefined;
     const heap: u64 = 16_356 << 20;
 
-    // The RAM bound of native run B: the line names the bytes of RAM to free.
+    // The RAM bound: the line names the bytes of RAM to free.
     const by_ram = device_placement.hostFramesBudget(.other, 9_400_000_000, 0, heap);
     const need: u64 = 10_194_124_800;
     const ram_short: expert_frames.Shortfall = .{ .need = need, .budget = by_ram.bytes };

@@ -414,7 +414,7 @@ fn ropeF64(x: []f64, half: usize, pos: f64, base: f64) void {
     }
 }
 
-/// The score of R2 and R3 as scalar code: 8 strided partials, the lane tree, ReLU, head sum.
+/// The score of the bit rule as scalar code: 8 strided partials, the lane tree, ReLU, head sum.
 fn scoreScalar(shape: Shape, iq: []const f32, key: []const f32) f32 {
     const kw = shape.key_width;
     var sum: f32 = 0;

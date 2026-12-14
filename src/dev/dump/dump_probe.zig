@@ -373,7 +373,7 @@ pub fn Dump(comptime Checkpoint: type) type {
                 // step.
                 assert(self.embed_width >= 1);
                 assert(self.embed.items.len == @as(usize, self.embed_width) * self.rows);
-                // A missing rank would write zeros, so the check runs before the first write.
+                // A missing rank writes zeros, so the check runs before the first write.
                 for (self.entries.items) |e| {
                     if (@popCount(e.arrived) != e.ranks) return error.RankMissing;
                 }

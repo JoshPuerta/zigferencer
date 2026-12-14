@@ -12,7 +12,7 @@
 //! `check` verifies every index that a shader forms against the element count of its buffer and
 //! against 31 bits, before each record, and returns an error for the first rule that breaks. The
 //! caller passes the host copy of the table and the element counts of the bound buffers. The
-//! device table must be that host copy, and nothing may edit it after `check`.
+//! device table must be that host copy, and nothing must edit it after `check`.
 //!
 //! Barriers. The runner records a shader barrier between the KV write of the prep and the split
 //! pass, and between the split pass and the merge, as for the other record forms. `run` records

@@ -104,7 +104,7 @@ const Data = struct {
     r: []f32,
     sink: []f32,
     gate: []f32,
-    /// `extent` rows of the bias tensor, then `junk_rows` rows that no position may read.
+    /// `extent` rows of the bias tensor, then `junk_rows` rows that no position reads.
     rel: []f32,
     k: []f32,
     v: []f32,

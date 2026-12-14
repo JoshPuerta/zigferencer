@@ -9,7 +9,8 @@
 //! that opens with the same system message. Kind `none` has no such token, so this can fail there.
 //!
 //! Model view. The codec is the frontend's whole view of the model. It carries the vocab, the
-//! pieces, and the metadata that the HTTP task needs: id, kind, think tags, and budgets.
+//! pieces, and the metadata that the HTTP task needs: id, kind, the forced think close, and
+//! budgets.
 //!
 //! Appends. The frontend renders whole conversations through the map, so it has no pair render.
 //! The scheduler refuses an append with `error.AppendUnsupported`.

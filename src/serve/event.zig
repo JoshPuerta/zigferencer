@@ -63,7 +63,8 @@ pub const Request = struct {
             /// The byte ranges of `text` that came from a request, for a text that a frontend
             /// rendered. The reader dupes them into the gpa with the text.
             plain: []const chat.PlainRange = &.{},
-            /// Whether the turn opens inside the think block. Null takes the server-wide mode.
+            /// The think switch of the turn: true turns thinking on, false turns it off. Null
+            /// takes the server-wide mode.
             think_open: ?bool = null,
             /// Think tokens before the forced close, 0 unbounded. Null takes the server value.
             think_budget: ?u32 = null,

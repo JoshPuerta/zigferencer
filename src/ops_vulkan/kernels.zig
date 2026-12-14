@@ -171,7 +171,6 @@ pub const checkInklingStateRecords = inkling.checkStateRecords;
 pub const checkInklingPrepRecords = inkling.checkPrepRecords;
 pub const checkInklingPrepQrShared = inkling.checkPrepQrShared;
 pub const InklingAttention = inkling_attn.InklingAttention;
-pub const checkInklingAttention = inkling_attn.check;
 pub const guardInklingHeads = inkling_attn.guardHeads;
 
 // The gated residual kernels and the engram gate of the Qwen4 family, by file.

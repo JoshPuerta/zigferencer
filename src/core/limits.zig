@@ -126,8 +126,9 @@ pub const gemm_k_tile: u32 = 32;
 pub const gemm_lds_pad: u32 = 1;
 
 /// SEGMENTS of the split form of `linear_q8_0_gemm.comp`: the k segments of one output tile. A
-/// plain grid of 10 tiles then runs 160 workgroups, more than the 72 compute units of an RX 6800
-/// XT. The count is a constant, so each shape has one summation order on every device.
+/// plain grid of 10 tiles then runs 160 workgroups, more than the 72 compute units of the
+/// reference RDNA2 card. The count is a constant, so each shape has one summation order on every
+/// device.
 pub const gemm_split_segments: u32 = 16;
 
 /// The largest plain GEMM grid that takes the split form. Such a grid leaves most compute units
@@ -194,14 +195,14 @@ pub const span_waves: u32 = 4;
 /// each count from 1 to this value, and it feeds the count as ROWS.
 pub const span_rows_max: u32 = 8;
 
-/// The fewest waves of one span dispatch that `spanSegments` aims for. An RX 6800 XT holds 2304
-/// resident waves (72 CUs, 2 SIMDs each, 16 waves each), so the last round of a dispatch of this
-/// many waves holds at most about a third of the work.
+/// The fewest waves of one span dispatch that `spanSegments` aims for. The reference RDNA2 card
+/// holds 2304 resident waves (72 CUs, 2 SIMDs each, 16 waves each), so the last round of a dispatch
+/// of this many waves holds at most about a third of the work.
 pub const span_waves_min: u32 = 8192;
 
 /// The fewest waves of one grouped span dispatch that `groupSets` aims for: twice the 2304 resident
-/// waves of an RX 6800 XT. A workgroup that walks more output sets pays its setup and its pair
-/// loads once for all of them, so the count trades workgroups for work per workgroup.
+/// waves of the reference RDNA2 card. A workgroup that walks more output sets pays its setup and
+/// its pair loads once for all of them, so the count trades workgroups for work per workgroup.
 pub const group_waves_min: u32 = 2 * 2304;
 
 /// The most output sets that one workgroup of a grouped span dispatch walks.

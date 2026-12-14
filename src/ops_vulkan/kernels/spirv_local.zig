@@ -1,6 +1,6 @@
 //! The local array reads of a SPIR-V blob. A driver that keeps a loop can put a local array with
 //! a run-time index in scratch memory. The native AMD compiler did that to the Q2_0 span blobs,
-//! and their dispatches ran slower than on the Dozen path. This file finds such reads.
+//! and their dispatches ran slower than on a translation-layer driver. This file finds such reads.
 //!
 //! A read is a load through an access chain into a Function variable with an index that is not a
 //! constant. The one read that a span blob keeps is the store of `partial` to the lines of pass 2:

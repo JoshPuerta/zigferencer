@@ -6,7 +6,7 @@
 //!
 //! Include files. A `.glsl` file holds code that kernels include. It has a header and no `#version`
 //! line, and its header ends at the first blank line. It has no `main`, so the rules of `main` read
-//! its whole body. A kernel takes two facts from each file that it includes: the functions that
+//! its whole body. A kernel takes two values from each file that it includes: the functions that
 //! reach a barrier, and whether the file declares shared memory. A call of such a function counts
 //! as a barrier of the kernel.
 //!
@@ -137,10 +137,10 @@ const Included = struct {
     shared: bool = false,
 };
 
-/// One include file of the shader directory and the facts that its kernels take from it.
+/// One include file of the shader directory and the values that its kernels take from it.
 const IncludeFile = struct {
     name: []const u8,
-    facts: Included,
+    included: Included,
 };
 
 const Report = struct {
@@ -272,15 +272,15 @@ pub fn main(init: std.process.Init) !void {
 
     std.mem.sort([]const u8, names.items, {}, nameLessThan);
 
-    // Read the files, and take the facts of each include file.
+    // Read the files, and take the values of each include file.
     const sources = try arena.alloc([]const u8, names.items.len);
     var include_files: std.ArrayList(IncludeFile) = .empty;
     for (names.items, sources) |name, *source| {
         source.* = try dir.readFileAlloc(io, name, arena, .limited(file_bytes_max));
         if (!isIncludeName(name)) continue;
 
-        const facts = try includeFacts(arena, source.*);
-        try include_files.append(arena, .{ .name = name, .facts = facts });
+        const included = try includedOf(arena, source.*);
+        try include_files.append(arena, .{ .name = name, .included = included });
     }
 
     // Lint each file and print its findings.
@@ -350,9 +350,9 @@ fn functionName(line: Line) ?[]const u8 {
     return head[start..];
 }
 
-/// The facts that a kernel takes from one include file. GLSL defines a function before its first
+/// The values that a kernel takes from one include file. GLSL defines a function before its first
 /// call, so one walk also finds a function that reaches a barrier through another one.
-fn includeFacts(arena: Allocator, source: []const u8) !Included {
+fn includedOf(arena: Allocator, source: []const u8) !Included {
     var barrier_calls: std.ArrayList([]const u8) = .empty;
     var shared = false;
     var function: ?[]const u8 = null;
@@ -379,7 +379,7 @@ fn includeFacts(arena: Allocator, source: []const u8) !Included {
     return .{ .barrier_calls = barrier_calls.items, .shared = shared };
 }
 
-/// Join the facts of every file that the kernel `source` includes.
+/// Join the values of every file that the kernel `source` includes.
 fn includedBy(arena: Allocator, source: []const u8, files: []const IncludeFile) !Included {
     var barrier_calls: std.ArrayList([]const u8) = .empty;
     var shared = false;
@@ -389,8 +389,8 @@ fn includedBy(arena: Allocator, source: []const u8, files: []const IncludeFile) 
         for (files) |file| {
             if (!std.mem.eql(u8, file.name, name)) continue;
 
-            try barrier_calls.appendSlice(arena, file.facts.barrier_calls);
-            shared = shared or file.facts.shared;
+            try barrier_calls.appendSlice(arena, file.included.barrier_calls);
+            shared = shared or file.included.shared;
         }
     }
 
@@ -1097,7 +1097,7 @@ fn bindingEntries(shader: *const Shader, report: *Report) !void {
     }
 }
 
-/// A kernel takes the facts of the files that it names, and no further. A chain of include files
+/// A kernel takes the values of the files that it names, and no further. A chain of include files
 /// can hide a barrier from the kernel, so an include file includes no file.
 fn includeRules(shader: *const Shader, report: *Report) !void {
     if (!shader.input.is_include) return;
@@ -1403,13 +1403,13 @@ test "a kernel takes the barriers and the shared memory of its include file" {
     defer arena_state.deinit();
 
     const arena = arena_state.allocator();
-    const facts = try includeFacts(arena, demo_include);
-    try std.testing.expect(facts.shared);
-    try std.testing.expectEqual(2, facts.barrier_calls.len);
-    try std.testing.expectEqualStrings("demoStore", facts.barrier_calls[0]);
-    try std.testing.expectEqualStrings("demoMeet", facts.barrier_calls[1]);
+    const of_file = try includedOf(arena, demo_include);
+    try std.testing.expect(of_file.shared);
+    try std.testing.expectEqual(2, of_file.barrier_calls.len);
+    try std.testing.expectEqualStrings("demoStore", of_file.barrier_calls[0]);
+    try std.testing.expectEqualStrings("demoMeet", of_file.barrier_calls[1]);
 
-    const files = [_]IncludeFile{.{ .name = "demo.glsl", .facts = facts }};
+    const files = [_]IncludeFile{.{ .name = "demo.glsl", .included = of_file }};
     const included = try includedBy(arena, "#version 450\n#include \"demo.glsl\"\n", &files);
     try std.testing.expectEqual(2, included.barrier_calls.len);
     try std.testing.expect(included.shared);
@@ -1427,6 +1427,6 @@ test "a kernel takes the barriers and the shared memory of its include file" {
     try std.testing.expect(std.mem.indexOfScalar(Rule, got, .uniform_guard) != null);
     try std.testing.expect(std.mem.indexOfScalar(Rule, got, .section_missing) != null);
 
-    // The same kernel holds neither finding without the facts of the file.
+    // The same kernel holds neither finding without the values of the file.
     try std.testing.expectEqualSlices(Rule, &.{}, try rulesOfSource(arena, source));
 }

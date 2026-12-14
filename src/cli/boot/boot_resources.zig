@@ -498,7 +498,7 @@ pub fn vramFigure(ctxp: anytype) u64 {
 /// other than zero.
 fn wantsDevice(input: resolve_mod.Input) bool {
     // This differs from `resolve.needsDevice` on purpose: `needsDevice` is true for `.bench`, so a
-    // merge would make a bench ask for a placement.
+    // merged rule makes a bench ask for a placement.
     const layers = input.engine.gpu_layers orelse return true;
     return !layers.isZeroCount();
 }

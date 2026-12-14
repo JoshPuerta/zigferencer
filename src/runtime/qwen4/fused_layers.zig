@@ -6,7 +6,7 @@
 //! Step. One step records the input copy, the embedding into the streams, each layer, the output
 //! mix, and the head of the `want_logits` suffix into one command buffer. Each op runs over all
 //! rows before the next op starts. An op that reads a slot or a position takes it in a push
-//! constant or in a copy region. So a recording holds every row fact of its step, and a decode
+//! constant or in a copy region. So a recording holds every row value of its step, and a decode
 //! ring recording of the next position leaves the running step alone.
 //!
 //! Unit. A unit of a layer (the token mixer, then the MoE) reads the normed streams `hn`. Its
@@ -803,7 +803,7 @@ const RunGroups = struct {
     }
 };
 
-/// The indexer facts of one step, from the positions of its rows alone.
+/// The indexer values of one step, from the positions of its rows alone.
 const IndexStep = struct {
     /// The count of each row that reads a selection, and 0 for every other row.
     positions: [rows_max]u32 = @splat(0),
@@ -812,7 +812,7 @@ const IndexStep = struct {
     /// True when a run of the step closes a group.
     closes: bool = false,
 
-    /// Set the facts of `rows`, and return the attention plan of the step: a row past the dense
+    /// Set the values of `rows`, and return the attention plan of the step: a row past the dense
     /// bound reads a selection of its positions.
     fn plan(
         self: *IndexStep,

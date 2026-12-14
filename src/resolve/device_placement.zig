@@ -2002,17 +2002,18 @@ test "framesPreflight: the real Qwen4 file on 16 GB refuses with no flag and pla
         try std.testing.expectEqual(limits.vramUsable(.other, 15_568 << 20), refusal.usable);
     }
 
-    // Auto on the `other` entry: the idle figure under WSL, then the heap of the native driver.
+    // Auto on the `other` entry: an idle budget of 15568 MiB, then the 16112 MiB heap of the
+    // native driver.
     // Each plan keeps one frame row of the plan line free. Without it, the plans hold 138 and 144
     // device frames, with 48 MiB and 46 MiB of the plan line left.
-    const wsl = qwen4Frames(.auto, 256, .other, 15_568).ok;
-    try std.testing.expectEqual(@as(u32, 137), wsl.plan.dev);
-    try std.testing.expectEqual(@as(u32, 119), wsl.plan.host);
-    try std.testing.expectEqual(row, wsl.row_bytes);
-    try std.testing.expectEqual(x.spareBytes() + 137 * row, wsl.plan.device_bytes);
-    const wsl_usable = limits.vramUsable(.other, 15_568 << 20);
-    try std.testing.expect(qwen4_fixed + wsl.plan.device_bytes + row <= wsl_usable);
-    try std.testing.expect(qwen4_fixed + wsl.plan.device_bytes + 2 * row > wsl_usable);
+    const idle = qwen4Frames(.auto, 256, .other, 15_568).ok;
+    try std.testing.expectEqual(@as(u32, 137), idle.plan.dev);
+    try std.testing.expectEqual(@as(u32, 119), idle.plan.host);
+    try std.testing.expectEqual(row, idle.row_bytes);
+    try std.testing.expectEqual(x.spareBytes() + 137 * row, idle.plan.device_bytes);
+    const idle_usable = limits.vramUsable(.other, 15_568 << 20);
+    try std.testing.expect(qwen4_fixed + idle.plan.device_bytes + row <= idle_usable);
+    try std.testing.expect(qwen4_fixed + idle.plan.device_bytes + 2 * row > idle_usable);
     const native = qwen4Frames(.auto, 256, .other, 16_112).ok;
     try std.testing.expectEqual(@as(u32, 143), native.plan.dev);
     try std.testing.expectEqual(@as(u32, 113), native.plan.host);

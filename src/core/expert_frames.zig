@@ -1146,9 +1146,9 @@ fn viewOracle(t: *const ExpertFrames, out: *[trace_experts_max]bool) void {
     }
 }
 
-/// The plan facts: the budget, host picks with victims outside the picks, the admission, no
+/// The plan rules: the budget, host picks with victims outside the picks, the admission, no
 /// expert in two pairs, and each victim the least key with the lower id on a tie.
-fn expectPlanFacts(t: *const ExpertFrames, picks: []const u32, plan: Plan) !void {
+fn expectPlanRules(t: *const ExpertFrames, picks: []const u32, plan: Plan) !void {
     const expect = std.testing.expect;
     var view: [trace_experts_max]bool = undefined;
     viewOracle(t, &view);
@@ -1248,7 +1248,7 @@ fn checkReadThroughTrace(_: void, seed: u64) anyerror!void {
                 const picks = randomPicks(r, experts, 8, &picks_buf);
                 t.touch(picks);
                 const plan = t.planExchanges(picks, &made_buf);
-                try expectPlanFacts(&t, picks, plan);
+                try expectPlanRules(&t, picks, plan);
                 made = plan;
             },
             1 => if (made) |plan| {

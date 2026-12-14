@@ -25,7 +25,7 @@ pub const GdnParams = struct {
     /// Number of GDN heads (= 16 on the 2B).
     group_count: u32,
     /// Width of v, z, and the readout: time_step_rank * state_size. The loader refuses another
-    /// value, and only `inspect` reads it.
+    /// value.
     inner_size: u32,
     /// Rank of the dt (time-step) projection feeding the decay gate (= 16).
     time_step_rank: u32,
