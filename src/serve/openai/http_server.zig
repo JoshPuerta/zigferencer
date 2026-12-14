@@ -26,11 +26,12 @@
 //! `stream_options.include_usage` sends the usage chunk after the finish chunk and before the
 //! `[DONE]` event.
 //!
-//! Stop. A request with stop strings passes the reply text through `StopMatcher` first, in parts
-//! of at most `limits.max_token_text_bytes`, because the fold can release a whole reply. The
-//! matcher holds back a tail that can still start a stop string, and the UTF-8 hold acts on what it
-//! releases. So no emitted byte belongs to a later match, and no chunk ends inside a codepoint. A
-//! match cancels the turn, and the task drains the events up to its `done`.
+//! Stop. The fold can release a whole reply, so the reply text goes out in parts of at most
+//! `limits.max_token_text_bytes`. A request with stop strings passes each part through
+//! `StopMatcher` first. The matcher holds back a tail that can still start a stop string, and the
+//! UTF-8 hold acts on what it releases. So no emitted byte belongs to a later match, and no chunk
+//! ends inside a codepoint. A match cancels the turn, and the task drains the events up to its
+//! `done`.
 //!
 //! Body. `body.zig` decides the body form from the raw head before any body byte moves, and reads
 //! the body. The std body readers never run, so the task marks the body read for the std server
@@ -268,8 +269,9 @@ const SseSink = struct {
         }
 
         // Join the held tail and the piece, and keep any new split codepoint.
-        // A piece is one token text, or a matcher release that adds the held stop prefix.
+        // A piece is one part of `emit`, or a matcher release that adds the held stop prefix.
         var buf: [4 + limits.max_token_text_bytes + limits.openai_max_stop_bytes]u8 = undefined;
+        std.debug.assert(piece.len <= limits.max_token_text_bytes + limits.openai_max_stop_bytes);
         @memcpy(buf[0..self.pending_len], self.pending[0..self.pending_len]);
         @memcpy(buf[self.pending_len..][0..piece.len], piece);
         const all = buf[0 .. self.pending_len + piece.len];
@@ -758,33 +760,6 @@ fn HttpTasks(comptime Eng: type) type {
             }
         }
 
-        /// Send one output of the fold to `sink`. A stop string matches the reply text, and never
-        /// the reasoning or a call. True when a stop string matched.
-        fn emit(
-            sink: anytype,
-            matcher: *stop_matcher.StopMatcher,
-            stops_on: bool,
-            out: reply_fold.Out,
-        ) !bool {
-            if (out != .content or !stops_on) {
-                try sink.onPiece(out);
-                return false;
-            }
-
-            // A release can hold a whole reply, and the matcher takes one token text at a time.
-            var rest = out.content;
-            while (rest.len > 0) {
-                const n = @min(rest.len, limits.max_token_text_bytes);
-                const cut = matcher.feed(rest[0..n]);
-                rest = rest[n..];
-                if (cut.text.len > 0) {
-                    try sink.onPiece(.{ .content = cut.text });
-                }
-                if (cut.stopped) return true;
-            }
-            return false;
-        }
-
         fn bufferChat(
             engine: *Eng,
             c: *Conn,
@@ -903,6 +878,39 @@ fn HttpTasks(comptime Eng: type) type {
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/// Send one output of the fold to `sink`. A stop string matches the reply text, and never
+/// the reasoning or a call. True when a stop string matched.
+fn emit(
+    sink: anytype,
+    matcher: *stop_matcher.StopMatcher,
+    stops_on: bool,
+    out: reply_fold.Out,
+) !bool {
+    if (out != .content) {
+        try sink.onPiece(out);
+        return false;
+    }
+
+    // A release can hold a whole reply, and the stream sink and the matcher take one token text.
+    var rest = out.content;
+    while (rest.len > 0) {
+        const n = @min(rest.len, limits.max_token_text_bytes);
+        const part = rest[0..n];
+        rest = rest[n..];
+        if (!stops_on) {
+            try sink.onPiece(.{ .content = part });
+            continue;
+        }
+
+        const cut = matcher.feed(part);
+        if (cut.text.len > 0) {
+            try sink.onPiece(.{ .content = cut.text });
+        }
+        if (cut.stopped) return true;
+    }
+    return false;
+}
 
 /// Read the body that `form` declares. The std body reader never runs, so the std server state
 /// moves to `ready` here, and the next head reads as after a std body read.
@@ -1216,4 +1224,65 @@ test "writeStreamEnd: the finish chunk, then the usage chunk, then the end event
     try writeStreamEnd(&w, "c", "m", "length", null);
     try std.testing.expect(std.mem.find(u8, w.buffered(), "usage") == null);
     try std.testing.expect(std.mem.endsWith(u8, w.buffered(), "}\n\n" ++ done));
+}
+
+test "emit: a streamed call that stays open goes out as content parts that join to its text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    var in: Io.Reader = .fixed("GET /v1/chat/completions HTTP/1.0\r\n\r\n");
+    var out: Io.Writer.Allocating = .init(arena);
+    var server = http.Server.init(&in, &out.writer);
+    var request = try receiveRequest(&server);
+    var sink: SseSink = .{
+        .request = &request,
+        .id = "c",
+        .model = "m",
+        .close_delimited = true,
+        .call_base = 0,
+    };
+
+    // A two-byte codepoint and the odd open tag put the part cuts inside codepoints.
+    var fold: reply_fold.ReplyFold = .init(.{
+        .tools = .{ .format = &chat_format.qwen35, .specs = &.{}, .arena = arena },
+    });
+    var matcher: stop_matcher.StopMatcher = .init(&.{});
+    const body = "\u{e9}" ** 600;
+    comptime std.debug.assert(body.len > 4 * limits.max_token_text_bytes);
+    try std.testing.expect(try fold.feed(.call_tag, "<tool_call>") == null);
+    var piece_start: usize = 0;
+    while (piece_start < body.len) : (piece_start += limits.max_token_text_bytes) {
+        const piece_end = @min(body.len, piece_start + limits.max_token_text_bytes);
+        try std.testing.expect(try fold.feed(.call, body[piece_start..piece_end]) == null);
+    }
+
+    const released = (try fold.release()).?;
+    try std.testing.expect(released == .content);
+    try std.testing.expect(!try emit(&sink, &matcher, false, released));
+    try std.testing.expect(try fold.release() == null);
+
+    const Chunk = struct {
+        choices: []const struct { delta: struct { content: ?[]const u8 = null } },
+    };
+    const head_end = "\r\n\r\n";
+    const written = out.written();
+    const events_start = std.mem.find(u8, written, head_end).? + head_end.len;
+    var text: std.ArrayList(u8) = .empty;
+    var events = std.mem.splitSequence(u8, written[events_start..], "\n\n");
+    while (events.next()) |event| {
+        if (event.len == 0) continue;
+
+        try std.testing.expect(std.mem.startsWith(u8, event, "data: "));
+        const chunk = try std.json.parseFromSliceLeaky(
+            Chunk,
+            arena,
+            event["data: ".len..],
+            .{ .ignore_unknown_fields = true },
+        );
+        const content = chunk.choices[0].delta.content orelse continue;
+        try std.testing.expect(content.len <= limits.max_token_text_bytes);
+        try text.appendSlice(arena, content);
+    }
+    try std.testing.expectEqualStrings("<tool_call>" ++ body, text.items);
 }
