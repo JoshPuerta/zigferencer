@@ -341,7 +341,12 @@ fn decodePieces(arena: Allocator, v: *const vocab_mod.Vocab) ![]const []const u8
     const pieces = try arena.alloc([]const u8, v.tokens.len);
     for (pieces, 0..) |*piece, id| {
         piece.* = try bpe.decodeAlloc(v, arena, &[_]u32{@intCast(id)});
-        if (piece.len > limits.max_token_text_bytes) return error.TokenPieceTooLong;
+        if (piece.len > limits.max_token_text_bytes) {
+            log.err("token {d} decodes to {d} bytes (serve cap {d})", .{
+                id, piece.len, limits.max_token_text_bytes,
+            });
+            return error.TokenPieceTooLong;
+        }
     }
 
     return pieces;

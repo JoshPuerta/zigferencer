@@ -280,6 +280,8 @@ fn isUserError(err: anyerror) bool {
         error.DownloadTruncated,
         error.NotAGguf,
         error.TargetInUse,
+        // `fetch` printed the shard count and the download URL.
+        error.ShardedModel,
         // The loader or `inspect` logged the file and the local-disk advice.
         loader.LoadError.ModelFileNotMapped,
         // Load failures: the loader logged the file and the key or the tensor.
@@ -296,6 +298,8 @@ fn isUserError(err: anyerror) bool {
         loader.LoadError.TensorDataOverlap,
         loader.LoadError.NotEnoughBytes,
         loader.LoadError.UnsupportedRopeScaling,
+        loader.LoadError.SplitMismatch,
+        loader.LoadError.TensorNameRepeated,
         // Parse failures: the loader or `inspect` logged the file and the fault.
         parser.Error.BadMagic,
         parser.Error.UnsupportedVersion,
@@ -321,6 +325,9 @@ fn isUserError(err: anyerror) bool {
         error.TokenStringTooLong,
         error.BadTokenizerValue,
         error.UnknownPreTokenizer,
+        // The serve boot logged the token and its bytes, or the tags and their ids.
+        error.TokenPieceTooLong,
+        error.ReplyTagsUnusable,
         // Backend and architecture refusals.
         error.UnsupportedServeBackend,
         error.UnsupportedArchForBackend,
@@ -354,6 +361,18 @@ fn isUserError(err: anyerror) bool {
         error.AttentionBufferShort,
         error.AttentionIndexOverflow,
         error.AttentionHeadsUnsupported,
+        // The Qwen4 runners logged the file value, the window, or the slots past a kernel.
+        error.ContextPastDenseBound,
+        error.EngramHashInvalid,
+        error.GatedResidualShapeUnsupported,
+        error.TooManySlots,
+        // The expert frames logged the build option, the count, the budget, or the device limit.
+        error.ExpertFramesNeedF32Input,
+        error.FramesPastExperts,
+        error.DeviceFramesShort,
+        error.HostFramesShort,
+        error.FrameViewPastAllocation,
+        error.FrameViewPastRange,
         // The fused init logged the device failure and the retry.
         error.DeviceFailedAtInit,
         // Configuration refusals.
@@ -363,6 +382,8 @@ fn isUserError(err: anyerror) bool {
         error.WorkgroupCountBelowMinimum,
         // The context logged the subgroup sizes of the device and the pinned size.
         error.SubgroupSizeUnsupported,
+        // The context logged the missing feature and the build option that needs it.
+        error.IntegerDotProductMissing,
         // The loader library logged its file name and the cause.
         error.VulkanLoaderLibraryMissing,
         error.VulkanLoaderEntryPointMissing,
@@ -375,6 +396,7 @@ fn isUserError(err: anyerror) bool {
         error.ConnectionClosed,
         error.SessionLost,
         error.ServerChanged,
+        error.ReconnectFailed,
         error.ConnectionRefused,
         => true,
         else => false,
@@ -533,6 +555,15 @@ test {
         _ = @import("runtime/qwen4/fused_runner.zig");
         _ = &family.Of(.inkling2_loop).Fused.init;
         _ = &family.Of(.qwen4exp).Fused.init;
+    }
+}
+
+test "every refusal of a model file is a user error" {
+    // `loader.Error` holds every parser and metadata error. Its allocation failure is internal.
+    inline for (@typeInfo(loader.Error).error_set.?) |refusal| {
+        const err = @field(anyerror, refusal.name);
+        errdefer std.debug.print("the error {t}\n", .{err});
+        try std.testing.expectEqual(err != error.OutOfMemory, isUserError(err));
     }
 }
 
