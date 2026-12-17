@@ -262,7 +262,7 @@ pub const MoeGroups = struct {
     pub const requires: op_requires.OpRequires = .{
         .arch = .any,
         .runtime = .vulkan,
-        .tolerance = .exact,
+        .tolerance = .bit_exact,
     };
 
     /// The bindings: ids, offsets, order, used.
