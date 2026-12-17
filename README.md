@@ -38,19 +38,27 @@ $ curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json'
 
 One of the main goals of this project is to provide a sandbox to tinker with small models and kernels implemented on
 non-typical hardware, using Zig. Don't expect a production-grade inference engine (not because of Zig, but due to the scope).
+
 Another side-quest was to minimize dependencies (that's one of the reasons for the size of the repo). Along the way, I heavily used
 AI assistance to research and build most of this repo, which is proving to be a good learning exercise on how to steer from
-abstract and obscure code towards a human/AI extensible and maintainable codebase. Lastly, part of the thesis behind this repo is
-that as experimenting with and evaluating algorithms got way cheaper thanks to AI assistance, having an inference engine where
-extensions, debuggability and comparison are low-friction (or lower than summoning huge Python deps, or extending an opset for a
-given HW target + op fusions) might be of use to anyone interested.
+abstract and obscure code towards a human/AI extensible and maintainable codebase.
 
-- **Models:** the Llama 3 family, the Qwen3.5 hybrid family, and Inkling-2 on the CPU and the GPU (not all quantizations, check registered models with `list`)
-- **Hardware:** x86_64 CPUs, with scalar and AVX2 paths, and GPUs through Vulkan.
+Lastly, part of the thesis behind this repo is that as experimenting with and evaluating algorithms got way cheaper thanks to AI
+assistance, having an inference engine where extensions, debuggability and comparison are low-friction (or lower than summoning huge
+Python deps, or extending an opset for a given HW target + op fusions) might be of use to anyone interested.
+
+- Four families, each on the CPU and the GPU (not all quantizations, check the registered
+  models with `list` and the formats of each backend with `info`):
+  - Llama 3 and SmolLM2.
+  - Qwen3.5, a hybrid of Gated DeltaNet and full attention, with the ternary Bonsai 27B.
+  - Inkling-2, a looped mixture of experts.
+  - Qwen4, a mixture of experts with sparse attention. The GPU can run it with a part of the experts
+    in host memory, so the model can be larger than the card.
+- x86_64 CPUs, with scalar and AVX2 paths, and GPUs through Vulkan.
   The GPU kernels are tuned for one AMD RDNA2 card, but the design aims to support
   extensions (ideally, with limited pain).
-- **Use:** one prompt from the command line, or a server that holds many
-  conversations at once.
+- One prompt from the command line, or a server that holds many
+  conversations at once, with thinking and tool calls.
 
 ## Commands
 
@@ -58,25 +66,24 @@ given HW target + op fusions) might be of use to anyone interested.
 | --- | --- |
 | `run` | Generates text for one prompt, then exits. It always picks the most likely token, so the same prompt gives the same text. |
 | `serve` | Starts a server that keeps many conversations open. It advances all active conversations together, one batched step per token, and it keeps the state of each conversation between turns (clients connect through ZMQ). |
-| `serve-openai` | Starts the same server behind the OpenAI HTTP API, so OpenAI clients and tools can use it. |
+| `serve-openai` | Starts the same server behind the OpenAI HTTP API, so OpenAI clients and tools can use it. It streams, and it takes `tools` and returns tool calls. |
 | `client` | Chats with a running `serve` from the terminal. |
 | `list`, `fetch`, `inspect`, `info` | List the registered models, download one, print the metadata of a model file, and print what the host and the build support. |
 
-A **backend** is the set of kernels that computes the operations of the model:
-the matrix products, the normalizations, and attention. The build selects one
-backend:
+A backend is the set of kernels that computes the operations of the model:
 
 | Backend | Where | What it is |
 | --- | --- | --- |
 | `naive` | CPU | Scalar code. It is the slowest backend, and the reference that every other backend must match. |
 | `simd`, `simd_pf` | CPU | AVX2 vector code. `simd_pf` adds software prefetch. It is the default on a CPU with AVX2 and FMA. |
-| `vulkan_fused` | GPU | The whole model step in one GPU submission. It is the fast GPU path. `--gpu-layers` can also split the layers between the CPU and the GPU. |
+| `vulkan_fused` | GPU | The whole model step in one GPU submission. It is the fast GPU path. `--gpu-layers` can split the layers of a Llama or Qwen3.5 model between the CPU and the GPU. `--expert-frames` can keep a part of the experts of a mixture-of-experts model in host memory. |
 
 The servers have no TLS and no authentication, and they bind to 127.0.0.1 by default. To reach
 one from another network, put a reverse proxy or a tunnel that adds both in front of it.
 
 The engine is also a Zig module. A dependent package reads it with `dep.module("zigferencer")`,
-and its API can change in any release.
+and its API can change in any release. Only the surface of a CPU backend has a promise, see
+[`docs/extending.md`](docs/extending.md).
 
 ## Requirements
 
@@ -99,7 +106,8 @@ sudo apt install glslc libvulkan-dev
 - **`fetch`.** It downloads over HTTPS from huggingface and needs no account and no token. It does
   not read `HTTPS_PROXY`. It writes to `models/` under the current directory, or to
   `$ZIGFERENCER_MODELS_DIR` when that is set. A command looks in `models/` first, then in that
-  store, and `list` prints where each model is.
+  store, and `list` prints where each model is. `fetch` downloads one file, so for a model in
+  shards (Qwen4) it prints where to get them.
 - **GPU build.** It needs `glslc` and the Vulkan registry file `vk.xml`, which `libvulkan-dev`
   installs. Another distribution passes its path with `-Dvk-registry`. The binary links no Vulkan
   library.
@@ -115,7 +123,7 @@ sudo apt install glslc libvulkan-dev
 | Tool | Needed for |
 | --- | --- |
 | GNU make, bash | the `Makefile` and `tools/*.sh` |
-| `uv` | the Python scripts of `tools/`: `make gate` and the report step of `make profile` |
+| `uv` | the Python scripts of `tools/`: `make gate`, `make deps`, and the report step of `make profile` |
 | `libzmq5` | the ZMQ interop test, which skips without the library |
 | `perf`, the FlameGraph scripts | `make profile`, see [`docs/profiling.md`](docs/profiling.md) |
 | `lldb` or `gdb` | `make debug`, see [`docs/debugging.md`](docs/debugging.md) |
@@ -193,6 +201,8 @@ zigferencer-dev bench-serve MODEL --max-tokens 128
 
 - [`docs/architecture.md`](docs/architecture.md): how the engine works. The build,
   the forward pass, CPU threads, memory, serving, and correctness.
+- [`docs/extending.md`](docs/extending.md): how to add a weight format, a CPU backend, or a GPU
+  kernel.
 - [`docs/gpu-rdna2.md`](docs/gpu-rdna2.md): the target GPU. The RDNA2 hardware details
   and how the Vulkan kernels use them.
 - [`docs/profiling.md`](docs/profiling.md): how to find where the time is spent.
@@ -205,18 +215,17 @@ zigferencer-dev bench-serve MODEL --max-tokens 128
 
 Planned after this release, in no fixed order:
 
-- Performance numbers for Windows on the native AMD driver.
+- Improve design, modules and cohesion (APIs, surfaces, etc)
 - MacOS and metal.
 - Better kernels.
-- Numbers from a native Linux run on RADV.
-- More model families, and models with other KV cache designs (a sliding window, sparse attention).
+- More model families.
 - An evented serve layer.
-- More of the OpenAI API: `tools`, `logprobs`, and `stream_options`.
+- More of the OpenAI API.
 
 ## How this was built
 
 AI assistance was and is heavily used in the development. Most decisions came from experiments and iterations,
-but each relevant aspect was agreed, so in case of a complaint, blame the author and not the tool (AI).
+but each relevant aspect was agreed, so in case of a complaint, blame the author and not the AI.
 
 ## License
 

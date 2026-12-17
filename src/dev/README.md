@@ -18,8 +18,9 @@ module holds no path back, so the release binary cannot hold a file of this dire
 | `bench_decode_host_cmd.zig` | `bench-decode-host`: the host steps of one decode step. |
 | `dispatch_list_cmd.zig` | `dispatch-list`: the Vulkan commands of seven runner sections. |
 | `compare_logits_cmd.zig` | `compare-logits REF CAND`: the entry-by-entry distance of the logits files of a reference run and a candidate run. |
-| `dump/dump_cmd.zig` | `dump`: the flags, the step plan, and the run of the CPU runner of the architecture of a file with a file probe, through the probe entry of the runner surface. `--backend gpu` runs the Inkling-2 GPU runner. |
+| `dump/dump_cmd.zig` | `dump`: the flags, the step plan, and the run of a runner with a file probe. The default is the CPU runner of the architecture of the file. `--backend gpu` runs the Inkling-2 or the Qwen4 GPU runner. |
 | `dump/dump_probe.zig` | The file probe and the selection of `--checkpoints` and `--visits` for the checkpoint enum of a runner, the dump files `data.bin` and `index.tsv`, and the routes file. |
+| `expert_frames_flags.zig` | The flags `--expert-frames`, `--expert-device-mib`, and `--expert-host-mib` of the dev commands. |
 | `bench_model/bench_model_cmd.zig` | `bench-model`: the flags, the load, and the choice of path. |
 | `bench_model/bench_model_common.zig` | `Options`, `Bench`, `loadAndRun`, and the other shared values. |
 | `bench_model/bench_model_host.zig` | The path of the CPU backends. |
@@ -38,6 +39,7 @@ module holds no path back, so the release binary cannot hold a file of this dire
 | `gpu_selftest/gpu_selftest_moe.zig` | The MoE check: the grouped expert linears at a decode step and a prefill chunk, the router forms, the router picks, and their rates. `--dump-isa DIR` writes the driver ISA of the production blobs of the K-quant linears, the GDN step, the epilogues, and the expert groups. `--chain N` adds the chain fields to each line of 1 row. |
 | `gpu_selftest/gpu_selftest_kq_chunk.zig` | `gpu-selftest kqchunk`: the production 8-row chunk blobs of the K-quant expert linears of Qwen4, at a 128-row step and at a step whose slots hold 1 to 8 pairs, with the bits against a step of each row alone. |
 | `gpu_selftest/gpu_selftest_gated.zig` | The gated residual epilogues: chain lines of the plain blob and the FFN blob at 1 row and at 128 rows, against the CPU epilogue. |
+| `gpu_selftest/gpu_selftest_indexer.zig` | `gpu-selftest indexer`: the norm and the radix selection of the Qwen4 indexer against `ops/indexer.zig`, and their times. |
 | `gpu_selftest/gpu_selftest_rate.zig` | The rate harness: the median, best, and hot rates of one kernel over rotated weight copies, the time of one dispatch in a chain, and the bit compare of its output. |
 | `gpu_selftest/gpu_selftest_common.zig` | The fill and compare helpers of the checks. |
 
@@ -93,9 +95,10 @@ A model command boots like this:
 ```
 
 `gpu-selftest` follows the same shape. `gpu_selftest_cmd` picks one of the check files, and the
-three numeric checks share `gpu_selftest_common`. Each check runs one `ops_vulkan` kernel against
-its CPU reference. `tokens` and `serve-demo` skip the boot: `tokens` calls `bpe` on a `Vocab`, and
-`serve-demo` drives `serve_client` over the binary wire.
+`attn`, `gdn`, `gated`, and `matmul` checks share `gpu_selftest_common`. A check runs the kernels of
+one family against a reference, and `roof` measures the memory rates alone. `tokens` and
+`serve-demo` skip the boot: `tokens` calls `bpe` on a `Vocab`, and `serve-demo` drives
+`serve_client` over the binary wire, against a server that it spawns or that already runs.
 
 ## Rules
 

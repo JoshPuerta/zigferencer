@@ -38,16 +38,16 @@ This driver path sets most of the limits that the kernels and the planners respe
 
 | Limit of the setup | How the engine handles it |
 | --- | --- |
-| Vulkan 1.2, no 8-bit storage, no 8-bit integers in shaders | The engine splits Q8_0 into an f16 scale array and packed 8-bit words (section 9). |
-| 32 KiB of shared memory for each workgroup | The attention kernels fit their LDS into 32 KiB, and a compile-time assert checks it (section 10). |
-| A storage-buffer range of 128 MiB, the Vulkan minimum | The KV cache uses one region for each layer, a default window shrinks to fit, and `$ZIGFERENCER_VK_STORAGE_RANGE` states a checked range ([architecture.md](architecture.md), section 9). |
+| Vulkan 1.2, no 8-bit storage, no 8-bit integers in shaders | The upload splits a Q8_0, Q4_0, or Q2_0 matrix into an f16 scale array and packed quants that a shader reads as 32-bit words (section 9). |
+| 32 KiB of shared memory for each workgroup | Each kernel sizes its LDS for 32 KiB. Compile-time asserts in `core/limits.zig` check the largest layouts (section 10). |
+| A storage-buffer range of 128 MiB, the Vulkan minimum | The KV cache uses one region for each layer, a default window shrinks to fit, and `$ZIGFERENCER_VK_STORAGE_RANGE` states a checked range ([architecture.md](architecture.md), section 6). |
 | An allocation overhead that runs out of memory before the 16 GB card is full | On this driver the VRAM preflight keeps 1/4 of the free VRAM in reserve, against 1/8 on other drivers (`limits.vram_shares`). The 1/4 is a heuristic from this setup. The preflight refuses a plan that cannot fit. A plan under the line can still fail on a driver whose budget does not show its host-visible staging or its residency. |
-| A device loss under memory pressure, which stays until the virtual machine restarts | Run one large GPU job at a time, with time between runs. `pkill -x 'zigferencer\|zigferencer-dev'` ends a process that stays. |
+| A device loss under memory pressure, which stays until the virtual machine restarts | Run one large GPU job at a time, with time between runs. `pkill -x 'zigferencer\|zigferencer-dev'` ends a process that stays, and `wsl --shutdown` restarts the virtual machine. |
 | Windows stops a GPU submit that runs longer than its timeout (2 s by default) | A large-model prefill needs a longer `TdrDelay` in the Windows registry. |
 | A GPU timestamp counter that is not a stable clock across submits | The trace maps each GPU record by its own host window ([profiling.md](profiling.md)). |
 | Host-visible memory at about 30 GB/s over the bus of the virtual machine | The weights, the KV, and the scratch live in device-local memory. Only the host frames of the expert frames live in host-visible memory. |
 | A failed allocation of host-visible memory removes the device | The host frames of this driver stay under a fixed cap (next section). |
-| No view of the shader ISA, the registers, or the occupancy, and no hardware counters | Tuning uses measured time only. |
+| No view of the shader ISA, the registers, or the occupancy, and no hardware counters | Tuning under this driver uses measured time only. A native driver can give the ISA and the pipeline statistics (`gpu-selftest --dump-isa DIR`). |
 
 ### Device loss during the weight upload
 
@@ -418,8 +418,10 @@ The split also helps the reads: each array is contiguous, so a wave reads the sc
 and the values with coalesced loads.
 
 RDNA2 also has 8-bit dot-product instructions. A native driver exposes them to
-SPIR-V through `VK_KHR_shader_integer_dot_product`. The kernels do not use them yet:
-they convert each value to f32 and multiply in f32.
+SPIR-V through `VK_KHR_shader_integer_dot_product`. The kernels of the default build do not
+use them: they convert each value to f32 and multiply in f32. A build with `-Dmatmul-input=q8`
+uses them in `linear_iq2_xxs_q8`, with two packed dot products of 4 x 8-bit values for each
+grid entry (section 7).
 
 ## 10. Driver limits
 
@@ -470,7 +472,7 @@ synchronization alone. The fused runners record the whole step instead:
   input, in the same command buffer. A layer of a Qwen3.5 model with folded weights
   records 4 passes: after the two norms, after the SwiGLU, and after the attention gate
   or the GDN. The head records 1 more. The rotation of one block lives in
-  `hadamard_block.glsl`, the one include file of the shaders, so one source fixes the
+  `hadamard_block.glsl`, an include file of the shaders, so one source fixes the
   order of its operations. That order is the order of the CPU rotation, so the pass
   gives the CPU bits for zero and normal values.
 

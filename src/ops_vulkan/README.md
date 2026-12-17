@@ -13,6 +13,7 @@ plain slice goes in, a caller-owned `[]f32` comes out, and no device handle esca
 | `kernels/spirv_q8.zig` | The blobs of the `q8_shaders` table of `build.zig`: the q8 input form. |
 | `kernels/spirv_experts.zig` | The blobs of `shaders/table_experts.zig`: the expert kernels. |
 | `kernels/spirv_gated.zig` | The blobs of `shaders/table_gated.zig`: the gated residual kernels. |
+| `kernels/spirv_local.zig` | The test helper that finds a blob that reads a local array at a run-time index, because such a read can spill to scratch memory. |
 | `kernels/pipeline.zig` | `Pipeline`, and the descriptor and command-buffer helpers. |
 | `kernels/memory.zig` | `HostBuffer`, `DeviceBuffer`, `KvStore`, `VramArena`, and `HostArena`. |
 | `kernels/submit.zig` | `OneShot`, `submitOnce`, the staging copies, and `walkStage`. |
@@ -23,10 +24,13 @@ plain slice goes in, a caller-owned `[]f32` comes out, and no device handle esca
 | `kernels/linear.zig` | The Q8_0, Q4_0, Q2_0, and F32 linear kernels: `LinearReduce`, `LinearSpan`, `LinearBatch`, and `LinearGemm`, with a `Quant` entry for each quant. |
 | `kernels/planes.zig` | `PlaneForm` and `PlaneWeight`: the split of IQ2_XXS, IQ4_NL, and Q6_K blocks into planes at upload. |
 | `kernels/linear_head.zig` | `LinearHead`: the Q6_K head over the planes of `kernels/planes.zig`, with the softcap. |
-| `kernels/linear_group.zig` | `LinearGroup`: the grouped expert linears of a step (Q2_0, IQ4_NL, IQ2_XXS, and IQ2_XXS with SiTU) over the group slots of `kernels/moe.zig`. A frame quant finds each expert through the frame table of its layer. |
+| `kernels/linear_group.zig` | `LinearGroup`: the grouped expert linears of a step over the group slots of `kernels/moe.zig`: Q2_0, IQ4_NL, IQ2_XXS, and IQ2_XXS with SiTU, and the frame forms of Q4_K, Q5_K, and Q6_K. A frame quant finds each expert through the frame table of its layer. |
 | `kernels/moe.zig` | `MoeTopK` and `MoeGroups`: the router top k of each row, and the pairs of a step sorted by expert. |
 | `kernels/inkling.zig` | The Inkling-2 row kernels: `InklingMix`, `InklingGate`, `InklingControl`, `InklingPrep`, `InklingConvRes`, and `MoeSumConv`, and the `StepRowRecord` table of the rows of a step. |
 | `kernels/inkling_attn.zig` | `InklingAttention`: the split pass and the merge pass of the attention with a relative bias and a sink, with the checks of every index the shaders form. |
+| `kernels/gated_residual.zig` | The gated residual of Qwen4: `GatedResidualRank`, `GatedResidualMix`, and `GatedResidualEpilogue`. |
+| `kernels/engram.zig` | `EngramGate`: the norms, the gated values, the short convolution, and the add into the streams of a Qwen4 engram layer, after its key and value linears. |
+| `kernels/indexer.zig` | The indexer of the Qwen4 sparse attention: `IndexNorm` and the radix selection `IndexSelect`. |
 | `kernels/gdn.zig` | `GdnDecode` and `GdnChunkParallel`. |
 | `kernels/memory_roof.zig` | `MemoryRoof`: the copy and read runs of the device memory roof. |
 | `kernels/pipeline_stats.zig` | The statistics and the internal representations of a compute pipeline, such as the ISA text. |
@@ -99,8 +103,9 @@ command buffer of the `Context`.
   grow-on-demand staging buffers. Activations and weights cross the edge as slices and `Tensor`
   values the caller keeps.
 - **Declared tolerance, never a guessed one.** `VecAdd`, `ResidualAdd`, `LinearQ80`,
-  `KvCommitF16`, and `HadamardRotate` declare `.bit_exact`. The rest declare a measured `.relative` value that
-  `tools/bench.zig` checks per line. `QwenQkNorm` is the one kernel struct with no `requires`, and
+  `KvCommitF16`, `HadamardRotate`, `InklingConvRes`, `MoeSumConv`, `MoeGroups`, and the raw q8
+  gate-up of `LinearGroup` declare `.bit_exact`. The rest declare a measured `.relative` value that
+  the kernel tests and `gpu-selftest` check. `QwenQkNorm` is the one kernel struct with no `requires`, and
   the token-hash gates cover it.
 - **`Pipeline.init` asserts its inputs.** The SPIR-V length must be a multiple of four. The binding
   count must be at least one. The push-constant size must be a multiple of four and at least four. A

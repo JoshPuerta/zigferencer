@@ -1,12 +1,13 @@
 # Core
 
-This directory holds the tensor view, the quant geometry, and the static engine limits. 
-They also include the two memory planners, the device KV layout, the split geometry of decode attention, 
-the host hardware card, what each backend needs from the target, the model table, and the chat wraps. No
-module here owns engine state, and what crosses its edges is a plain immutable
-struct. Four files touch the outside and take an `Io` for it. `utils/log.zig` writes
-the diagnostics to stderr, `span.zig` writes the trace file, `utils/hwinfo.zig` reads
-the host details through `src/os/`, and `registry.locate` checks a path on disk.
+This directory holds the values and the pure helpers that the other directories share: the tensor
+view, the quant geometry, the static limits, the two memory planners, the expert frame planner, the
+device KV layout, the split geometry of attention, what each backend needs from the target, the
+model table, the chat wraps, the tool-call forms, and the trace spans. No module here owns engine
+state, and what crosses its edges is a plain immutable struct. Four files touch the outside and
+take an `Io` for it. `utils/log.zig` writes the diagnostics to stderr, `span.zig` writes the trace
+file, `utils/hwinfo.zig` reads the host details through `src/os/`, and `registry.locate` checks a
+path on disk.
 
 ## Files
 
@@ -26,8 +27,14 @@ the host details through `src/os/`, and `registry.locate` checks a path on disk.
 | `attn_split.zig` | The split geometry of GPU attention. |
 | `attn_cpu.zig` | The part geometry of CPU attention. |
 | `op_requires.zig` | What a backend needs from the target, and its tolerance. |
+| `surface.zig` | The compile-time check of a declaration surface, and its text form for `docs/extending.md`. |
+| `expert_frames.zig` | The frame table of one expert layer, the key that orders its experts, the exchange plans, and `planFrames`, the pure byte budget. |
 | `registry.zig` | The table of known models and the paths of the model store. |
 | `chat.zig` | The chat wrap of each model family, as a `Prompt` with its plain ranges. |
+| `chat_format.zig` | The reply tags, the thinking rules, and the tool-call format of each chat family. |
+| `tool_form.zig` | The text of the tool list and of the tool calls for each chat family, and the parse of the calls of a reply. |
+| `chat_tools_test.zig` | The tests of the chat wrap with tools, calls, and results. |
+| `tool_form_test.zig` | The tests of `tool_form.zig` over each call format. |
 | `span.zig` | The trace sites, the per-thread span logs, and the flush. |
 | `trace_file.zig` | The layout of the trace: names, tracks, slices, flows, and args. |
 | `gpu_record.zig` | The GPU record and the host-clock mapping of its ticks. |

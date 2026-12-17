@@ -1,11 +1,16 @@
 # Extending zigferencer
 
-This page teaches you how to add CPU kernels to the engine. It covers two tasks: a kernel for a
-new weight format, and a new CPU backend. Two short sections show where a GPU kernel registers,
-and what a GPU runner with expert frames gives the boot. The page also states the surface that
-the engine promises to keep for the CPU work. A surface is the set of declarations that you must or
-can provide, with their exact types. [`architecture.md`](architecture.md) explains the whole
-engine. Read its sections 3, 4, and 8 before this page.
+This page shows how to add kernels to the engine:
+
+1. A CPU kernel for a new weight format.
+2. A new CPU backend.
+3. A GPU kernel, from the shader to its Zig wrapper.
+4. The two functions that a GPU runner with expert frames gives the boot.
+
+It also states the surface of a CPU backend that the engine promises to keep. A surface is the set
+of declarations that a backend must or can provide, with their exact types. The build checks every
+backend against it, and `tests/tidy_test.zig` checks this page. Read sections 3, 4, and 8 of
+[`architecture.md`](architecture.md) first.
 
 ## What a CPU backend is
 
@@ -63,7 +68,7 @@ or on the prefetch.
 A weight format is a block layout of quantized weights, such as Q8_0 or IQ4_NL. A backend gives
 each format two linears: a single-row form and a batch form. The engine calls only the batch form.
 The tests of a backend compare the batch form with the single-row form. This section covers the
-CPU only. A format on the GPU needs the steps of "What goes where" in `architecture.md`.
+CPU only. A format on the GPU needs the steps of section 9 of `architecture.md`.
 
 Derive each kernel from the definition of the format. Write the index map first: for each weight
 of a block, the byte, the shift, and the scale that hold it. `q6kPlace` in `naive.zig` is an
@@ -164,37 +169,41 @@ A blob name must be unique over all tables, because the build imports each blob 
 test "spv_names holds an entry for every SPIR-V blob of this file" of each blob file fails when an
 embed has no entry. The GPU kernels are not part of the promise of this page.
 
-## A GPU runner with expert frames
+## GPU runners with expert frames
 
-A mixture-of-experts model can hold more expert bytes than the card holds. Expert frames keep a
-part of the experts in host-visible memory, and a kernel reads an expert from either memory.
-`architecture.md` explains the frames in section 6.
+A mixture-of-experts model can hold more expert bytes than the card holds. Expert frames keep the
+hot experts in device memory (device frames) and the other experts in host-visible memory (host
+frames). The expert kernels read from either memory. Section 6 of
+[`architecture.md`](architecture.md) explains the frames.
 
-A fused runner gives the boot two static functions, beside `weightsVramBytes`:
+To let the boot plan the frames, a fused runner declares two static functions beside
+`weightsVramBytes`:
 
 - `residentVramBytes(loaded)` gives the device bytes of the weights outside the frames.
 - `frameNeeds(loaded)` gives a `FrameNeeds` value of `src/core/expert_frames.zig`: the bytes of
   one frame of each layer, the experts of a layer, the picks of one row, and the spare frames of
   each size class.
 
-`hasFrameNeeds` in `src/cli/boot/boot_resources.zig` finds the two functions. The boot reads them
-before it opens a device. Then `framesPreflight` in `src/resolve/device_placement.zig` plans the
-frames from byte figures alone, with no device. The flag `--expert-frames` picks the case:
+`hasFrameNeeds` in `src/cli/boot/boot_resources.zig` finds the two functions. `framesPreflight` in
+`src/resolve/device_placement.zig` then plans the frames from byte counts alone, before the runner
+allocates device memory. The flag `--expert-frames` picks the rule:
 
-| Value | Result |
+| `--expert-frames` | Placement |
 | --- | --- |
-| `all`, or none on `run` | Every expert stays on the device. A model that does not fit refuses with one line. |
-| `auto`, or none on `serve` | The device frames take the VRAM that the rest of the plan leaves, less one frame row. The other experts get host frames. |
-| `N` | Each layer gets exactly `N` device frames. |
+| `all` (default of `run`) | Every expert stays in device memory. The boot refuses a model that does not fit. |
+| `auto` (default of `serve`) | The device frames take the VRAM that the rest of the plan leaves, less the bytes of one frame of each layer. The other experts get host frames. |
+| `N` | Each layer gets exactly `N` device frames. The other experts get host frames. |
 
-The host frames must fit a host budget. On the `other` driver entry the budget is the lower of
-7/8 of the free RAM less the RAM plan of the boot, and 7/8 of the free bytes of the host frame heap.
-On the `vulkan_on_d3d12` entry the budget is the lower of those figures and 7 GiB, because a failed
-allocation of host-visible memory removes the device there.
-The runner gets the plan as its frames option, so it allocates the planned bytes and no more.
-The runner gives `framesSetup` in `src/runtime/gpu/frame_plans.zig` the frames policy of its
-family: the half-life of the key and the margin of an exchange. A frames option with no policy
-takes that policy.
+The host frames must fit a budget, the lowest of these figures:
+
+- 7/8 of the free RAM, less the RAM plan of the boot.
+- 7/8 of the free bytes of the host frame heap.
+- 7 GiB on the `vulkan_on_d3d12` driver entry, because a failed allocation of host-visible memory
+  removes the device there.
+
+The runner gets the plan as its frames option, so it allocates the planned bytes and no more. It
+passes the policy of its family to `framesSetup` in `src/runtime/gpu/frame_plans.zig`: the
+half-life of the key and the margin of an exchange. A frames option can replace that policy.
 
 ## The promise
 

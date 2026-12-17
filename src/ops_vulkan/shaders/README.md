@@ -1,11 +1,10 @@
 # Shaders
 
 This directory holds the GLSL compute sources. Each one transforms activation and weight buffers and
-holds no host state. Each mirrors a scalar op in `ops/naive.zig`, `ops/gdn.zig`, or
-`ops/hadamard.zig`, and none calls another. The build compiles each `.comp` source to a SPIR-V blob
-with `glslc` and embeds it with `@embedFile`. A `Pipeline` in
-[`../kernels/pipeline.zig`](../kernels/pipeline.zig) wraps each blob. A `.glsl` file holds a body
-that kernels include.
+holds no host state. Each kernel of an op has a CPU reference in `src/ops/`, and none calls another.
+The build compiles each `.comp` source to a SPIR-V blob with `glslc` and embeds it with
+`@embedFile`. A `Pipeline` in [`../kernels/pipeline.zig`](../kernels/pipeline.zig) wraps each blob.
+A `.glsl` file holds a body that kernels include.
 
 ## Files
 
@@ -38,6 +37,8 @@ that kernels include.
 | `linear_iq2_xxs_q8.comp` | The expert gate-up of `-Dmatmul-input=q8`: the input of each row as 8-bit values with one scale per 32, and two packed 4 x 8-bit dot products for each grid entry. Its raw outputs equal `linearIq2XxsQ8` of `src/ops/q8_input.zig` bit for bit. With `SITU`, SiTU in the store. |
 | `q8_quantize.glsl` | The include file with the q8 epilogue: a kernel copies its output row to shared memory, and the file writes the 8-bit values and the scale of each block of 32. `inkling_mix` and `inkling_control` include it with `Q8` in a q8 build. |
 | `linear_iq4_nl_group.comp` | The IQ4_NL expert down over the pairs of a step, grouped by expert. The Q2_0 form compiles `linear_q2_0_span.comp` with `GROUPED`. With `FRAMES`, each grouped kernel reads the device part or the host part of the frame of its expert. |
+| `linear_q4_k_group.comp` | The Q4_K expert gate-up over the pairs of a step, grouped by expert, with SwiGLU in the store. It reads the device part or the host part of the frame of its expert. |
+| `linear_q5_k_group.comp` | The Q5_K expert linears in the same form: the gate-up with SwiGLU in the store, and the down. |
 | `linear_q6_k_span.comp` | The Q6_K head of 1 to 8 rows over the span map. With `SOFTCAP`, the softcap of the file in the store. |
 | `moe_topk.comp` | The router top k of each row and the route weights of its picks. At one row the softmax form also writes the arrays of `moe_groups.comp`. |
 | `moe_groups.comp` | The pairs of a step sorted by expert, and the list of the used experts. |
@@ -52,7 +53,7 @@ that kernels include.
 | `attention.comp` | Decode attention for a row that fits the split length. |
 | `attention_batch.comp` | Causal prefill attention over the resident prefix of a chunk. |
 | `attention_multi_stream.comp` | Decode attention over independent K and V slabs. |
-| `attention_split.comp` | The first pass of attention for a row past the split length. With `REL_BIAS`, the pass of an Inkling-2 visit: every row in one dispatch, the bias of a distance on the fly, and a tiled fold with a rescale. |
+| `attention_split.comp` | The first pass of attention for a row past the split length. With `REL_BIAS`, the pass of an Inkling-2 visit: every row in one dispatch, the bias of a distance on the fly, and a tiled fold with a rescale. With `SELECT`, the pass of a Qwen4 sparse row over the selection list of the indexer. |
 | `attention_split_body.glsl` | The include file with the shared main of `attention_split.comp`, so the plain blobs and the `REL_BIAS` blobs share one source. |
 | `attention_merge.comp` | The second pass: the ordered merge of the split records. With `REL_BIAS`, the merge starts from the sink record and ends with the output gate. |
 | `kv_commit_f16.comp` | The f32 to f16 narrowing of the KV commit scratch. |
@@ -62,9 +63,16 @@ that kernels include.
 | `gdn_chunk_norm.comp` | The gated RMSNorm of chunked GDN prefill. |
 | `index_select.comp` | The radix selection of the Qwen4 indexer: the score words of the candidate groups (`index_score`), one digit of the threshold a stage (`index_digit`), and the selection list (`index_list`), each with the bits of the CPU functions of `src/ops/indexer.zig`. |
 | `index_norm.comp` | The RMS norm of the index query heads and of the mean of each closing group of index keys, before the RoPE. |
+| `gated_residual_rank.comp` | The first mix of a Qwen4 unit: the rank mix over the down projection of the residual streams. |
+| `gated_residual_mix.comp` | The second mix of a Qwen4 unit: the Q8_0 up projection and the weighted sum of the 4 residual streams. |
+| `gated_residual_epilogue.comp` | The end of a Qwen4 unit: the weighted write back to each stream and the RMS norm of the next unit. With `FFN_SUM`, the sum of the routed experts and the gated shared expert first. |
+| `engram_gate.comp` | The gate of a Qwen4 engram layer, the short convolution with its state, and the add into the residual streams. |
 | `memory_roof_read.comp` | The read roof: a read of a whole buffer, one word per lane per step. |
 | `hadamard_rotate.comp` | The Hadamard rotation of a matmul input, into a second buffer or in place. |
 | `hadamard_block.glsl` | The include file with the rotation of one block of 1024 values. |
+| `shader_rows.zig` | `ShaderRow`, and the helpers `spanFamily` and `spanDefines` that `build.zig` and the table files share. |
+| `table_experts.zig` | The rows of the grouped K-quant expert linears and of the softmax router (`kernels/spirv_experts.zig`). |
+| `table_gated.zig` | The rows of the gated residual, the engram gate, the indexer, the split GEMM, and the Qwen4 GDN step (`kernels/spirv_gated.zig`). |
 
 ## How the pieces fit
 
@@ -129,15 +137,16 @@ rows share one cache and differ by causal `t_len`. In `attention_multi_stream` t
   `rows` list of `ShaderRow` values (`shader_rows.zig`), and `build.zig` appends both lists to
   `vulkan_shaders`. The blobs of each file live in its own blob file,
   `../kernels/spirv_experts.zig` and `../kernels/spirv_gated.zig`, each with its own
-  `ordered_blobs` list. A blob name must be unique over the three tables, because it is the
+  `ordered_blobs` list. A blob name must be unique over the four tables, because it is the
   import name of the blob. So a new kernel gets one row in the table of its group and one embed
   and name in the blob file of that table.
 - **A loop of float operations unrolls in the source.** The `spirv-opt` loop unroller of `glslc -O`
   drops NoContraction from the copies that it makes of an `[[unroll]]` loop. So a kernel whose bits
   follow from the add order unrolls such a loop with a macro that calls `precise` helpers, as
   `linear_q8_0_reduce` and `inkling_mix` do. A loop that holds only loads can keep
-  `[[unroll]]`. The `ordered_blobs` list of each blob file names the blobs that must mark every
-  float add, subtract, and multiply, and its test fails on a blob with an open one. A per-lane
+  `[[unroll]]`. The `ordered_blobs` list of each blob file, and the
+  `ordered_prefixes` list of `spirv.zig`, name the blobs that must mark every float add, subtract,
+  and multiply. The test of each file fails on a blob with an open one. A per-lane
   array that a kept loop indexes goes to scratch memory on the native driver. So
   `linear_q2_0_span` writes out the loops of pass 1, and the `local_read_prefixes` test of
   `spirv.zig` fails on a blob of those families that reads a local array at a run-time index.

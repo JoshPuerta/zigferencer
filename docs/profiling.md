@@ -237,20 +237,24 @@ labels `copy`, `fill`, `clone`, and `dispatch`.
 ## Op names
 
 One list names the ops of the CPU spans and of the GPU marks: `LayerOp` in
-`src/core/layer_op.zig`. It holds the ops of a decoder layer, then the two ops of a
-next-token block, `nextn_pair` and `nextn_proj`, then the ops of the runner: `embed`,
-`final_norm`, `lm_head`, the three transfers of a GPU step, and `hadamard_rotate`, the
-rotation passes of a GPU step on a model with folded weights. The three transfers are
-`stage_in` (the input copy), `readback` (the logits copy), and `frame_exchange` (the copies
-and the table words of the expert frame plans before the first dispatch). The list ends with
-the three parts of a GPU draft round outside its trunk step. `draft` is one draft step of the
-next-token block. `nextn_keys` is the block up to its KV commit, at the end of each step with
-drafting on. `commit` is the GDN replay of the matched rows, or the slab copy. The last four ops
-are the indexer of a sparse attention, in a window past the dense bound. `index_proj` is the
-two index projections. `index_key` is the appends to the open groups and the key of each group
-that closes. `index_score` is the index query and the score words of each sparse row.
-`index_select` is the selection list of each sparse row. On the CPU it holds the gather of the
-selected KV rows too.
+`src/core/layer_op.zig`. It holds these groups:
+
+- The ops of a decoder layer: the norms, the projections, the RoPE, the attention, the GDN, the
+  SwiGLU, and the residual adds.
+- The ops of a next-token block: `nextn_pair` and `nextn_proj`.
+- The ops of the runner: `embed`, `final_norm`, `lm_head`, and `hadamard_rotate`, the rotation
+  passes of a GPU step on a model with folded weights.
+- The transfers of a GPU step: `stage_in` (the input copy), `readback` (the logits copy), and
+  `frame_exchange` (the copies and the table words of the expert frame plans before the first
+  dispatch).
+- The parts of a GPU draft round outside its trunk step: `draft` (one draft step of the next-token
+  block), `nextn_keys` (the block up to its KV commit, at the end of each step with drafting on),
+  and `commit` (the GDN replay of the matched rows, or the slab copy).
+- The indexer of a sparse attention, in a window past the dense bound: `index_proj` (the two index
+  projections), `index_key` (the appends to the open groups, and the key of each group that
+  closes), `index_score` (the index query and the score words of each sparse row), and
+  `index_select` (the selection list of each sparse row). On the CPU, `index_select` also holds the
+  gather of the selected KV rows.
 
 Each op has a class: `matmul`, `attention`, `recurrent`, `elementwise`, `norm`, `transfer`,
 or `drafts`. The tables of `--profile-cpu-decode`, `--profile-decode`, and

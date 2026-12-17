@@ -25,6 +25,7 @@ on no backend.
 | `hadamard.zig` | The Hadamard input rotation of a folded weight, its inverse for an embedding row, and the GDN head regroup. |
 | `hadamard_simd.zig` | The vector form of the Hadamard rotation that both SIMD backends share, with the bits of `hadamard.zig`. |
 | `quant_decode.zig` | The index maps and the dequants of Q4_K, IQ2_XXS, and IQ4_NL, and the scalar IQ2_XXS and IQ4_NL linears. |
+| `q8_input.zig` | The q8 input form of `-Dmatmul-input=q8`: the 8-bit values and the scale of each block of 32 inputs, and the scalar reference of the IQ2_XXS linear over them. |
 | `moe.zig` | The mixture-of-experts math of Inkling-2 and Qwen4: the sigmoid and the softmax router top-k, the route weights, the expert groups of a step, SiTU, the expert sum, and the gated shared expert. |
 | `gated_residual.zig` | The gated residual of Qwen4: the mix of the residual streams before a unit and the weighted write back after it. |
 | `gated_attention.zig` | The gated attention of the Qwen families: the parameter set, the split of the fused q and gate output, and the prologue with the norms and the RoPE. The attention and the gate are the ops of `naive.zig`. |
@@ -71,10 +72,10 @@ lists the same names.
 | `gdn.OutputGate`, `gdn.splitQkvGate`, `gdn.splitBetaAlpha`, `gdn.referenceValueHead` | `gdn.zig` | The gate activation of a layer (`Dims.output_gate`), the cuts of the fused Qwen4 projections, and the value-head order of the file against the model definition | the file itself | the tests |
 | `gdn.chunkScan` | `gdn.zig` | The chunked matrix form of the same recurrence | the file itself | `tools/simd_probe`, the tests |
 | The Q4_K, IQ2_XXS, and IQ4_NL decodes | `quant_decode.zig` | `dequantQ4K`, `dequantIq2Xxs`, `dequantIq4Nl`, and `linearF32Iq2Xxs` and `linearF32Iq4Nl` with their batch forms. A batch decodes each block once for a tile of rows | the file itself | `naive`, which re-exports them |
-| The MoE math | `moe.zig` | `routeTopK`, `routeTopKSoftmax`, `routeWeights`, `ExpertGroups`, `situ`, `sumExperts`, and `addSharedExpert` | the file itself | `runtime/inkling/runner`, the tests |
-| The gated residual | `gated_residual.zig` | `splitDownInject`, `mixRank`, `mixStreams`, `injectWeights`, and `writeBack` | the file itself | the tests |
-| The gated attention | `gated_attention.zig` | `Dims`, `denseMaxPositions`, `splitQGate`, and `prologue` | the file itself | the tests |
-| The engram | `engram.zig` | `Hash`, `ngramIds`, `advanceHistory`, `entryIndexes`, `entryBytes`, `entryByteOffset`, `gatedValues`, and `addShortConv` | the file itself | the tests |
+| The MoE math | `moe.zig` | `routeTopK`, `routeTopKSoftmax`, `routeWeights`, `ExpertGroups`, `situ`, `sumExperts`, and `addSharedExpert` | the file itself | `runtime/inkling/runner`, `runtime/qwen4/runner`, `runtime/qwen4/fused_runner`, the tests |
+| The gated residual | `gated_residual.zig` | `splitDownInject`, `mixRank`, `mixStreams`, `injectWeights`, and `writeBack` | the file itself | `runtime/qwen4/runner`, the tests |
+| The gated attention | `gated_attention.zig` | `Dims`, `denseMaxPositions`, `splitQGate`, and `prologue` | the file itself | `runtime/cpu_layer_kernels`, `runtime/qwen4/runner`, `runtime/qwen4/fused_runner`, `resolve/resolve`, `cli/boot/boot_lines`, the tests |
+| The engram | `engram.zig` | `Hash`, `ngramIds`, `advanceHistory`, `entryIndexes`, `entryBytes`, `entryByteOffset`, `gatedValues`, and `addShortConv` | the file itself | `runtime/qwen4/runner`, `runtime/qwen4/fused_runner`, the tests |
 | The Inkling-2 math | `inkling.zig` | `depthMix`, `loopGate`, `loopControl`, `shortConv`, `normClip`, `logScale`, `biasTable`, `relBiasAttention`, `relBiasAttentionVec`, and `softcap` | the file itself | `naive` (scalar form), `simd` and `simd_pf` (vector form), `runtime/inkling/runner`, the tests |
 
 A runner picks the backend once, at compile time. The `ops` constant of `runtime/cpu_runner`,

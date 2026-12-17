@@ -134,8 +134,9 @@ session table consumes. The manager makes the calls whose result only the cache 
   `--kv-vram` enables the KV tier. `--vram-slots` reaches 128 and `--max-batch`
   reaches 8 (`core/limits.zig`). `--max-seq` sets the session window, from 1 to
   the model ceiling, and the default comes from a per-session byte budget or the
-  default of the registry entry (see "Windows" in `docs/architecture.md`).
-  `generate.max_tokens` is a `u32`, and the decode rejects 0. The chat client sends the whole window by default.
+  default of the registry entry (see section 6 of `docs/architecture.md`).
+  `generate.max_tokens` is a `u32`, and the wire decode refuses 0. The chat client sends the whole
+  window by default.
 - **A server shared by several clients stays fair and safe.** A session belongs
   to the connection that opened it. Decode admission is round-robin across the
   ready sessions, whatever their connection. A full out-queue parks only the

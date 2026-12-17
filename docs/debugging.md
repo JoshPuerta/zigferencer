@@ -8,13 +8,12 @@ executable too.
 
 ## Build for a debugger
 
-Run `make debug`. It runs `zig build install dev -Doptimize=Debug -Dllvm=true`
-and installs `zig-out/bin/zigferencer` and `zig-out/bin/zigferencer-dev`. The
-default x86_64 Debug code generator gives each debugger only a part. lldb stops
-at a line but shows no local variables. gdb shows local variables but cannot find
-a breakpoint by file and line. The LLVM code generator gives both debuggers both. A Debug binary is much slower than a release
-binary, so its times are not engine times. The next `make` target that builds
-replaces it.
+Run `make debug`. It runs `zig build install dev -Doptimize=Debug -Dllvm=true` and installs
+`zig-out/bin/zigferencer` and `zig-out/bin/zigferencer-dev`. `-Dllvm=true` picks the LLVM code
+generator, because the default x86_64 Debug code generator gives each debugger only a part: lldb
+misses the local variables, and gdb misses the breakpoints by file and line. A Debug binary is much
+slower than a release binary, so do not measure with it. The next `make` target that builds replaces
+it.
 
 `BACKEND` picks the ops of the build. Each line below builds both binaries, and each one replaces
 the build before it.
@@ -80,8 +79,10 @@ lldb zig-out/bin/zigferencer -o "breakpoint set --func-regex 'FusedRunner\(.*lla
   -o "run run SmolLM2-135M-Instruct-Q8_0 --prompt Hello --max-tokens 1"
 ```
 
-To check one kernel family against its CPU reference, run
-`zig-out/bin/zigferencer-dev gpu-selftest attn`. The other families are `gdn` and `matmul`.
+To check one kernel family on the GPU alone, run `zig-out/bin/zigferencer-dev gpu-selftest FAMILY`.
+The families are `gdn` (the default), `attn`, `matmul`, `roof`, `span`, `moe`, `kqchunk`, `gated`,
+and `indexer`. `roof` measures the memory rates, and the other families check their kernels.
+`gpu-selftest --help` lists the flags and the families that read each one.
 
 ### Run with no GPU
 
