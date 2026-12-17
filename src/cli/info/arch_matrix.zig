@@ -2,8 +2,9 @@
 //! prints it and marks the backend linked into this binary. The notes carry the limits that a
 //! reader otherwise finds in the runners: the weight quants a backend accepts, and what runs where.
 //!
-//! Comptime. A check pins every architecture entry to `op_requires.ops_backend_names`, in order,
-//! so a new backend forces every architecture to state its support.
+//! Comptime. `arch_entries` holds one entry for each `loader.Arch`, so a new architecture does not
+//! compile without its entry. A check pins every entry to `op_requires.ops_backend_names`, in
+//! order, so a new backend forces every architecture to state its support.
 
 const std = @import("std");
 const Io = std.Io;
@@ -11,49 +12,75 @@ const build_options = @import("build_options");
 
 const style = @import("../style.zig");
 const op_requires = @import("../../core/op_requires.zig");
+const loader = @import("../../io/gguf/loader.zig");
 
 // -- constants --------------------------------------------------------------
 
-const arch_entries = [_]ArchEntry{
-    .{
+/// The quants that the linears of every CPU backend read. `linear_dispatch` holds the list.
+const cpu_quants = "q8_0, q4_0, q4_1, q2_0, q4_k, q5_k, q6_k, iq2_xxs, iq4_nl, f32";
+
+/// The quants of a Qwen4 matrix on the CPU. `qwen4/weights.zig` holds the list.
+const qwen4_cpu_quants = "q8_0, q4_k, q5_k, q6_k, f32, f16, bf16";
+
+const naive_note = "scalar f32 reference. ";
+const simd_note = "8-lane vector kernels. ";
+const simd_pf_note = "simd with prefetch, the auto pick. ";
+
+const arch_entries: std.EnumArray(loader.Arch, ArchEntry) = .init(.{
+    .llama = .{
         .title = "llama: SmolLM2, Llama 3.x (full softmax attention)",
         .entries = .{
-            cpu("naive", "scalar f32 reference. q8_0 linears"),
-            cpu("simd", "@Vector(8) linears, attention, norm, and activations. q8_0 linears"),
-            cpu("simd_pf", "simd with prefetch in linears and attention (the auto pick). q8_0"),
+            cpu("naive", naive_note ++ cpu_quants),
+            cpu("simd", simd_note ++ cpu_quants ++ " (q4_1 runs scalar)"),
+            cpu("simd_pf", simd_pf_note ++ cpu_quants ++ " (q4_1 runs scalar)"),
             vulkan(
                 "vulkan_fused",
-                "one command buffer per token, weights in VRAM. q8_0, or q4_0 with a q6_k head",
+                "whole model, or split with --gpu-layers. q8_0, or q4_0 with a q6_k head",
             ),
         },
     },
-    .{
-        .title = "qwen35: Qwen3.5 hybrid (Gated-DeltaNet + full attention)",
+    .qwen35 = .{
+        .title = "qwen35: Qwen3.5 hybrid (Gated DeltaNet + full attention)",
         .entries = .{
-            cpu(
-                "naive",
-                "GDN recurrence + attention on CPU. q8_0, or q2_0 with a Hadamard rotation",
-            ),
-            cpu(
-                "simd",
-                "simd kernels of llama, the GDN key-head unit. q8_0, or q2_0 with a Hadamard " ++
-                    "rotation",
-            ),
-            cpu(
-                "simd_pf",
-                "simd with prefetch (the auto pick). q8_0, or q2_0 with a Hadamard rotation",
-            ),
+            cpu("naive", naive_note ++ cpu_quants),
+            cpu("simd", simd_note ++ cpu_quants ++ " (q4_1 runs scalar)"),
+            cpu("simd_pf", simd_pf_note ++ cpu_quants ++ " (q4_1 runs scalar)"),
             vulkan(
                 "vulkan_fused",
-                "one command buffer per token, GDN + attention on GPU. q8_0, or q2_0 with a " ++
-                    "Hadamard rotation",
+                "whole model, or split with --gpu-layers. q8_0, or q2_0 with a Hadamard rotation",
             ),
         },
     },
-};
+    .inkling2_loop = .{
+        .title = "inkling2_loop: Inkling-2 (looped layers, mixture of experts)",
+        .entries = .{
+            cpu("naive", naive_note ++ cpu_quants),
+            cpu("simd", simd_note ++ cpu_quants ++ " (q4_1 runs scalar)"),
+            cpu("simd_pf", simd_pf_note ++ cpu_quants ++ " (q4_1 runs scalar)"),
+            vulkan(
+                "vulkan_fused",
+                "whole model, or --gpu-layers 0 for the CPU. q8_0 with iq2_xxs, iq4_nl, or q2_0 " ++
+                    "experts and a q6_k head. Takes --expert-frames, or -Dmatmul-input=q8",
+            ),
+        },
+    },
+    .qwen4exp = .{
+        .title = "qwen4exp: Qwen4 (GDN + sparse attention, mixture of experts)",
+        .entries = .{
+            cpu("naive", naive_note ++ qwen4_cpu_quants),
+            cpu("simd", simd_note ++ qwen4_cpu_quants),
+            cpu("simd_pf", simd_pf_note ++ qwen4_cpu_quants),
+            vulkan(
+                "vulkan_fused",
+                "whole model, or --gpu-layers 0 for the CPU. q8_0 with q4_k, q5_k, or q6_k " ++
+                    "experts and a q6_k head. Takes --expert-frames",
+            ),
+        },
+    },
+});
 
 comptime {
-    for (arch_entries) |arch| {
+    for (arch_entries.values) |arch| {
         for (arch.entries, op_requires.ops_backend_names) |entry, canonical| {
             if (!std.mem.eql(u8, entry.backend, canonical)) {
                 @compileError("arch matrix entry '" ++ arch.title ++ "' diverges from " ++
@@ -93,7 +120,7 @@ pub fn print(w: *Io.Writer, p: style.Palette) Io.Writer.Error!void {
         p.dim, build_options.ops_backend, p.reset,
     });
 
-    for (&arch_entries) |*arch| {
+    for (&arch_entries.values) |*arch| {
         try w.print("\n{s}{s}{s}\n", .{ p.bold, arch.title, p.reset });
 
         for (&arch.entries) |*entry| {
@@ -126,7 +153,7 @@ fn vulkan(backend: []const u8, note: []const u8) Entry {
 
 // -- tests ------------------------------------------------------------------
 
-const test_buffer_bytes = 4096;
+const test_buffer_bytes = 8192;
 
 test "the linked backend is always one of the canonical names" {
     var found = false;
@@ -145,10 +172,10 @@ test "print names every architecture and marks exactly the linked backend" {
     try print(&w, style.Palette.init(false));
 
     const text = w.buffered();
-    for (arch_entries) |arch| {
+    for (arch_entries.values) |arch| {
         try std.testing.expect(std.mem.find(u8, text, arch.title) != null);
     }
 
     // One linked mark per architecture entry, plus the legend.
-    try std.testing.expectEqual(arch_entries.len + 1, std.mem.count(u8, text, "[+]"));
+    try std.testing.expectEqual(arch_entries.values.len + 1, std.mem.count(u8, text, "[+]"));
 }
