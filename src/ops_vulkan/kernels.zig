@@ -188,6 +188,7 @@ pub const pipeline_stats = pipeline_stats_mod;
 // -- tests ------------------------------------------------------------------
 
 test {
+    _ = @import("gpu_profile.zig");
     _ = spirv;
     _ = pipeline;
     _ = memory;

@@ -535,6 +535,10 @@ test {
     if (build_options.use_vulkan and log.hot) {
         _ = dispatch_list;
     }
+    if (build_options.use_vulkan) {
+        // The kernel tests are device-free, so every Vulkan build runs them.
+        _ = ops_vulkan;
+    }
 
     if (build_options.use_vulkan_fused_ops) {
         // The fused runner tests are device-free and run only through this pull.
