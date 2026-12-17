@@ -190,6 +190,22 @@ Some caveats:
 
 ## Performance
 
+Tokens per second on Windows 10, with a Ryzen 9 5950X (DDR4-3600) and an RX 6800 XT on the AMD driver:
+
+| Model | GPU prompt | GPU output | CPU prompt | CPU output |
+| --- | ---: | ---: | ---: | ---: |
+| SmolLM2-135M Q8_0 | 8970 | 199 | 1780 | 242 |
+| Qwen3.5-2B Q8_0 | 1190 | 132 | 199 | 22 |
+| Llama-3.1-8B Q8_0 | 417 | 39 | 45 | 5.8 |
+| Qwen3.5-9B Q8_0 | 343 | 40 | 48 | 5.4 |
+| Ternary-Bonsai-2.5-27B Q2_0 | 139 | 33 | 14 | 4.5 |
+| Inkling-2-Mini IQ2_M | 218 | 55 | 20 | 6.5 |
+| Qwen4-35B-A3B Q4_K_XL | 322 | 59 | - | - |
+
+Each value is the median of 3 runs with one conversation, 512 prompt tokens, and 128 output tokens.
+Qwen4 runs with `--expert-frames auto`, because it does not fit the card. The prompt is synthetic, and
+Qwen4 is slower on real text.
+
 To measure your own host, run:
 
 ```bash
